@@ -12,4 +12,5 @@ test "command line harness builds a fixture" {
 test {
     _ = @import("list_doctor.zig");
     _ = @import("list_modes.zig");
+    _ = @import("list_accel.zig");
 }
