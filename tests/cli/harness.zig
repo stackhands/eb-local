@@ -133,7 +133,7 @@ pub const Fixture = struct {
     }
 
     /// Run the test-ops binary from the same environment the Python `run_list` helper builds.
-    /// `runTool` copies the caller environment and the fixture map, so a host `EESSI_VERSION` or `EESSI_SOFTWARE_SUBDIR` would change the list mode cases.
+    /// `runTool` copies the caller environment and the fixture map, so a host `EESSI_VERSION`, `EESSI_SOFTWARE_SUBDIR` or `EESSI_ACCELERATOR_TARGET` would change the list mode cases.
     /// This map sets `PATH`, `HOME`, an empty `EB_LOCAL_CONFIG`, and `EB_LOCAL_PREFIX`, then the overrides.
     /// It sets no `CONTROL_*` variable, so `command` returns before it writes a mount table.
     pub fn runToolBare(self: *Fixture, args: []const []const u8, overrides: []const [2][]const u8) !Run {
