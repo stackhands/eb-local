@@ -35,6 +35,8 @@ pub const modulerc = @import("modulerc.zig");
 pub const foreign = @import("foreign.zig");
 /// CernVM-FS checks for `doctor --cvmfs`. A build does not call them.
 pub const cvmfs = @import("cvmfs.zig");
+/// `dev --static`: real compilers, static flags and the link shim.
+pub const staticlink = @import("staticlink.zig");
 /// MPI transport checks for `doctor --mpi`. A build does not call them.
 pub const mpi = @import("mpi.zig");
 /// `--cpu-target`: targets, profiles, routes and the preflight decision.
@@ -85,12 +87,14 @@ const usage_text =
     \\  eb-local env [--strict] [--json]       lines that make your installed modules visible;
     \\                                       --strict exits when the EESSI init file is missing
     \\                                       (also when EB_LOCAL_ENV_STRICT=1)
-    \\  eb-local dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--envrc] [--lock | --locked] [MODULE...]
+    \\  eb-local dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
     \\                                       the same, plus MODULEs and a build environment,
     \\                                       so gcc, make, cmake and meson just work;
     \\                                       --strict exits when the EESSI init file is missing
     \\                                       (also when EB_LOCAL_ENV_STRICT=1);
     \\                                       --buildenv names the build environment to load;
+    \\                                       --static links with the real compilers. MODE is
+    \\                                       exec, pie or musl; a bare flag is exec;
     \\                                       --json prints the change as JSON, for env too;
     \\                                       --envrc writes that line to .envrc for direnv;
     \\                                       --pure purges loaded modules and LD_* first;
@@ -106,11 +110,12 @@ const usage_text =
     \\                                       --unwrapped: only clang, clang++, flang,
     \\                                       flang-new and ld.lld, where no wrapper comes
     \\                                       first; dev adds them after a build environment
-    \\  eb-local check [--recursive] [--quiet] [--json] FILE...
+    \\  eb-local check [--static] [--recursive] [--quiet] [--json] FILE...
     \\                                       whether a program or library built here runs here:
     \\                                       its architecture, loader, run paths and libraries;
+    \\                                       --static fails a loader, a needed library or a run path;
     \\                                       --recursive audits resolved DT_NEEDED libraries too
-    \\  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--recursive] [--quiet] [--json]
+    \\  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--recursive] [--quiet] [--json]
     \\                                       the same for every ELF file in those installations,
     \\                                       the dev tree, or DIR; a file that is not ELF is skipped.
     \\                                       --quiet prints a file only when it has a problem
@@ -138,7 +143,7 @@ const usage_text =
     \\                                       --json prints one line of JSON with schema_version 1.
     \\                                       --strict exits 1 on warn lines as well as FAIL.
     \\                                       --workspace probes PATH without starting a build.
-    \\                                       --cvmfs checks the CernVM-FS client.
+    \\                                       --cvmfs checks the CernVM-FS client and how it is mounted.
     \\                                       --cvmfs-parallel N (1 to 8) reads repository
     \\                                       metadata from N tasks inside an allocation.
     \\                                       --mpi reports libfabric and UCX, and inside an
@@ -620,6 +625,9 @@ fn replay(a: Allocator, command: []const u8, s: config.Settings, g: Global, cano
         if (g.replace) parts.append(a, "--replace") catch oom();
         if (g.locked) parts.append(a, "--locked") catch oom();
         if (g.buildenv) |p| parts.appendSlice(a, &.{ "--buildenv", q(a, p) }) catch oom();
+        if (g.static_mode) |m| {
+            if (std.mem.eql(u8, m, "exec")) parts.append(a, "--static") catch oom() else parts.append(a, str(a, "--static={s}", .{m})) catch oom();
+        }
         for (extra) |m| parts.append(a, q(a, m)) catch oom();
     }
     return std.mem.join(a, " ", parts.items) catch oom();
@@ -752,6 +760,8 @@ const Global = struct {
     lock: bool = false,
     /// `dev --locked`: load the modules of `eb-local.lock`, and only those.
     locked: bool = false,
+    /// `dev --static[=MODE]`. Null leaves dev.static. A bare flag is exec.
+    static_mode: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -820,7 +830,7 @@ fn configSources(c: Ctx, g: Global) []const config.Source {
 
 fn loadSettings(c: Ctx, g: Global) config.Settings {
     var d: config.Diagnostic = .{};
-    return config.load(c.a, configSources(c, g), c.env, .{ .profile = g.profile, .project = g.project, .buildenv = g.buildenv }, &d) catch |e| switch (e) {
+    return config.load(c.a, configSources(c, g), c.env, .{ .profile = g.profile, .project = g.project, .buildenv = g.buildenv, .static_mode = g.static_mode }, &d) catch |e| switch (e) {
         error.Invalid => die("{s}", .{d.message}),
         error.OutOfMemory => oom(),
     };
@@ -1084,6 +1094,7 @@ fn emitEnvChange(c: Ctx, kind: []const u8, lines: []const u8) u8 {
 }
 
 fn cmdEnv(c: Ctx, s: config.Settings, g: Global) u8 {
+    refuseOutsideCvmfs(c, s);
     const p = place(c, s);
     const lines = emittedLines(c.a, envStrict(c, g), environmentLines(c, s, p, false, ""));
     if (g.json_out) return emitEnvChange(c, "env", lines);
@@ -1091,7 +1102,7 @@ fn cmdEnv(c: Ctx, s: config.Settings, g: Global) u8 {
     return if (emit(lines)) 0 else 1;
 }
 
-const dev_saved_names = [_][]const u8{
+const dev_saved_names_v3 = [_][]const u8{
     "PATH",
     "EB_LOCAL_DEV_PREFIX",
     "EB_LOCAL_RPATH_WRAPPERS",
@@ -1107,6 +1118,35 @@ const dev_saved_names = [_][]const u8{
     "GOMODCACHE",
     "EB_LOCAL_DEV_GO_PREFIX",
 };
+
+/// Names `dev` sets beyond the v3 record: compilers and flags, the static
+/// mode, the install variables `env` clears, and the Cargo variables the
+/// linker script replaces. `LD_RUN_PATH` is recorded with them: static mode
+/// unsets it, and `leave` restores or unsets it as it does the others. Host
+/// `CARGO_TARGET_*` names are appended when the record is written, because
+/// the triple is known only in the shell.
+const dev_saved_static = [_][]const u8{
+    "CC",                  "CXX",              "FC",
+    "F77",                 "F90",              "CFLAGS",
+    "CXXFLAGS",            "FFLAGS",           "FCFLAGS",
+    "LDFLAGS",             "LD_RUN_PATH",      "PKG_CONFIG",
+    "EB_LOCAL_DEV_STATIC", "EB_LOCAL_DEV_ZIG", "LINKER",
+};
+
+const dev_saved_cargo = [_][]const u8{
+    "SSL_CERT_FILE",
+    "CARGO_HTTP_CAINFO",
+    "RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CMAKE_C_COMPILER_LAUNCHER",
+    "CMAKE_CXX_COMPILER_LAUNCHER",
+    "CMAKE_Fortran_COMPILER_LAUNCHER",
+};
+
+const dev_saved_names = dev_saved_names_v3 ++ dev_saved_static ++ install_vars ++ dev_saved_cargo;
 
 const dev_saved_names_v2 = [_][]const u8{
     "PATH",
@@ -1130,13 +1170,20 @@ const dev_saved_names_v1 = [_][]const u8{
 
 const SavedVar = struct {
     present: bool,
+    /// The old record never stored this name. `leave` does not export or unset it.
+    skip: bool = false,
     value: []const u8 = "",
+};
+
+const SavedEntry = struct {
+    name: []const u8,
+    value: SavedVar,
 };
 
 const DevSaved = struct {
     prior: []const u8,
     active: []const u8,
-    values: [dev_saved_names.len]SavedVar,
+    values: []const SavedEntry,
     base: []const u8,
 };
 
@@ -1194,6 +1241,8 @@ fn savedValue(c: Ctx, line: []const u8, name: []const u8) SavedVar {
         die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
     const encoded = line[name.len + 1 ..];
     if (std.mem.eql(u8, encoded, "u")) return .{ .present = false };
+    // `k` is a name the old record never stored. The shell's value stays.
+    if (std.mem.eql(u8, encoded, "k")) return .{ .present = false, .skip = true };
     if (encoded.len == 0 or encoded[0] != 's')
         die("EB_LOCAL_DEV_SAVED contains an invalid value", .{});
     return .{
@@ -1203,62 +1252,163 @@ fn savedValue(c: Ctx, line: []const u8, name: []const u8) SavedVar {
     };
 }
 
+fn savedName(line: []const u8) []const u8 {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse
+        die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
+    const name = line[0..colon];
+    if (name.len == 0) die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
+    for (name, 0..) |ch, i| {
+        const ok = switch (ch) {
+            'A'...'Z', '_' => true,
+            '0'...'9' => i > 0,
+            else => false,
+        };
+        if (!ok) die("EB_LOCAL_DEV_SAVED contains an invalid value", .{});
+    }
+    return name;
+}
+
+fn overlaySaved(c: Ctx, lines: []const []const u8, old: []const []const u8) []const SavedEntry {
+    // A v1 or v2 record still clears the names those versions grew into
+    // (CMAKE_ARGS, the language paths). Names only a v4 record stores are
+    // left alone, so leaving an older snapshot does not unset CC, CFLAGS,
+    // PKG_CONFIG, RUSTFLAGS or EESSI_USER_INSTALL.
+    const entries = c.a.alloc(SavedEntry, dev_saved_names_v3.len) catch oom();
+    for (dev_saved_names_v3, 0..) |name, i| {
+        entries[i] = .{ .name = name, .value = .{ .present = false } };
+        for (old, 0..) |old_name, j| {
+            if (std.mem.eql(u8, name, old_name))
+                entries[i].value = savedValue(c, lines[j + 2], old_name);
+        }
+    }
+    return entries;
+}
+
+fn listedName(name: []const u8, table: []const []const u8) bool {
+    for (table) |one| if (std.mem.eql(u8, one, name)) return true;
+    return false;
+}
+
+fn savedStaticName(name: []const u8) bool {
+    return listedName(name, &dev_saved_static);
+}
+
+/// A name the emitted dev script assigns or unsets. The tables are the ones
+/// the emitters walk: `dev_saved_names_v3` (prefix, cmake, meson, language
+/// paths), `dev_saved_static`, `install_vars` (`installUnsetLines`), and
+/// `dev_saved_cargo` (the Cargo linker). A name in none of them stays `k`.
+fn scriptAssigns(name: []const u8) bool {
+    return listedName(name, &dev_saved_names_v3) or savedStaticName(name) or
+        listedName(name, &install_vars) or listedName(name, &dev_saved_cargo);
+}
+
+/// A v1, v2 or v3 record rewritten as v4, so a later `dev --replace` can
+/// append Cargo lines and `leave` can still parse it. Values the old record
+/// stored are copied as they stand. A name `scriptAssigns` reports that the
+/// old record never stored is sampled from the live shell (`s` or `u`),
+/// because the script changes it and `leave` has to put the pre-enter value
+/// back. A name the script never touches is a skip marker (`k`), and `leave`
+/// neither exports nor unsets that name.
+fn promotedBase(c: Ctx, lines: []const []const u8, old: []const []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(c.a, "eb-local-dev-v4\n") catch oom();
+    out.appendSlice(c.a, lines[1]) catch oom();
+    for (dev_saved_names) |name| {
+        out.append(c.a, '\n') catch oom();
+        out.appendSlice(c.a, name) catch oom();
+        out.append(c.a, ':') catch oom();
+        var copied = false;
+        for (old, 0..) |old_name, j| {
+            if (!std.mem.eql(u8, name, old_name)) continue;
+            const line = lines[j + 2];
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse
+                die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
+            out.appendSlice(c.a, line[colon + 1 ..]) catch oom();
+            copied = true;
+            break;
+        }
+        if (!copied) {
+            if (scriptAssigns(name)) {
+                if (c.env.get(name)) |value| {
+                    out.append(c.a, 's') catch oom();
+                    out.appendSlice(c.a, hexEncode(c.a, value)) catch oom();
+                } else out.append(c.a, 'u') catch oom();
+            } else out.append(c.a, 'k') catch oom();
+        }
+    }
+    return out.items;
+}
+
 fn parseDevSaved(c: Ctx, text: []const u8) DevSaved {
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| lines.append(c.a, line) catch oom();
     if (lines.items.len == 0)
         die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
-    const names: []const []const u8 = if (std.mem.eql(u8, lines.items[0], "eb-local-dev-v3"))
+    const v4 = std.mem.eql(u8, lines.items[0], "eb-local-dev-v4");
+    const old: []const []const u8 = if (v4)
         &dev_saved_names
+    else if (std.mem.eql(u8, lines.items[0], "eb-local-dev-v3"))
+        &dev_saved_names_v3
     else if (std.mem.eql(u8, lines.items[0], "eb-local-dev-v2"))
         &dev_saved_names_v2
     else if (std.mem.eql(u8, lines.items[0], "eb-local-dev-v1"))
         &dev_saved_names_v1
     else
         die("EB_LOCAL_DEV_SAVED has an unsupported version", .{});
-    if (lines.items.len != names.len + 3)
+    if (!v4 and lines.items.len != old.len + 3)
+        die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
+    if (v4 and lines.items.len < dev_saved_names.len + 3)
         die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
     if (!std.mem.startsWith(u8, lines.items[1], "prior:"))
         die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
     const prior = lines.items[1]["prior:".len..];
     if (!validModuleList(prior))
         die("EB_LOCAL_DEV_SAVED contains an invalid prior module list", .{});
-    var values: [dev_saved_names.len]SavedVar = @splat(.{ .present = false });
-    for (names, 0..) |name, i| {
-        const value = savedValue(c, lines.items[i + 2], name);
-        for (dev_saved_names, 0..) |current, j| {
-            if (std.mem.eql(u8, name, current)) values[j] = value;
+    const values: []const SavedEntry = if (!v4)
+        overlaySaved(c, lines.items, old)
+    else blk: {
+        var entries: std.ArrayList(SavedEntry) = .empty;
+        for (dev_saved_names, 0..) |name, i|
+            entries.append(c.a, .{ .name = name, .value = savedValue(c, lines.items[i + 2], name) }) catch oom();
+        var i: usize = dev_saved_names.len + 2;
+        while (i + 1 < lines.items.len) : (i += 1) {
+            const name = savedName(lines.items[i]);
+            for (entries.items) |old_entry| if (std.mem.eql(u8, old_entry.name, name))
+                die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
+            entries.append(c.a, .{ .name = name, .value = savedValue(c, lines.items[i], name) }) catch oom();
         }
-    }
-    const active_line = lines.items[names.len + 2];
+        break :blk entries.items;
+    };
+    const active_line = lines.items[lines.items.len - 1];
     if (!std.mem.startsWith(u8, active_line, "active:"))
         die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
     const active = active_line["active:".len..];
     if (!validModuleList(active))
         die("EB_LOCAL_DEV_SAVED contains an invalid active module list", .{});
     const marker = std.mem.lastIndexOf(u8, text, "\nactive:") orelse unreachable;
-    return .{ .prior = prior, .active = active, .values = values, .base = text[0..marker] };
+    const base = if (v4) text[0..marker] else promotedBase(c, lines.items, old);
+    return .{ .prior = prior, .active = active, .values = values, .base = base };
 }
 
 fn newDevSaved(c: Ctx) DevSaved {
     const prior = c.env.get("LOADEDMODULES") orelse "";
     if (!validModuleList(prior))
         die("LOADEDMODULES contains a module name that cannot be recorded", .{});
-    var values: [dev_saved_names.len]SavedVar = undefined;
+    const values = c.a.alloc(SavedEntry, dev_saved_names.len) catch oom();
     var out: std.ArrayList(u8) = .empty;
-    out.appendSlice(c.a, "eb-local-dev-v3\nprior:") catch oom();
+    out.appendSlice(c.a, "eb-local-dev-v4\nprior:") catch oom();
     out.appendSlice(c.a, prior) catch oom();
     for (dev_saved_names, 0..) |name, i| {
         out.append(c.a, '\n') catch oom();
         out.appendSlice(c.a, name) catch oom();
         out.append(c.a, ':') catch oom();
         if (c.env.get(name)) |value| {
-            values[i] = .{ .present = true, .value = value };
+            values[i] = .{ .name = name, .value = .{ .present = true, .value = value } };
             out.append(c.a, 's') catch oom();
             out.appendSlice(c.a, hexEncode(c.a, value)) catch oom();
         } else {
-            values[i] = .{ .present = false };
+            values[i] = .{ .name = name, .value = .{ .present = false } };
             out.append(c.a, 'u') catch oom();
         }
     }
@@ -1295,22 +1445,148 @@ fn moduleRestoreLines(c: Ctx, saved: DevSaved) []const u8 {
     return out.items;
 }
 
+/// The exports and unsets `leave` prints for `saved`, without clearing
+/// `EB_LOCAL_DEV_SAVED`. A static probe does not use this: it restores the
+/// shell the script started in, which is not the saved record.
+fn applySavedLines(c: Ctx, saved: DevSaved) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(c.a, moduleRestoreLines(c, saved)) catch oom();
+    for (saved.values) |entry| {
+        if (entry.value.skip) continue;
+        if (entry.value.present) {
+            out.appendSlice(c.a, str(c.a, "export {s}={s}\n", .{ entry.name, q(c.a, entry.value.value) })) catch oom();
+        } else {
+            out.appendSlice(c.a, str(c.a, "unset {s}\n", .{entry.name})) catch oom();
+        }
+    }
+    return out.items;
+}
+
+fn leaveBody(c: Ctx, saved: DevSaved) []const u8 {
+    return str(c.a, "{s}unset EB_LOCAL_DEV_SAVED\n", .{applySavedLines(c, saved)});
+}
+
 fn cmdLeave(c: Ctx) u8 {
     const text = c.env.get("EB_LOCAL_DEV_SAVED") orelse
         die("there is no recorded dev environment to leave", .{});
     const saved = parseDevSaved(c, text);
-    var out: std.ArrayList(u8) = .empty;
-    out.appendSlice(c.a, moduleRestoreLines(c, saved)) catch oom();
-    for (dev_saved_names, saved.values) |name, value| {
-        if (value.present) {
-            out.appendSlice(c.a, str(c.a, "export {s}={s}\n", .{ name, q(c.a, value.value) })) catch oom();
-        } else {
-            out.appendSlice(c.a, str(c.a, "unset {s}\n", .{name})) catch oom();
-        }
-    }
-    out.appendSlice(c.a, "unset EB_LOCAL_DEV_SAVED\n") catch oom();
+    const out = leaveBody(c, saved);
     evalHint("leave");
-    return if (emit(out.items)) 0 else 1;
+    return if (emit(out)) 0 else 1;
+}
+
+test "a promoted v3 record records the live value of every name the script assigns" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(a, "eb-local-dev-v3\nprior:\n");
+    for (dev_saved_names_v3) |name| try text.print(a, "{s}:u\n", .{name});
+    try text.appendSlice(a, "active:Demo/1.0");
+    var map: std.process.Environ.Map = .init(a);
+    try map.put("CC", "from-module");
+    try map.put("CFLAGS", "from-module");
+    try map.put("LINKER", "from-module");
+    try map.put("LD_RUN_PATH", "/keep/run");
+    const c: Ctx = .{ .a = a, .io = std.testing.io, .env = &map, .envp = envpOf(a, &map), .cwd = "/" };
+    const saved = parseDevSaved(c, text.items);
+    const encoded = hexEncode(a, "from-module");
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nCC:s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nCFLAGS:s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nLINKER:s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, encoded) != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nCC:k\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nLD_RUN_PATH:s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, hexEncode(a, "/keep/run")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nLDFLAGS:u\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nEB_LOCAL_DEV_STATIC:u\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nRUSTFLAGS:u\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nRUSTFLAGS:k\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nEESSI_USER_INSTALL:u\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nEESSI_USER_INSTALL:k\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nEASYBUILD_PREFIX:u\n") != null);
+    const round = try std.fmt.allocPrint(a, "{s}\nactive:Demo/1.0", .{saved.base});
+    const again = parseDevSaved(c, round);
+    const lines = leaveBody(c, again);
+    for ([_][]const u8{ "CC", "CFLAGS", "LINKER" }) |name| {
+        const exported = try std.fmt.allocPrint(a, "export {s}=", .{name});
+        try std.testing.expect(std.mem.indexOf(u8, lines, exported) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, lines, "from-module") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "export LD_RUN_PATH=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "/keep/run") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "unset LDFLAGS\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "unset EB_LOCAL_DEV_STATIC\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "unset RUSTFLAGS\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "export RUSTFLAGS=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "unset EESSI_USER_INSTALL\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "unset EASYBUILD_PREFIX\n") != null);
+}
+
+test "a promoted v1 record samples cmake, language paths, cargo and install names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(a, "eb-local-dev-v1\nprior:\n");
+    for (dev_saved_names_v1) |name| try text.print(a, "{s}:u\n", .{name});
+    try text.appendSlice(a, "active:");
+    var map: std.process.Environ.Map = .init(a);
+    try map.put("CMAKE_ARGS", "-DKEEP=1");
+    try map.put("JULIA_DEPOT_PATH", "/keep/julia");
+    try map.put("RUSTFLAGS", "-Ckeep");
+    try map.put("EASYBUILD_PREFIX", "/keep/prefix");
+    const c: Ctx = .{ .a = a, .io = std.testing.io, .env = &map, .envp = envpOf(a, &map), .cwd = "/" };
+    const saved = parseDevSaved(c, text.items);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nCMAKE_ARGS:s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, hexEncode(a, "-DKEEP=1")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nJULIA_DEPOT_PATH:s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, hexEncode(a, "/keep/julia")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nRUSTFLAGS:s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, hexEncode(a, "-Ckeep")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nEASYBUILD_PREFIX:s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, hexEncode(a, "/keep/prefix")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nEB_LOCAL_MESON_INSTALL_RPATH:u\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nPYTHONUSERBASE:u\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nRUSTC_WRAPPER:u\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.base, "\nEESSI_USER_INSTALL:u\n") != null);
+    for ([_][]const u8{ "CMAKE_ARGS", "JULIA_DEPOT_PATH", "RUSTFLAGS", "EASYBUILD_PREFIX", "EB_LOCAL_MESON_INSTALL_RPATH", "EESSI_USER_INSTALL" }) |name| {
+        const marker = try std.fmt.allocPrint(a, "\n{s}:k\n", .{name});
+        try std.testing.expect(std.mem.indexOf(u8, saved.base, marker) == null);
+    }
+    const round = try std.fmt.allocPrint(a, "{s}\nactive:", .{saved.base});
+    const lines = leaveBody(c, parseDevSaved(c, round));
+    try std.testing.expect(std.mem.indexOf(u8, lines, "export CMAKE_ARGS=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "-DKEEP=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "export JULIA_DEPOT_PATH=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "export RUSTFLAGS=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "export EASYBUILD_PREFIX=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "unset EB_LOCAL_MESON_INSTALL_RPATH\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "unset PYTHONUSERBASE\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "unset RUSTC_WRAPPER\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, "unset EESSI_USER_INSTALL\n") != null);
+}
+
+test "leave restores LD_RUN_PATH when it was set and unsets it when it was not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var map: std.process.Environ.Map = .init(a);
+    try map.put("LD_RUN_PATH", "/keep/run");
+    const set_ctx: Ctx = .{ .a = a, .io = std.testing.io, .env = &map, .envp = envpOf(a, &map), .cwd = "/" };
+    const set_saved = newDevSaved(set_ctx);
+    const set_round = try std.fmt.allocPrint(a, "{s}\nactive:", .{set_saved.base});
+    const set_lines = leaveBody(set_ctx, parseDevSaved(set_ctx, set_round));
+    try std.testing.expect(std.mem.indexOf(u8, set_lines, "export LD_RUN_PATH=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, set_lines, "/keep/run") != null);
+
+    var bare: std.process.Environ.Map = .init(a);
+    const bare_ctx: Ctx = .{ .a = a, .io = std.testing.io, .env = &bare, .envp = envpOf(a, &bare), .cwd = "/" };
+    const bare_saved = newDevSaved(bare_ctx);
+    const bare_round = try std.fmt.allocPrint(a, "{s}\nactive:", .{bare_saved.base});
+    const bare_lines = leaveBody(bare_ctx, parseDevSaved(bare_ctx, bare_round));
+    try std.testing.expect(std.mem.indexOf(u8, bare_lines, "unset LD_RUN_PATH\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bare_lines, "export LD_RUN_PATH=") == null);
 }
 
 /// The first and last line of the lines `dev --envrc` owns in `.envrc`.
@@ -1571,7 +1847,18 @@ fn lockedLines(c: Ctx, s: config.Settings, g: Global, installed: Place) u8 {
     if (!std.mem.eql(u8, lock.stack, s.stack_module.value))
         die("{s} was written with the stack {s}; this configuration loads {s}. Write the lock again, or select that stack", .{ lock_name, lock.stack, s.stack_module.value });
     const locked_extend = lockedModule(lock.modules, s.extend_module.value);
+    // The cache check and the shim install run before the prelude, so a
+    // failure there returns 2 with the shell untouched. The family, gcc and
+    // libc probes run after the modules and restore the shell the script
+    // started in, without publishing it. The rpath settings and the prefix
+    // export follow those probes, the same way `dev` does.
+    const mode = s.dev_static.value;
+    const static_saved: ?DevSaved = if (mode == .off) null else newDevSaved(c);
+    const guard: ?StaticGuard = if (mode == .off) null else staticGuard(c);
     var out: std.ArrayList(u8) = .empty;
+    if (guard) |held| out.appendSlice(a, held.open) catch oom();
+    if (mode != .off) out.appendSlice(a, staticCacheLines(c, mode)) catch oom();
+    if (static_saved) |saved| out.appendSlice(a, str(a, "local eb_local_dev_saved_base={s}\n", .{q(a, saved.base)})) catch oom();
     // Skip the prelude's extension load when the lock already names it. The
     // extension is then loaded once inside the target guard, and the stack
     // is left off the locked module line because the prelude loaded it.
@@ -1604,18 +1891,24 @@ fn lockedLines(c: Ctx, s: config.Settings, g: Global, installed: Place) u8 {
     }
     if (loaded > 0) out.append(a, '\n') catch oom();
     out.appendSlice(a, drop_rpath_wrappers) catch oom();
-    out.appendSlice(a, lockedRpathWrapperLines(c, s, lock.modules)) catch oom();
+    if (mode == .musl) refuseMuslModules(c, s, lock.modules);
+    if (mode == .off) out.appendSlice(a, lockedRpathWrapperLines(c, s, lock.modules)) catch oom();
+    if (guard) |held| out.appendSlice(a, staticProbeLines(c, s, mode, held.on_fail)) catch oom();
     out.appendSlice(a, installed_rpath_settings) catch oom();
     out.appendSlice(a, host_ca_bundle) catch oom();
     const dev_root = std.fs.path.join(a, &.{ installed.prefix, "dev" }) catch oom();
     out.appendSlice(a, str(a, "export EB_LOCAL_DEV_PREFIX={s}\"/${{EESSI_VERSION-}}/${{EESSI_SOFTWARE_SUBDIR-}}${{EESSI_ACCELERATOR_TARGET:+/$EESSI_ACCELERATOR_TARGET}}\"\n", .{q(a, dev_root)})) catch oom();
+    if (mode != .off) out.appendSlice(a, staticExportLines(c, mode)) catch oom();
+    out.appendSlice(a, dev_cargo_note) catch oom();
     out.appendSlice(a, extend.cargo_linker) catch oom();
     out.appendSlice(a, dev_lang_dirs) catch oom();
     out.appendSlice(a, "fi\n") catch oom();
     const lines = emittedLines(a, envStrict(c, g), out.items);
     if (g.json_out) return emitEnvChange(c, "dev", lines);
     evalHint("dev --locked");
-    return if (emit(lines)) 0 else 1;
+    if (!emit(lines)) return 1;
+    staticHint(mode);
+    return 0;
 }
 
 fn replacePrelude(c: Ctx, saved: DevSaved) []const u8 {
@@ -1624,6 +1917,9 @@ fn replacePrelude(c: Ctx, saved: DevSaved) []const u8 {
         die("LOADEDMODULES contains a module name that cannot be replaced", .{});
     var out: std.ArrayList(u8) = .empty;
     out.appendSlice(c.a, str(c.a, "local eb_local_dev_saved_base={s}\n", .{q(c.a, saved.base)})) catch oom();
+    // Before the stack and the caller's modules load, so a name a module
+    // sets is not recorded as the caller's.
+    out.appendSlice(c.a, dev_cargo_note) catch oom();
     var wrote_unload = false;
     var it = std.mem.splitScalar(u8, saved.active, ':');
     while (it.next()) |module| {
@@ -1638,6 +1934,305 @@ fn replacePrelude(c: Ctx, saved: DevSaved) []const u8 {
     return out.items;
 }
 
+/// The machine name uname reports, for a zig target and a musl triple.
+fn hostArch(buf: *[65]u8) []const u8 {
+    var u: linux.utsname = undefined;
+    if (linux.errno(linux.uname(&u)) != .SUCCESS) return "x86_64";
+    const name = std.mem.sliceTo(&u.machine, 0);
+    if (name.len == 0 or name.len > buf.len) return "x86_64";
+    @memcpy(buf[0..name.len], name);
+    return buf[0..name.len];
+}
+
+fn stackVersion(s: config.Settings) []const u8 {
+    const m = s.stack_module.value;
+    if (std.mem.lastIndexOfScalar(u8, m, '/')) |i| if (i + 1 < m.len) return m[i + 1 ..];
+    return "2026.06";
+}
+
+/// The family `--static` refuses, when `module` names one. GCC and CUDA stay.
+fn staticFamily(module: []const u8) ?[]const u8 {
+    if (llvmToolchain(module)) |tc| return tc;
+    for ([_][]const u8{ "intel", "NVHPC" }) |name| {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, module, from, name)) |at| {
+            const end = at + name.len;
+            const before_ok = at == 0 or module[at - 1] == '/' or module[at - 1] == '-';
+            const after_ok = end == module.len or module[end] == '/' or module[end] == '-';
+            if (before_ok and after_ok) return name;
+            from = at + 1;
+        }
+    }
+    return null;
+}
+
+fn refuseStaticBuildenv(s: config.Settings) void {
+    if (std.mem.eql(u8, s.dev_buildenv.from, "default")) return;
+    if (staticFamily(s.dev_buildenv.value)) |fam|
+        die("dev --static refuses --buildenv {s}; it is the {s} family", .{ s.dev_buildenv.value, fam });
+}
+
+fn refuseMuslModules(c: Ctx, s: config.Settings, extra: []const []const u8) void {
+    var arch_buf: [65]u8 = undefined;
+    const arch = hostArch(&arch_buf);
+    var triple_buf: [96]u8 = undefined;
+    const triple = staticlink.muslTriple(arch, &triple_buf);
+    var libs: std.ArrayList([]const u8) = .empty;
+    const note_one = struct {
+        fn f(ctx: Ctx, module: []const u8, rust_triple: []const u8, found: *std.ArrayList([]const u8)) void {
+            if (staticlink.isRust(module)) die("EESSI Rust has no {s} standard library", .{rust_triple});
+            if (staticlink.muslLibrary(module)) found.append(ctx.a, module) catch oom();
+        }
+    }.f;
+    for (s.dev_modules.value) |m| note_one(c, m, triple, &libs);
+    for (extra) |m| {
+        var again = false;
+        for (s.dev_modules.value) |old| if (std.mem.eql(u8, old, m)) {
+            again = true;
+        };
+        if (!again) note_one(c, m, triple, &libs);
+    }
+    if (libs.items.len == 0) return;
+    const list = std.mem.join(c.a, " ", libs.items) catch oom();
+    if (std.mem.eql(u8, s.dev_static.from, "option --static")) {
+        warn("dev --static=musl links C and C++ with musl, and {s} was built for glibc", .{list});
+    } else die("dev --static=musl refuses {s}, which was built for glibc; pass --static=musl to link it anyway", .{list});
+}
+
+fn muslZig(c: Ctx, s: config.Settings) []const u8 {
+    if (s.dev_zig.value.len > 0) {
+        if (!isFile(s.dev_zig.value)) die("dev --static=musl cannot run {s}", .{s.dev_zig.value});
+        return s.dev_zig.value;
+    }
+    const path = c.env.get("PATH") orelse "";
+    return (proc.which(c.a, "zig", path) catch null) orelse
+        die("dev --static=musl needs zig on PATH, or dev.zig", .{});
+}
+
+/// The live shell, recorded before a static script changes it. The module
+/// list and every exported name are taken when the script starts, not from
+/// `EB_LOCAL_DEV_SAVED`. `env` and `od` are absolute so a probe that replaces
+/// `PATH` can still read them. `od -v` keeps a repeated 16-byte line, which
+/// POSIX od otherwise prints as `*`. A failure here returns before the prelude.
+const static_open =
+    \\local _eb_local_mods_prior=${LOADEDMODULES-}
+    \\local _eb_local_snap
+    \\_eb_local_snap=$(set -o pipefail; @@ENV@@ -0 | @@OD@@ -An -v -tx1) || return 2
+    \\
+;
+
+/// Probe failure. Modules the script added are unloaded newest first, then
+/// modules it removed are loaded so `LOADEDMODULES` is the snapshot list.
+/// The saved environment is applied after that, which puts back names a
+/// module export set and did not undo. The awk reads the hex in the C
+/// locale, so a byte above 127 stays one byte. The two functions exist only
+/// for this exit and are removed before it returns.
+const static_on_fail =
+    \\_eb_local_restore_modules() {
+    \\    local _eb_local_cur _eb_local_mod _eb_local_want _eb_local_have
+    \\    local _eb_local_w _eb_local_h _eb_local_want_rest _eb_local_have_rest
+    \\    _eb_local_cur=${LOADEDMODULES-}
+    \\    while [ -n "$_eb_local_cur" ]; do
+    \\        case $_eb_local_cur in
+    \\            *:*) _eb_local_mod=${_eb_local_cur##*:}; _eb_local_cur=${_eb_local_cur%:*} ;;
+    \\            *) _eb_local_mod=$_eb_local_cur; _eb_local_cur= ;;
+    \\        esac
+    \\        [ -n "$_eb_local_mod" ] || continue
+    \\        case ":${1}:" in
+    \\            *":${_eb_local_mod}:"*) ;;
+    \\            *) module unload "$_eb_local_mod" || true ;;
+    \\        esac
+    \\    done
+    \\    _eb_local_want=$1
+    \\    _eb_local_have=${LOADEDMODULES-}
+    \\    while [ -n "$_eb_local_want" ] && [ -n "$_eb_local_have" ]; do
+    \\        case $_eb_local_want in
+    \\            *:*) _eb_local_w=${_eb_local_want%%:*}; _eb_local_want_rest=${_eb_local_want#*:} ;;
+    \\            *) _eb_local_w=$_eb_local_want; _eb_local_want_rest= ;;
+    \\        esac
+    \\        case $_eb_local_have in
+    \\            *:*) _eb_local_h=${_eb_local_have%%:*}; _eb_local_have_rest=${_eb_local_have#*:} ;;
+    \\            *) _eb_local_h=$_eb_local_have; _eb_local_have_rest= ;;
+    \\        esac
+    \\        [ "$_eb_local_w" = "$_eb_local_h" ] || break
+    \\        _eb_local_want=$_eb_local_want_rest
+    \\        _eb_local_have=$_eb_local_have_rest
+    \\    done
+    \\    if [ -n "$_eb_local_have" ] || [ -n "$_eb_local_want" ]; then
+    \\        _eb_local_cur=$_eb_local_have
+    \\        while [ -n "$_eb_local_cur" ]; do
+    \\            case $_eb_local_cur in
+    \\                *:*) _eb_local_mod=${_eb_local_cur##*:}; _eb_local_cur=${_eb_local_cur%:*} ;;
+    \\                *) _eb_local_mod=$_eb_local_cur; _eb_local_cur= ;;
+    \\            esac
+    \\            [ -n "$_eb_local_mod" ] || continue
+    \\            module unload "$_eb_local_mod" || true
+    \\        done
+    \\        _eb_local_cur=$_eb_local_want
+    \\        while [ -n "$_eb_local_cur" ]; do
+    \\            case $_eb_local_cur in
+    \\                *:*) _eb_local_mod=${_eb_local_cur%%:*}; _eb_local_cur=${_eb_local_cur#*:} ;;
+    \\                *) _eb_local_mod=$_eb_local_cur; _eb_local_cur= ;;
+    \\            esac
+    \\            [ -n "$_eb_local_mod" ] || continue
+    \\            module load "$_eb_local_mod" || true
+    \\        done
+    \\    fi
+    \\}
+    \\_eb_local_restore_env() {
+    \\    eval "$(
+    \\        {
+    \\            printf '%s\n' "$1"
+    \\            printf '%s\n' ---
+    \\            @@ENV@@ -0 | @@OD@@ -An -v -tx1
+    \\        } | LC_ALL=C @@AWK@@ '
+    \\function hexval(s,    i, c, v) {
+    \\    v = 0
+    \\    for (i = 1; i <= length(s); i++) {
+    \\        c = substr(s, i, 1)
+    \\        v = v * 16 + index("0123456789abcdef", tolower(c)) - 1
+    \\    }
+    \\    return v
+    \\}
+    \\function shellq(s,    i, c, o) {
+    \\    o = "$'\''"
+    \\    for (i = 1; i <= length(s); i++) {
+    \\        c = substr(s, i, 1)
+    \\        if (c == "\\") o = o "\\\\"
+    \\        else if (c == "'\''") o = o "\\'\''"
+    \\        else if (c == "\n") o = o "\\n"
+    \\        else if (c == "\r") o = o "\\r"
+    \\        else o = o c
+    \\    }
+    \\    return o "'\''"
+    \\}
+    \\function consider(rec,    eq, name, val) {
+    \\    eq = index(rec, "=")
+    \\    if (eq <= 1) return
+    \\    name = substr(rec, 1, eq - 1)
+    \\    val = substr(rec, eq + 1)
+    \\    if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return
+    \\    if (phase == 1) snap[name] = val
+    \\    else cur[name] = 1
+    \\}
+    \\function feed(    i) {
+    \\    for (i = 1; i <= NF; i++) {
+    \\        if ($i == "00") {
+    \\            if (rec != "") consider(rec)
+    \\            rec = ""
+    \\        } else if ($i ~ /^[0-9a-fA-F][0-9a-fA-F]$/) {
+    \\            rec = rec sprintf("%c", hexval($i))
+    \\        }
+    \\    }
+    \\}
+    \\BEGIN { phase = 1; rec = "" }
+    \\$0 == "---" { if (rec != "") consider(rec); rec = ""; phase = 2; next }
+    \\{ feed() }
+    \\END {
+    \\    if (rec != "") consider(rec)
+    \\    for (name in cur) if (!(name in snap)) printf "unset %s\n", name
+    \\    for (name in snap) printf "export %s=%s\n", name, shellq(snap[name])
+    \\}
+    \\'
+    \\    )"
+    \\}
+    \\_eb_local_restore_modules "$_eb_local_mods_prior"
+    \\_eb_local_restore_env "$_eb_local_snap"
+    \\unset -f _eb_local_restore_modules _eb_local_restore_env
+    \\
+;
+
+const StaticGuard = struct {
+    open: []const u8,
+    on_fail: []const u8,
+};
+
+fn toolBin(c: Ctx, name: []const u8, fallback: []const u8) []const u8 {
+    return (proc.which(c.a, name, c.env.get("PATH") orelse "") catch null) orelse fallback;
+}
+
+fn fillTools(a: Allocator, template: []const u8, env_bin: []const u8, od_bin: []const u8, awk_bin: []const u8) []const u8 {
+    const with_env = std.mem.replaceOwned(u8, a, template, "@@ENV@@", env_bin) catch oom();
+    const with_od = std.mem.replaceOwned(u8, a, with_env, "@@OD@@", od_bin) catch oom();
+    return std.mem.replaceOwned(u8, a, with_od, "@@AWK@@", awk_bin) catch oom();
+}
+
+/// One restore for `dev --static` and `dev --locked --static`. The snapshot
+/// is the calling shell. `currentDevSaved` stays the record `--replace`
+/// publishes after the probes succeed.
+fn staticGuard(c: Ctx) StaticGuard {
+    const env_bin = q(c.a, toolBin(c, "env", "/usr/bin/env"));
+    const od_bin = q(c.a, toolBin(c, "od", "/usr/bin/od"));
+    const awk_bin = q(c.a, toolBin(c, "awk", "/usr/bin/awk"));
+    return .{
+        .open = fillTools(c.a, static_open, env_bin, od_bin, awk_bin),
+        .on_fail = fillTools(c.a, static_on_fail, env_bin, od_bin, awk_bin),
+    };
+}
+
+fn staticCacheLines(c: Ctx, mode: staticlink.Mode) []const u8 {
+    return staticlink.cacheLines(c.a, mode) catch oom();
+}
+
+fn staticProbeLines(c: Ctx, s: config.Settings, mode: staticlink.Mode, on_fail: []const u8) []const u8 {
+    const zig_q: ?[]const u8 = if (mode == .musl) q(c.a, muslZig(c, s)) else null;
+    return staticlink.probeLines(c.a, mode, zig_q, on_fail) catch oom();
+}
+
+fn staticExportLines(c: Ctx, mode: staticlink.Mode) []const u8 {
+    return staticlink.exportLines(c.a, mode) catch oom();
+}
+
+fn staticHint(mode: staticlink.Mode) void {
+    if (mode == .off) return;
+    warn("verify the program with eb-local check --static BIN.", .{});
+    cli.err("  A static glibc can still open nsswitch, locales, iconv and shared objects, and those fail outside the mount.\n", .{});
+    cli.err("  -march=native follows the build environment. Set CFLAGS=-O2 before the build for a portable CPU.\n", .{});
+}
+
+fn uidMapText(c: Ctx) []const u8 {
+    var path: []const u8 = "/proc/self/uid_map";
+    if (comptime build_options.test_ops) {
+        if (nonEmpty(c.env.get("EB_LOCAL_TEST_UID_MAP"))) |p| path = p;
+    }
+    const fd = sys.openat(fsx.cwd, path, .{}, 0) catch return "";
+    defer sys.close(fd);
+    return fsx.readAll(c.a, fd, 1 << 16) catch "";
+}
+
+fn mountView(c: Ctx) cvmfs.View {
+    const repo = cvmfs.repository(c.env);
+    const mount = cvmfs.mountState(repo.path, cvmfsMountOverride(c));
+    return cvmfs.classify(c.a, repo, mount, mountinfoSoft(c), uidMapText(c), c.env) catch oom();
+}
+
+fn compatBash(c: Ctx, s: config.Settings, at: []const u8) []const u8 {
+    var buf: [65]u8 = undefined;
+    const arch = hostArch(&buf);
+    const ver = if (nonEmpty(c.env.get("EESSI_VERSION"))) |v| v else stackVersion(s);
+    return std.fs.path.join(c.a, &.{ at, "versions", ver, "compat", "linux", arch, "bin", "bash" }) catch oom();
+}
+
+const Mountrepo = struct { at: []const u8, interp: []const u8, name: []const u8 };
+
+/// A mountrepo mount whose compat interpreter is not a file, or null.
+fn mountrepoProblem(c: Ctx, s: config.Settings) ?Mountrepo {
+    const view = mountView(c);
+    if (view.kind != .mountrepo) return null;
+    const repo = cvmfs.repository(c.env);
+    const at = if (view.at.len > 0) view.at else repo.path;
+    const compat = cvmfs.compatInterpreter(c.a, compatBash(c, s, at));
+    if (!compat.missing) return null;
+    return .{ .at = at, .interp = compat.interp, .name = repo.name };
+}
+
+fn refuseOutsideCvmfs(c: Ctx, s: config.Settings) void {
+    if (mountrepoProblem(c, s)) |p|
+        die("EESSI is mounted at {s} but its programs need {s}; run inside `cvmfsexec {s} -- ...` (or bind {s} to /cvmfs/{s})", .{ p.at, p.interp, p.name, p.at, p.name });
+}
+
+const dev_cargo_note = @embedFile("dev-cargo-note.sh");
+
 const record_active_modules =
     \\EB_LOCAL_DEV_SAVED=$(printf '%s\nactive:%s' "$eb_local_dev_saved_base" "${LOADEDMODULES-}")
     \\unset eb_local_dev_saved_base
@@ -1647,6 +2242,13 @@ const record_active_modules =
 
 fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     const a = c.a;
+    refuseOutsideCvmfs(c, s);
+    const mode = s.dev_static.value;
+    if (mode != .off) refuseStaticBuildenv(s);
+    if (mode == .musl) {
+        refuseMuslModules(c, s, extra);
+        _ = muslZig(c, s);
+    }
     // A module is loaded once, where it is first named; a chosen build
     // environment only last. Left at the default, the build environment that
     // comes last depends on the compilers, so one named here stays.
@@ -1669,7 +2271,26 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     if (g.envrc) return writeEnvrc(c, replay(a, "dev", s, g, installed.prefix, extra));
     if (!g.json_out and !g.lock) evalHint(replay(a, "dev", s, g, installed.prefix, extra));
     var out: std.ArrayList(u8) = .empty;
-    const setup = if (g.replace) replacePrelude(c, currentDevSaved(c)) else "";
+    // The cache check and the shim install return 2 before the prelude
+    // changes a name. The family, gcc and libc probes run after the modules,
+    // because they read those compilers, and their one exit restores the
+    // shell the script started in without publishing a record. On --replace
+    // that record is still `currentDevSaved`, and it is exported only after
+    // the probes succeed. The rpath settings, the CA bundle and the prefix
+    // export run only after those probes; the static exports follow the
+    // rpath settings. A dynamic dev emits none of the static lines, so its
+    // script is unchanged.
+    const guard: ?StaticGuard = if (mode == .off) null else staticGuard(c);
+    const static_saved: ?DevSaved = if (mode == .off) null else if (g.replace) currentDevSaved(c) else newDevSaved(c);
+    if (guard) |held| out.appendSlice(a, held.open) catch oom();
+    if (mode != .off) out.appendSlice(a, staticCacheLines(c, mode)) catch oom();
+    const setup = if (g.replace) blk: {
+        const saved = if (static_saved) |saved| saved else currentDevSaved(c);
+        break :blk replacePrelude(c, saved);
+    } else if (static_saved) |saved|
+        str(a, "local eb_local_dev_saved_base={s}\n", .{q(a, saved.base)})
+    else
+        "";
     out.appendSlice(a, environmentLines(c, s, installed, g.pure, setup)) catch oom();
     // The modules the program uses first, the build environment last, so
     // its wrappers come first on PATH. When the program links, they record
@@ -1684,7 +2305,8 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     // directory before this dev chooses again, or a later build environment
     // stays hidden behind the wrappers.
     out.appendSlice(a, drop_rpath_wrappers) catch oom();
-    out.appendSlice(a, buildenvLines(c, s)) catch oom();
+    out.appendSlice(a, buildenvLines(c, s, mode == .off)) catch oom();
+    if (guard) |held| out.appendSlice(a, staticProbeLines(c, s, mode, held.on_fail)) catch oom();
     out.appendSlice(a, installed_rpath_settings) catch oom();
     out.appendSlice(a, host_ca_bundle) catch oom();
     // A program linked here belongs to this shell's CPU (and GPU) target, so
@@ -1692,7 +2314,9 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     // has picked them.
     const dev_root = std.fs.path.join(a, &.{ installed.prefix, "dev" }) catch oom();
     out.appendSlice(a, str(a, "export EB_LOCAL_DEV_PREFIX={s}\"/${{EESSI_VERSION-}}/${{EESSI_SOFTWARE_SUBDIR-}}${{EESSI_ACCELERATOR_TARGET:+/$EESSI_ACCELERATOR_TARGET}}\"\n", .{q(a, dev_root)})) catch oom();
+    if (mode != .off) out.appendSlice(a, staticExportLines(c, mode)) catch oom();
     // Same bytes as eb: src/cargo-linker.sh, embedded as extend.cargo_linker.
+    // Host Cargo names were recorded in the replace prelude, before modules.
     out.appendSlice(a, extend.cargo_linker) catch oom();
     out.appendSlice(a, dev_lang_dirs) catch oom();
     if (g.replace) out.appendSlice(a, record_active_modules) catch oom();
@@ -1700,6 +2324,7 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     if (g.lock) return writeLock(c, s, lines);
     if (g.json_out) return emitEnvChange(c, "dev", lines);
     if (!emit(lines)) return 1;
+    staticHint(mode);
     if (!g.pure and nonEmpty(c.env.get("LD_LIBRARY_PATH")) != null) {
         warn("LD_LIBRARY_PATH is set in this shell; programs built here do not need it,", .{});
         cli.err("  and it can mix host libraries into EESSI's. Unset it unless you know you need it.\n", .{});
@@ -1881,12 +2506,12 @@ fn familyDetectLines(a: Allocator) []const u8 {
 /// to "none" goes to the wrappers without asking Lmod. Whichever loads, a clang that no wrapper covers then
 /// gets one: the LLVM module sets EBROOTLLVM, not llvm-compilers' variable,
 /// so its clang comes with the GCC build environment, which does not wrap it.
-fn buildenvLines(c: Ctx, s: config.Settings) []const u8 {
+fn buildenvLines(c: Ctx, s: config.Settings, wrappers: bool) []const u8 {
     const a = c.a;
     const gcc = q(a, s.dev_buildenv.value);
     var exe_buf: [sys.path_max]u8 = undefined;
     const exe = q(a, selfExe(&exe_buf) orelse tool);
-    const unwrapped = rpathEval(a, str(a, "{s} rpath-wrappers --unwrapped", .{exe}));
+    const unwrapped = if (wrappers) rpathEval(a, str(a, "{s} rpath-wrappers --unwrapped", .{exe})) else "";
     const pin_python =
         \\if [ "${EB_LOCAL_PIN_BUILDENV_PYTHON-}" = 1 ] && [ -x "${EPREFIX-}/usr/bin/python3" ]; then
         \\    _eb_local_python_root=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}
@@ -1939,7 +2564,7 @@ fn buildenvLines(c: Ctx, s: config.Settings) []const u8 {
         \\fi
         \\unset eb_local_family eb_local_buildenv eb_local_level
         \\
-    , .{ gcc, gcc, rpathEval(a, str(a, "{s} rpath-wrappers --for \"$eb_local_family\"", .{exe})) }));
+    , .{ gcc, gcc, if (wrappers) rpathEval(a, str(a, "{s} rpath-wrappers --for \"$eb_local_family\"", .{exe})) else ":" }));
     add(a, &out, pin_python);
     add(a, &out, unwrapped);
     return out.items;
@@ -1979,6 +2604,26 @@ const CheckFileJson = struct {
     path: []const u8,
     machine: []const u8,
     problems: std.ArrayList([]const u8) = .empty,
+    /// Set by `check --static`. Absent from the ordinary check JSON.
+    static_ok: bool = false,
+    warnings: std.ArrayList([]const u8) = .empty,
+};
+
+const StaticFileOut = struct {
+    path: []const u8,
+    machine: []const u8,
+    static: bool,
+    warnings: []const []const u8,
+    problems: []const []const u8,
+};
+
+const StaticCheckReport = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "check",
+    problem_count: usize,
+    unreadable: bool,
+    elf_count: usize,
+    files: []const StaticFileOut,
 };
 
 const CheckFileOut = struct {
@@ -2006,6 +2651,8 @@ const Check = struct {
     problems: usize = 0,
     json: bool = false,
     recursive: bool = false,
+    /// `check --static`: fail a loader, a needed library or a run path.
+    static_check: bool = false,
     files: std.ArrayList(CheckFileJson) = .empty,
     audited: std.StringHashMapUnmanaged(void) = .empty,
     queued: std.StringHashMapUnmanaged(void) = .empty,
@@ -2150,13 +2797,32 @@ fn checkStatus(c: Ctx, k: *Check, unreadable: bool, elfs: usize) u8 {
         for (k.files.items) |f| {
             outs.append(a, .{ .path = f.path, .machine = f.machine, .problems = f.problems.items }) catch oom();
         }
-        const report: CheckReport = .{
-            .problem_count = k.problems,
-            .unreadable = unreadable,
-            .elf_count = elfs,
-            .files = outs.items,
-        };
-        jsonout.emit(a, report);
+        if (k.static_check) {
+            var static_outs: std.ArrayList(StaticFileOut) = .empty;
+            for (k.files.items) |f| {
+                static_outs.append(a, .{
+                    .path = f.path,
+                    .machine = f.machine,
+                    .static = f.static_ok,
+                    .warnings = f.warnings.items,
+                    .problems = f.problems.items,
+                }) catch oom();
+            }
+            jsonout.emit(a, StaticCheckReport{
+                .problem_count = k.problems,
+                .unreadable = unreadable,
+                .elf_count = elfs,
+                .files = static_outs.items,
+            });
+        } else {
+            const report: CheckReport = .{
+                .problem_count = k.problems,
+                .unreadable = unreadable,
+                .elf_count = elfs,
+                .files = outs.items,
+            };
+            jsonout.emit(a, report);
+        }
     } else if (k.problems > 0) {
         say("eb-local check: {d} problem(s)", .{k.problems});
     } else if (unreadable) {
@@ -2185,6 +2851,7 @@ fn reportElf(
     k: *Check,
     path: []const u8,
     elf: elfcheck.Elf,
+    notes: ?elfcheck.StaticNotes,
     quiet: bool,
     inherited_loader_root: ?[]const u8,
     inherited_rpath: []const []const u8,
@@ -2207,6 +2874,10 @@ fn reportElf(
     if (elf.machine != elfcheck.hostMachine()) {
         showHeader(&shown, path, machine);
         k.problem(a, "built for {s}; this node is {s}", .{ machine, elfcheck.machineName(elfcheck.hostMachine()) });
+    }
+    if (k.static_check) {
+        reportStatic(c, k, elf, notes, quiet, machine, path, &shown);
+        return;
     }
     var buf: [sys.path_max]u8 = undefined;
     const real = fsx.realpath(fsx.cwd, path, &buf) catch path;
@@ -2328,8 +2999,71 @@ fn reportElf(
     }
 }
 
+fn staticWarning(k: *Check, a: Allocator, quiet: bool, comptime fmt: []const u8, args: anytype) void {
+    const msg = std.fmt.allocPrint(a, fmt, args) catch oom();
+    if (k.json) {
+        if (k.files.items.len > 0) k.files.items[k.files.items.len - 1].warnings.append(a, msg) catch oom();
+        return;
+    }
+    if (!quiet and !suppress_check_stdout) say("  warning: {s}", .{msg});
+}
+
+/// `check --static`. A static position-independent executable may keep the
+/// dynamic tags a relocation needs. A loader, a needed library or a run path
+/// is a problem. Symbol and `/cvmfs` notes are warnings.
+fn reportStatic(
+    c: Ctx,
+    k: *Check,
+    elf: elfcheck.Elf,
+    notes: ?elfcheck.StaticNotes,
+    quiet: bool,
+    machine: []const u8,
+    path: []const u8,
+    shown: *bool,
+) void {
+    const a = c.a;
+    var passed = true;
+    if (elf.interp) |interp| {
+        if (!quiet) say("  loader   {s}", .{interp});
+        showHeader(shown, path, machine);
+        k.problem(a, "PT_INTERP {s}", .{interp});
+        passed = false;
+    }
+    for (elf.needed) |n| {
+        showHeader(shown, path, machine);
+        k.problem(a, "DT_NEEDED {s}", .{n});
+        passed = false;
+    }
+    if (elf.rpath) |r| {
+        if (!quiet) say("  RPATH    {s}", .{r});
+        showHeader(shown, path, machine);
+        k.problem(a, "DT_RPATH {s}", .{r});
+        passed = false;
+    }
+    if (elf.runpath) |r| {
+        if (!quiet) say("  RUNPATH  {s}", .{r});
+        showHeader(shown, path, machine);
+        k.problem(a, "DT_RUNPATH {s}", .{r});
+        passed = false;
+    }
+    if (k.json and k.files.items.len > 0) k.files.items[k.files.items.len - 1].static_ok = passed;
+    if (!quiet and passed) say("  static: no loader, no libraries and no run path", .{});
+    if (notes) |n| {
+        if (n.cvmfs_count > 0) {
+            const sample = if (n.cvmfs_first.len > 0) n.cvmfs_first[0] else "/cvmfs";
+            staticWarning(k, a, quiet, "the file contains {d} /cvmfs strings, including {s}", .{ n.cvmfs_count, sample });
+        }
+        if (n.symtab) {
+            for (n.symbols) |sym| staticWarning(k, a, quiet, "the symbol {s} is present; it can fail outside the CernVM-FS mount", .{sym});
+        } else {
+            staticWarning(k, a, quiet, "the symbol check was not possible", .{});
+            for (n.markers) |mark| staticWarning(k, a, quiet, "the file contains the baked path marker {s}", .{mark});
+        }
+    } else staticWarning(k, a, quiet, "the symbol check was not possible", .{});
+}
+
 /// Open `path` and report it. A tree audit (`skip_non_elf`) skips a file
-/// that is not 64-bit little-endian ELF; naming the file does not.
+/// that is not ELF32 or ELF64 in either byte order; naming the file does not.
 /// True when an ELF file was audited.
 fn auditFile(
     c: Ctx,
@@ -2358,7 +3092,17 @@ fn auditFile(
         return false;
     };
     k.markAudited(c.a, path);
-    reportElf(c, k, path, elf, quiet or k.json, inherited_loader_root, inherited_rpath);
+    if (k.static_check) {
+        const notes = elfcheck.staticNotes(c.a, opened.fd) catch |e| {
+            warn("cannot read {s} as ELF ({s})", .{ path, @errorName(e) });
+            unreadable.* = true;
+            reportElf(c, k, path, elf, null, quiet or k.json, inherited_loader_root, inherited_rpath);
+            return true;
+        };
+        reportElf(c, k, path, elf, notes, quiet or k.json, inherited_loader_root, inherited_rpath);
+        return true;
+    }
+    reportElf(c, k, path, elf, null, quiet or k.json, inherited_loader_root, inherited_rpath);
     return true;
 }
 
@@ -2371,11 +3115,11 @@ fn drainCheckQueue(c: Ctx, k: *Check, quiet: bool, unreadable: *bool, elfs: *usi
     }
 }
 
-fn cmdCheck(c: Ctx, files: []const []const u8, quiet: bool, json: bool, recursive: bool) u8 {
+fn cmdCheck(c: Ctx, files: []const []const u8, quiet: bool, json: bool, recursive: bool, static_check: bool) u8 {
     if (files.len == 0) die("check needs one or more programs or libraries", .{});
     suppress_check_stdout = json;
     defer suppress_check_stdout = false;
-    var k: Check = .{ .json = json, .recursive = recursive };
+    var k: Check = .{ .json = json, .recursive = recursive, .static_check = static_check };
     var unreadable = false;
     var elfs: usize = 0;
     for (files) |f| {
@@ -2458,7 +3202,7 @@ const CheckMode = enum { module, dev, prefix };
 
 /// Audit every ELF file in the installations `--module` names, in the dev
 /// tree, or under `--prefix`. `s` is set for a module or the dev tree.
-fn cmdCheckTree(c: Ctx, s: ?config.Settings, mode: CheckMode, modules: []const []const u8, prefix_dir: []const u8, quiet: bool, json: bool, recursive: bool) u8 {
+fn cmdCheckTree(c: Ctx, s: ?config.Settings, mode: CheckMode, modules: []const []const u8, prefix_dir: []const u8, quiet: bool, json: bool, recursive: bool, static_check: bool) u8 {
     const a = c.a;
     var roots: std.ArrayList([]const u8) = .empty;
     switch (mode) {
@@ -2499,7 +3243,7 @@ fn cmdCheckTree(c: Ctx, s: ?config.Settings, mode: CheckMode, modules: []const [
     }
     suppress_check_stdout = json;
     defer suppress_check_stdout = false;
-    var k: Check = .{ .json = json, .recursive = recursive };
+    var k: Check = .{ .json = json, .recursive = recursive, .static_check = static_check };
     var unreadable = false;
     var elfs: usize = 0;
     for (roots.items) |root| walkElfs(c, root, quiet, &k, &unreadable, &elfs, 0);
@@ -2544,6 +3288,8 @@ fn cmdConfig(c: Ctx, s: config.Settings, check: bool, json: bool) u8 {
         row(&settings, a, json, str(a, "dev.buildenv_for.{s}", .{f.name}), if (b.value.len == 0) "(none: RPATH wrappers)" else b.value, b.from);
     const mods = std.mem.join(a, " ", s.dev_modules.value) catch oom();
     row(&settings, a, json, "dev.modules", if (mods.len == 0) "(none)" else mods, s.dev_modules.from);
+    row(&settings, a, json, "dev.static", @tagName(s.dev_static.value), s.dev_static.from);
+    row(&settings, a, json, "dev.zig", if (s.dev_zig.value.len == 0) "(zig on PATH)" else s.dev_zig.value, s.dev_zig.from);
     row(&settings, a, json, "build.allocation_hint", if (s.allocation_hint.value.len == 0) "(none)" else s.allocation_hint.value, s.allocation_hint.from);
     const tcs = std.mem.join(a, " ", s.site_toolchains.value) catch oom();
     row(&settings, a, json, "build.site_toolchains", if (tcs.len == 0) "(none)" else tcs, s.site_toolchains.from);
@@ -2653,6 +3399,8 @@ fn cmdConfigEnv(c: Ctx, s: config.Settings) u8 {
     for (config.families, s.buildenv_for) |f, b| if (!std.mem.eql(u8, b.from, "default"))
         line(a, &out, f.env, if (b.value.len == 0) config.no_buildenv else b.value);
     line(a, &out, "EB_LOCAL_DEV_MODULES", std.mem.join(a, " ", s.dev_modules.value) catch oom());
+    line(a, &out, "EB_LOCAL_DEV_STATIC", @tagName(s.dev_static.value));
+    if (s.dev_zig.value.len > 0) line(a, &out, "EB_LOCAL_DEV_ZIG", s.dev_zig.value);
     line(a, &out, "EB_LOCAL_BUILD_ALLOCATION_HINT", s.allocation_hint.value);
     line(a, &out, "EB_LOCAL_CLEAN_TRASH", @tagName(s.trash.value));
     line(a, &out, "EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS", str(a, "{d}", .{s.logs_older_than_days.value}));
@@ -2710,6 +3458,10 @@ fn cmdConfigGet(c: Ctx, s: config.Settings, key: []const u8) u8 {
         die("unknown configuration key '{s}'", .{key});
     } else if (std.mem.eql(u8, key, "dev.modules")) {
         return list(s.dev_modules.value);
+    } else if (std.mem.eql(u8, key, "dev.static")) {
+        return scalar(@tagName(s.dev_static.value));
+    } else if (std.mem.eql(u8, key, "dev.zig")) {
+        return scalar(s.dev_zig.value);
     } else if (std.mem.eql(u8, key, "build.allocation_hint")) {
         return scalar(s.allocation_hint.value);
     } else if (std.mem.eql(u8, key, "build.site_toolchains")) {
@@ -3760,8 +4512,9 @@ fn localStorage(s: config.Settings, c: Ctx, g: Global) bool {
     return g.workstation or s.storage_mode.value == .local or !schedulerPresent(c);
 }
 
-fn localFilesystemAllowed(c: Ctx, s: config.Settings, path: []const u8) bool {
-    const m = storage.mountOf(c.a, mountinfoText(c), path) catch oom() orelse return false;
+fn localFilesystemAllowed(c: Ctx, s: config.Settings, path: []const u8, soft: bool) bool {
+    const info = if (soft) mountinfoSoft(c) else mountinfoText(c);
+    const m = storage.mountOf(c.a, info, path) catch oom() orelse return false;
     if (std.mem.eql(u8, m.fstype, "tmpfs") or std.mem.eql(u8, m.fstype, "ramfs"))
         return false;
     if (std.mem.eql(u8, storage.workspaceClass(path, m.fstype, s.shared_scratch.value), "shared"))
@@ -3822,7 +4575,7 @@ const LocalRoot = struct {
 
 /// Select and securely validate every eb-local-owned workspace parent.
 /// Doctor calls this with create=false; builds call it with create=true.
-fn checkedLocalRoot(c: Ctx, s: config.Settings, undone: []const u8, create: bool) LocalRoot {
+fn checkedLocalRoot(c: Ctx, s: config.Settings, undone: []const u8, create: bool, soft: bool) LocalRoot {
     const a = c.a;
     var base: ?[]const u8 = null;
     var first: []const u8 = "eb-local";
@@ -3834,7 +4587,7 @@ fn checkedLocalRoot(c: Ctx, s: config.Settings, undone: []const u8, create: bool
                 const writable_ok = st.mode & 0o022 == 0 or st.mode & 0o1000 != 0;
                 if (st.isDir() and owner_ok and writable_ok) {
                     const canonical_tmp = storage.canonical(a, tmp, c.cwd) catch oom();
-                    if (localFilesystemAllowed(c, s, canonical_tmp)) {
+                    if (localFilesystemAllowed(c, s, canonical_tmp, soft)) {
                         base = canonical_tmp;
                         first = std.fmt.allocPrint(a, "eb-local-{d}", .{callerUid(c)}) catch oom();
                     }
@@ -3851,8 +4604,9 @@ fn checkedLocalRoot(c: Ctx, s: config.Settings, undone: []const u8, create: bool
     }
     const first_path = std.fs.path.join(a, &.{ base.?, first }) catch oom();
     const root = std.fs.path.join(a, &.{ first_path, "work" }) catch oom();
-    if (!localFilesystemAllowed(c, s, base.?)) {
-        const m = storage.mountOf(a, mountinfoText(c), base.?) catch oom();
+    if (!localFilesystemAllowed(c, s, base.?, soft)) {
+        const info = if (soft) mountinfoSoft(c) else mountinfoText(c);
+        const m = storage.mountOf(a, info, base.?) catch oom();
         if (!create) return .{
             .path = root,
             .capacity_path = nearestExistingParent(base.?),
@@ -3907,7 +4661,7 @@ fn nearestExistingParent(path: []const u8) []const u8 {
 }
 
 fn checkedWorkspaceRoot(c: Ctx, s: config.Settings, g: Global, undone: []const u8) []const u8 {
-    return if (localStorage(s, c, g)) checkedLocalRoot(c, s, undone, true).path else checkedJobRoot(c, s, undone);
+    return if (localStorage(s, c, g)) checkedLocalRoot(c, s, undone, true, false).path else checkedJobRoot(c, s, undone);
 }
 
 /// Where the prefix in force was set, as `eb-local config` shows it.
@@ -4363,7 +5117,7 @@ fn cmdClean(c: Ctx, s: config.Settings, g: Global, o: CleanOpts, json: bool) u8 
         if (nonEmpty(c.env.get("SLURM_JOB_ID")) != null and s.node_local_root.value.len > 0) {
             roots.append(a, .{ .path = checkedJobRoot(c, s, "nothing was removed") }) catch oom();
         } else if (localStorage(s, c, g) and roots.items.len == 0) {
-            const local = checkedLocalRoot(c, s, "nothing was removed", false).path;
+            const local = checkedLocalRoot(c, s, "nothing was removed", false, false).path;
             if (fsx.statAt(fsx.cwd, local, false)) |st| {
                 if (st.isDir()) roots.append(a, .{ .path = local }) catch oom();
             } else |_| {}
@@ -6119,7 +6873,7 @@ fn cvmfsMountOverride(c: Ctx) ?[]const u8 {
 /// The CernVM-FS client: the mount, the proxy in force, `cvmfs_config` when
 /// it is on PATH, and an optional metadata read. Returns whether a line said
 /// FAIL. A build does not run this.
-fn reportCvmfs(c: Ctx, tasks: u8, out: *std.ArrayList(u8), json_lines: ?*std.ArrayList(DoctorLine)) bool {
+fn reportCvmfs(c: Ctx, s: config.Settings, tasks: u8, out: *std.ArrayList(u8), json_lines: ?*std.ArrayList(DoctorLine)) bool {
     const a = c.a;
     const repo = cvmfs.repository(c.env);
     const mount = cvmfs.mountState(repo.path, cvmfsMountOverride(c));
@@ -6132,6 +6886,17 @@ fn reportCvmfs(c: Ctx, tasks: u8, out: *std.ArrayList(u8), json_lines: ?*std.Arr
         },
         .eio => note(a, out, json_lines, "warn", "CernVM-FS repository {s} returned an input/output error", .{repo.path}),
         .absent => note(a, out, json_lines, "info", "CernVM-FS repository {s} is not mounted", .{repo.path}),
+    }
+    const view = cvmfs.classify(a, repo, mount, mountinfoSoft(c), uidMapText(c), c.env) catch oom();
+    switch (view.kind) {
+        .system => note(a, out, json_lines, "info", "CernVM-FS mount kind is system", .{}),
+        .namespace => note(a, out, json_lines, "info", "CernVM-FS mount kind is a cvmfsexec namespace", .{}),
+        .mountrepo => note(a, out, json_lines, "info", "CernVM-FS mount kind is mountrepo outside /cvmfs, at {s}", .{view.at}),
+        .absent => note(a, out, json_lines, "info", "CernVM-FS mount kind is absent", .{}),
+        .other => {},
+    }
+    if (mountrepoProblem(c, s)) |p| {
+        note(a, out, json_lines, "warn", "EESSI is mounted at {s} but its programs need {s}; run inside `cvmfsexec {s} -- ...` (or bind {s} to /cvmfs/{s})", .{ p.at, p.interp, p.name, p.at, p.name });
     }
     const proxy = cvmfs.readProxy(a, c.env, cvmfsConfigRoot(c), repo.name) catch oom();
     switch (proxy.mode) {
@@ -6570,7 +7335,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
 
     // The allocation.
     if (local) {
-        const lr = checkedLocalRoot(c, s, "doctor checks no further", false);
+        const lr = checkedLocalRoot(c, s, "doctor checks no further", false, true);
         if (lr.refused_reason) |why| {
             note(a, &out, lines_ptr, "FAIL", "{s}; builds refuse it", .{why});
             failed = true;
@@ -6670,7 +7435,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
 
     if (opts.cvmfs) {
         const tasks = opts.parallel orelse s.cvmfs_parallel.value;
-        if (reportCvmfs(c, tasks, &out, lines_ptr)) failed = true;
+        if (reportCvmfs(c, s, tasks, &out, lines_ptr)) failed = true;
     }
     if (opts.mpi) reportMpi(c, s, &out, lines_ptr);
     if (opts.profiling) reportProfiling(c, &out, lines_ptr);
@@ -8006,6 +8771,25 @@ fn runMain(init: std.process.Init) u8 {
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return vm.run(a, c.env, cwd, rest);
     }
+    // The static shims call back into this program. They are not commands.
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__static-shims")) {
+        staticlink.install(a, c.env) catch |e| switch (e) {
+            error.Symlink => die("refusing to write a static shim: found a symlink", .{}),
+            error.Directory => die("refusing to write a static shim: found a directory", .{}),
+            error.RegularFile => die("refusing to write the static shims: found a regular file", .{}),
+            error.UidMismatch => die("refusing to write the static shims: found a directory owned by another user", .{}),
+            error.Unsafe => die("refusing to write the static shims", .{}),
+            error.NoCacheDir => die("dev --static needs an absolute HOME or XDG_CACHE_HOME", .{}),
+            else => die("cannot write the static shims ({s})", .{storage.describeError(e)}),
+        };
+        return 0;
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__static-link")) {
+        if (argv_all.len < 3) die("a static shim needs the tool it stands in for", .{});
+        const rest = a.alloc([]const u8, argv_all.len - 3) catch oom();
+        for (argv_all[3..], 0..) |arg, n| rest[n] = arg;
+        staticlink.execTool(a, c.env, c.envp, argv_all[2], rest);
+    }
 
     var args: []const [:0]const u8 = argv_all[1..];
     var command: Command = .build;
@@ -8045,6 +8829,7 @@ fn runMain(init: std.process.Init) u8 {
     var check = false;
     var check_quiet = false;
     var check_recursive = false;
+    var check_static = false;
     var check_dev = false;
     var check_prefix: ?[]const u8 = null;
     var check_modules: std.ArrayList([]const u8) = .empty;
@@ -8156,6 +8941,10 @@ fn runMain(init: std.process.Init) u8 {
             .check => {
                 if (std.mem.eql(u8, x, "--json")) {
                     g.json_out = true;
+                } else if (std.mem.eql(u8, x, "--static")) {
+                    check_static = true;
+                } else if (joined(x, "--static") != null) {
+                    die("check --static takes no value", .{});
                 } else if (std.mem.eql(u8, x, "--quiet")) {
                     check_quiet = true;
                 } else if (std.mem.eql(u8, x, "--recursive")) {
@@ -8427,6 +9216,13 @@ fn runMain(init: std.process.Init) u8 {
                     g.buildenv = value(args, &i, "--buildenv");
                 } else if (joined(x, "--buildenv")) |v| {
                     g.buildenv = v;
+                } else if (std.mem.eql(u8, x, "--static")) {
+                    if (g.static_mode != null) die("dev takes one --static", .{});
+                    g.static_mode = "exec";
+                } else if (joined(x, "--static")) |v| {
+                    if (g.static_mode != null) die("dev takes one --static", .{});
+                    if (staticlink.parseMode(v) == null or std.mem.eql(u8, v, "off")) die("--static takes exec, pie or musl", .{});
+                    g.static_mode = v;
                 } else if (x.len > 0 and x[0] == '-') {
                     die("dev does not know the option '{s}'", .{x});
                 } else if (!config.validModule(x)) {
@@ -8546,11 +9342,11 @@ fn runMain(init: std.process.Init) u8 {
         const modes: usize = @as(usize, @intFromBool(check_dev)) + @intFromBool(check_prefix != null) + @intFromBool(check_modules.items.len > 0);
         if (modes > 1 or (modes == 1 and rest.items.len > 0))
             die("check takes files, or one of --module, --dev and --prefix", .{});
-        if (modes == 0) return cmdCheck(c, rest.items, check_quiet, g.json_out, check_recursive);
-        if (check_prefix) |dir| return cmdCheckTree(c, null, .prefix, &.{}, dir, check_quiet, g.json_out, check_recursive);
+        if (modes == 0) return cmdCheck(c, rest.items, check_quiet, g.json_out, check_recursive, check_static);
+        if (check_prefix) |dir| return cmdCheckTree(c, null, .prefix, &.{}, dir, check_quiet, g.json_out, check_recursive, check_static);
         const s = loadSettings(c, g);
-        if (check_dev) return cmdCheckTree(c, s, .dev, &.{}, "", check_quiet, g.json_out, check_recursive);
-        return cmdCheckTree(c, s, .module, check_modules.items, "", check_quiet, g.json_out, check_recursive);
+        if (check_dev) return cmdCheckTree(c, s, .dev, &.{}, "", check_quiet, g.json_out, check_recursive, check_static);
+        return cmdCheckTree(c, s, .module, check_modules.items, "", check_quiet, g.json_out, check_recursive, check_static);
     }
     // Explicit install variables select the mode; without one, configuration
     // selects the same user prefix or project as env.
@@ -8613,6 +9409,7 @@ test {
     _ = jsonout;
     _ = foreign;
     _ = cvmfs;
+    _ = staticlink;
     _ = mpi;
     _ = recipe_overlay;
     _ = vm;
@@ -8676,6 +9473,7 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
 }
 
 fn cmdExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
+    refuseOutsideCvmfs(c, s);
     const eb_args = if (args.len > 0 and std.mem.eql(u8, args[0], "--")) args[1..] else args;
     var ext = extendEnvironment(c, s);
     defer ext.deinit();
@@ -8696,6 +9494,7 @@ fn cmdExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
 /// get, so the text runs as the launcher does. Nothing runs and nothing is
 /// created.
 fn explainExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
+    refuseOutsideCvmfs(c, s);
     const a = c.a;
     const eb_args = if (args.len > 0 and std.mem.eql(u8, args[0], "--")) args[1..] else args;
     var ext = extendEnvironment(c, s);
