@@ -108,6 +108,27 @@ ok   EESSI 2026.06 is loaded for x86_64/intel/sapphirerapids
 ok   your modules are on MODULEPATH
 #+end_example
 
+* EESSI mounted with cvmfsexec
+
+cvmfsexec mounts the repository and runs one command in that mount.
+The usual form is a user namespace:
+
+#+begin_src bash
+cvmfsexec software.eessi.io -- eb-local env
+#+end_src
+
+Inside that command the repository is at =/cvmfs/software.eessi.io=, and =env=, =dev= and =eb= work as they do on a system mount.
+
+=mountrepo= mounts the same repository under the cvmfsexec checkout, at =dist/cvmfs/software.eessi.io=, and not at =/cvmfs=.
+Programs in that tree name an interpreter under =/cvmfs/software.eessi.io=.
+=env=, =dev= and =eb= exit 2 there, and the message points back at =cvmfsexec=.
+=doctor --cvmfs= still reads the mount and names it =mountrepo=.
+
+Three rough edges of cvmfsexec matter here.
+Mount the configuration repository before =mountrepo= mounts a software repository.
+=umountrepo= calls =fusermount= from FUSE 2, not =fusermount3=.
+The =makedist= default looks for the FUSE 3 libraries in AlmaLinux AppStream. The package is in BaseOS. Point the URL there.
+
 * If it fails
 
 | Message                                                                                       | Cause                                                                                                   | What to do                                                                                          |

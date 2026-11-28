@@ -16,11 +16,11 @@ eb-local [OPTION]... --cpu-target TARGET [--mask auto|cpuid|kvm|tcg] [--mask-all
 eb-local eb [--] [eb options]
 eb-local --explain eb [--] [eb options]
 eb-local [OPTION]... env [--strict] [--json]
-eb-local [OPTION]... dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--envrc] [--lock | --locked] [MODULE...]
+eb-local [OPTION]... dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
 eb-local [OPTION]... leave
 eb-local rpath-wrappers [--for FAMILY | --unwrapped]
-eb-local check [--recursive] [--quiet] [--json] FILE...
-eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--recursive] [--quiet] [--json]
+eb-local check [--static] [--recursive] [--quiet] [--json] FILE...
+eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--recursive] [--quiet] [--json]
 eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--objdump PATH]
 eb-local [OPTION]... submit [--on NAME,...] [--print] <easyconfig> [eb options]
 eb-local [OPTION]... list [--json | --missing] [NAME[/VERSION]...]
@@ -80,12 +80,14 @@ directory you own.
   eb-local env [--strict] [--json]       lines that make your installed modules visible;
                                        --strict exits when the EESSI init file is missing
                                        (also when EB_LOCAL_ENV_STRICT=1)
-  eb-local dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--envrc] [--lock | --locked] [MODULE...]
+  eb-local dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
                                        the same, plus MODULEs and a build environment,
                                        so gcc, make, cmake and meson just work;
                                        --strict exits when the EESSI init file is missing
                                        (also when EB_LOCAL_ENV_STRICT=1);
                                        --buildenv names the build environment to load;
+                                       --static links with the real compilers. MODE is
+                                       exec, pie or musl; a bare flag is exec;
                                        --json prints the change as JSON, for env too;
                                        --envrc writes that line to .envrc for direnv;
                                        --pure purges loaded modules and LD_* first;
@@ -101,11 +103,12 @@ directory you own.
                                        --unwrapped: only clang, clang++, flang,
                                        flang-new and ld.lld, where no wrapper comes
                                        first; dev adds them after a build environment
-  eb-local check [--recursive] [--quiet] [--json] FILE...
+  eb-local check [--static] [--recursive] [--quiet] [--json] FILE...
                                        whether a program or library built here runs here:
                                        its architecture, loader, run paths and libraries;
+                                       --static fails a loader, a needed library or a run path;
                                        --recursive audits resolved DT_NEEDED libraries too
-  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--recursive] [--quiet] [--json]
+  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--recursive] [--quiet] [--json]
                                        the same for every ELF file in those installations,
                                        the dev tree, or DIR; a file that is not ELF is skipped.
                                        --quiet prints a file only when it has a problem
@@ -133,7 +136,7 @@ directory you own.
                                        --json prints one line of JSON with schema_version 1.
                                        --strict exits 1 on warn lines as well as FAIL.
                                        --workspace probes PATH without starting a build.
-                                       --cvmfs checks the CernVM-FS client.
+                                       --cvmfs checks the CernVM-FS client and how it is mounted.
                                        --cvmfs-parallel N (1 to 8) reads repository
                                        metadata from N tasks inside an allocation.
                                        --mpi reports libfabric and UCX, and inside an
@@ -436,12 +439,23 @@ Only variables are in the change. Shell functions and aliases, such as Lmod's `m
 
 Print the lines `env` prints, then the lines that load the modules `dev.modules` names and those named on the line, then a build environment, and that set `EB_LOCAL_DEV_PREFIX` to `<prefix>/dev/<EESSI version>/<CPU target>`, with the GPU target appended when EESSI found one.
 When `rpath-wrappers` fails, the lines return its status before setting `EB_LOCAL_DEV_PREFIX`. Evaluating them in an interactive shell does not close that shell.
+Static mode records the real compilers and puts a shim first on `PATH`.
+The shim drops run-path flags on a link. A compile is left unchanged, except `musl`, which rewrites it through zig.
+It also replaces `gfortran` and `ld`. The compiler runs `ld` from `PATH`, and in static mode the shim comes first, which is why `ld` is replaced: the build environment's wrapper would write the run path. A direct `gfortran` link is the same shim. The GCC build environment does not wrap `f77` or `f95`.
+A bare `--static` is `exec` and adds `-static`.
+`pie` adds `-fPIE` and `-static-pie`.
+`musl` sets `CC` and `CXX` to zig with a musl target.
+The lines refuse a build environment that is not the GCC one.
+`musl` refuses Rust, because EESSI has no musl standard library for it.
+A library module is refused when `musl` comes from configuration, and warned about when the flag is on the command.
+The lines also set `PKG_CONFIG` to query static libraries, and they comment the Meson flags `--default-library=static --prefer-static`.
 
 | Option | Meaning |
 |---|---|
 | `--strict` | Check that the EESSI init file exists in the emitted lines and exit 2 if absent (also when `EB_LOCAL_ENV_STRICT=1`). As for `env`, the `exit` ends the shell that evaluates the lines. |
 | `--json` | Print the change the lines make to the environment as one line of JSON, as `env --json` does, with `kind` `dev`. |
 | `--buildenv MODULE` | Load MODULE as the build environment whatever the compilers, as `dev.buildenv` does. |
+| `--static[=MODE]` | Link with the real compilers. `MODE` is `exec`, `pie` or `musl`. A bare flag is `exec`. `exec` adds `-static`. `pie` adds `-fPIE` and `-static-pie`. `musl` uses zig for C and C++. |
 | `--envrc` | Write the line that evaluates this `dev` to `.envrc` in the working directory, for direnv, and print nothing on stdout. |
 | `--replace` | Record the state before the first replacement, and unload only modules recorded by the previous replacement before loading this dev. |
 
@@ -473,9 +487,18 @@ With `LD_LIBRARY_PATH` set in the shell, `dev` warns on stderr.
 
 Print shell lines that restore the state recorded by the first `dev --replace` in `EB_LOCAL_DEV_SAVED`.
 Run them with `eval "$(eb-local leave)"`.
-The current `eb-local-dev-v2` state stores `CMAKE_ARGS` and `EB_LOCAL_MESON_INSTALL_RPATH` as well as `PATH`, the dev marker variables and loader variables.
+The current record is `eb-local-dev-v4`.
+It stores every variable `dev` sets: the `eb-local-dev-v3` set, the compilers and flags, `EB_LOCAL_DEV_STATIC`, `EB_LOCAL_DEV_ZIG`, `LINKER`, `LD_RUN_PATH`, the install variables, and the Cargo linker variables, including the host `CARGO_TARGET_*` names.
+`dev --static` unsets `LD_RUN_PATH`. `leave` restores the recorded value, or unsets it when it was unset.
 The lines unload modules absent from the recorded prior list, reload that list in order, restore those variables, then unset `EB_LOCAL_DEV_SAVED`.
-An `eb-local-dev-v1` state remains accepted and restores its older variable set.
+`eb-local-dev-v3`, `eb-local-dev-v2` and `eb-local-dev-v1` remain accepted.
+`leave` restores what a record stored.
+A `leave` of a `v1`, `v2` or `v3` record leaves `CC`, `CFLAGS` and the other v4-only names untouched.
+A direct `leave` of a `v1` or `v2` record unsets the `v3` names that record did not store.
+A promoted record records the live value of every name the dev script assigns or unsets that the older record did not store.
+That is the install variables, `CMAKE_ARGS`, `EB_LOCAL_MESON_INSTALL_RPATH`, the language paths, the Cargo variables, and every name `dev --static` assigns, including `CC`, `CFLAGS`, `LDFLAGS`, `LD_RUN_PATH` and `EB_LOCAL_DEV_STATIC`.
+`leave` restores a set value and unsets one that was unset.
+A name the script never touches is `k`, and `leave` neither exports nor unsets that name.
 A missing, malformed or unsupported record is refused.
 
 ### rpath-wrappers
@@ -562,7 +585,12 @@ The three are alternatives to naming files, and to each other.
 `--quiet` prints a file only when it has a problem, and still ends with the summary line.
 With no ELF file in the tree, and without `--quiet`, `check` says `eb-local check: no ELF files` and then `eb-local check: no problems`.
 
+`--static` checks that a file has no program interpreter, no `DT_NEEDED` entry and no `DT_RPATH` or `DT_RUNPATH`.
+A static position-independent executable may keep the dynamic tags a relocation needs.
+A symbol such as `getaddrinfo`, and a `/cvmfs` string, is a warning.
+A file with no symbol table says the symbol check was not possible, and the check looks for `nsswitch.conf`, `gconv-modules` and `locale-archive` instead.
 `--json` prints one line of JSON with `schema_version` 1, `kind` `check`, `problem_count`, `unreadable`, `elf_count`, and a `files` array of `path`, `machine` and `problems`.
+With `--static`, each file also has `static` and `warnings`.
 The shape is in [check.schema.json](json/check.schema.json).
 
 It exits 0 when there are no problems, 1 when there are, and 2 when a named file cannot be read or is not ELF, or when a file in a tree cannot be read.
@@ -648,6 +676,9 @@ A build keeps that entry unless `build.clear_foreign_prefixes` is set.
 It reports the path `/etc/localtime` resolves to, warns when that file is its own bind mount, and warns about a host library directory a container runtime injected, including `/.singularity.d/libs` and a directory named by `APPTAINER_CONTAINLIBS` or `SINGULARITY_CONTAINLIBS`.
 With `--cvmfs`, it also checks the CernVM-FS repository named by `EESSI_CVMFS_REPO`, or `/cvmfs/software.eessi.io`.
 It reports whether that mount is present, a stale FUSE mount, or returning an input/output error.
+It names the mount kind: `system` under `/cvmfs`, a cvmfsexec namespace, `mountrepo` outside `/cvmfs`, or `absent`.
+A namespace needs a `cvmfs2` mount at `/cvmfs/<repository>`, a user namespace, and the variables cvmfsexec sets.
+A mountrepo mount whose compatibility interpreter is missing is a warning. `env`, `dev` and `eb` refuse that mount.
 It reports the HTTP proxy in force: `CVMFS_HTTP_PROXY` in the environment wins over `/etc/cvmfs/default.conf`, `default.local`, `domain.d` and `config.d`, and a value taken from the environment is named as one a host can inject.
 `DIRECT` is direct mode.
 When `cvmfs_config` is on `PATH`, it runs `cvmfs_config probe` and `cvmfs_config chksetup`; a stale mount skips the probe.
@@ -674,7 +705,7 @@ It changes nothing, and exits 1 when a line says `FAIL`.
 | `--json` | Print one JSON document instead of human-readable lines. |
 | `--strict` | Exit 1 whenever a `warn` line appears as well as `FAIL`, setting `failed` to `true` in `--json`. |
 | `--workspace PATH` | Probe the existing absolute directory PATH and report its storage and cache isolation. |
-| `--cvmfs` | Check the CernVM-FS client. Off unless this flag, or `--cvmfs-parallel`, is given. |
+| `--cvmfs` | Check the CernVM-FS client and how the repository is mounted. Off unless this flag, or `--cvmfs-parallel`, is given. |
 | `--cvmfs-parallel N` | Also read repository metadata from N tasks, 1 to 8, inside an allocation. Implies `--cvmfs`. |
 | `--mpi` | Report libfabric, UCX and Slurm binding, and run a two-rank hello per site-approved transport inside an allocation. Off unless this flag is given. |
 | `--profiling` | Report `kernel.perf_event_paranoid` and `kernel.yama.ptrace_scope`, and where `perf`, `valgrind` and `gdb` are on `PATH`. Off unless this flag is given. |

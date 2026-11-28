@@ -13,6 +13,7 @@ write-a-site-file
 set-site-defaults
 load-eessi
 compile
+build-a-static-binary
 nix
 install-software
 install-your-own-recipe
