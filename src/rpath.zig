@@ -411,3 +411,439 @@ test "write rolls back newly created parent on makedirs failure and keeps dangli
     const lst = try fsx.statAt(fsx.cwd, dangling, false);
     try std.testing.expect(lst.isLink());
 }
+
+/// Why a response file could not be expanded. A missing file is not one of
+/// these: it is left as the `@file` argument, which is what gcc does.
+pub const ExpandError = error{
+    Directory,
+    NotRegular,
+    ReadFailed,
+    TooDeep,
+    TooMany,
+    TooBig,
+    OutOfMemory,
+};
+
+const response_depth_limit = 64;
+const response_file_limit = 2000;
+/// How much of a response file is read at once. `buildargv` has no size
+/// limit; the read stays in this buffer instead of holding the whole file.
+const response_chunk = 1 << 16;
+
+fn isResponseSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0b or c == 0x0c;
+}
+
+fn doubleQuoteEscape(c: u8) bool {
+    return c == '$' or c == '`' or c == '"' or c == '\\' or c == '\n';
+}
+
+/// gcc 15.2 `buildargv`. A NUL ends the text. Whitespace separates words.
+/// A backslash followed by a newline is discarded. Outside quotes a
+/// backslash keeps the next byte, and a trailing backslash is dropped.
+/// Inside double quotes a backslash escapes only `$`, a backtick, `"`, `\`
+/// and newline; the end of the text is that terminator too, so a trailing
+/// backslash there is dropped. Inside single quotes a backslash is literal.
+/// Quotes are removed. An empty string, or only whitespace, is no words. A
+/// quoted empty word is kept. An unclosed quote runs to the end of the text
+/// and is not an error.
+pub fn responseWords(a: Allocator, text: []const u8) Allocator.Error![]const []const u8 {
+    const stop = std.mem.indexOfScalar(u8, text, 0) orelse text.len;
+    var reader = SliceIn{ .src = text[0..stop] };
+    return responseWordsFrom(a, &reader);
+}
+
+const SliceIn = struct {
+    src: []const u8,
+    i: usize = 0,
+
+    fn peek(self: *@This()) error{}!?u8 {
+        if (self.i >= self.src.len) return null;
+        return self.src[self.i];
+    }
+
+    fn bump(self: *@This()) void {
+        self.i += 1;
+    }
+};
+
+fn responseWordsFrom(a: Allocator, reader: anytype) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |w| a.free(w);
+        out.deinit(a);
+    }
+    while (true) {
+        while (try reader.peek()) |c| {
+            if (!isResponseSpace(c)) break;
+            reader.bump();
+        }
+        if (try reader.peek() == null) break;
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(a);
+        var squote = false;
+        var dquote = false;
+        var bsquote = false;
+        while (try reader.peek()) |c| {
+            if (isResponseSpace(c) and !squote and !dquote and !bsquote) break;
+            reader.bump();
+            if (bsquote) {
+                bsquote = false;
+                if (c != '\n') try buf.append(a, c);
+            } else if (c == '\\' and !squote) {
+                const next = try reader.peek();
+                if (!dquote or next == null or doubleQuoteEscape(next.?)) {
+                    bsquote = true;
+                } else try buf.append(a, c);
+            } else if (squote) {
+                if (c == '\'') squote = false else try buf.append(a, c);
+            } else if (dquote) {
+                if (c == '"') dquote = false else try buf.append(a, c);
+            } else if (c == '\'') {
+                squote = true;
+            } else if (c == '"') {
+                dquote = true;
+            } else try buf.append(a, c);
+        }
+        try out.append(a, try buf.toOwnedSlice(a));
+    }
+    return try out.toOwnedSlice(a);
+}
+
+/// gcc's `writeargv`: one word a line, `""` for an empty word, and a
+/// backslash before space, tab, newline and the quote characters. A word
+/// that contains a newline is refused: gcc 15.2 `buildargv` deletes a
+/// backslash-newline, so writing one would turn that word into an option.
+/// The newline is not stripped.
+pub fn writeResponse(a: Allocator, words: []const []const u8) (Allocator.Error || error{Newline})![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (words) |w| {
+        if (std.mem.indexOfScalar(u8, w, '\n') != null) return error.Newline;
+        if (w.len == 0) {
+            try out.appendSlice(a, "\"\"");
+        } else {
+            for (w) |c| {
+                if (isResponseSpace(c) or c == '\\' or c == '\'' or c == '"') try out.append(a, '\\');
+                try out.append(a, c);
+            }
+        }
+        try out.append(a, '\n');
+    }
+    return try out.toOwnedSlice(a);
+}
+
+/// The fields of a `-Wl,a,b,c` word, or null when `word` is not that form.
+/// An empty field is kept, including the one after a trailing comma, so
+/// `-rpath` consumes that empty operand and not the next argv word.
+pub fn wlFields(a: Allocator, word: []const u8) Allocator.Error!?[]const []const u8 {
+    const prefix = "-Wl,";
+    if (!std.mem.startsWith(u8, word, prefix)) return null;
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(a);
+    var rest = word[prefix.len..];
+    while (true) {
+        if (std.mem.indexOfScalar(u8, rest, ',')) |at| {
+            try out.append(a, rest[0..at]);
+            rest = rest[at + 1 ..];
+        } else {
+            try out.append(a, rest);
+            break;
+        }
+    }
+    return try out.toOwnedSlice(a);
+}
+
+/// Replace each `@file` the way gcc does. A missing path stays as the
+/// `@file` word. A directory, a non-regular file, a failed read, a nest past
+/// the depth limit, or more than 2000 files is an error: the caller refuses
+/// the link instead of dropping the word. The file is streamed, with no size
+/// limit, as `buildargv` reads it. `StreamTooLong` is `TooBig`.
+pub fn expandAtFiles(a: Allocator, words: []const []const u8) ExpandError![]const []const u8 {
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var count: usize = 0;
+    const expanded = try expandResponse(arena_state.allocator(), words, 0, &count);
+    const out = try a.alloc([]const u8, expanded.len);
+    var owned: usize = 0;
+    errdefer {
+        for (out[0..owned]) |w| a.free(w);
+        a.free(out);
+    }
+    for (expanded) |w| {
+        out[owned] = try a.dupe(u8, w);
+        owned += 1;
+    }
+    return out;
+}
+
+fn expandResponse(a: Allocator, words: []const []const u8, depth: usize, count: *usize) ExpandError![]const []const u8 {
+    if (depth > response_depth_limit) return error.TooDeep;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (words) |w| {
+        if (w.len < 2 or w[0] != '@') {
+            try out.append(a, w);
+            continue;
+        }
+        const loaded = loadResponse(a, w[1..], count) catch |e| switch (e) {
+            error.PassThrough => {
+                try out.append(a, w);
+                continue;
+            },
+            error.Directory => return error.Directory,
+            error.NotRegular => return error.NotRegular,
+            error.ReadFailed => return error.ReadFailed,
+            error.TooDeep => return error.TooDeep,
+            error.TooMany => return error.TooMany,
+            error.TooBig => return error.TooBig,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        const inner = try expandResponse(a, loaded, depth + 1, count);
+        try out.appendSlice(a, inner);
+    }
+    return try out.toOwnedSlice(a);
+}
+
+const LoadFailure = ExpandError || error{PassThrough};
+
+fn mapRead(err: error{ OutOfMemory, ReadFailed, StreamTooLong }) ExpandError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.TooBig,
+        error.ReadFailed => error.ReadFailed,
+    };
+}
+
+fn loadResponse(a: Allocator, path: []const u8, count: *usize) LoadFailure![]const []const u8 {
+    if (count.* == response_file_limit) return error.TooMany;
+    count.* += 1;
+    const st = fsx.statAt(fsx.cwd, path, true) catch |e| switch (e) {
+        error.NotFound => return error.PassThrough,
+        else => return error.ReadFailed,
+    };
+    if (st.isDir()) return error.Directory;
+    if (!st.isReg()) return error.NotRegular;
+    const opened = fsx.openRegular(fsx.cwd, path, true) catch |e| switch (e) {
+        error.NotFound => return error.PassThrough,
+        error.IsDir => return error.Directory,
+        error.NotRegularFile, error.SymLink => return error.NotRegular,
+        else => return error.ReadFailed,
+    };
+    defer sys.close(opened.fd);
+    var reader = FdIn{ .fd = opened.fd };
+    return responseWordsFrom(a, &reader) catch |e| return mapRead(e);
+}
+
+const FdIn = struct {
+    fd: sys.fd_t,
+    buf: [response_chunk]u8 = undefined,
+    len: usize = 0,
+    pos: usize = 0,
+    eof: bool = false,
+
+    fn peek(self: *@This()) error{ReadFailed}!?u8 {
+        if (self.pos >= self.len) {
+            if (self.eof) return null;
+            while (true) {
+                const rc = linux.read(self.fd, &self.buf, self.buf.len);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    else => return error.ReadFailed,
+                }
+                if (rc == 0) {
+                    self.eof = true;
+                    return null;
+                }
+                self.len = rc;
+                self.pos = 0;
+                break;
+            }
+        }
+        const c = self.buf[self.pos];
+        if (c == 0) {
+            self.eof = true;
+            self.pos = self.len;
+            return null;
+        }
+        return c;
+    }
+
+    fn bump(self: *@This()) void {
+        self.pos += 1;
+    }
+};
+
+fn freeWords(a: Allocator, words: []const []const u8) void {
+    for (words) |w| a.free(w);
+    a.free(words);
+}
+
+test "response words follow gcc quoting" {
+    const a = std.testing.allocator;
+    const words = try responseWords(a, "'has space.o' it\\'s.o \"foo\\bar.o\"\n");
+    defer freeWords(a, words);
+    try std.testing.expectEqual(@as(usize, 3), words.len);
+    try std.testing.expectEqualStrings("has space.o", words[0]);
+    try std.testing.expectEqualStrings("it's.o", words[1]);
+    try std.testing.expectEqualStrings("foo\\bar.o", words[2]);
+}
+
+test "buildargv stops at NUL, joins a continued line, and keeps a quoted backslash" {
+    const a = std.testing.allocator;
+    const nul = try responseWords(a, "-rpath\x00junk /tmp/leak");
+    defer freeWords(a, nul);
+    try std.testing.expectEqual(@as(usize, 1), nul.len);
+    try std.testing.expectEqualStrings("-rpath", nul[0]);
+    const cont = try responseWords(a, "-rpa\\\nth /tmp/leak\n");
+    defer freeWords(a, cont);
+    try std.testing.expectEqual(@as(usize, 2), cont.len);
+    try std.testing.expectEqualStrings("-rpath", cont[0]);
+    try std.testing.expectEqualStrings("/tmp/leak", cont[1]);
+    const quoted = try responseWords(a, "'keep\\slash.o' \"foo\\bar.o\"\n");
+    defer freeWords(a, quoted);
+    try std.testing.expectEqualStrings("keep\\slash.o", quoted[0]);
+    try std.testing.expectEqualStrings("foo\\bar.o", quoted[1]);
+    const blank = try responseWords(a, "");
+    defer freeWords(a, blank);
+    try std.testing.expectEqual(@as(usize, 0), blank.len);
+    const trail = try responseWords(a, "\"foo\\");
+    defer freeWords(a, trail);
+    try std.testing.expectEqual(@as(usize, 1), trail.len);
+    try std.testing.expectEqualStrings("foo", trail[0]);
+    const before_nul = try responseWords(a, "\"bar\\\x00after");
+    defer freeWords(a, before_nul);
+    try std.testing.expectEqual(@as(usize, 1), before_nul.len);
+    try std.testing.expectEqualStrings("bar", before_nul[0]);
+}
+
+test "a blank response file is no words and an empty word is kept" {
+    const a = std.testing.allocator;
+    const blank = try responseWords(a, " \n\t");
+    defer freeWords(a, blank);
+    try std.testing.expectEqual(@as(usize, 0), blank.len);
+    const quoted = try responseWords(a, "\"\"\nhello.o\n");
+    defer freeWords(a, quoted);
+    try std.testing.expectEqual(@as(usize, 2), quoted.len);
+    try std.testing.expectEqual(@as(usize, 0), quoted[0].len);
+    try std.testing.expectEqualStrings("hello.o", quoted[1]);
+}
+
+test "writeResponse round trips through response words" {
+    const a = std.testing.allocator;
+    const src = [_][]const u8{ "a b", "foo\\bar", "it's", "" };
+    const text = try writeResponse(a, &src);
+    defer a.free(text);
+    const back = try responseWords(a, text);
+    defer freeWords(a, back);
+    try std.testing.expectEqual(src.len, back.len);
+    for (src, back) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "writeResponse refuses a newline instead of encoding it" {
+    try std.testing.expectError(error.Newline, writeResponse(std.testing.allocator, &.{"\n-rpath=/tmp/evil"}));
+}
+
+test "a read that exceeds its limit is too big" {
+    try std.testing.expectEqual(error.TooBig, mapRead(error.StreamTooLong));
+    try std.testing.expectEqual(error.ReadFailed, mapRead(error.ReadFailed));
+    try std.testing.expectEqual(error.OutOfMemory, mapRead(error.OutOfMemory));
+}
+
+test "wl fields split a linker list and keep empty fields" {
+    const a = std.testing.allocator;
+    const fields = (try wlFields(a, "-Wl,-z,now,-z,relro")).?;
+    defer a.free(fields);
+    try std.testing.expectEqual(@as(usize, 4), fields.len);
+    try std.testing.expectEqualStrings("-z", fields[0]);
+    try std.testing.expectEqualStrings("relro", fields[3]);
+    try std.testing.expect((try wlFields(a, "-z,now")) == null);
+    const trail = (try wlFields(a, "-Wl,-rpath,")).?;
+    defer a.free(trail);
+    try std.testing.expectEqual(@as(usize, 2), trail.len);
+    try std.testing.expectEqualStrings("-rpath", trail[0]);
+    try std.testing.expectEqual(@as(usize, 0), trail[1].len);
+    const mid = (try wlFields(a, "-Wl,-z,,now,")).?;
+    defer a.free(mid);
+    try std.testing.expectEqual(@as(usize, 4), mid.len);
+    try std.testing.expectEqualStrings("-z", mid[0]);
+    try std.testing.expectEqual(@as(usize, 0), mid[1].len);
+    try std.testing.expectEqualStrings("now", mid[2]);
+    try std.testing.expectEqual(@as(usize, 0), mid[3].len);
+}
+
+test "expandAtFiles reads a nested response file and keeps a missing one" {
+    const a = std.testing.allocator;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-rsp-{d}", .{ cwd, linux.getpid() });
+    defer a.free(root);
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try common.atomic.makedirs(root);
+    const inner = try std.fs.path.join(a, &.{ root, "inner.rsp" });
+    defer a.free(inner);
+    const outer = try std.fs.path.join(a, &.{ root, "outer.rsp" });
+    defer a.free(outer);
+    const inner_text = "-Wl,-rpath,/tmp/leak\nhello.o\n";
+    const ofd = try sys.openat(fsx.cwd, inner, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    try sys.writeAll(ofd, inner_text);
+    sys.close(ofd);
+    const outer_text = try std.fmt.allocPrint(a, "@{s}\n", .{inner});
+    defer a.free(outer_text);
+    const ofd2 = try sys.openat(fsx.cwd, outer, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    try sys.writeAll(ofd2, outer_text);
+    sys.close(ofd2);
+    const at = try std.fmt.allocPrint(a, "@{s}", .{outer});
+    defer a.free(at);
+    const words = try expandAtFiles(a, &.{ at, "tail.o" });
+    defer freeWords(a, words);
+    try std.testing.expectEqual(@as(usize, 3), words.len);
+    try std.testing.expectEqualStrings("-Wl,-rpath,/tmp/leak", words[0]);
+    try std.testing.expectEqualStrings("hello.o", words[1]);
+    try std.testing.expectEqualStrings("tail.o", words[2]);
+    const missing = try expandAtFiles(a, &.{"@/no/such/eb-local-response"});
+    defer freeWords(a, missing);
+    try std.testing.expectEqualStrings("@/no/such/eb-local-response", missing[0]);
+    const dir_at = try std.fmt.allocPrint(a, "@{s}", .{root});
+    defer a.free(dir_at);
+    try std.testing.expectError(error.Directory, expandAtFiles(a, &.{dir_at}));
+    try std.testing.expectError(error.NotRegular, expandAtFiles(a, &.{"@/dev/null"}));
+    const hidden = try std.fs.path.join(a, &.{ root, "hidden.rsp" });
+    defer a.free(hidden);
+    const hfd = try sys.openat(fsx.cwd, hidden, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try sys.writeAll(hfd, "hello.o\n");
+    sys.close(hfd);
+    var zb: [sys.path_max:0]u8 = undefined;
+    if (linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, hidden)).ptr, 0)) != .SUCCESS) return error.Unexpected;
+    const hat = try std.fmt.allocPrint(a, "@{s}", .{hidden});
+    defer a.free(hat);
+    try std.testing.expectError(error.ReadFailed, expandAtFiles(a, &.{hat}));
+}
+
+test "a response file past 8MiB is still read" {
+    const a = std.testing.allocator;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-big-{d}", .{ cwd, linux.getpid() });
+    defer a.free(root);
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try common.atomic.makedirs(root);
+    const path = try std.fs.path.join(a, &.{ root, "big.rsp" });
+    defer a.free(path);
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    var chunk: [response_chunk]u8 = @splat(' ');
+    var left: usize = (8 << 20) + 1;
+    while (left > 0) {
+        const n = @min(left, chunk.len);
+        try sys.writeAll(fd, chunk[0..n]);
+        left -= n;
+    }
+    try sys.writeAll(fd, "hello.o\n");
+    const at = try std.fmt.allocPrint(a, "@{s}", .{path});
+    defer a.free(at);
+    const words = try expandAtFiles(a, &.{at});
+    defer freeWords(a, words);
+    try std.testing.expectEqual(@as(usize, 1), words.len);
+    try std.testing.expectEqualStrings("hello.o", words[0]);
+}
