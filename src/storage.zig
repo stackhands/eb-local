@@ -8,6 +8,7 @@ const build_options = @import("build_options");
 const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
+const mount_table = @import("mountinfo.zig");
 const Allocator = std.mem.Allocator;
 
 /// Why a path was refused: in `message`, what was refused and why, as one
@@ -40,56 +41,27 @@ pub fn describeError(e: anyerror) []const u8 {
 }
 
 /// A line of `/proc/self/mountinfo`: where the file system is mounted, its
-/// type, and its mount options.
+/// type, and its mount options. The lines are split by `mount_table.entries`.
 pub const Mount = struct {
     target: []const u8,
     fstype: []const u8,
     options: []const u8,
 };
 
-/// mountinfo escapes space, tab, newline and backslash as \ooo.
-fn unescape(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
-    if (std.mem.indexOfScalar(u8, s, '\\') == null) return s;
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        if (s[i] == '\\' and i + 3 < s.len) {
-            const oct = s[i + 1 .. i + 4];
-            if (oct[0] >= '0' and oct[0] <= '3' and oct[1] >= '0' and oct[1] <= '7' and oct[2] >= '0' and oct[2] <= '7') {
-                const c: u8 = ((oct[0] - '0') << 6) | ((oct[1] - '0') << 3) | (oct[2] - '0');
-                try out.append(a, c);
-                i += 3;
-                continue;
-            }
-        }
-        try out.append(a, s[i]);
-    }
-    return out.items;
-}
-
 /// The mount `path` lies on: the last entry (a later mount covers an
 /// earlier one) whose target is `path` or a parent of it.
-pub fn mountOf(a: Allocator, mountinfo: []const u8, path: []const u8) Allocator.Error!?Mount {
+/// A line with no mount-options field is skipped.
+pub fn mountOf(a: Allocator, text: []const u8, path: []const u8) Allocator.Error!?Mount {
     var best: ?Mount = null;
-    var lines = std.mem.splitScalar(u8, mountinfo, '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        const sep = std.mem.indexOf(u8, line, " - ") orelse continue;
-        var head = std.mem.tokenizeScalar(u8, line[0..sep], ' ');
-        var fields: [6][]const u8 = undefined;
-        var n: usize = 0;
-        while (head.next()) |f| : (n += 1) {
-            if (n < fields.len) fields[n] = f;
-        }
-        if (n < 6) continue;
-        var tail = std.mem.tokenizeScalar(u8, line[sep + 3 ..], ' ');
-        const fstype = tail.next() orelse continue;
-        const target = try unescape(a, fields[4]);
+    const list = try mount_table.entries(a, text);
+    for (list) |e| {
+        const options = e.options orelse continue;
+        const target = e.target;
         const inside = std.mem.eql(u8, target, "/") or std.mem.eql(u8, path, target) or
             (std.mem.startsWith(u8, path, target) and path.len > target.len and path[target.len] == '/');
         if (!inside) continue;
         if (best) |b| if (target.len < b.target.len) continue;
-        best = .{ .target = target, .fstype = fstype, .options = fields[5] };
+        best = .{ .target = target, .fstype = e.fstype, .options = options };
     }
     return best;
 }

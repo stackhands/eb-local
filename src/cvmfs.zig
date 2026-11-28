@@ -6,6 +6,8 @@ const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
+const elfcheck = @import("elfcheck.zig");
+const mount_table = @import("mountinfo.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -443,4 +445,143 @@ test "readProxy ignores a FIFO client config file instead of blocking" {
     var env = std.process.Environ.Map.init(a);
     const got = try readProxy(a, &env, root, "software.eessi.io");
     try testing.expectEqual(ProxyMode.unset, got.mode);
+}
+
+/// How the repository is mounted, from the mount table and the user
+/// namespace, not from an environment variable on its own.
+pub const Kind = enum { system, namespace, mountrepo, absent, other };
+
+/// A classified mount. `at` is the directory that holds the files when that
+/// is not the configured repository path.
+pub const View = struct {
+    kind: Kind = .other,
+    at: []const u8 = "",
+};
+
+/// The compat `bash` and its program interpreter. `missing` is true only
+/// when `bash` is an ELF file and the interpreter path is not a file.
+pub const Compat = struct {
+    bash: []const u8 = "",
+    interp: []const u8 = "",
+    missing: bool = false,
+};
+
+fn isDir(path: []const u8) bool {
+    const st = fsx.statAt(fsx.cwd, path, false) catch return false;
+    return st.isDir();
+}
+
+fn isReg(path: []const u8) bool {
+    const st = fsx.statAt(fsx.cwd, path, true) catch return false;
+    return st.isReg();
+}
+
+fn underCvmfs(path: []const u8) bool {
+    return std.mem.eql(u8, path, "/cvmfs") or std.mem.startsWith(u8, path, "/cvmfs/");
+}
+
+/// True when `text` is the host identity map, or cannot be read. Anything
+/// else is a user namespace.
+pub fn identityUidMap(text: []const u8) bool {
+    const line = std.mem.trim(u8, text, " \t\r\n");
+    if (line.len == 0) return true;
+    if (std.mem.indexOfScalar(u8, line, '\n') != null) return false;
+    var it = std.mem.tokenizeAny(u8, line, " \t");
+    const first = it.next() orelse return true;
+    const second = it.next() orelse return false;
+    const third = it.next() orelse return false;
+    if (it.next() != null) return false;
+    return std.mem.eql(u8, first, "0") and std.mem.eql(u8, second, "0") and std.mem.eql(u8, third, "4294967295");
+}
+
+fn envSet(env: *const std.process.Environ.Map, name: []const u8) bool {
+    const v = env.get(name) orelse return false;
+    return v.len > 0;
+}
+
+/// Classify `repo`. A cvmfsexec namespace needs a fuse mount of `cvmfs2` at
+/// `/cvmfs/<name>`, a uid map that is not the identity, and the three
+/// variables cvmfsexec sets. A mountrepo mount is a fuse mount whose target
+/// ends in `/dist/cvmfs/<name>`, or the repository path itself when that
+/// path is outside `/cvmfs` and the mount table calls it fuse.
+pub fn classify(a: Allocator, repo: Repo, mount: Mount, mountinfo: []const u8, uid_map: []const u8, env: *const std.process.Environ.Map) Allocator.Error!View {
+    const entries = try mount_table.entries(a, mountinfo);
+    const at_cvmfs = try std.fmt.allocPrint(a, "/cvmfs/{s}", .{repo.name});
+    const namespace = !identityUidMap(uid_map) and envSet(env, "CVMFSMOUNT") and envSet(env, "CVMFSUMOUNT") and envSet(env, "CVMFSEXEC_CMDFD");
+    if (namespace) for (entries) |e| {
+        if (std.mem.eql(u8, e.target, at_cvmfs) and std.mem.eql(u8, e.fstype, "fuse") and std.mem.eql(u8, e.source, "cvmfs2"))
+            return .{ .kind = .namespace, .at = at_cvmfs };
+    };
+    const suffix = try std.fmt.allocPrint(a, "/dist/cvmfs/{s}", .{repo.name});
+    for (entries) |e| {
+        if (!std.mem.eql(u8, e.fstype, "fuse")) continue;
+        if (std.mem.endsWith(u8, e.target, suffix) and isDir(e.target)) return .{ .kind = .mountrepo, .at = e.target };
+    }
+    if (!underCvmfs(repo.path)) for (entries) |e| {
+        if (std.mem.eql(u8, e.target, repo.path) and std.mem.eql(u8, e.fstype, "fuse") and isDir(repo.path))
+            return .{ .kind = .mountrepo, .at = repo.path };
+    };
+    if (underCvmfs(repo.path) and mount != .absent) return .{ .kind = .system, .at = repo.path };
+    if (mount == .absent) return .{ .kind = .absent };
+    return .{ .kind = .other, .at = repo.path };
+}
+
+/// Read `bash` and its `PT_INTERP`. A missing file, or a file that is not
+/// ELF, is not a missing interpreter: the caller keeps working.
+pub fn compatInterpreter(a: Allocator, bash: []const u8) Compat {
+    const opened = fsx.openRegular(fsx.cwd, bash, true) catch return .{};
+    defer sys.close(opened.fd);
+    const elf = elfcheck.parse(a, opened.fd) catch return .{ .bash = bash };
+    const interp = elf.interp orelse return .{ .bash = bash };
+    return .{ .bash = bash, .interp = interp, .missing = !isReg(interp) };
+}
+
+test "identity uid map is one host line and nothing else" {
+    try testing.expect(identityUidMap(""));
+    try testing.expect(identityUidMap("0 0 4294967295\n"));
+    try testing.expect(!identityUidMap("1000 0 1\n"));
+    try testing.expect(!identityUidMap("0 0 1\n"));
+}
+
+test "classify names a namespace only when the mount, the map and the variables agree" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo: Repo = .{ .path = "/cvmfs/software.eessi.io", .name = "software.eessi.io" };
+    const info =
+        \\36 35 0:35 / /cvmfs/software.eessi.io rw - fuse cvmfs2 rw
+        \\
+    ;
+    var env = std.process.Environ.Map.init(a);
+    try env.put("CVMFSMOUNT", "/opt/cvmfsexec/mountrepo");
+    try env.put("CVMFSUMOUNT", "/opt/cvmfsexec/umountrepo");
+    try env.put("CVMFSEXEC_CMDFD", "3");
+    const named = try classify(a, repo, .ok, info, "1000 0 1\n", &env);
+    try testing.expectEqual(Kind.namespace, named.kind);
+
+    const host = try classify(a, repo, .ok, info, "0 0 4294967295\n", &env);
+    try testing.expectEqual(Kind.system, host.kind);
+
+    var bare = std.process.Environ.Map.init(a);
+    const no_vars = try classify(a, repo, .ok, info, "1000 0 1\n", &bare);
+    try testing.expectEqual(Kind.system, no_vars.kind);
+
+    const gone = try classify(a, repo, .absent, "", "0 0 4294967295\n", &bare);
+    try testing.expectEqual(Kind.absent, gone.kind);
+}
+
+test "classify names a mountrepo fuse mount outside /cvmfs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try scratch(a);
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const at = try std.fs.path.join(a, &.{ root, "dist", "cvmfs", "software.eessi.io" });
+    try common.atomic.makedirs(at);
+    const repo: Repo = .{ .path = "/cvmfs/software.eessi.io", .name = "software.eessi.io" };
+    const info = try std.fmt.allocPrint(a, "40 1 0:40 / {s} rw - fuse /dev/fuse rw\n", .{at});
+    var env = std.process.Environ.Map.init(a);
+    const view = try classify(a, repo, .absent, info, "0 0 4294967295\n", &env);
+    try testing.expectEqual(Kind.mountrepo, view.kind);
+    try testing.expectEqualStrings(at, view.at);
 }

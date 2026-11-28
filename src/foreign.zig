@@ -17,6 +17,7 @@ const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
+const mount_table = @import("mountinfo.zig");
 const Allocator = std.mem.Allocator;
 
 /// Path-list variables doctor inspects, besides every `R_LIBS*`.
@@ -341,69 +342,26 @@ fn timezoneTarget(a: Allocator) []const u8 {
     return lexical(a, joined, true) orelse a.dupe(u8, raw) catch "(unreadable)";
 }
 
-fn unescape(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        if (text[i] == '\\' and i + 3 < text.len) {
-            const oct = std.fmt.parseInt(u8, text[i + 1 .. i + 4], 8) catch {
-                try out.append(a, text[i]);
-                continue;
-            };
-            try out.append(a, oct);
-            i += 3;
-            continue;
-        }
-        try out.append(a, text[i]);
-    }
-    return out.items;
-}
-
-const MountPoint = struct { mount: []const u8, root: []const u8, source: []const u8 };
-
-fn mounts(a: Allocator, mountinfo: []const u8) Allocator.Error![]const MountPoint {
-    var out: std.ArrayList(MountPoint) = .empty;
-    var lines = std.mem.splitScalar(u8, mountinfo, '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        const sep = std.mem.indexOf(u8, line, " - ") orelse continue;
-        var left = std.mem.tokenizeScalar(u8, line[0..sep], ' ');
-        var fields: [5][]const u8 = undefined;
-        var n: usize = 0;
-        while (n < 5) : (n += 1) fields[n] = left.next() orelse break;
-        if (n < 5) continue;
-        var right = std.mem.tokenizeScalar(u8, line[sep + 3 ..], ' ');
-        _ = right.next() orelse continue;
-        const source = right.next() orelse continue;
-        try out.append(a, .{
-            .mount = try unescape(a, fields[4]),
-            .root = try unescape(a, fields[3]),
-            .source = try unescape(a, source),
-        });
-    }
-    return out.items;
-}
-
-fn bindSource(a: Allocator, mountinfo: []const u8) ?[]const u8 {
-    const list = mounts(a, mountinfo) catch return null;
+fn bindSource(a: Allocator, text: []const u8) ?[]const u8 {
+    const list = mount_table.entries(a, text) catch return null;
     var best: ?[]const u8 = null;
-    for (list) |m| if (std.mem.eql(u8, m.mount, "/etc/localtime")) {
+    for (list) |m| if (std.mem.eql(u8, m.target, "/etc/localtime")) {
         best = if (m.root.len > 1) m.root else m.source;
     };
     return best;
 }
 
-fn hostLibs(a: Allocator, env: *const std.process.Environ.Map, mountinfo: []const u8) Allocator.Error![]const []const u8 {
+fn hostLibs(a: Allocator, env: *const std.process.Environ.Map, text: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     if (dirNonEmpty(a, "/.singularity.d/libs")) try pushUnique(a, &out, "/.singularity.d/libs");
-    const list = try mounts(a, mountinfo);
+    const list = try mount_table.entries(a, text);
     for (list) |m| {
-        if (std.mem.eql(u8, m.mount, "/.singularity.d/libs") or std.mem.startsWith(u8, m.mount, "/.singularity.d/libs/")) {
-            try pushUnique(a, &out, m.mount);
+        if (std.mem.eql(u8, m.target, "/.singularity.d/libs") or std.mem.startsWith(u8, m.target, "/.singularity.d/libs/")) {
+            try pushUnique(a, &out, m.target);
             continue;
         }
-        if (std.mem.indexOf(u8, std.fs.path.basename(m.mount), ".so") != null) {
-            const parent = std.fs.path.dirname(m.mount) orelse m.mount;
+        if (std.mem.indexOf(u8, std.fs.path.basename(m.target), ".so") != null) {
+            const parent = std.fs.path.dirname(m.target) orelse m.target;
             try pushUnique(a, &out, parent);
         }
     }

@@ -6591,7 +6591,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     } else if (nonEmpty(c.env.get("SLURM_JOB_ID"))) |job| {
         if (s.node_local_root.value.len > 0) {
             var r: storage.Refusal = .{};
-            if (storage.jobRoot(a, nodeLocal(s), job, userName(c, s, "doctor checks no further"), mountinfoText(c), callerUid(c), &r)) |jr| {
+            if (storage.jobRoot(a, nodeLocal(s), job, userName(c, s, "doctor checks no further"), mountinfoSoft(c), callerUid(c), &r)) |jr| {
                 note(a, &out, lines_ptr, "ok  ", "Slurm job {s}: build space {s}", .{ job, jr.path });
             } else |e| switch (e) {
                 error.Refused => {
