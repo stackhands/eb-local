@@ -54,7 +54,7 @@ class CheckCliFlags(unittest.TestCase):
         script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         got = self.run_check([str(script)])
         self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
-        self.assertIn("not a 64-bit little-endian ELF file", got.stderr)
+        self.assertIn("is not an ELF file", got.stderr)
 
         got_json = self.run_check(["--json", str(script)])
         self.assertEqual(got_json.returncode, 2, got_json.stdout + got_json.stderr)

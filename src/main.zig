@@ -2350,7 +2350,8 @@ fn auditFile(
     const elf = elfcheck.parse(c.a, opened.fd) catch |e| {
         if (skip_non_elf and (e == error.NotElf64 or e == error.Unsupported)) return false;
         switch (e) {
-            error.NotElf64, error.Unsupported => warn("{s} is not a 64-bit little-endian ELF file", .{path}),
+            error.NotElf64 => warn("{s} is not an ELF file", .{path}),
+            error.Unsupported => warn("{s} is not a supported ELF file", .{path}),
             else => warn("cannot read {s} as ELF ({s})", .{ path, @errorName(e) }),
         }
         unreadable.* = true;

@@ -17,7 +17,9 @@
         "properties": {
           "path": { "type": "string" },
           "machine": { "type": "string" },
-          "problems": { "type": "array", "items": { "type": "string" } }
+          "problems": { "type": "array", "items": { "type": "string" } },
+          "static": { "type": "boolean" },
+          "warnings": { "type": "array", "items": { "type": "string" } }
         }
       }
     }
