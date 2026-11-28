@@ -29,6 +29,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: zig build unit --summary all
+      - name: Generate tr_TR.UTF-8 for the command-line suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends locales
+          sudo locale-gen tr_TR.UTF-8
       - run: zig build -Dtest-ops=true test --summary all
       - name: build
         run: |
