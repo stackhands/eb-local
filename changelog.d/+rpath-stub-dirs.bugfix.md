@@ -1,0 +1,1 @@
+The RPATH wrappers leave stub directories, such as `stubs/lib64` of a CUDA toolkit, off the run path. With the stub `libcuda.so` on it, an OpenMP offload program built by LLVM under `eb-local dev` found no device (`CUDA error code 34`).

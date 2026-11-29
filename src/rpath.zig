@@ -39,7 +39,10 @@ pub const marker = ".eb-local-rpath";
 /// `lib*.so` file, and for
 /// a compiler driver for each LIBRARY_PATH entry, which EESSI's modules set
 /// and the driver passes to the linker; system and compatibility-layer
-/// directories are left out, as the loader finds those itself. Other `.so`
+/// directories are left out, as the loader finds those itself, and so are
+/// stub directories (`stubs/lib64` of a CUDA toolkit): a stub is for the
+/// link only, and one on the run path is loaded in place of the driver's
+/// library. Other `.so`
 /// names are commonly runtime-loaded plugins, not link inputs that create a
 /// DT_NEEDED entry, so they are not inferred here. The arguments of a
 /// response file, @FILE, count as arguments of the command: Meson and CMake
@@ -130,6 +133,7 @@ pub const script =
     \\    case $d in /?*) ;; *) continue ;; esac
     \\    case $d in *,* | *:*) continue ;; esac
     \\    case $d in /lib | /lib/* | /lib64 | /lib64/* | /usr | /usr/*) continue ;; esac
+    \\    case $d in */stubs | */stubs/lib | */stubs/lib64 | */lib/stubs | */lib64/stubs) continue ;; esac
     \\    if [ -n "$eprefix" ]; then
     \\        case $d in "$eprefix" | "$eprefix"/*) continue ;; esac
     \\    fi
