@@ -1593,6 +1593,27 @@ fn envBlock(a: Allocator, env: *const std.process.Environ.Map, extra: []const [2
     return b.envp();
 }
 
+/// True when `Builder.envp` returns `error.InvalidArgument` for this pair.
+fn envRejected(name: []const u8, value: []const u8) bool {
+    return name.len == 0 or std.mem.indexOfScalar(u8, name, '=') != null or std.mem.indexOfScalar(u8, name, 0) != null or std.mem.indexOfScalar(u8, value, 0) != null;
+}
+
+/// The first key `envBlock` refuses, in map order and then `extra`.
+fn offendingEnvKey(env: *const std.process.Environ.Map, extra: []const [2][]const u8) ?[]const u8 {
+    var it = env.iterator();
+    while (it.next()) |kv| if (envRejected(kv.key_ptr.*, kv.value_ptr.*)) return kv.key_ptr.*;
+    for (extra) |pair| if (envRejected(pair[0], pair[1])) return pair[0];
+    return null;
+}
+
+/// Status 125 after one line naming the key, or null when every entry can
+/// be passed. The value is not in the line.
+fn invalidEnvStatus(env: *const std.process.Environ.Map, extra: []const [2][]const u8) ?u8 {
+    const key = offendingEnvKey(env, extra) orelse return null;
+    err("invalid environment entry '{s}'", .{key});
+    return status_failed;
+}
+
 fn cvmfsShares(a: Allocator, env: *const std.process.Environ.Map) Allocator.Error![]Share {
     var shares: std.ArrayList(Share) = .empty;
     const repos = if (env.get("EB_LOCAL_VM_CVMFS_REPOS")) |v| (if (v.len > 0) v else "software.eessi.io") else "software.eessi.io";
@@ -1668,6 +1689,7 @@ fn holdShare(a: Allocator, opened: *std.ArrayList(HeldShare), path: []const u8, 
 }
 
 fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, req: Request, t: *const Target, cpu: []const u8) u8 {
+    if (invalidEnvStatus(env, &.{})) |code| return code;
     // Refuse a bad share path before looking up QEMU, so the run fails
     // with a message when the path is the fault.
     const extra_rw = writableShares(a, env, cwd, req.share) catch |e| return shareFailure(e);
@@ -1901,7 +1923,11 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
             .status => |code| return code,
             .value => unreachable,
         },
-        error.InvalidArgument => return status_failed,
+        error.InvalidArgument => {
+            if (invalidEnvStatus(env, &.{})) |code| return code;
+            err("invalid environment entry", .{});
+            return status_failed;
+        },
     };
     var daemons: std.ArrayList(linux.pid_t) = .empty;
     defer {
@@ -1981,9 +2007,15 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         .status => |code| return code,
         .value => {},
     }
-    const q = spawn(a, argv.items, base_env) catch {
-        err("cannot start QEMU", .{});
-        return status_failed;
+    const q = spawn(a, argv.items, base_env) catch |e| switch (e) {
+        error.OutOfMemory => {
+            err("out of memory", .{});
+            return status_failed;
+        },
+        error.SpawnFailed => {
+            err("cannot start QEMU", .{});
+            return status_failed;
+        },
     };
     const raw = waitFor(q.pid);
 
@@ -2015,6 +2047,7 @@ fn qemuRefusedModel(raw: u32) bool {
 }
 
 fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, req: Request, t: *const Target, cpu: []const u8) u8 {
+    if (invalidEnvStatus(env, &.{})) |code| return code;
     const arch = @tagName(t.arch);
     const qemu_name = oomTake([]u8, std.fmt.allocPrint(a, "qemu-{s}", .{arch})) orelse return status_failed;
     const qemu = locate(a, env, qemu_name, &.{ "/usr/bin", "/usr/local/bin" }) orelse {
@@ -2105,11 +2138,21 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
             .status => |code| return code,
             .value => unreachable,
         },
-        error.InvalidArgument => return status_failed,
+        error.InvalidArgument => {
+            if (invalidEnvStatus(env, extra.items)) |code| return code;
+            err("invalid environment entry", .{});
+            return status_failed;
+        },
     };
-    const child = spawn(a, argv.items, envp) catch {
-        err("cannot start the emulation", .{});
-        return status_failed;
+    const child = spawn(a, argv.items, envp) catch |e| switch (e) {
+        error.OutOfMemory => {
+            err("out of memory", .{});
+            return status_failed;
+        },
+        error.SpawnFailed => {
+            err("cannot start the emulation", .{});
+            return status_failed;
+        },
     };
     const raw = waitFor(child.pid);
     const refused_path = oomTake([]u8, std.fs.path.join(a, &.{ rundir, "refused" })) orelse return status_failed;
@@ -2756,6 +2799,31 @@ fn captureKvm(cwd: []const u8, args: []const []const u8, extra_env: []const [2][
     }
     const code: u8 = if (linux.W.IFEXITED(@bitCast(raw))) linux.W.EXITSTATUS(@bitCast(raw)) else 255;
     return .{ .code = code, .stderr = try stderr.toOwnedSlice(testing.allocator) };
+}
+
+const invalid_env_line = "eb-local: vm-run: invalid environment entry 'EB_BAD'\n";
+
+test "an invalid environment entry prints the key and exits 125" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parent = try fsx.mkdtemp(a, "/tmp", "eb-local-env-");
+    defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    // A null byte (NUL) in the value is what `envBlock` rejects. The map
+    // refuses '=' and NUL in a key. The line names the key only.
+    const bad = [_][2][]const u8{.{ "EB_BAD", "secret\x00value" }};
+    const kvm_args = [_][]const u8{ "--mode", "kvm", "--cpu-target", "x86_64/amd/zen4", "--", "true" };
+    const kvm = try captureKvm(parent, &kvm_args, &bad);
+    defer testing.allocator.free(kvm.stderr);
+    try testing.expectEqual(status_failed, kvm.code);
+    try testing.expectEqualStrings(invalid_env_line, kvm.stderr);
+    try testing.expect(std.mem.indexOf(u8, kvm.stderr, "secret") == null);
+    const tcg_args = [_][]const u8{ "--mode", "tcg", "--cpu-target", "aarch64/neoverse_n1", "--", "true" };
+    const tcg = try captureKvm(parent, &tcg_args, &bad);
+    defer testing.allocator.free(tcg.stderr);
+    try testing.expectEqual(status_failed, tcg.code);
+    try testing.expectEqualStrings(invalid_env_line, tcg.stderr);
+    try testing.expect(std.mem.indexOf(u8, tcg.stderr, "secret") == null);
 }
 
 fn expectRefused(cwd: []const u8, args: []const []const u8, extra_env: []const [2][]const u8, message: []const u8) !void {
