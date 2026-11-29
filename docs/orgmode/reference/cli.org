@@ -368,7 +368,7 @@ Each installed directory gets =easybuild/eb-local-build-mode.json=, with =cpu_ta
 
 =--explain= shows the route and the variables it sets, =EB_LOCAL_CPU_TARGET= and =EESSI_SOFTWARE_SUBDIR_OVERRIDE=.
 The =sbatch= lines of =submit=, and the replay hints, carry =--cpu-target=, =--mask=, =--mask-allow-archspec-mismatch= and =--no-audit=.
-=eb-local doctor --cpu-target TARGET= reports whether CPUID faulting works here, whether =/dev/kvm= and the QEMU binaries exist, and which route =auto= would take.
+=eb-local doctor --cpu-target TARGET= reports whether CPUID faulting works here, whether =/dev/kvm= and the Quick Emulator (QEMU) binaries exist, and which route =auto= would take.
 
 ** eb
 
@@ -524,7 +524,7 @@ Run COMMAND, in the working directory, as the caller's user and group, with the 
 Before COMMAND starts, the guest checks that the CPU vendor, EESSI archdetect, archspec and =gcc -march=native= (=gcc -mcpu=native= on aarch64) all name TARGET, and that =/dev/fd= exists, and COMMAND does not run when one does not.
 =--mode kvm= is for a target of the host's architecture and boots the host kernel under QEMU with KVM, a named CPU model and =enforce=; it never uses the host CPU.
 =--mode tcg= is for a target of the other architecture and runs COMMAND in qemu user mode with =QEMU_CPU= set, on the EESSI compatibility layer of that architecture.
-[[file:../howto/build-under-qemu.org][Build under a virtual CPU with QEMU]] describes both and what each needs.
+[[file:../howto/build-under-qemu.org][Build under a virtual CPU with the Quick Emulator (QEMU)]] describes both and what each needs.
 
 | Option                      | Meaning                                                                                                                         |
 |-----------------------------+---------------------------------------------------------------------------------------------------------------------------------|
@@ -543,9 +543,61 @@ Exit status:
 | Status | Meaning                                                                                                                                            |
 |--------+----------------------------------------------------------------------------------------------------------------------------------------------------|
 | 0 to 255 | COMMAND's own status, or 128 and the signal number when a signal ended it.                                                                       |
-| 2      | Refused before anything started: wrong options, an unknown target, a target the mode cannot present, or a missing tool, with the reason on stderr.  |
+| 2      | Refused before anything started: wrong options, an unknown target, a target the mode cannot present, a missing tool, or a share path, with the reason on stderr. |
 | 125    | The VM or the emulation failed and COMMAND reported no status; the console log of a failed =kvm= run is kept and its path printed.                |
 | 126    | The guest refused: its CPU view does not name TARGET. COMMAND did not run, and stderr says which check failed.                                      |
+
+A share path is refused with status 2 before QEMU starts.
+A relative path and an absolute path are checked the same way for =--share= and for =--share-ro=.
+The raw path is refused when it contains a newline or a null byte (NUL), before the root check and before =..= can remove that byte.
+=--share= and =--share-ro= print the same sentence for that refusal, =a share path contains a newline or a null byte (NUL)=, and the path is not in it.
+A raw path that contains a newline or a null byte (NUL) and would normalise to =/= is the newline or null byte (NUL) refusal.
+When the raw path has neither byte, the path is refused when the normalised path is =/= or =//=, or when a stat of that normalised path has the same device and inode as =/=.
+That includes a symbolic link to =/=, a chain of such links, =/proc/self/root= and a bind mount of =/=.
+A directory on another file system stays shareable when its device differs, even when its inode number equals the inode of =/=.
+=$dir/link/..= is the normalised directory =$dir=. That =..= does not follow =link=.
+=isDir= skips a path whose stat fails. =isDir= skips a missing component, a path through a regular file, a directory that cannot be searched, and a symbolic-link loop. The other shares stay, and the run does not exit 2 with an empty stderr.
+=--share=, =--share-ro= and each directory named by =HOME=, =TMPDIR= and the other writable variables are checked the same way.
+=openWritableShare= opens a writable user share with =O_PATH= and =O_DIRECTORY=, following a final symbolic link, and compares =fstat= of that descriptor with =/=.
+Mode =0733= is search and write for the caller. Mode =0111= is search for every class. Mode =0751= is read, write and search for the owner, and search for other. =O_PATH= and =O_DIRECTORY= open all three.
+=openShareDir= opens the host root, the job directory, each CVMFS repository =isDir= accepts, and each =--share-ro= the same way.
+Each of those shares gets a =dir_fd= and a pin =/ebvm-pin/<tag>=. The parent of the pin is =/ebvm-pin=, outside the exported directory. The host tmpfs mount is the job directory's =pin= directory.
+=spawnPinned= starts every =virtiofsd=.
+=writeIdMap= writes the user id map =<uid> <uid> 1= and the group id map =<gid> <gid> 1=, so =virtiofsd= runs as the caller's uid.
+The ids file sets the guest's =EBVM_UID= and =EBVM_GID= to the caller's ids, and the guest init passes them to =setpriv=.
+Before =execve=, the child reads =PT_INTERP= of =virtiofsd=.
+The child bind-mounts, from =/old=, the first missing component of the executable and of that interpreter.
+An existing directory stays in place, so the pin stays visible.
+Before QEMU starts, =fstat= of the job descriptor is compared with the job directory path.
+A different device or inode prints =the job directory changed= and the run exits 2. The path is not in that sentence.
+Before =virtiofsd= is executed, its child enters an unprivileged user namespace and mount namespace.
+It mounts a private tmpfs, opens a directory descriptor on that tmpfs, and recreates every component of the pin path as a directory on it.
+The share is bind-mounted there with =MS_BIND= and =MS_REC=, so a mount nested in the share stays visible.
+The bind is kept only when its device and inode match the descriptor.
+When that tree contains the host tmpfs mount, the child detaches the nested tmpfs with =MNT_DETACH= before =pivot_root=.
+For the job directory the relative path is =pin=. For the host root the relative path is the job directory's =pin= directory.
+A read-only share calls =bindReadonly= on the pin. =bindReadonly= marks the pin and every mount under it read-only.
+=bindReadonly= calls =mount_setattr= with =AT_FDCWD=, the pin path, =AT_RECURSIVE= and =MOUNT_ATTR_RDONLY=.
+=bindReadonly= remounts each of those mounts from =/proc/self/mountinfo= with =MS_BIND|MS_REMOUNT|MS_RDONLY= when =mount_setattr= returns =ENOSYS=, and =bindReadonly= keeps =nosuid=, =nodev= and =noexec= from that mount's options.
+=bindReadonly= fails the pin when =mount_setattr= or a remount fails.
+The tmpfs root stays writable. A write through the pin or through any mount under it returns =EROFS=. The guest mount option stays =ro=.
+=virtiofsdArgv= leaves =--readonly= out of the =virtiofsd= command.
+The child then calls =pivot_root= on that tmpfs, using the directory descriptor opened at mount time.
+The previous root stays at =/old=.
+=--shared-dir= is the pin path, and every component of it is a directory on the tmpfs, so replacing the job directory with a symbolic link does not change the directory =virtiofsd= opens.
+=--socket-path= is =/old= plus the host socket path.
+=virtiofsd= creates that socket before it canonicalises =--shared-dir=.
+It does not receive the descriptor.
+The descriptor stays =CLOEXEC= in the parent, so QEMU does not inherit it.
+=virtiofsd='s =--fd= option is the listening socket.
+The guest mount name is the normalised path.
+The read-only share of =/= is still the path =/=.
+A mounts field that contains a newline or a null byte (NUL) prints =a mounts field contains a newline or a null byte (NUL)= and the run exits 2.
+When the namespace, the bind or the pivot cannot be made, the run prints =a share needs a private mount namespace= and exits 2.
+The path is not in that sentence.
+Out of memory prints =out of memory= and exits 125.
+When =virtiofsd= does not create the socket, the sentence names the socket and the share.
+A failure to write a job file names that path.
 
 A COMMAND that itself exits 2, 125 or 126 cannot be told from the helper's own statuses by the number alone; the helper's statuses come with a line on stderr that starts with =eb-local: vm-run:=.
 
