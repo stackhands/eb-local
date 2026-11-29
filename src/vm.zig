@@ -19,6 +19,8 @@ const fsx = common.fsx;
 const cli = common.cli;
 const proc = common.proc;
 const Allocator = std.mem.Allocator;
+const storage = @import("storage.zig");
+const mount_table = @import("mountinfo.zig");
 
 const guest_init = @embedFile("vm/guest-init.sh");
 const verify_script = @embedFile("vm/verify.sh");
@@ -1040,8 +1042,8 @@ fn remountMountinfoLine(line: []const u8, abs: []const u8, saw_leaf: *bool) bool
     if (line.len == 0) return true;
     const point_raw = mountinfoField(line, 4) orelse return false;
     var plain: [sys.path_max]u8 = undefined;
-    const point = unescapeMount(point_raw, &plain) orelse return false;
-    if (!pathIsUnder(abs, point)) return true;
+    const point = mount_table.unescapeInto(point_raw, &plain) orelse return false;
+    if (!storage.under(point, abs)) return true;
     if (std.mem.eql(u8, point, abs)) saw_leaf.* = true;
     const opts = mountinfoField(line, 5) orelse return false;
     return remountReadonly(point, opts);
@@ -1057,50 +1059,14 @@ fn mountinfoField(line: []const u8, index: usize) ?[]const u8 {
     return null;
 }
 
-fn unescapeMount(src: []const u8, dest: []u8) ?[]const u8 {
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < src.len) {
-        if (src[i] == '\\' and i + 3 < src.len and octDigit(src[i + 1]) and octDigit(src[i + 2]) and octDigit(src[i + 3]) and src[i + 1] <= '3') {
-            const c: u8 = ((src[i + 1] - '0') << 6) | ((src[i + 2] - '0') << 3) | (src[i + 3] - '0');
-            if (n >= dest.len) return null;
-            dest[n] = c;
-            n += 1;
-            i += 4;
-            continue;
-        }
-        if (n >= dest.len) return null;
-        dest[n] = src[i];
-        n += 1;
-        i += 1;
-    }
-    return dest[0..n];
-}
-
-fn octDigit(c: u8) bool {
-    return c >= '0' and c <= '7';
-}
-
-fn pathIsUnder(root: []const u8, point: []const u8) bool {
-    if (std.mem.eql(u8, root, point)) return true;
-    if (std.mem.eql(u8, root, "/")) return point.len > 0 and point[0] == '/';
-    return point.len > root.len and std.mem.startsWith(u8, point, root) and point[root.len] == '/';
-}
-
 fn remountReadonly(point: []const u8, opts: []const u8) bool {
     var zbuf: [sys.path_max:0]u8 = undefined;
     const z = sys.z(&zbuf, point) catch return false;
     var flags: u32 = linux.MS.BIND | linux.MS.REMOUNT | linux.MS.RDONLY;
-    if (mountOpt(opts, "nosuid")) flags |= linux.MS.NOSUID;
-    if (mountOpt(opts, "nodev")) flags |= linux.MS.NODEV;
-    if (mountOpt(opts, "noexec")) flags |= linux.MS.NOEXEC;
+    if (storage.hasMountOption(opts, "nosuid")) flags |= linux.MS.NOSUID;
+    if (storage.hasMountOption(opts, "nodev")) flags |= linux.MS.NODEV;
+    if (storage.hasMountOption(opts, "noexec")) flags |= linux.MS.NOEXEC;
     return linux.errno(linux.mount(null, z.ptr, null, flags, 0)) == .SUCCESS;
-}
-
-fn mountOpt(opts: []const u8, name: []const u8) bool {
-    var it = std.mem.tokenizeScalar(u8, opts, ',');
-    while (it.next()) |part| if (std.mem.eql(u8, part, name)) return true;
-    return false;
 }
 
 /// True when binding `prefix` would mount on `pin` or on a parent of it.
@@ -5318,10 +5284,10 @@ fn lineHasOpts(line: []const u8, point: []const u8, names: []const []const u8) ?
     if (line.len == 0) return null;
     const point_raw = mountinfoField(line, 4) orelse return null;
     var plain: [sys.path_max]u8 = undefined;
-    const got = unescapeMount(point_raw, &plain) orelse return null;
+    const got = mount_table.unescapeInto(point_raw, &plain) orelse return null;
     if (!std.mem.eql(u8, got, point)) return null;
     const opts = mountinfoField(line, 5) orelse return false;
-    for (names) |name| if (!mountOpt(opts, name)) return false;
+    for (names) |name| if (!storage.hasMountOption(opts, name)) return false;
     return true;
 }
 
@@ -5383,6 +5349,54 @@ fn optCaseRun(ctx: *anyopaque, ready_w: i32, go_r: i32) u8 {
     const names = [_][]const u8{ "ro", "nosuid", "nodev", "noexec" };
     if (!mountOptsInclude(abs, &names)) return 15;
     return 0;
+}
+
+test "remount path and option checks are the shared helpers" {
+    const lacks = struct {
+        fn check(text: []const u8, left: []const u8, right: []const u8) !void {
+            const needle = try std.mem.concat(testing.allocator, u8, &.{ left, right });
+            defer testing.allocator.free(needle);
+            try testing.expect(std.mem.indexOf(u8, text, needle) == null);
+        }
+    }.check;
+    try testing.expect(storage.under("/a/b", "/a"));
+    try testing.expect(storage.under("/a", "/a"));
+    try testing.expect(storage.under("/a/", "/a"));
+    try testing.expect(storage.under("/a/b/", "/a"));
+    try testing.expect(!storage.under("/a", "/a/"));
+    try testing.expect(!storage.under("/a/b", "/a/"));
+    try testing.expect(!storage.under("/ab", "/a"));
+    try testing.expect(storage.under("/x", "/"));
+    try testing.expect(storage.under("/", "/"));
+    try testing.expect(!storage.under("", "/"));
+    try testing.expect(!storage.under("relative", "/"));
+
+    try testing.expect(storage.hasMountOption("nosuid,nodev,noexec", "nosuid"));
+    try testing.expect(storage.hasMountOption("rw,nosuid,nodev", "nosuid"));
+    try testing.expect(storage.hasMountOption("rw,nodev,nosuid", "nosuid"));
+    try testing.expect(storage.hasMountOption(",nosuid,", "nosuid"));
+    try testing.expect(storage.hasMountOption("nosuid,,nodev", "nodev"));
+    try testing.expect(!storage.hasMountOption("nosuidextra,nodev", "nosuid"));
+    try testing.expect(!storage.hasMountOption("xnosuid", "nosuid"));
+    try testing.expect(!storage.hasMountOption("rw,nodev", "noexec"));
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("a b", try mount_table.unescape(a, "a\\040b"));
+    try testing.expectEqualStrings("a\tb\nc\\d e", try mount_table.unescape(a, "a\\011b\\012c\\134d\\040e"));
+    try testing.expectEqualStrings("\xff", try mount_table.unescape(a, "\\377"));
+    try testing.expectEqualStrings("\\400", try mount_table.unescape(a, "\\400"));
+    try testing.expectEqualStrings("\\+40", try mount_table.unescape(a, "\\+40"));
+    try testing.expectEqualStrings("\\04", try mount_table.unescape(a, "\\04"));
+    try testing.expectEqualStrings("\\ ", try mount_table.unescape(a, "\\\\040"));
+    try testing.expectEqualStrings("fuse", try mount_table.unescape(a, "fuse"));
+
+    const text = @embedFile("vm.zig");
+    try lacks(text, "fn path", "IsUnder(");
+    try lacks(text, "fn mount", "Opt(");
+    try lacks(text, "fn unescape", "Mount(");
+    try lacks(text, "fn oct", "Digit(");
 }
 
 test "an ENOSYS remount keeps nosuid, nodev and noexec" {

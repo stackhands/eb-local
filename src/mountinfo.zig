@@ -19,21 +19,35 @@ pub const Entry = struct {
 /// `\+40`, stays as written. A string with no backslash is returned as itself.
 pub fn unescape(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
     if (std.mem.indexOfScalar(u8, s, '\\') == null) return s;
-    var out: std.ArrayList(u8) = .empty;
+    const buf = try a.alloc(u8, s.len);
+    // Decoded output is never longer than `s`, so `buf` fits.
+    return unescapeInto(s, buf) orelse unreachable;
+}
+
+/// Decode `src` into `dest` with the `\ooo` rules of `unescape`.
+/// The slice is the bytes written. Null means `dest` is shorter than that
+/// result. The decoded length is at most `src.len`.
+pub fn unescapeInto(src: []const u8, dest: []u8) ?[]u8 {
+    var n: usize = 0;
     var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        if (s[i] == '\\' and i + 3 < s.len) {
-            const oct = s[i + 1 .. i + 4];
-            if (oct[0] >= '0' and oct[0] <= '3' and oct[1] >= '0' and oct[1] <= '7' and oct[2] >= '0' and oct[2] <= '7') {
-                const c: u8 = ((oct[0] - '0') << 6) | ((oct[1] - '0') << 3) | (oct[2] - '0');
-                try out.append(a, c);
-                i += 3;
-                continue;
-            }
+    while (i < src.len) {
+        if (src[i] == '\\' and i + 3 < src.len and octDigit(src[i + 1]) and octDigit(src[i + 2]) and octDigit(src[i + 3]) and src[i + 1] <= '3') {
+            if (n >= dest.len) return null;
+            dest[n] = ((src[i + 1] - '0') << 6) | ((src[i + 2] - '0') << 3) | (src[i + 3] - '0');
+            n += 1;
+            i += 4;
+            continue;
         }
-        try out.append(a, s[i]);
+        if (n >= dest.len) return null;
+        dest[n] = src[i];
+        n += 1;
+        i += 1;
     }
-    return out.items;
+    return dest[0..n];
+}
+
+fn octDigit(c: u8) bool {
+    return c >= '0' and c <= '7';
 }
 
 /// Every line with a mount point, a filesystem type and a source.
@@ -95,4 +109,17 @@ test "mountinfo unescape decodes octal and a bad sequence stays" {
     try std.testing.expectEqualStrings("a\tb\nc\\d e", coded);
     const plain = try unescape(a, "fuse");
     try std.testing.expectEqualStrings("fuse", plain);
+    try std.testing.expectEqualStrings("\xff", try unescape(a, "\\377"));
+    try std.testing.expectEqualStrings("\\400", try unescape(a, "\\400"));
+    try std.testing.expectEqualStrings("\\+40", try unescape(a, "\\+40"));
+    try std.testing.expectEqualStrings("\\04", try unescape(a, "\\04"));
+    try std.testing.expectEqualStrings("\\ ", try unescape(a, "\\\\040"));
+    var small: [1]u8 = undefined;
+    try std.testing.expect(unescapeInto("ab", &small) == null);
+    try std.testing.expect(unescapeInto("\\040\\040", &small) == null);
+    var room: [4]u8 = undefined;
+    try std.testing.expectEqualStrings(" ", unescapeInto("\\040", &room).?);
+    try std.testing.expectEqualStrings("a b", unescapeInto("a\\040b", &room).?);
+    var exact: [1]u8 = undefined;
+    try std.testing.expectEqualStrings("\xff", unescapeInto("\\377", &exact).?);
 }
