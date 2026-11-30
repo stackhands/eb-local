@@ -996,8 +996,9 @@ test "one musl object per uname stays inside that cpu" {
         const built = try toolText(a, argv);
         a.free(built);
         const spec = targetCpu(machine);
-        // readelf and objdump run on the object just built. A tool that
-        // cannot read it names that error, and the CPU checks for it stop.
+        // `readelf -A` runs only for arm objects. `objdump -d` runs only for
+        // i386, i586 and i686. A tool that cannot read the object names that
+        // error, and the CPU checks for it stop.
         if (std.mem.eql(u8, spec.arch, "arm")) {
             const attr = try toolTextIfReadable(a, &.{ "readelf", "-A", obj }) orelse return error.SkipZigTest;
             try std.testing.expect(std.mem.indexOf(u8, attr, "NEON") == null);

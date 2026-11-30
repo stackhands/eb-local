@@ -1097,8 +1097,9 @@ class StaticDev(unittest.TestCase):
                     cmd = found["CC"].split() + ["-c", "-O1", str(src), "-o", str(obj)]
                     built = subprocess.run(cmd, text=True, capture_output=True)
                     self.assertEqual(built.returncode, 0, built.stderr)
-                    # readelf and objdump run on the object just built. A tool
-                    # that cannot read it names that error, and the CPU checks stop.
+                    # `readelf -A` runs only for arm objects. `objdump -d` runs
+                    # only for i386, i586 and i686. A tool that cannot read the
+                    # object names that error, and the CPU checks stop.
                     if arch == "arm":
                         text, reason = host_tool_text(["readelf", "-A", str(obj)])
                         if text is False:
