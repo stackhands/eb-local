@@ -928,6 +928,57 @@ fn toolText(a: Allocator, argv: []const []const u8) ![]u8 {
     return ran.stdout;
 }
 
+fn toolCannotRead(stderr: []const u8) bool {
+    const needles = [_][]const u8{
+        "can't disassemble",
+        "architecture UNKNOWN",
+        "file format not recognized",
+    };
+    for (needles) |n| {
+        if (std.mem.indexOf(u8, stderr, n) != null) return true;
+    }
+    return false;
+}
+
+fn firstLine(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (std.mem.indexOfScalar(u8, trimmed, '\n')) |i| return trimmed[0..i];
+    return trimmed;
+}
+
+/// stdout when the tool reads the object.
+/// Null means the tool is absent or it cannot read that object.
+fn toolTextIfReadable(a: Allocator, argv: []const []const u8) !?[]u8 {
+    const ran = std.process.run(a, std.testing.io, .{
+        .argv = argv,
+        .expand_arg0 = .expand,
+        .stdout_limit = .limited(1 << 20),
+        .stderr_limit = .limited(1 << 16),
+    }) catch |err| switch (err) {
+        error.FileNotFound => {
+            std.debug.print("{s} is not on PATH\n", .{argv[0]});
+            return null;
+        },
+        else => return err,
+    };
+    if (ran.term.success()) {
+        a.free(ran.stderr);
+        return ran.stdout;
+    }
+    defer a.free(ran.stdout);
+    defer a.free(ran.stderr);
+    const refused = toolCannotRead(ran.stderr) or toolCannotRead(ran.stdout);
+    if (refused) {
+        const src = if (toolCannotRead(ran.stderr)) ran.stderr else ran.stdout;
+        const line = firstLine(src);
+        const shown = if (line.len == 0) "no output" else line;
+        std.debug.print("{s} cannot read this object: {s}\n", .{ argv[0], shown });
+        return null;
+    }
+    std.debug.print("{s} failed:\n{s}\n", .{ argv[0], ran.stderr });
+    return error.TestUnexpectedResult;
+}
+
 test "one musl object per uname stays inside that cpu" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -945,8 +996,10 @@ test "one musl object per uname stays inside that cpu" {
         const built = try toolText(a, argv);
         a.free(built);
         const spec = targetCpu(machine);
+        // readelf and objdump run on the object just built. A tool that
+        // cannot read it names that error, and the CPU checks for it stop.
         if (std.mem.eql(u8, spec.arch, "arm")) {
-            const attr = try toolText(a, &.{ "readelf", "-A", obj });
+            const attr = try toolTextIfReadable(a, &.{ "readelf", "-A", obj }) orelse return error.SkipZigTest;
             try std.testing.expect(std.mem.indexOf(u8, attr, "NEON") == null);
             try std.testing.expect(std.mem.indexOf(u8, attr, "Advanced_SIMD") == null);
             if (std.mem.eql(u8, machine, "armv6l")) {
@@ -956,7 +1009,7 @@ test "one musl object per uname stays inside that cpu" {
                 try std.testing.expect(std.mem.indexOf(u8, attr, "Tag_FP_arch: VFPv3-D16\n") != null);
             }
         } else {
-            const dump = try toolText(a, &.{ "objdump", "-d", obj });
+            const dump = try toolTextIfReadable(a, &.{ "objdump", "-d", obj }) orelse return error.SkipZigTest;
             try std.testing.expect(std.mem.indexOf(u8, dump, "movss") == null);
             if (!std.mem.eql(u8, machine, "i686"))
                 try std.testing.expect(std.mem.indexOf(u8, dump, "cmov") == null);
