@@ -132,6 +132,33 @@ class RpathWrappersCli(unittest.TestCase):
             ],
         )
 
+    def test_generated_wrappers_drop_stub_directories_from_explicit_run_paths(self):
+        got = self.run_cmd(["--for", "gcc"])
+        self.assertEqual(got.returncode, 0, got.stderr)
+        stubs = "/opt/CUDA/13.3.0/targets/x86_64-linux/lib/stubs"
+        script = (
+            got.stdout
+            # CMake's CUDA package: the stub by full path and its directory as
+            # a run path; then the two-argument form and one with no stub.
+            + f"gcc -o prog a.o -Wl,-rpath,/opt/x/lib:{stubs} "
+            + f"-Wl,-rpath -Wl,{stubs} -Wl,-rpath=/keep\n"
+        )
+        run = subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", "-c", script],
+            env={"PATH": f"{self.bin}:/usr/bin:/bin"},
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(
+            self.log.read_text(encoding="utf-8").splitlines(),
+            [
+                "gcc:-o prog a.o -Wl,-rpath,/opt/x/lib -Wl,-rpath=/keep "
+                "-Wl,--disable-new-dtags",
+            ],
+        )
+
     def test_unwrapped_skips_easybuild_wrapped_compilers_and_wraps_bare_clang(self):
         eb_wrap = self.root / "eb" / "rpath_wrappers" / "clang_wrapper"
         eb_wrap.mkdir(parents=True)
