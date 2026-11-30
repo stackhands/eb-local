@@ -43,6 +43,8 @@ pub const cpumask = @import("cpumask.zig");
 pub const recipe_overlay = @import("recipe_overlay.zig");
 /// `eb-local __vm-run`: a command under a virtual CPU that presents a target.
 pub const vm = @import("vm.zig");
+/// `eb-local shrinkwrap` and `eb-local image-exec`: an image of the EESSI a set of modules uses.
+pub const shrinkwrap = @import("shrinkwrap.zig");
 /// `--json` for scriptable commands.
 const jsonout = @import("jsonout.zig");
 const Allocator = std.mem.Allocator;
@@ -132,7 +134,7 @@ const usage_text =
     \\                                       what this node's target lacks; --json prints one
     \\                                       line of JSON with schema_version 1; --missing
     \\                                       lists only modules missing on this node's target
-    \\  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
+    \\  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET] [--shrinkwrap]
     \\                                       what in this shell, node or configuration would
     \\                                       stop a build or a module load; changes nothing;
     \\                                       --json prints one line of JSON with schema_version 1.
@@ -147,6 +149,20 @@ const usage_text =
     \\                                       debuggers attach, and finds perf, valgrind and gdb
     \\                                       --cpu-target TARGET reports whether this machine can
     \\                                       present TARGET, and by which route
+    \\                                       --shrinkwrap reports cvmfs_shrinkwrap, mksquashfs,
+    \\                                       singularity, apptainer, squashfuse, /dev/fuse and
+    \\                                       user namespaces
+    \\  eb-local shrinkwrap MODULE... --cpu TARGET --out IMAGE [--eessi-version VER]
+    \\                      [--src-config FILE | --keys-dir DIR] [--dry-run]
+    \\                                       export the part of EESSI those modules and their
+    \\                                       dependencies use, for one CPU target, as a read-only
+    \\                                       squashfs IMAGE with IMAGE.manifest beside it; run
+    \\                                       where EESSI is mounted. --dry-run prints the
+    \\                                       cvmfs_shrinkwrap spec and writes nothing
+    \\  eb-local image-exec IMAGE --container SIF [--verify] -- CMD...
+    \\                                       run CMD in SIF with IMAGE mounted at
+    \\                                       /cvmfs/software.eessi.io by singularity or apptainer;
+    \\                                       --verify checks IMAGE against IMAGE.manifest first
     \\  eb-local lmod-cache --modulepath DIR[:DIR] --cache-dir DIR
     \\                      --timestamp FILE [--spider CMD] [--verify]
     \\                                       write Lmod's spiderT.lua for those module
@@ -6004,6 +6020,8 @@ const DoctorOpts = struct {
     cpu_target: ?[]const u8 = null,
     /// `--workspace`: exercise and describe this existing build workspace.
     workspace: ?[]const u8 = null,
+    /// `--shrinkwrap`: report what exporting and mounting an EESSI image needs.
+    shrinkwrap: bool = false,
 };
 
 fn workspaceCapacityOverride(c: Ctx) ?storage.Capacity {
@@ -6677,6 +6695,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     if (opts.workspace) |workspace| {
         if (reportWorkspace(c, s, workspace, &out, lines_ptr)) failed = true;
     }
+    if (opts.shrinkwrap) reportShrinkwrap(c, &out, lines_ptr);
 
     const warned = hasDoctorWarning(out.items, json_lines.items, g.json_out);
     const strict_fail = opts.strict and warned;
@@ -6704,6 +6723,375 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     out.appendSlice(a, "\n") catch oom();
     if (!emit(out.items)) return 1;
     return if (any_failed) 1 else 0;
+}
+
+// ---- shrinkwrap and image-exec --------------------------------------------
+
+const ShrinkwrapOpts = struct {
+    modules: []const []const u8 = &.{},
+    /// `--cpu TARGET`: the CPU target the image holds.
+    cpu: ?[]const u8 = null,
+    /// `--out IMAGE`: the image to write; `IMAGE.manifest` goes beside it.
+    out: ?[]const u8 = null,
+    /// `--eessi-version VER`.
+    version: []const u8 = shrinkwrap.default_version,
+    /// `--src-config FILE`: the libcvmfs configuration, in place of the one eb-local writes.
+    src_config: ?[]const u8 = null,
+    /// `--keys-dir DIR`: the public keys the written configuration names.
+    keys_dir: ?[]const u8 = null,
+    /// `--dry-run`: print the spec and write nothing.
+    dry_run: bool = false,
+};
+
+const shrinkwrap_undone = "nothing was exported";
+
+fn absolutePath(c: Ctx, path: []const u8) []const u8 {
+    const joined_path = if (std.fs.path.isAbsolute(path)) path else std.fs.path.join(c.a, &.{ c.cwd, path }) catch oom();
+    return fsx.normPath(c.a, joined_path) catch oom();
+}
+
+/// The CPUs this process may run on, for the copy threads of cvmfs_shrinkwrap.
+fn affinityCount() usize {
+    var set: linux.cpu_set_t = undefined;
+    if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &set)) != .SUCCESS) return 4;
+    return @min(@max(linux.CPU_COUNT(set), 1), 64);
+}
+
+/// A program an image needs, found on PATH, or a refusal that names its package.
+fn imageTool(c: Ctx, name: []const u8, package: []const u8, undone: []const u8) []const u8 {
+    return (proc.which(c.a, name, c.env.get("PATH") orelse "") catch oom()) orelse
+        die("{s} is not on PATH; {s}.\n  It comes in the {s}; eb-local doctor --shrinkwrap reports whether it is found.", .{ name, undone, package });
+}
+
+const shrinkwrap_package = "cvmfs-shrinkwrap package of the CernVM-FS repositories for EL and Debian";
+const squashfs_package = "squashfs-tools package of the distribution";
+
+/// The last `n` lines of `text`.
+fn lastLines(text: []const u8, n: usize) []const u8 {
+    var end = text.len;
+    while (end > 0 and text[end - 1] == '\n') end -= 1;
+    var start = end;
+    var seen: usize = 0;
+    while (start > 0) {
+        if (text[start - 1] == '\n') {
+            seen += 1;
+            if (seen == n) break;
+        }
+        start -= 1;
+    }
+    return text[start..end];
+}
+
+/// Load `modules` in a clean bash, with the EESSI init for `target`, and
+/// return what the load left. A failed load stops here.
+fn shrinkwrapLoad(c: Ctx, repo: []const u8, init: []const u8, target: []const u8, modules: []const []const u8) shrinkwrap.Loaded {
+    const a = c.a;
+    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
+    var b: common.env.Builder = .init(a);
+    b.set("PATH", "/usr/bin:/bin") catch oom();
+    for ([_][]const u8{ "HOME", "USER", "LOGNAME", "TMPDIR", "LANG" }) |name| {
+        if (nonEmpty(c.env.get(name))) |v| b.set(name, v) catch oom();
+    }
+    b.set("EESSI_CVMFS_REPO", repo) catch oom();
+    b.set("EESSI_SOFTWARE_SUBDIR_OVERRIDE", target) catch oom();
+    const envp = b.envp() catch oom();
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.appendSlice(a, &.{ bash, "--noprofile", "--norc", "-c", shrinkwrap.load_script, "eb-local", init }) catch oom();
+    argv.appendSlice(a, modules) catch oom();
+    const r = proc.run(a, bash, argv.items, envp, .{ .stdout_limit = 8 << 20, .stderr_limit = 64 << 10, .timeout_ms = 600_000 }) catch |e|
+        die("cannot run {s} to load the modules ({s}); {s}", .{ bash, @errorName(e), shrinkwrap_undone });
+    const code = r.term.code();
+    if (code == 3) die("sourcing {s} defined no module command; {s}.\n  {s}", .{ init, shrinkwrap_undone, lastLines(r.stderr, 15) });
+    if (code != 0) die("module load {s} exited {d} with EESSI_SOFTWARE_SUBDIR_OVERRIDE={s}; {s}.\n  {s}", .{
+        std.mem.join(a, " ", modules) catch oom(), code, target, shrinkwrap_undone, lastLines(r.stderr, 15),
+    });
+    const loaded = shrinkwrap.parseEnv0(a, r.stdout) catch oom();
+    if (!std.mem.eql(u8, loaded.software_subdir, target))
+        die("the EESSI init selected EESSI_SOFTWARE_SUBDIR={s}, not {s}; {s}.\n  {s} sets EESSI_SOFTWARE_SUBDIR_OVERRIDE; an init that ignores it cannot export another target.", .{ q(a, loaded.software_subdir), target, shrinkwrap_undone, init });
+    for (modules) |m| {
+        if (!shrinkwrap.isLoaded(loaded.modules, m))
+            die("{s} is not among the modules loaded after module load ({s}); {s}", .{ m, std.mem.join(a, ":", loaded.modules) catch oom(), shrinkwrap_undone });
+    }
+    return loaded;
+}
+
+/// The regular files directly in `dir`, sorted; none when it cannot be read.
+fn regularFiles(a: Allocator, dir: []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const fd = fsx.openDir(fsx.cwd, dir, true) catch return out.items;
+    defer sys.close(fd);
+    var it = fsx.DirIter.init(a, fd) catch oom();
+    defer it.deinit(a);
+    while (it.next() catch null) |e| {
+        const t = fsx.entryType(fd, e) catch continue;
+        if (t == fsx.DT.REG) out.append(a, a.dupe(u8, e.name) catch oom()) catch oom();
+    }
+    std.mem.sort([]const u8, out.items, {}, lessThanStr);
+    return out.items;
+}
+
+/// Create `path`, which must not exist, holding `text`.
+fn writeNewFile(path: []const u8, text: []const u8, mode: linux.mode_t, undone: []const u8) void {
+    const fd = sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, mode) catch |e|
+        die("cannot create {s} ({s}); {s}", .{ path, storage.describeError(e), undone });
+    sys.writeAll(fd, text) catch |e| {
+        sys.close(fd);
+        die("cannot write {s} ({s}); {s}", .{ path, storage.describeError(e), undone });
+    };
+    storage.fsyncWritten(fd) catch |e| {
+        sys.close(fd);
+        die("cannot write {s} ({s}); {s}", .{ path, storage.describeError(e), undone });
+    };
+    storage.closeWritten(fd) catch |e| die("cannot write {s} ({s}); {s}", .{ path, storage.describeError(e), undone });
+}
+
+/// The proxy the export uses: the client's, as doctor --cvmfs reads it, or DIRECT.
+/// A value that refers to a variable is the client's shell, not a proxy, and counts as unset.
+fn shrinkwrapProxy(c: Ctx, repo_name: []const u8) []const u8 {
+    const proxy = cvmfs.readProxy(c.a, c.env, cvmfsConfigRoot(c), repo_name) catch oom();
+    if (proxy.mode != .proxy or std.mem.indexOfScalar(u8, proxy.value, '$') != null) return "DIRECT";
+    return proxy.value;
+}
+
+fn hasPublicKey(a: Allocator, dir: []const u8) bool {
+    for (regularFiles(a, dir)) |name| {
+        if (std.mem.endsWith(u8, name, ".pub")) return true;
+    }
+    return false;
+}
+
+fn cmdShrinkwrap(c: Ctx, s: config.Settings, g: Global, o: ShrinkwrapOpts) u8 {
+    const a = c.a;
+    if (o.modules.len == 0) die("shrinkwrap needs at least one MODULE, such as Ninja/1.13.2-GCCcore-15.2.0", .{});
+    const target = o.cpu orelse die("shrinkwrap needs --cpu TARGET, an EESSI subdirectory such as x86_64/intel/cascadelake", .{});
+    if (!validTarget(target) or std.mem.indexOfScalar(u8, target, '/') == null)
+        die("--cpu takes an EESSI subdirectory such as x86_64/intel/cascadelake; got '{s}'", .{target});
+    if (!validTarget(o.version) or std.mem.indexOfScalar(u8, o.version, '/') != null)
+        die("--eessi-version takes a version such as 2026.06; got '{s}'", .{o.version});
+    const out_arg = o.out orelse die("shrinkwrap needs --out IMAGE, the image file to write", .{});
+    const image = absolutePath(c, out_arg);
+    const manifest = str(a, "{s}.manifest", .{image});
+
+    // EESSI must be mounted here: the closure comes from loading the modules.
+    const repo = cvmfs.repository(c.env);
+    const version_dir = std.fs.path.join(a, &.{ repo.path, "versions", o.version }) catch oom();
+    const init = std.fs.path.join(a, &.{ version_dir, "init", "lmod", "bash" }) catch oom();
+    if (!readable(init))
+        die("{s} cannot be read, so EESSI {s} is not mounted at {s}; {s}.\n  Run shrinkwrap where it is: on a host with the CernVM-FS client, or inside cvmfsexec. EESSI_CVMFS_REPO names another mount point.", .{ init, o.version, repo.path, shrinkwrap_undone });
+    const target_dir = std.fs.path.join(a, &.{ version_dir, "software", "linux", target }) catch oom();
+    if (!isDir(target_dir)) die("{s} is not a directory, so EESSI {s} has no CPU target {s}; {s}", .{ target_dir, o.version, target, shrinkwrap_undone });
+
+    if (!o.dry_run) {
+        // A versioned image is never replaced: a running job may hold it.
+        for ([_][]const u8{ image, manifest }) |p| {
+            if (fsx.statAt(fsx.cwd, p, false)) |_| {
+                die("{s} exists; {s}.\n  An image is never replaced, since a running job may have it mounted: name a new one, such as one with the next version number.", .{ p, shrinkwrap_undone });
+            } else |_| {}
+        }
+        const parent = std.fs.path.dirname(image) orelse "/";
+        if (!isDir(parent)) die("{s}, the directory of --out, does not exist; {s}", .{ parent, shrinkwrap_undone });
+        var zb: [sys.path_max:0]u8 = undefined;
+        const zp = sys.z(&zb, parent) catch die("{s} is too long a path; {s}", .{ parent, shrinkwrap_undone });
+        if (linux.errno(linux.faccessat(linux.AT.FDCWD, zp.ptr, linux.W_OK | linux.X_OK, 0)) != .SUCCESS)
+            die("you cannot write to {s}, the directory of --out; {s}", .{ parent, shrinkwrap_undone });
+    }
+
+    const loaded = shrinkwrapLoad(c, repo.path, init, target, o.modules);
+    var outside: shrinkwrap.Outside = .{};
+    const lines = shrinkwrap.spec(a, .{
+        .repo = repo.path,
+        .version = o.version,
+        .target = target,
+        .lmod_files = regularFiles(a, std.fs.path.join(a, &.{ target_dir, ".lmod" }) catch oom()),
+        .loaded = loaded,
+    }, &outside) catch |e| switch (e) {
+        error.Outside => die("{s}={s} is outside {s}; {s}.\n  An image holds only that repository: load the modules without your own prefix on MODULEPATH, or install them into EESSI first.", .{ outside.what, outside.path, repo.path, shrinkwrap_undone }),
+        error.OutOfMemory => oom(),
+    };
+    const spec_text = shrinkwrap.specText(a, lines) catch oom();
+    if (o.dry_run) return if (emit(spec_text)) 0 else 1;
+
+    const exporter = imageTool(c, "cvmfs_shrinkwrap", shrinkwrap_package, shrinkwrap_undone);
+    const packer = imageTool(c, "mksquashfs", squashfs_package, shrinkwrap_undone);
+    var src_config: ?[]const u8 = null;
+    var keys_dir: []const u8 = "";
+    if (o.src_config) |f| {
+        const p = absolutePath(c, f);
+        if (!readable(p)) die("--src-config {s} cannot be read; {s}", .{ p, shrinkwrap_undone });
+        src_config = p;
+    } else {
+        keys_dir = absolutePath(c, o.keys_dir orelse shrinkwrap.default_keys_dir);
+        if (!hasPublicKey(a, keys_dir))
+            die("{s} holds no .pub key of {s}; {s}.\n  cvmfs_shrinkwrap checks what it downloads against the repository's keys: name their directory with --keys-dir DIR, or a whole libcvmfs configuration with --src-config FILE.", .{ keys_dir, repo.name, shrinkwrap_undone });
+    }
+
+    // The tree is many small files, hard-linked to a store beside it:
+    // it is made on node-local disk, never on shared storage.
+    const job_root = checkedWorkspaceRoot(c, s, g, shrinkwrap_undone);
+    const held = storage.makeLockedWorkspace(a, job_root, &.{ "tree", "cache" }) catch |e| {
+        if (e == error.OutOfMemory) oom();
+        die("cannot make a workspace in {s} ({s}); {s}.\n  df {s} shows its free space.", .{ job_root, storage.describeError(e), shrinkwrap_undone, q(a, job_root) });
+    };
+    const work = held.path;
+    var ws_lock: ?sys.fd_t = held.lock;
+    defer storage.releaseLockAfterError(&ws_lock);
+    const tree = std.fs.path.join(a, &.{ work, "tree" }) catch oom();
+    const spec_path = std.fs.path.join(a, &.{ work, "spec" }) catch oom();
+    writeNewFile(spec_path, spec_text, 0o644, shrinkwrap_undone);
+    const conf = src_config orelse blk: {
+        const uid_map = std.fs.path.join(a, &.{ work, "uid.map" }) catch oom();
+        const gid_map = std.fs.path.join(a, &.{ work, "gid.map" }) catch oom();
+        writeNewFile(uid_map, str(a, "* {d}\n", .{linux.getuid()}), 0o644, shrinkwrap_undone);
+        writeNewFile(gid_map, str(a, "* {d}\n", .{linux.getgid()}), 0o644, shrinkwrap_undone);
+        const path = std.fs.path.join(a, &.{ work, "src.conf" }) catch oom();
+        const cache_dir = std.fs.path.join(a, &.{ work, "cache" }) catch oom();
+        writeNewFile(path, shrinkwrap.sourceConfig(a, repo.name, shrinkwrapProxy(c, repo.name), keys_dir, cache_dir, uid_map, gid_map) catch oom(), 0o644, shrinkwrap_undone);
+        break :blk path;
+    };
+    const kept = "  The workspace {s} is kept; eb-local clean --workspaces removes it.";
+
+    say("eb-local: exporting {d} spec line(s) of {s} into {s}", .{ lines.len, repo.name, tree });
+    const threads = str(a, "{d}", .{affinityCount()});
+    const exported = stop(runAttached(a, &.{ exporter, "-r", repo.name, "-f", conf, "-t", spec_path, "-x", tree, "-j", threads, "-p", "0" }, c.envp));
+    if (exported != 0) die("cvmfs_shrinkwrap exited {d}; {s}.\n" ++ kept, .{ exported, shrinkwrap_undone, work });
+
+    const image_dir = std.fs.path.dirname(image) orelse "/";
+    const partial = str(a, "{s}/.{s}.{d}.partial", .{ image_dir, std.fs.path.basename(image), linux.getpid() });
+    const repo_tree = std.fs.path.join(a, &.{ tree, repo.name }) catch oom();
+    say("eb-local: packing {s} into {s}", .{ repo_tree, image });
+    const packed_rc = stop(runAttached(a, &.{ packer, repo_tree, partial, "-noappend", "-no-progress", "-all-root" }, c.envp));
+    if (packed_rc != 0) {
+        sys.unlinkat(fsx.cwd, partial, 0) catch {};
+        die("mksquashfs exited {d}; {s}.\n" ++ kept, .{ packed_rc, shrinkwrap_undone, work });
+    }
+    const digest = shrinkwrap.digestPath(partial) catch |e| die("cannot read {s} ({s}); {s}", .{ partial, storage.describeError(e), shrinkwrap_undone });
+    const body = shrinkwrap.renderManifest(a, .{
+        .image = std.fs.path.basename(image),
+        .size = digest.size,
+        .sha256 = &digest.hex,
+        .repository = repo.name,
+        .eessi_version = o.version,
+        .cpu_target = target,
+        .modules = o.modules,
+        .loaded = loaded.modules,
+        .spec = lines,
+        .eb_local = version,
+    }) catch oom();
+    const manifest_partial = str(a, "{s}.manifest", .{partial});
+    writeNewFile(manifest_partial, body, 0o644, shrinkwrap_undone);
+    if (fsx.statAt(fsx.cwd, image, false)) |_| {
+        die("{s} appeared while the image was made; {s}.\n  {s} and {s} are left for you to rename or remove.", .{ image, shrinkwrap_undone, partial, manifest_partial });
+    } else |_| {}
+    sys.renameat(fsx.cwd, partial, fsx.cwd, image) catch |e| die("cannot rename {s} to {s} ({s})", .{ partial, image, storage.describeError(e) });
+    sys.renameat(fsx.cwd, manifest_partial, fsx.cwd, manifest) catch |e| die("cannot rename {s} to {s} ({s})", .{ manifest_partial, manifest, storage.describeError(e) });
+    say("eb-local: wrote {s}, {d} bytes, sha256 {s}, and {s}", .{ image, digest.size, &digest.hex, manifest });
+
+    const keep = std.mem.eql(u8, c.env.get("EB_LOCAL_KEEP_WORK") orelse "", "1");
+    const released = endLock(0, &ws_lock, std.fs.path.join(a, &.{ work, ".eb-local.lock" }) catch oom());
+    if (keep) {
+        warn("workspace kept at {s}; eb-local clean --workspaces removes it", .{work});
+    } else if (storage.ownWorkspace(job_root, work, callerUid(c))) {
+        storage.removeTree(a, work) catch |e| warn("cannot remove the workspace {s} ({s}); eb-local clean --workspaces removes it", .{ work, storage.describeError(e) });
+    }
+    return released;
+}
+
+const ImageExecOpts = struct {
+    image: ?[]const u8 = null,
+    /// `--container SIF`: the container the command runs in.
+    container: ?[]const u8 = null,
+    /// `--verify`: check the image against its manifest first.
+    verify: bool = false,
+    command: []const []const u8 = &.{},
+};
+
+const image_exec_undone = "nothing was run";
+
+/// singularity, or apptainer, on PATH.
+fn containerRuntime(c: Ctx) ?[]const u8 {
+    const path = c.env.get("PATH") orelse "";
+    return (proc.which(c.a, "singularity", path) catch oom()) orelse (proc.which(c.a, "apptainer", path) catch oom());
+}
+
+fn cmdImageExec(c: Ctx, o: ImageExecOpts) u8 {
+    const a = c.a;
+    const image_arg = o.image orelse die("image-exec needs IMAGE, an image eb-local shrinkwrap wrote", .{});
+    if (o.command.len == 0) die("image-exec needs a command after --: eb-local image-exec IMAGE --container SIF -- CMD...", .{});
+    const image = absolutePath(c, image_arg);
+    const st = fsx.statAt(fsx.cwd, image, true) catch |e| die("cannot use {s} ({s}); {s}", .{ image, storage.describeError(e), image_exec_undone });
+    if (!st.isReg()) die("{s} is not a regular file; {s}", .{ image, image_exec_undone });
+    if (!readable(image)) die("{s} cannot be read; {s}", .{ image, image_exec_undone });
+    const container_arg = o.container orelse
+        die("image-exec needs --container SIF, the container the command runs in; {s}.\n  Any small one does: EESSI brings its own compatibility layer. Pull it once onto shared storage, for example with singularity pull, so jobs read one file.", .{image_exec_undone});
+    const container = if (std.mem.indexOf(u8, container_arg, "://") != null) container_arg else absolutePath(c, container_arg);
+    if (std.mem.indexOf(u8, container_arg, "://") == null) {
+        if (fsx.statAt(fsx.cwd, container, true)) |_| {} else |e| die("cannot use --container {s} ({s}); {s}", .{ container, storage.describeError(e), image_exec_undone });
+    }
+    // The manifest, when it is there, names the CPU target the image holds.
+    const manifest_path = str(a, "{s}.manifest", .{image});
+    var manifest: ?shrinkwrap.Manifest = null;
+    if (fsx.openRegular(fsx.cwd, manifest_path, true)) |opened| {
+        defer sys.close(opened.fd);
+        const text = fsx.readAll(a, opened.fd, 16 << 20) catch |e| die("cannot read {s} ({s}); {s}", .{ manifest_path, storage.describeError(e), image_exec_undone });
+        manifest = shrinkwrap.parseManifest(a, text) catch |e| switch (e) {
+            error.NotManifest => die("{s} is not a manifest eb-local shrinkwrap wrote; {s}.\n  Move it away, or name the image it belongs to.", .{ manifest_path, image_exec_undone }),
+            error.OutOfMemory => oom(),
+        };
+    } else |e| if (o.verify) die("cannot read {s} ({s}); {s}.\n  --verify compares the image with the manifest eb-local shrinkwrap wrote beside it.", .{ manifest_path, storage.describeError(e), image_exec_undone });
+    if (o.verify) {
+        const m = manifest.?;
+        const d = shrinkwrap.digestPath(image) catch |e| die("cannot read {s} ({s}); {s}", .{ image, storage.describeError(e), image_exec_undone });
+        if (d.size != m.size or !std.mem.eql(u8, &d.hex, m.sha256))
+            die("{s} has sha256 {s} and {d} bytes, but {s} records sha256 {s} and {d} bytes; {s}", .{ image, &d.hex, d.size, manifest_path, m.sha256, m.size, image_exec_undone });
+    }
+    const runtime = containerRuntime(c) orelse
+        die("neither singularity nor apptainer is on PATH; {s}.\n  image-exec mounts the image with one of them; eb-local doctor --shrinkwrap reports whether they are found, and module spider apptainer may find a module.", .{image_exec_undone});
+    const mount_point = cvmfs.repository(c.env).path;
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.appendSlice(a, &.{ runtime, "exec", "--bind", shrinkwrap.bindValue(a, image, mount_point) catch oom(), container }) catch oom();
+    argv.appendSlice(a, o.command) catch oom();
+    // The image holds one CPU target, so EESSI's init must select that one
+    // whatever the node is; a value already set is the caller's choice.
+    var envp = c.envp;
+    if (manifest) |m| {
+        if (c.env.get("EESSI_SOFTWARE_SUBDIR_OVERRIDE") == null) {
+            var b = common.env.Builder.fromEnv(a, common.env.Env.fromEnvp(c.envp)) catch oom();
+            b.set("EESSI_SOFTWARE_SUBDIR_OVERRIDE", m.cpu_target) catch oom();
+            envp = b.envp() catch oom();
+        }
+    }
+    return stop(runAttached(a, argv.items, envp));
+}
+
+/// What exporting and mounting an image needs here. None of it stops a build.
+fn reportShrinkwrap(c: Ctx, out: *std.ArrayList(u8), json_lines: ?*std.ArrayList(DoctorLine)) void {
+    const a = c.a;
+    const path = c.env.get("PATH") orelse "";
+    const Want = struct { name: []const u8, found: []const u8, missing: []const u8 };
+    const wants = [_]Want{
+        .{ .name = "cvmfs_shrinkwrap", .found = "eb-local shrinkwrap exports with it", .missing = "eb-local shrinkwrap needs it: install the " ++ shrinkwrap_package },
+        .{ .name = "mksquashfs", .found = "eb-local shrinkwrap packs images with it", .missing = "eb-local shrinkwrap needs it: install the " ++ squashfs_package },
+        .{ .name = "singularity", .found = "eb-local image-exec mounts images with it", .missing = "eb-local image-exec uses apptainer in its place" },
+        .{ .name = "apptainer", .found = "eb-local image-exec uses it when singularity is not on PATH", .missing = "eb-local image-exec uses singularity in its place" },
+        .{ .name = "squashfuse", .found = "an image can be mounted in an unprivileged mount namespace", .missing = "an image is mounted only through singularity or apptainer" },
+    };
+    for (wants) |w| {
+        if (proc.which(a, w.name, path) catch oom()) |exe| {
+            note(a, out, json_lines, "ok  ", "{s} is {s}: {s}", .{ w.name, exe, w.found });
+        } else note(a, out, json_lines, "info", "{s} is not on PATH; {s}", .{ w.name, w.missing });
+    }
+    if (containerRuntime(c) == null)
+        note(a, out, json_lines, "warn", "neither singularity nor apptainer is on PATH, so eb-local image-exec cannot mount an image here", .{});
+    const fuse = linux.open("/dev/fuse", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (linux.errno(fuse) == .SUCCESS) {
+        _ = linux.close(@intCast(fuse));
+        note(a, out, json_lines, "ok  ", "/dev/fuse can be opened, for an unprivileged squashfuse mount", .{});
+    } else note(a, out, json_lines, "info", "/dev/fuse cannot be opened ({s}); an unprivileged squashfuse mount does not work here", .{sys.describeErrno(linux.errno(fuse))});
+    if (procSysNumber(c, "user/max_user_namespaces")) |n| {
+        if (n > 0) {
+            note(a, out, json_lines, "ok  ", "user namespaces are allowed (user.max_user_namespaces {d})", .{n});
+        } else note(a, out, json_lines, "info", "user namespaces are off (user.max_user_namespaces 0); singularity and apptainer need their setuid starter", .{});
+    } else note(a, out, json_lines, "info", "user.max_user_namespaces cannot be read", .{});
 }
 
 // ---- submit ---------------------------------------------------------------
@@ -7940,7 +8328,7 @@ fn cmdRestore(c: Ctx, s: config.Settings, modules: []const []const u8, dry_run: 
 
 // ---- entry ----------------------------------------------------------------
 
-const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit };
+const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, shrinkwrap, @"image-exec" };
 
 /// The command a word names, other than the default build.
 fn subcommand(word: []const u8) ?Command {
@@ -8070,6 +8458,10 @@ fn runMain(init: std.process.Init) u8 {
     var doctor_cpu_target: ?[]const u8 = null;
     var doctor_workspace: ?[]const u8 = null;
     var list_missing = false;
+    var doctor_shrinkwrap = false;
+    var sw: ShrinkwrapOpts = .{};
+    var sw_modules: std.ArrayList([]const u8) = .empty;
+    var ie: ImageExecOpts = .{};
     var overlay_action: []const u8 = "";
     var overlay_materialize: recipe_overlay.MaterializeOptions = .{};
     var overlay_eb_stack: []const u8 = "";
@@ -8100,6 +8492,12 @@ fn runMain(init: std.process.Init) u8 {
         if (command == .eb and std.mem.eql(u8, x, "--")) {
             // eb's own --help, and any option eb-local also knows, is eb's.
             for (args[i..]) |arg| rest.append(a, arg) catch oom();
+            break;
+        }
+        if (command == .@"image-exec" and std.mem.eql(u8, x, "--")) {
+            const cmd = a.alloc([]const u8, args.len - i - 1) catch oom();
+            for (args[i + 1 ..], 0..) |arg, n| cmd[n] = arg;
+            ie.command = cmd;
             break;
         }
         if (command == .overlay and overlay_passthrough) {
@@ -8242,7 +8640,9 @@ fn runMain(init: std.process.Init) u8 {
                 } else if (joined(x, "--workspace")) |v| {
                     if (doctor_workspace != null) die("doctor takes one --workspace", .{});
                     doctor_workspace = v;
-                } else die("doctor takes --json, --strict, --workspace, --cvmfs, --cvmfs-parallel, --mpi, --profiling and --cpu-target; got '{s}'", .{x});
+                } else if (std.mem.eql(u8, x, "--shrinkwrap")) {
+                    doctor_shrinkwrap = true;
+                } else die("doctor takes --json, --strict, --workspace, --cvmfs, --cvmfs-parallel, --mpi, --profiling, --cpu-target and --shrinkwrap; got '{s}'", .{x});
             },
             .@"lmod-cache" => {
                 if (std.mem.eql(u8, x, "--modulepath")) {
@@ -8341,6 +8741,48 @@ fn runMain(init: std.process.Init) u8 {
                 } else {
                     overlay_forward.append(a, x) catch oom();
                 }
+            },
+            .shrinkwrap => {
+                if (std.mem.eql(u8, x, "--cpu")) {
+                    sw.cpu = value(args, &i, "--cpu");
+                } else if (joined(x, "--cpu")) |v| {
+                    sw.cpu = v;
+                } else if (std.mem.eql(u8, x, "--out")) {
+                    sw.out = value(args, &i, "--out");
+                } else if (joined(x, "--out")) |v| {
+                    sw.out = v;
+                } else if (std.mem.eql(u8, x, "--eessi-version")) {
+                    sw.version = value(args, &i, "--eessi-version");
+                } else if (joined(x, "--eessi-version")) |v| {
+                    sw.version = v;
+                } else if (std.mem.eql(u8, x, "--src-config")) {
+                    sw.src_config = value(args, &i, "--src-config");
+                } else if (joined(x, "--src-config")) |v| {
+                    sw.src_config = v;
+                } else if (std.mem.eql(u8, x, "--keys-dir")) {
+                    sw.keys_dir = value(args, &i, "--keys-dir");
+                } else if (joined(x, "--keys-dir")) |v| {
+                    sw.keys_dir = v;
+                } else if (std.mem.eql(u8, x, "--dry-run")) {
+                    sw.dry_run = true;
+                } else if (x.len > 0 and x[0] == '-') {
+                    die("shrinkwrap does not know '{s}'", .{x});
+                } else if (!config.validModule(x)) {
+                    die("'{s}' is not a module name", .{x});
+                } else sw_modules.append(a, x) catch oom();
+            },
+            .@"image-exec" => {
+                if (std.mem.eql(u8, x, "--container")) {
+                    ie.container = value(args, &i, "--container");
+                } else if (joined(x, "--container")) |v| {
+                    ie.container = v;
+                } else if (std.mem.eql(u8, x, "--verify")) {
+                    ie.verify = true;
+                } else if (x.len > 0 and x[0] == '-') {
+                    die("image-exec does not know '{s}'", .{x});
+                } else if (ie.image == null) {
+                    ie.image = x;
+                } else die("image-exec takes one IMAGE; put the command after --", .{});
             },
             .submit => {
                 if (rest.items.len == 0 and std.mem.eql(u8, x, "--on")) {
@@ -8556,6 +8998,8 @@ fn runMain(init: std.process.Init) u8 {
         return if (g.explain) explainExtend(c, s, rest.items) else cmdExtend(c, s, rest.items);
     }
     if (command == .leave) return cmdLeave(c);
+    // An image needs no configuration to be mounted.
+    if (command == .@"image-exec") return cmdImageExec(c, ie);
     if (hidden == .mask_preflight) return cmdMaskPreflight(c, rest.items);
     if (hidden == .mask_run) return cmdMaskRun(c, g, rest.items);
     const s = loadSettings(c, g);
@@ -8579,9 +9023,13 @@ fn runMain(init: std.process.Init) u8 {
             if (list_missing and g.json_out) die("list takes --missing or --json, not both", .{});
             break :blk cmdList(c, s, rest.items, g.json_out, list_missing);
         },
-        .doctor => cmdDoctor(c, s, g, .{ .strict = doctor_strict, .cvmfs = doctor_cvmfs, .parallel = doctor_parallel, .mpi = doctor_mpi, .profiling = doctor_profiling, .cpu_target = doctor_cpu_target, .workspace = doctor_workspace }),
+        .doctor => cmdDoctor(c, s, g, .{ .strict = doctor_strict, .cvmfs = doctor_cvmfs, .parallel = doctor_parallel, .mpi = doctor_mpi, .profiling = doctor_profiling, .cpu_target = doctor_cpu_target, .workspace = doctor_workspace, .shrinkwrap = doctor_shrinkwrap }),
+        .shrinkwrap => blk: {
+            sw.modules = sw_modules.items;
+            break :blk cmdShrinkwrap(c, s, g, sw);
+        },
         .submit => cmdSubmit(c, s, g, rest.items, submit),
-        .eb, .leave, .profiles, .site, .@"rpath-wrappers", .check, .@"audit-isa", .@"lmod-cache", .modulerc, .overlay => unreachable,
+        .eb, .leave, .profiles, .site, .@"rpath-wrappers", .check, .@"audit-isa", .@"lmod-cache", .modulerc, .overlay, .@"image-exec" => unreachable,
     };
 }
 
@@ -8614,6 +9062,7 @@ test {
     _ = recipe_overlay;
     _ = vm;
     _ = isa_audit;
+    _ = shrinkwrap;
 }
 
 test "a build script selects no MPI transport" {
