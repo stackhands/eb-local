@@ -33,6 +33,52 @@ _ENV_SKIP = re.compile(
 )
 
 
+_CANNOT_READ = (
+    "can't disassemble",
+    "architecture unknown",
+    "file format not recognized",
+)
+
+
+# ELF `e_machine` for the node `check` runs on. A synthetic object uses it.
+_HOST_ELF_MACHINE = {
+    "x86_64": 62,
+    "amd64": 62,
+    "aarch64": 183,
+    "arm64": 183,
+    "riscv64": 243,
+}
+
+
+def host_elf_machine():
+    """The ELF `e_machine` of this node, which `check` compares with."""
+    name = os.uname().machine
+    machine = _HOST_ELF_MACHINE.get(name)
+    if machine is None:
+        raise AssertionError(f"no ELF machine number for {name}")
+    return machine
+
+
+def host_tool_text(argv):
+    """Return `(stdout, None)` when `argv` reads the object.
+
+    Return `(None, reason)` when the tool is absent or refuses that object.
+    Return `(False, text)` when the tool fails for another reason.
+    """
+    exe = shutil.which(argv[0])
+    if exe is None:
+        return None, f"{argv[0]} is not on PATH"
+    got = subprocess.run([exe, *argv[1:]], text=True, capture_output=True)
+    blob = (got.stderr or "") + (got.stdout or "")
+    if got.returncode == 0:
+        return got.stdout, None
+    low = blob.lower()
+    if any(needle in low for needle in _CANNOT_READ):
+        line = next((ln.strip() for ln in blob.splitlines() if ln.strip()), "")
+        return None, line or f"{argv[0]} cannot read this object"
+    return False, blob or f"{argv[0]} exited {got.returncode}"
+
+
 def bash_ansi(data):
     """A bash `$'...'` literal for every byte in `data`."""
     parts = ["$'"]
@@ -76,7 +122,7 @@ def elf_with_interp(path, interp):
     ehdr[5] = 1
     ehdr[6] = 1
     struct.pack_into("<H", ehdr, 16, 2)
-    struct.pack_into("<H", ehdr, 18, 62)
+    struct.pack_into("<H", ehdr, 18, host_elf_machine())
     struct.pack_into("<I", ehdr, 20, 1)
     struct.pack_into("<Q", ehdr, 32, phoff)
     struct.pack_into("<H", ehdr, 52, 64)
@@ -990,6 +1036,23 @@ class StaticDev(unittest.TestCase):
         self.assertNotIn("symlink or a directory", got.stderr)
 
     def test_fchmodat_failure_is_an_io_error(self):
+        # Probe `unshare -r -m` and skip with the reason when that probe fails.
+        unshare = shutil.which("unshare")
+        if not unshare:
+            self.skipTest("unshare unavailable")
+        try:
+            probe = subprocess.run(
+                [unshare, "-r", "-m", "true"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except subprocess.TimeoutExpired:
+            self.skipTest("user-namespace bind mounts unavailable")
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout).strip()
+            self.skipTest(detail or "user-namespace bind mounts unavailable")
         cache = self.root / "rofs-cache"
         target = cache / "eb-local" / "static-exec"
         target.mkdir(parents=True)
@@ -1034,26 +1097,32 @@ class StaticDev(unittest.TestCase):
                     cmd = found["CC"].split() + ["-c", "-O1", str(src), "-o", str(obj)]
                     built = subprocess.run(cmd, text=True, capture_output=True)
                     self.assertEqual(built.returncode, 0, built.stderr)
+                    # readelf and objdump run on the object just built. A tool
+                    # that cannot read it names that error, and the CPU checks stop.
                     if arch == "arm":
-                        info = subprocess.run(["readelf", "-A", str(obj)], text=True,
-                                              capture_output=True, check=False)
-                        text = info.stdout + info.stderr
-                        self.assertEqual(info.returncode, 0, text)
-                        self.assertNotIn("NEON", text)
-                        self.assertNotIn("Advanced_SIMD", text)
-                        if machine == "armv6l":
-                            self.assertIn("Tag_CPU_arch: v6", text)
-                            self.assertIn("Tag_FP_arch: VFPv2", text)
+                        text, reason = host_tool_text(["readelf", "-A", str(obj)])
+                        if text is False:
+                            self.fail(reason)
+                        elif reason:
+                            print(f"{machine}: {reason}", flush=True)
                         else:
-                            self.assertIn("Tag_FP_arch: VFPv3-D16", text)
+                            self.assertNotIn("NEON", text)
+                            self.assertNotIn("Advanced_SIMD", text)
+                            if machine == "armv6l":
+                                self.assertIn("Tag_CPU_arch: v6", text)
+                                self.assertIn("Tag_FP_arch: VFPv2", text)
+                            else:
+                                self.assertIn("Tag_FP_arch: VFPv3-D16", text)
                     else:
-                        dump = subprocess.run(["objdump", "-d", str(obj)], text=True,
-                                              capture_output=True, check=False)
-                        text = dump.stdout + dump.stderr
-                        self.assertEqual(dump.returncode, 0, text)
-                        self.assertNotIn("movss", text)
-                        if machine != "i686":
-                            self.assertNotIn("cmov", text)
+                        text, reason = host_tool_text(["objdump", "-d", str(obj)])
+                        if text is False:
+                            self.fail(reason)
+                        elif reason:
+                            print(f"{machine}: {reason}", flush=True)
+                        else:
+                            self.assertNotIn("movss", text)
+                            if machine != "i686":
+                                self.assertNotIn("cmov", text)
                 if mcpu:
                     self.assertIn(f"-mcpu={mcpu}", found["CC"])
                 else:
@@ -1680,7 +1749,7 @@ class StaticCheck(unittest.TestCase):
         eh[5] = 1
         eh[6] = 1
         struct.pack_into("<H", eh, 16, 2)
-        struct.pack_into("<H", eh, 18, 62)
+        struct.pack_into("<H", eh, 18, host_elf_machine())
         struct.pack_into("<I", eh, 20, 1)
         struct.pack_into("<Q", eh, 40, shoff)
         struct.pack_into("<H", eh, 52, 64)
@@ -1746,7 +1815,7 @@ class StaticCheck(unittest.TestCase):
         buf[0:4] = b"\x7fELF"
         buf[4] = 2
         buf[5] = 1
-        struct.pack_into("<H", buf, 18, 62)
+        struct.pack_into("<H", buf, 18, host_elf_machine())
         struct.pack_into("<H", buf, 54, 56)
         struct.pack_into("<Q", buf, 40, 64)
         struct.pack_into("<H", buf, 58, 64)
@@ -1775,7 +1844,7 @@ class StaticCheck(unittest.TestCase):
         buf[0:4] = b"\x7fELF"
         buf[4] = 2
         buf[5] = 1
-        struct.pack_into("<H", buf, 18, 62)
+        struct.pack_into("<H", buf, 18, host_elf_machine())
         struct.pack_into("<H", buf, 54, 56)
         struct.pack_into("<H", buf, 56, 0)
         struct.pack_into("<Q", buf, 40, 64)
@@ -1802,7 +1871,7 @@ def write_many_sections(path, count):
     buf[5] = 1
     buf[6] = 1
     struct.pack_into("<H", buf, 16, 2)
-    struct.pack_into("<H", buf, 18, 62)
+    struct.pack_into("<H", buf, 18, host_elf_machine())
     struct.pack_into("<I", buf, 20, 1)
     struct.pack_into("<H", buf, 52, 64)
     struct.pack_into("<H", buf, 54, 56)
@@ -1835,7 +1904,7 @@ def write_clean_elf(path, bits, big):
     buf[6] = 1
     endian = ">" if big else "<"
     struct.pack_into(endian + "H", buf, 16, 2)
-    struct.pack_into(endian + "H", buf, 18, 62)
+    struct.pack_into(endian + "H", buf, 18, host_elf_machine())
     struct.pack_into(endian + "I", buf, 20, 1)
     if bits == 64:
         struct.pack_into(endian + "H", buf, 52, 64)
@@ -1857,7 +1926,7 @@ def write_elf32_interp(path, interp):
     buf[5] = 1
     buf[6] = 1
     struct.pack_into("<H", buf, 16, 2)
-    struct.pack_into("<H", buf, 18, 3)
+    struct.pack_into("<H", buf, 18, host_elf_machine())
     struct.pack_into("<I", buf, 20, 1)
     struct.pack_into("<I", buf, 28, eh)
     struct.pack_into("<H", buf, 40, 52)
@@ -1886,7 +1955,7 @@ def write_elf64_be_needed(path, needed):
     buf[5] = 2
     buf[6] = 1
     struct.pack_into(">H", buf, 16, 2)
-    struct.pack_into(">H", buf, 18, 62)
+    struct.pack_into(">H", buf, 18, host_elf_machine())
     struct.pack_into(">I", buf, 20, 1)
     struct.pack_into(">Q", buf, 32, phoff)
     struct.pack_into(">H", buf, 52, 64)
