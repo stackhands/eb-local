@@ -16,7 +16,7 @@ eb-local: WHAT WAS REFUSED, AND WHY; WHAT THE COMMAND DID NOT DO.
   WHAT TO CHANGE.
 ```
 
-The first line ends with what the command then did not do: `nothing was built` for a build, `a build would stop here` for `eb-local --explain`, `nothing was removed` for `eb-local clean`, and `doctor checks no further` when `eb-local doctor` cannot tell your user name.
+The first line ends with what the command then did not do: `nothing was built` for a build, `a build would stop here` for `eb-local --explain`, `nothing was removed` for `eb-local clean`, `nothing was exported` for `eb-local shrinkwrap`, `nothing was run` for `eb-local image-exec`, and `doctor checks no further` when `eb-local doctor` cannot tell your user name.
 The next line names a setting with its value and, in square brackets, where it was set, as `eb-local config` shows it; or it names the variable, option or command to use.
 Where the reason is not plain from the first line, that line starts with it.
 

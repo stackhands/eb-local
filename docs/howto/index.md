@@ -12,6 +12,7 @@ install
 write-a-site-file
 set-site-defaults
 load-eessi
+use-eessi-without-a-site-client
 compile
 nix
 install-software

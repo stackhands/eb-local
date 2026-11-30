@@ -24,7 +24,9 @@ eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--recursive] [
 eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--objdump PATH]
 eb-local [OPTION]... submit [--on NAME,...] [--print] <easyconfig> [eb options]
 eb-local [OPTION]... list [--json | --missing] [NAME[/VERSION]...]
-eb-local [OPTION]... doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
+eb-local [OPTION]... doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET] [--shrinkwrap]
+eb-local [OPTION]... shrinkwrap MODULE... --cpu TARGET --out IMAGE [--eessi-version VER] [--src-config FILE | --keys-dir DIR] [--dry-run]
+eb-local image-exec IMAGE --container SIF [--verify] -- CMD...
 eb-local lmod-cache --modulepath DIR[:DIR] --cache-dir DIR --timestamp FILE [--spider CMD] [--verify]
 eb-local lmod-cache --prefix DIR [--eessi-version VER] [--update-cmd CMD] [--dry-run]
 eb-local modulerc --module-tree DIR [--default MODULE]...
@@ -127,7 +129,7 @@ directory you own.
                                        what this node's target lacks; --json prints one
                                        line of JSON with schema_version 1; --missing
                                        lists only modules missing on this node's target
-  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
+  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET] [--shrinkwrap]
                                        what in this shell, node or configuration would
                                        stop a build or a module load; changes nothing;
                                        --json prints one line of JSON with schema_version 1.
@@ -142,6 +144,20 @@ directory you own.
                                        debuggers attach, and finds perf, valgrind and gdb
                                        --cpu-target TARGET reports whether this machine can
                                        present TARGET, and by which route
+                                       --shrinkwrap reports cvmfs_shrinkwrap, mksquashfs,
+                                       singularity, apptainer, squashfuse, /dev/fuse and
+                                       user namespaces
+  eb-local shrinkwrap MODULE... --cpu TARGET --out IMAGE [--eessi-version VER]
+                      [--src-config FILE | --keys-dir DIR] [--dry-run]
+                                       export the part of EESSI those modules and their
+                                       dependencies use, for one CPU target, as a read-only
+                                       squashfs IMAGE with IMAGE.manifest beside it; run
+                                       where EESSI is mounted. --dry-run prints the
+                                       cvmfs_shrinkwrap spec and writes nothing
+  eb-local image-exec IMAGE --container SIF [--verify] -- CMD...
+                                       run CMD in SIF with IMAGE mounted at
+                                       /cvmfs/software.eessi.io by singularity or apptainer;
+                                       --verify checks IMAGE against IMAGE.manifest first
   eb-local lmod-cache --modulepath DIR[:DIR] --cache-dir DIR
                       --timestamp FILE [--spider CMD] [--verify]
                                        write Lmod's spiderT.lua for those module
@@ -664,6 +680,8 @@ With `--profiling`, it reports whether `perf` can sample your own processes: `ke
 It reports `kernel.yama.ptrace_scope`: 0 is `ok`, 1, where a debugger can start a program but not attach to one already running, is `info`, and 2 or 3 is `warn`.
 It names `perf`, `valgrind` and `gdb` where they are on `PATH`, and says `module spider NAME` for each one that is not.
 None of these lines is a `FAIL`, since a build needs none of them.
+With `--shrinkwrap`, it names where `cvmfs_shrinkwrap`, `mksquashfs`, `singularity`, `apptainer` and `squashfuse` are on `PATH`, says whether `/dev/fuse` can be opened and whether `user.max_user_namespaces` allows user namespaces, and warns when neither `singularity` nor `apptainer` is there.
+None of these lines is a `FAIL` either.
 Where the shell has a module command, a build keeps it and its `MODULEPATH`, and adds EESSI's `init/modules` when no directory there holds `stack.module`, so doctor checks that one of them does.
 Inside a job with EESSI loaded, it asks eessi-arch-guard, where that is on `PATH`, as a build asks it, and shows the target it selects; a guard that cannot select one is a `warn`, since a build's own run of it decides.
 With a site file, what stops a build is a `FAIL`, and what stops only `eb-local eb` is a `warn`; without one, builds cannot run, so what stops `eb-local eb` is the `FAIL`.
@@ -678,10 +696,57 @@ It changes nothing, and exits 1 when a line says `FAIL`.
 | `--cvmfs-parallel N` | Also read repository metadata from N tasks, 1 to 8, inside an allocation. Implies `--cvmfs`. |
 | `--mpi` | Report libfabric, UCX and Slurm binding, and run a two-rank hello per site-approved transport inside an allocation. Off unless this flag is given. |
 | `--profiling` | Report `kernel.perf_event_paranoid` and `kernel.yama.ptrace_scope`, and where `perf`, `valgrind` and `gdb` are on `PATH`. Off unless this flag is given. |
+| `--shrinkwrap` | Report what `shrinkwrap` and `image-exec` need: `cvmfs_shrinkwrap`, `mksquashfs`, `singularity`, `apptainer` and `squashfuse` on `PATH`, whether `/dev/fuse` opens, and `user.max_user_namespaces`. Off unless this flag is given. |
 
 `--json` prints one line of JSON with `schema_version` 1, `kind` `doctor`, `site_file`, `failed`, `lines` (`level` and `text`), and `summary`.
 The shape is in [doctor.schema.json](json/doctor.schema.json).
 With `--json`, exit 1 still means `failed` is `true` (a `FAIL` line, or a `warn` line under `--strict`); scripts read `failed` in the document.
+
+### shrinkwrap
+
+Export the part of the EESSI repository that the MODULEs and their dependencies use, for one CPU target, into a read-only squashfs image, and write `IMAGE.manifest` beside it.
+A node without a CernVM-FS client then mounts the image at `/cvmfs/software.eessi.io`, as `image-exec` does.
+It runs where EESSI is mounted, by the native client or inside cvmfsexec: `EESSI_CVMFS_REPO`, when it is an absolute path, or `/cvmfs/software.eessi.io`.
+
+1.  It refuses when `versions/VER/init/lmod/bash` cannot be read there, when the repository has no `versions/VER/software/linux/TARGET`, and, unless `--dry-run` is given, when IMAGE or `IMAGE.manifest` exists or the directory of IMAGE cannot be written.
+    An image is never replaced, since a running job may have it mounted.
+2.  It sources that init in a `bash --noprofile --norc` whose environment holds only `PATH=/usr/bin:/bin`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG`, `EESSI_CVMFS_REPO` and `EESSI_SOFTWARE_SUBDIR_OVERRIDE` set to TARGET, then runs `module load MODULE...`.
+    A load that fails, an init that selects another `EESSI_SOFTWARE_SUBDIR`, and a MODULE not in `LOADEDMODULES` afterwards stop it.
+3.  The closure is what that load left: `versions/VER/init`, `versions/VER/compat/linux/ARCH` for the first component of TARGET, the directory of each `EBROOT*` variable, each file of `_LMFILES_`, and the regular files directly in the target's `.lmod` directory, such as `lmodrc.lua` and `SitePackage.lua`.
+    The spider cache in `.lmod/cache` is left out: it names every module of the target, and without it Lmod reads the image's module tree, which holds only the closure.
+    An `EBROOT*` directory or module file outside the repository stops it, since no image of the repository can hold it.
+4.  The spec has one line per path, sorted: `/DIR/*` for a directory and everything below it, `/FILE` for one file, each relative to the repository's root, as [CernVM-FS shrinkwrap](https://cvmfs.readthedocs.io/en/stable/cpt-shrinkwrap.html) reads them.
+    A path inside a directory already listed is left out. `--dry-run` prints the spec on standard output and stops.
+5.  It refuses when `cvmfs_shrinkwrap` or `mksquashfs` is not on `PATH`, naming the `cvmfs-shrinkwrap` and `squashfs-tools` packages, and when the key directory holds no `.pub` file.
+6.  It makes a workspace where a build makes one, under the same rules and refusals: the allocation's own node-local mount, or with `--workstation` or without Slurm, a private directory on this machine's local disk, never shared scratch, a network file system or memory.
+    There it writes the spec, the libcvmfs configuration and maps that make every file yours, and runs `cvmfs_shrinkwrap -r REPO -f CONFIG -t SPEC -x WORKSPACE/tree -j N -p 0`, N being the CPUs this process may use.
+    The configuration names EESSI's Stratum 1 servers, the key directory, a cache in the workspace, and the proxy `doctor --cvmfs` reports, or `DIRECT`.
+7.  It runs `mksquashfs WORKSPACE/tree/REPO TMP -noappend -no-progress -all-root` with TMP beside IMAGE, records the image's size and SHA-256 in the manifest, and renames both into place.
+    The workspace is removed after a success unless `EB_LOCAL_KEEP_WORK=1`, and kept after a failure for `clean --workspaces`.
+
+The manifest is indented JSON with `schema_version` 1, `kind` `eessi_image`, `image` (the file name), `size`, `sha256`, `repository`, `eessi_version`, `cpu_target`, `modules` (as given), `loaded` (`LOADEDMODULES` after the load), `spec` (the lines) and `eb_local` (the version that wrote it).
+
+| Option | Meaning |
+|---|---|
+| `--cpu TARGET` | The CPU target, an EESSI subdirectory such as `x86_64/intel/cascadelake`. Required. |
+| `--out IMAGE` | The image to write. Required. It may be on shared storage; only the finished image is written there. |
+| `--eessi-version VER` | The EESSI version. Default: `2026.06`. |
+| `--keys-dir DIR` | The public keys of the repository's domain. Default: `/etc/cvmfs/keys/eessi.io`. |
+| `--src-config FILE` | A libcvmfs configuration for `cvmfs_shrinkwrap` to read in place of the one eb-local writes. |
+| `--dry-run` | Print the spec and write nothing; `cvmfs_shrinkwrap` and `mksquashfs` are not needed. |
+
+### image-exec
+
+Run CMD in the container SIF with IMAGE, an image `shrinkwrap` wrote, mounted at `/cvmfs/software.eessi.io`, or at `EESSI_CVMFS_REPO` when that is an absolute path.
+It runs `singularity exec --bind IMAGE:MOUNT:image-src=/ SIF CMD...`, or `apptainer` in its place when `singularity` is not on `PATH`, and exits as CMD does.
+When `IMAGE.manifest` is there and `EESSI_SOFTWARE_SUBDIR_OVERRIDE` is not set, it sets that variable to the manifest's `cpu_target` for the runtime, which passes it into the container, so that EESSI's init selects the one target the image holds on whatever node the job runs.
+It does not read the configuration files.
+It refuses when IMAGE is not a readable regular file, when SIF does not exist (a URI such as `docker://...` is passed on as it is), when no command follows `--`, and when neither runtime is on `PATH`.
+
+| Option | Meaning |
+|---|---|
+| `--container SIF` | The container CMD runs in. Required. EESSI brings its own compatibility layer, so any small image does, with that layer's `bin` first on `PATH` where the container has no `bash`. |
+| `--verify` | Compare the size and SHA-256 of IMAGE with `IMAGE.manifest` first, and refuse when they differ. This reads the whole image. |
 
 ### lmod-cache
 
@@ -856,7 +921,7 @@ A value with a quote, a backslash or a control character is refused.
 | 1 | `check` found a problem; `doctor` printed a `FAIL`; `config --check` could not read a secret or use the project directory; `lmod-cache --verify` failed or `lmod-cache --prefix` found no target; `modulerc --check` would update the file; `overlay materialize --check` would update the outputs; `clean` or `uninstall` had something to remove and no way to, or `clean` failed to remove some items or build workspaces; `audit-isa` found an instruction beyond the target; `rpath-wrappers` found nothing to wrap; `submit`: `sbatch` refused a job. |
 | 2 | Refused, with the reason on stderr after `eb-local:`, or the command line was wrong; a build outside a Slurm job; `check` could not read a file; `audit-isa` found no disassembler for the architecture or `objdump` failed. |
 | 3 | `eb` or `--explain eb`: more than one install variable is set. |
-| N | A build or `eb`: `eb` exited N. |
+| N | A build or `eb`: `eb` exited N; `image-exec`: the command exited N. |
 
 Commands that take `--json` use the same exit codes as their text output.
 Refusals and usage errors still print on stderr; only the report on stdout becomes one JSON line.
