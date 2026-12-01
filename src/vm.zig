@@ -4919,6 +4919,83 @@ fn realPath(a: Allocator, path: []const u8) ![]u8 {
     return error.TestUnexpectedResult;
 }
 
+/// The glibc loader for `arch`.
+/// x86_64 names `/lib64/ld-linux-x86-64.so.2`.
+/// aarch64 names `/lib/ld-linux-aarch64.so.1`.
+fn glibcLoader(arch: @TypeOf(builtin.cpu.arch)) ?[]const u8 {
+    return switch (arch) {
+        .x86_64 => "/lib64/ld-linux-x86-64.so.2",
+        .aarch64 => "/lib/ld-linux-aarch64.so.1",
+        else => null,
+    };
+}
+
+/// `PT_INTERP` of `vfsd`, or the glibc loader for this cpu when the file
+/// has none. The slice points at `buf`.
+fn virtiofsdInterpreter(vfsd: []const u8, buf: []u8) ?[]const u8 {
+    if (readInterpreter(vfsd, buf)) |path| return path;
+    const known = glibcLoader(builtin.cpu.arch) orelse return null;
+    if (known.len > buf.len) return null;
+    @memcpy(buf[0..known.len], known);
+    return buf[0..known.len];
+}
+
+/// True when the first component of absolute `path` is not a runtime
+/// directory (`usr`, `lib`, `lib64`, `bin`, `sbin`, `dev`, `etc`).
+fn interpreterOutsideRuntime(path: []const u8) bool {
+    if (path.len < 2 or path[0] != '/') return false;
+    const rest = path[1..];
+    const end = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
+    const name = rest[0..end];
+    if (name.len == 0) return false;
+    const runtime = [_][]const u8{ "usr", "lib", "lib64", "bin", "sbin", "dev", "etc" };
+    for (runtime) |dir| if (std.mem.eql(u8, name, dir)) return false;
+    return true;
+}
+
+/// A path of the same length as `host`, under `/opt`, with the same
+/// basename. `/lib64/ld-linux-x86-64.so.2` becomes
+/// `/opt/x/ld-linux-x86-64.so.2`. `/lib/ld-linux-aarch64.so.1` becomes
+/// `/opt/ld-linux-aarch64.so.1`. Null when that directory is shorter than
+/// `/opt/` or the result is still a runtime directory.
+fn relocatedInterpreter(host: []const u8, buf: []u8) ?[]const u8 {
+    if (host.len == 0 or host[0] != '/' or host.len > buf.len) return null;
+    const base = std.fs.path.basename(host);
+    if (base.len == 0 or base.len == host.len) return null;
+    const dir_len = host.len - base.len;
+    if (dir_len < 5) return null;
+    @memcpy(buf[0..5], "/opt/");
+    if (dir_len > 5) {
+        var i: usize = 5;
+        while (i < dir_len - 1) : (i += 1) buf[i] = 'x';
+        buf[dir_len - 1] = '/';
+    }
+    @memcpy(buf[dir_len..][0..base.len], base);
+    const out = buf[0..host.len];
+    if (!interpreterOutsideRuntime(out)) return null;
+    return out;
+}
+
+test "glibc loader paths follow the cpu architecture" {
+    try testing.expectEqualStrings("/lib64/ld-linux-x86-64.so.2", glibcLoader(.x86_64).?);
+    try testing.expectEqualStrings("/lib/ld-linux-aarch64.so.1", glibcLoader(.aarch64).?);
+    try testing.expect(glibcLoader(.arm) == null);
+    switch (builtin.cpu.arch) {
+        .x86_64 => try testing.expectEqualStrings("/lib64/ld-linux-x86-64.so.2", glibcLoader(builtin.cpu.arch).?),
+        .aarch64 => try testing.expectEqualStrings("/lib/ld-linux-aarch64.so.1", glibcLoader(builtin.cpu.arch).?),
+        else => try testing.expect(glibcLoader(builtin.cpu.arch) == null),
+    }
+    var buf: [sys.path_max]u8 = undefined;
+    const x86 = relocatedInterpreter("/lib64/ld-linux-x86-64.so.2", &buf).?;
+    try testing.expectEqualStrings("/opt/x/ld-linux-x86-64.so.2", x86);
+    try testing.expect(interpreterOutsideRuntime(x86));
+    const arm = relocatedInterpreter("/lib/ld-linux-aarch64.so.1", &buf).?;
+    try testing.expectEqualStrings("/opt/ld-linux-aarch64.so.1", arm);
+    try testing.expectEqual(arm.len, "/lib/ld-linux-aarch64.so.1".len);
+    try testing.expect(interpreterOutsideRuntime(arm));
+    try testing.expect(relocatedInterpreter("/x/y", &buf) == null);
+}
+
 test "virtiofsd with an interpreter outside the runtime directories serves the share" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -4930,14 +5007,28 @@ test "virtiofsd with an interpreter outside the runtime directories serves the s
     }
     const parent = try fsx.mkdtemp(a, "/tmp", "eb-local-interp-");
     defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
-    const interp = "/opt/x/ld-linux-x86-64.so.2";
-    const host_interp = "/lib64/ld-linux-x86-64.so.2";
+    var host_buf: [sys.path_max]u8 = undefined;
+    const host_interp = virtiofsdInterpreter(vfsd, &host_buf) orelse {
+        std.debug.print("interpreter bind: skipped, this architecture has no glibc loader\n", .{});
+        return error.SkipZigTest;
+    };
+    if (!pathExists(host_interp)) {
+        std.debug.print("interpreter bind: skipped, loader {s} is absent\n", .{host_interp});
+        return error.SkipZigTest;
+    }
+    var moved_buf: [sys.path_max]u8 = undefined;
+    const interp = relocatedInterpreter(host_interp, &moved_buf) orelse {
+        std.debug.print("interpreter bind: skipped, loader {s} cannot move outside the runtime directories\n", .{host_interp});
+        return error.SkipZigTest;
+    };
     try testing.expectEqual(host_interp.len, interp.len);
+    try testing.expect(interpreterOutsideRuntime(interp));
     const real = try realPath(a, host_interp);
-    try sudoExec(a, &.{ "mkdir", "-p", "/opt/x" });
+    const interp_dir = std.fs.path.dirname(interp) orelse return error.TestUnexpectedResult;
+    try sudoExec(a, &.{ "mkdir", "-p", interp_dir });
     try sudoExec(a, &.{ "cp", "-a", real, interp });
-    try sudoExec(a, &.{ "chmod", "755", interp });
     defer sudoRemove(a, interp);
+    try sudoExec(a, &.{ "chmod", "755", interp });
     const share = try std.fmt.allocPrint(a, "{s}/work", .{parent});
     try common.atomic.makedirs(share);
     const fd = try openWritableShare(share);
