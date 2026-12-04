@@ -45,6 +45,8 @@ pub const cpumask = @import("cpumask.zig");
 pub const recipe_overlay = @import("recipe_overlay.zig");
 /// `eb-local __vm-run`: a command under a virtual CPU that presents a target.
 pub const vm = @import("vm.zig");
+/// `eb-local mirror`: a partial EESSI copy for a host without CernVM-FS.
+pub const mirror = @import("mirror.zig");
 /// `--json` for scriptable commands.
 const jsonout = @import("jsonout.zig");
 const Allocator = std.mem.Allocator;
@@ -210,6 +212,14 @@ const usage_text =
     \\  eb-local overlay bump [--eb-stack PATH] [--] [eb-stack package bump options...]
     \\  eb-local overlay plan [--eb-stack PATH] [--] [eb-stack package plan options...]
     \\                                       run eb-stack package bump or plan by subprocess only
+    \\  eb-local mirror plan --target CPU... [--module NAME...] [--output FILE]
+    \\                                       where EESSI is mounted, list the paths that the
+    \\                                       named modules need for each CPU target
+    \\  eb-local mirror sync --plan FILE DEST
+    \\                                       copy them with rsync, or as a tar stream to - (stdout)
+    \\  eb-local mirror exec --mirror DIR [--] COMMAND...
+    \\                                       run COMMAND with the copy read-only at the EESSI path,
+    \\                                       in a user namespace, on a host without CernVM-FS
     \\  eb-local help | --version
     \\
     \\Every configured command, including eb, takes --profile NAME, --project DIR
@@ -8771,6 +8781,12 @@ fn runMain(init: std.process.Init) u8 {
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return vm.run(a, c.env, cwd, rest);
     }
+    // `mirror` takes options of its own, and none of the configuration.
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "mirror")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return mirror.run(a, c.env, c.envp, cwd, rest);
+    }
     // The static shims call back into this program. They are not commands.
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__static-shims")) {
         staticlink.install(a, c.env) catch |e| switch (e) {
@@ -9413,6 +9429,7 @@ test {
     _ = mpi;
     _ = recipe_overlay;
     _ = vm;
+    _ = mirror;
     _ = isa_audit;
 }
 
