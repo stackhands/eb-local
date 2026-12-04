@@ -8,3 +8,7 @@ test "command line harness builds a fixture" {
     try std.testing.expect(fx.root.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, fx.prefix, "owned prefix") != null);
 }
+
+test {
+    _ = @import("list_doctor.zig");
+}
