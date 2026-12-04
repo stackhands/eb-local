@@ -9,7 +9,10 @@
 //! loaded and every `EBROOT*` directory they set.
 //!
 //! `sync` copies the paths of a plan with rsync, or writes them to standard
-//! output as a tar stream for hosts that cannot reach each other.
+//! output as a tar stream for hosts that cannot reach each other. The
+//! compatibility layer holds a few root-only files, such as
+//! `etc/ssl/private`, that no user can read on the real mount either; tar
+//! warns and goes on, and rsync exits 23 after copying everything else.
 //!
 //! `exec` runs a command with a copy mounted read-only at the repository
 //! path. EESSI's binaries name their loader and libraries by that absolute
@@ -237,7 +240,7 @@ fn lmodLoad(a: Allocator, lmod: []const u8, env: *common.env.Builder, modules: [
         return false;
     };
     const changes = parseLmodPython(a, r.stdout) catch return false;
-    var failed = r.term.status() != 0;
+    var failed = r.term.code() != 0;
     for (changes) |c| {
         if (std.mem.eql(u8, c.name, "__LMOD_LAST_ERROR") and c.value != null) failed = true;
         if (c.value) |v| env.set(c.name, v) catch return false else env.unset(c.name);
@@ -404,7 +407,7 @@ fn cmdPlan(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, r
             return status_failed;
         };
         defer sys.close(dfd);
-        fsx.replaceContents(a, dfd, std.fs.path.basename(abs), text.items) catch |e| {
+        common.atomic.atomicWriteAt(a, dfd, std.fs.path.basename(abs), text.items, 0o644) catch |e| {
             err("plan: cannot write {s}: {s}", .{ abs, @errorName(e) });
             return status_failed;
         };
@@ -493,7 +496,7 @@ fn cmdSync(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, r
     const files_from = std.fmt.allocPrint(a, "--files-from={s}", .{pf}) catch return oom();
     const src = std.fmt.allocPrint(a, "{s}/", .{repo}) catch return oom();
     const argv: []const []const u8 = if (std.mem.eql(u8, d, "-"))
-        &.{ "tar", "-C", repo, "--numeric-owner", "-cf", "-", "-T", pf }
+        &.{ "tar", "-C", repo, "--numeric-owner", "--ignore-failed-read", "-cf", "-", "-T", pf }
     else
         &.{ "rsync", "-aHr", "--numeric-ids", files_from, src, std.fmt.allocPrint(a, "{s}/", .{d}) catch return oom() };
     const exe = (proc.resolveExecutable(a, argv[0], path_env) catch return oom()) orelse {
@@ -564,11 +567,8 @@ fn isDir(path: []const u8) bool {
 }
 
 fn writeText(path: [*:0]const u8, text: []const u8) linux.E {
-    const fd = sys.openat(fsx.cwd, std.mem.span(path), .{ .ACCMODE = .WRONLY }, 0) catch |e| return switch (e) {
-        error.AccessDenied => .ACCES,
-        error.PermissionDenied => .PERM,
-        else => .IO,
-    };
+    const fd = sys.openat(fsx.cwd, std.mem.span(path), .{ .ACCMODE = .WRONLY }, 0) catch |e|
+        return if (e == error.AccessDenied) .ACCES else .IO;
     defer sys.close(fd);
     sys.writeAll(fd, text) catch return .PERM;
     return .SUCCESS;
@@ -763,9 +763,10 @@ fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
     _ = linux.sigaction(.QUIT, &ign, &old_quit);
     defer _ = linux.sigaction(.INT, &old_int, null);
     defer _ = linux.sigaction(.QUIT, &old_quit, null);
-    var raw: u32 = 0;
+    var raw: i32 = 0;
     while (linux.errno(linux.wait4(@intCast(rc), &raw, 0, null)) == .INTR) {}
-    if (linux.W.IFEXITED(raw)) return linux.W.EXITSTATUS(raw);
-    if (linux.W.IFSIGNALED(raw)) return @truncate(128 + @backingInt(linux.W.TERMSIG(raw)));
+    const st: u32 = @bitCast(raw);
+    if (linux.W.IFEXITED(st)) return linux.W.EXITSTATUS(st);
+    if (linux.W.IFSIGNALED(st)) return @truncate(128 + @as(u32, @intCast(@backingInt(linux.W.TERMSIG(st)))));
     return status_failed;
 }

@@ -39,6 +39,9 @@ eb-local site [list | show NAME | install NAME | check FILE] [--set KEY=VALUE]..
 eb-local overlay materialize --overlay FILE --base PATH [--out-dir DIR] [--dry-run | --check]
 eb-local overlay bump [--eb-stack PATH] [--] [eb-stack package bump options...]
 eb-local overlay plan [--eb-stack PATH] [--] [eb-stack package plan options...]
+eb-local mirror plan --target CPU... [--module NAME...] [--output FILE]
+eb-local mirror sync --plan FILE DEST
+eb-local mirror exec --mirror DIR [--] COMMAND...
 eb-local help | -h | --help | --version
 ```
 
@@ -203,6 +206,14 @@ directory you own.
   eb-local overlay bump [--eb-stack PATH] [--] [eb-stack package bump options...]
   eb-local overlay plan [--eb-stack PATH] [--] [eb-stack package plan options...]
                                        run eb-stack package bump or plan by subprocess only
+  eb-local mirror plan --target CPU... [--module NAME...] [--output FILE]
+                                       where EESSI is mounted, list the paths that the
+                                       named modules need for each CPU target
+  eb-local mirror sync --plan FILE DEST
+                                       copy them with rsync, or as a tar stream to - (stdout)
+  eb-local mirror exec --mirror DIR [--] COMMAND...
+                                       run COMMAND with the copy read-only at the EESSI path,
+                                       in a user namespace, on a host without CernVM-FS
   eb-local help | --version
 
 Every configured command, including eb, takes --profile NAME, --project DIR
@@ -831,6 +842,21 @@ Keep site recipe changes in a digest-pinned overlay file instead of copying an u
 
 The overlay format is documented in [Recipe overlay file](recipe-overlay.md).
 These commands do not read the site file.
+
+### mirror
+
+Use part of EESSI on a host that has no CernVM-FS mount.
+`plan` runs where EESSI is mounted, `sync` copies what it lists, and `exec` runs a command on the other host with the copy at the repository path.
+`EESSI_CVMFS_REPO` and `EESSI_VERSION` choose the repository and version, by default `/cvmfs/software.eessi.io` and 2026.06.
+These commands do not read the site file.
+
+| Subcommand | Meaning |
+|---|---|
+| `plan` | For each `--target` CPU, such as `x86_64/intel/icelake`, load `EESSI/<version>` and then each `--module` with the repository's own Lmod, and list the paths they need, relative to the repository root: the `host_injections` link, the `init` tree of the version, the compatibility layer of the target's architecture, the target's Lmod configuration without its spider cache, `EESSI-extend`, the module files Lmod loaded and every `EBROOT*` directory. `--output FILE` writes the list there instead of standard output. The target's architecture must be the host's, since its Lmod runs from the compatibility layer. |
+| `sync` | Copy the paths that `--plan FILE` lists into `DEST` with `rsync -aHr`, or write them to standard output as a tar stream when `DEST` is `-`. A plan line that is absolute or has a `.`, `..` or empty component is refused before anything is copied. |
+| `exec` | Run `COMMAND` with the directory `--mirror DIR` mounted read-only at the repository path, under the caller's own uid, in a user and mount namespace of its own. The root it sees holds the host's top-level entries, so the working directory, home, `/tmp`, `/proc` and Slurm's environment are as outside. The exit status is the command's, or 128 plus the signal that ended it. It refuses when the repository path already exists on the host. |
+
+See [Use EESSI on a host without CernVM-FS](../howto/use-eessi-without-cvmfs.md).
 
 ### clean
 

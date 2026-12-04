@@ -24,6 +24,7 @@ build-for-profiling
 build-under-qemu
 build-for-another-cpu
 install-what-eessi-lacks
+use-eessi-without-cvmfs
 find-what-is-wrong
 refresh-the-module-cache
 set-module-defaults-and-aliases
