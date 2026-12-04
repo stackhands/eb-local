@@ -394,3 +394,36 @@ test "the hello compiles where an implicit declaration is an error" {
     defer compiled.deinit(a);
     try testing.expectEqual(@as(u32, 0), compiled.term.code());
 }
+
+test "the hello defines _GNU_SOURCE before any header and then compiles" {
+    const define_at = std.mem.indexOf(u8, hello_source, "#define _GNU_SOURCE\n") orelse return error.TestUnexpectedResult;
+    const include_at = std.mem.indexOf(u8, hello_source, "#include") orelse return error.TestUnexpectedResult;
+    try testing.expect(define_at < include_at);
+    try testing.expect(std.mem.indexOf(u8, hello_source, "sched_getcpu()") != null);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try scratch(a);
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const inc = try std.fs.path.join(a, &.{ root, "include" });
+    try common.atomic.makedirs(inc);
+    try install(try std.fs.path.join(a, &.{ inc, "mpi.h" }),
+        \\int MPI_Init(int *argc, char ***argv);
+        \\int MPI_Comm_rank(int comm, int *rank);
+        \\int MPI_Comm_size(int comm, int *size);
+        \\int MPI_Finalize(void);
+        \\#define MPI_COMM_WORLD 0
+        \\
+    );
+    const src = try std.fs.path.join(a, &.{ root, "hello.c" });
+    try install(src, hello_source);
+    const obj = try std.fs.path.join(a, &.{ root, "hello.o" });
+    const cc = (try proc.which(a, "cc", "/usr/bin:/bin")).?;
+    const no_env: proc.Envp = &[_:null]?[*:0]const u8{};
+    const compiled = try proc.run(a, cc, &.{
+        cc, "-I", inc, "-Werror", "-Werror=implicit-function-declaration", "-c", src, "-o", obj,
+    }, no_env, .{ .stderr_limit = 8192, .timeout_ms = 60_000 });
+    defer compiled.deinit(a);
+    try testing.expectEqual(@as(u32, 0), compiled.term.code());
+}
