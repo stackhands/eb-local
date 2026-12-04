@@ -263,6 +263,60 @@ fn addPath(a: Allocator, out: *std.ArrayList([]const u8), repo: []const u8, path
     }
 }
 
+/// Subtrees of the compatibility layer that only Gentoo's package tools
+/// read: the ebuild repository, the package cache and the documentation.
+/// The ebuild repository alone is about a hundred thousand small files.
+pub const compat_left_out = [_][]const u8{
+    "usr/share/doc",
+    "usr/share/gtk-doc",
+    "usr/share/info",
+    "usr/share/man",
+    "var/cache",
+    "var/db/repos",
+};
+
+/// Append `rel`, a directory relative to the repository root, so that a
+/// recursive copy of the entries takes all of it but the subtrees `left_out`
+/// names relative to `rel`: a directory holding one of them is listed entry
+/// by entry instead of whole.
+fn addTreeExcept(a: Allocator, out: *std.ArrayList([]const u8), repo: []const u8, rel: []const u8, left_out: []const []const u8) bool {
+    var holds = false;
+    for (left_out) |x| {
+        if (x.len > 0) holds = true;
+    }
+    if (!holds) {
+        out.append(a, rel) catch return false;
+        return true;
+    }
+    const dir = std.fmt.allocPrint(a, "{s}/{s}", .{ repo, rel }) catch return false;
+    const fd = fsx.openDir(fsx.cwd, dir, false) catch {
+        err("plan: cannot open {s}", .{dir});
+        return false;
+    };
+    defer sys.close(fd);
+    var it = fsx.DirIter.init(a, fd) catch return false;
+    while (it.next() catch {
+        err("plan: cannot read {s}", .{dir});
+        return false;
+    }) |e| {
+        const child = std.fmt.allocPrint(a, "{s}/{s}", .{ rel, e.name }) catch return false;
+        var skip = false;
+        var below: std.ArrayList([]const u8) = .empty;
+        for (left_out) |x| {
+            if (std.mem.eql(u8, x, e.name)) skip = true;
+            if (x.len > e.name.len and std.mem.startsWith(u8, x, e.name) and x[e.name.len] == '/')
+                below.append(a, x[e.name.len + 1 ..]) catch return false;
+        }
+        if (skip) continue;
+        if (below.items.len > 0) {
+            if (!addTreeExcept(a, out, repo, child, below.items)) return false;
+        } else {
+            out.append(a, child) catch return false;
+        }
+    }
+    return true;
+}
+
 /// The paths one target needs, relative to the repository root.
 fn targetPaths(a: Allocator, env: *const std.process.Environ.Map, repo: []const u8, version: []const u8, target: []const u8, modules: []const []const u8, out: *std.ArrayList([]const u8)) bool {
     const arch = targetArch(target) orelse {
@@ -299,7 +353,8 @@ fn targetPaths(a: Allocator, env: *const std.process.Environ.Map, repo: []const 
     if (!lmodLoad(a, lmod, &b, &.{eessi}, target)) return false;
     if (modules.len > 0 and !lmodLoad(a, lmod, &b, modules, target)) return false;
 
-    out.append(a, std.fmt.allocPrint(a, "versions/{s}/compat/linux/{s}", .{ version, arch }) catch return false) catch return false;
+    const compat = std.fmt.allocPrint(a, "versions/{s}/compat/linux/{s}", .{ version, arch }) catch return false;
+    if (!addTreeExcept(a, out, repo, compat, &compat_left_out)) return false;
     for (b.names.items) |name| {
         const value = b.get(name) orelse continue;
         if (std.mem.startsWith(u8, name, "EBROOT")) {

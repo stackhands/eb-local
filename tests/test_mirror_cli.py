@@ -67,6 +67,11 @@ class MirrorPlan(unittest.TestCase):
         lmod.parent.mkdir(parents=True)
         lmod.write_text(LMOD)
         lmod.chmod(0o755)
+        compat = versions / "compat" / "linux" / ARCH
+        for kept in ("var/db/pkg/sys-libs", "usr/lib64", "usr/share/man/man1"):
+            (compat / kept).mkdir(parents=True)
+        (compat / "var" / "db" / "repos" / "gentoo").mkdir(parents=True)
+        (compat / "bin").mkdir()
         tree = versions / "software" / "linux" / TARGET
         (tree / "modules" / "all" / "EESSI-extend").mkdir(parents=True)
         (tree / ".lmod" / "cache").mkdir(parents=True)
@@ -85,7 +90,10 @@ class MirrorPlan(unittest.TestCase):
         self.assertEqual(run.stdout.splitlines(), sorted([
             "host_injections",
             f"init/modules/EESSI/{VERSION}.lua",
-            f"versions/{VERSION}/compat/linux/{ARCH}",
+            f"versions/{VERSION}/compat/linux/{ARCH}/bin",
+            f"versions/{VERSION}/compat/linux/{ARCH}/usr/lib64",
+            f"versions/{VERSION}/compat/linux/{ARCH}/usr/share/Lmod",
+            f"versions/{VERSION}/compat/linux/{ARCH}/var/db/pkg",
             f"versions/{VERSION}/init",
             f"{tree}/.lmod/lmodrc.lua",
             f"{tree}/modules/all/EESSI-extend",
@@ -94,7 +102,9 @@ class MirrorPlan(unittest.TestCase):
             f"{tree}/software/FFTW/3.3.10",
             f"{tree}/software/foss/2026.1",
         ]))
-        self.assertIn("10 paths for 1 target(s)", run.stderr)
+        self.assertIn("13 paths for 1 target(s)", run.stderr)
+        self.assertNotIn("repos", run.stdout)
+        self.assertNotIn("share/man", run.stdout)
 
     def test_plan_writes_the_output_file(self):
         run = tool(["plan", "--target", TARGET, "--output", "out.plan"], self.env, cwd=self.root)

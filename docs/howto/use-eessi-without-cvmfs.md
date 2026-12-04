@@ -56,6 +56,7 @@ versions/2026.06/software/linux/x86_64/intel/cascadelake/software/OpenMPI/5.0.10
 ```
 
 Each `--module` is loaded the way a job loads it, so its dependencies come with it.
+The compatibility layer comes without the Gentoo ebuild repository, the package cache and the documentation pages, about a hundred thousand files that only Gentoo's package tools read.
 A module that is not in the plan is absent from the copy, and a build that needs it builds it into your own prefix.
 
 ## Copy it
