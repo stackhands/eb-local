@@ -125,8 +125,10 @@ pub const Change = struct {
     value: ?[]const u8,
 };
 
-/// Read a string Lmod quoted at `text[pos.*]`: `"` or `'`, where a
-/// backslash makes the next byte literal, a newline included.
+/// Read a string Lmod quoted at `text[pos.*]` with Lua's `%q`: `"` or `'`,
+/// where a backslash followed by up to three decimal digits is that byte,
+/// `\r`, `\n`, `\t` and `\0`-style letters are their control bytes, and a
+/// backslash before any other byte, a newline included, makes it literal.
 fn quoted(a: Allocator, text: []const u8, pos: *usize) Allocator.Error!?[]u8 {
     if (pos.* >= text.len) return null;
     const q = text[pos.*];
@@ -138,7 +140,28 @@ fn quoted(a: Allocator, text: []const u8, pos: *usize) Allocator.Error!?[]u8 {
         if (ch == '\\') {
             i += 1;
             if (i >= text.len) return null;
-            try out.append(a, text[i]);
+            if (std.ascii.isDigit(text[i])) {
+                var v: u16 = 0;
+                var n: usize = 0;
+                while (n < 3 and i < text.len and std.ascii.isDigit(text[i])) : (n += 1) {
+                    v = v * 10 + (text[i] - '0');
+                    i += 1;
+                }
+                if (v > 255) return null;
+                i -= 1;
+                try out.append(a, @intCast(v));
+            } else {
+                try out.append(a, switch (text[i]) {
+                    'a' => 0x07,
+                    'b' => 0x08,
+                    'f' => 0x0c,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'v' => 0x0b,
+                    else => text[i],
+                });
+            }
         } else if (ch == q) {
             pos.* = i + 1;
             return try out.toOwnedSlice(a);
@@ -192,7 +215,7 @@ pub fn parseLmodPython(a: Allocator, text: []const u8) Allocator.Error![]Change 
     return out.toOwnedSlice(a);
 }
 
-test "parseLmodPython reads sets, removals and escaped quotes" {
+test "parseLmodPython reads sets, removals and Lua %q escapes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -205,10 +228,11 @@ test "parseLmodPython reads sets, removals and escaped quotes" {
         \\lines";
         \\garbage
         \\os.environ["LAST"] = "x";
+        \\os.environ["CTL"] = "a\9b\0091\r\\";
         \\
     ;
     const got = try parseLmodPython(a, text);
-    try std.testing.expectEqual(@as(usize, 5), got.len);
+    try std.testing.expectEqual(@as(usize, 6), got.len);
     try std.testing.expectEqualStrings("EBROOTGCC", got[0].name);
     try std.testing.expectEqualStrings("/cvmfs/r/versions/v/software/GCC/15.2.0", got[0].value.?);
     try std.testing.expectEqualStrings("OLD", got[1].name);
@@ -216,6 +240,7 @@ test "parseLmodPython reads sets, removals and escaped quotes" {
     try std.testing.expectEqualStrings("say 'hi'", got[2].value.?);
     try std.testing.expectEqualStrings("two\nlines", got[3].value.?);
     try std.testing.expectEqualStrings("LAST", got[4].name);
+    try std.testing.expectEqualStrings("a\tb\t1\r\\", got[5].value.?);
 }
 
 /// The architecture part of a target such as `x86_64/intel/icelake`.
@@ -361,7 +386,16 @@ fn targetPaths(a: Allocator, env: *const std.process.Environ.Map, repo: []const 
             addPath(a, out, repo, value) catch return false;
         } else if (std.mem.startsWith(u8, name, "_LMFILES_")) {
             var files = std.mem.splitScalar(u8, value, ':');
-            while (files.next()) |f| addPath(a, out, repo, f) catch return false;
+            while (files.next()) |f| {
+                addPath(a, out, repo, f) catch return false;
+                // The files that pick a default version, so a load without
+                // one resolves as it does on the real mount.
+                const dir = std.fs.path.dirname(f) orelse continue;
+                for ([_][]const u8{ ".modulerc.lua", ".modulerc", ".version", "default" }) |meta| {
+                    const m = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, meta }) catch return false;
+                    if (fsx.statAt(fsx.cwd, m, false)) |_| addPath(a, out, repo, m) catch return false else |_| {}
+                }
+            }
         }
     }
     // Lmod's configuration for the target, without the spider cache: the
@@ -733,6 +767,14 @@ fn report(f: Failure) u8 {
     return status_failed;
 }
 
+/// The command `exec` waits for, so a signal to the parent reaches it.
+var child_pid: std.atomic.Value(i32) = .init(0);
+
+fn passOn(sig: linux.SIG) callconv(.c) void {
+    const pid = child_pid.load(.acquire);
+    if (pid > 0) _ = linux.kill(pid, sig);
+}
+
 fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, cwd: []const u8, repo: []const u8, args: []const []const u8) u8 {
     var mirror_arg: ?[]const u8 = null;
     var i: usize = 0;
@@ -792,6 +834,11 @@ fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
     const tm = linux.mount("tmpfs", root_z, "tmpfs", linux.MS.NOSUID | linux.MS.NODEV, @intFromPtr("mode=0755"));
     if (linux.errno(tm) != .SUCCESS) return report(fail("mount tmpfs", root, linux.errno(tm)));
     defer _ = linux.umount2(root_z, linux.MNT.DETACH);
+    // The staging directory sits under the host's /tmp, which the new root
+    // binds whole; an unbindable tmpfs is left out of that bind, so the
+    // command sees no second, writable view of its own root.
+    const ub = linux.mount(null, root_z, null, linux.MS.UNBINDABLE, 0);
+    if (linux.errno(ub) != .SUCCESS) return report(fail("make unbindable", root, linux.errno(ub)));
     if (buildRoot(a, root, repo, mirror)) |f| return report(f);
 
     const zargv = a.allocSentinel(?[*:0]const u8, command.len, null) catch return oom();
@@ -799,27 +846,42 @@ fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
     const exe_z = cstr(a, exe);
     const cwd_z = cstr(a, cwd);
 
-    // The parent waits and then removes the tmpfs and its mount point; a
-    // terminal's interrupt goes to the command, as with system().
+    // The parent waits and then removes the tmpfs and its mount point. A
+    // terminal's interrupt goes to the command, as with system(); a TERM or
+    // HUP sent to the parent alone, as a batch system sends at a time limit,
+    // is passed to the command, so the parent still outlives it and cleans up.
     const ign: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
+    const pass: linux.Sigaction = .{ .handler = .{ .handler = passOn }, .mask = linux.sigemptyset(), .flags = linux.SA.RESTART };
+    const parent = linux.getpid();
     const rc = linux.fork();
     if (linux.errno(rc) != .SUCCESS) return report(fail("fork", "", linux.errno(rc)));
     if (rc == 0) {
         _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @intCast(@backingInt(linux.SIG.KILL)), 0, 0, 0);
+        // A parent that died before the line above leaves no one to clean up.
+        if (linux.getppid() != parent) linux.exit_group(status_failed);
         if (linux.errno(linux.chroot(root_z)) != .SUCCESS) linux.exit_group(status_failed);
         if (linux.errno(linux.chdir(cwd_z)) != .SUCCESS) _ = linux.chdir("/");
         const e = linux.execve(exe_z, zargv.ptr, envp);
         err("exec: cannot run {s}: {s}", .{ exe, sys.describeErrno(linux.errno(e)) });
         linux.exit_group(127);
     }
-    var old_int: linux.Sigaction = undefined;
-    var old_quit: linux.Sigaction = undefined;
-    _ = linux.sigaction(.INT, &ign, &old_int);
-    _ = linux.sigaction(.QUIT, &ign, &old_quit);
-    defer _ = linux.sigaction(.INT, &old_int, null);
-    defer _ = linux.sigaction(.QUIT, &old_quit, null);
+    child_pid.store(@intCast(rc), .release);
+    defer child_pid.store(0, .release);
+    var old: [4]linux.Sigaction = undefined;
+    _ = linux.sigaction(.INT, &ign, &old[0]);
+    _ = linux.sigaction(.QUIT, &ign, &old[1]);
+    _ = linux.sigaction(.TERM, &pass, &old[2]);
+    _ = linux.sigaction(.HUP, &pass, &old[3]);
+    defer _ = linux.sigaction(.INT, &old[0], null);
+    defer _ = linux.sigaction(.QUIT, &old[1], null);
+    defer _ = linux.sigaction(.TERM, &old[2], null);
+    defer _ = linux.sigaction(.HUP, &old[3], null);
     var raw: i32 = 0;
-    while (linux.errno(linux.wait4(@intCast(rc), &raw, 0, null)) == .INTR) {}
+    while (true) {
+        const w = linux.errno(linux.wait4(@intCast(rc), &raw, 0, null));
+        if (w == .SUCCESS) break;
+        if (w != .INTR) return report(fail("wait", "", w));
+    }
     const st: u32 = @bitCast(raw);
     if (linux.W.IFEXITED(st)) return linux.W.EXITSTATUS(st);
     if (linux.W.IFSIGNALED(st)) return @truncate(128 + @as(u32, @intCast(@backingInt(linux.W.TERMSIG(st)))));

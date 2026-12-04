@@ -12,7 +12,7 @@ On a cluster without a CernVM-FS client, and without root, `eb-local mirror` cop
     The release binary is static, so one file serves both.
 -   On the cluster, unprivileged user namespaces, which most distributions allow.
     `eb-local mirror exec -- true` fails at once and names the step when they are disabled.
--   Space for the copy: the foss toolchain, EasyBuild and EESSI-extend for two CPU targets take 12 GB, of which the compatibility layer is 3.2 GB.
+-   Space for the copy: the foss toolchain, EasyBuild and EESSI-extend for two CPU targets take about 10 GB, of which the compatibility layer is 1.4 GB.
 
 ## Find the CPU targets
 
@@ -37,7 +37,7 @@ eb-local mirror plan \
 ```
 
 ```text
-eb-local: mirror plan: 98 paths for 2 target(s) of EESSI 2026.06
+eb-local: mirror plan: 193 paths for 2 target(s) of EESSI 2026.06
 ```
 
 The plan is a list of paths under the repository root, one per line, which you can read before copying anything:
@@ -103,3 +103,12 @@ srun -p PARTITION -c 16 -t 2:00:00 \
 ```
 
 The modules it installs load from the same `exec`, as [Load EESSI and the software you installed](load-eessi.md) describes.
+
+## What the copy does not do
+
+-   The copy is read-only, so EasyBuild installs into a prefix outside it, such as one under your home or project directory, which `exec` leaves writable.
+-   `host_injections` is copied as the symlink EESSI ships, which points at a directory of the host, `/opt/eessi` by default.
+    Software that needs files a site installs there, such as the CUDA libraries for GPU builds, finds them only if that directory exists on the cluster.
+-   Inside `exec` your supplementary groups and files owned by other users show as `65534`: an unprivileged user namespace maps only your own uid and gid.
+    The kernel still checks access with your real groups, so only programs that compare group ids themselves see a difference.
+-   A library that a module's programs link to but that no loaded module names is absent; plan with the module that provides it as another `--module`.

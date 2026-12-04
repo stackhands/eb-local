@@ -2,10 +2,12 @@
 """mirror: the plan from a stand-in Lmod, the checks of sync, and exec in a namespace."""
 import os
 import platform
+import signal
 import subprocess
 import tarfile
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -48,6 +50,20 @@ LMOD = textwrap.dedent('''\
 
 def tool(args, env, cwd=None):
     return subprocess.run([binary.ZIG, "mirror", *args], env=env, cwd=cwd, capture_output=True, text=True)
+
+
+def children_named(pid, name):
+    """The pids of the processes named `name` whose parent is `pid`."""
+    found = []
+    for q in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            stat = Path(f"/proc/{q}/stat").read_text()
+        except OSError:
+            continue
+        comm, rest = stat[stat.index("(") + 1:stat.rindex(")")], stat[stat.rindex(")") + 2:].split()
+        if comm == name and rest[1] == str(pid):
+            found.append(int(q))
+    return found
 
 
 def user_namespaces():
@@ -219,7 +235,31 @@ class MirrorExec(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(set(run.stdout.split()), set(os.listdir("/")) | {"eb-local-mirror-test"})
         self.assertFalse(Path("/eb-local-mirror-test").exists())
-        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("eb-local-mirror.")], [])
+        self.assertEqual(self.staging(), [])
+
+    def staging(self):
+        return [p for p in self.root.iterdir() if p.name.startswith("eb-local-mirror.")]
+
+    def test_the_staging_directory_is_empty_from_inside(self):
+        # The new root binds the host's TMPDIR whole; the staging tmpfs under
+        # it must not show up there as a second, writable view of the root.
+        run = self.run_in("sh", "-c", f'for d in {self.root}/eb-local-mirror.*; do ls -A "$d"; done')
+        self.assertEqual((run.returncode, run.stdout), (0, ""), run.stderr)
+
+    def test_a_term_to_exec_reaches_the_command_and_is_cleaned_up(self):
+        child = subprocess.Popen([binary.ZIG, "mirror", "exec", "--mirror", str(self.mirror), "--", "sleep", "60"],
+                                 env=self.env, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 30
+            while not children_named(child.pid, "sleep") and time.monotonic() < deadline:
+                time.sleep(0.05)
+            child.send_signal(signal.SIGTERM)
+            self.assertEqual(child.wait(timeout=30), 128 + signal.SIGTERM, child.stderr.read())
+        finally:
+            child.kill()
+            child.wait()
+            child.stderr.close()
+        self.assertEqual(self.staging(), [])
 
     def test_exec_refuses_a_missing_mirror_and_a_mounted_repository(self):
         run = tool(["exec", "--mirror", str(self.root / "absent"), "--", "true"], self.env)
