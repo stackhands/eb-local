@@ -689,3 +689,25 @@ test "malformed BOM, CRLF unclosed strings, and later-line NUL or non-UTF-8 repo
     try expectInvalid("a = \"unclosed\r\n", 1, "not closed on its line");
     try expectInvalid("a = 'unclosed\r\n", 1, "not closed on its line");
 }
+
+test "a control byte in a comment is rejected with its line, and CRLF still ends the comment" {
+    // Vertical tab, form feed, and escape are controls. None of them ends the comment.
+    try expectInvalid("a = 1\nb = 2\n# note\x0b\nc = 3\n", 3, "control character");
+    try expectInvalid("#\x0c\n", 1, "control character");
+    try expectInvalid("a = 1\n#\x1b keep\nb = 2\n", 2, "control character");
+    // A bare carriage return must not hide the following key inside the comment.
+    try expectInvalid("a = 1\n# note\rb = 2\n", 2, "control character");
+    try expectInvalid("a = 1\n# note\x7f\nb = 2\n", 2, "control character");
+    // The shared control check still rejects a control byte inside a string.
+    try expectInvalid("a = \"bad\x01\"\n", 1, "control character");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const crlf = try parseOk(a, "a = 1\n# note\r\nb = 2\n");
+    try std.testing.expectEqual(@as(i64, 1), crlf.get("a").?.value.int);
+    try std.testing.expectEqual(@as(i64, 2), crlf.get("b").?.value.int);
+    try std.testing.expectEqual(@as(usize, 3), crlf.get("b").?.line);
+    const tab = try parseOk(a, "#\tkept\na = 4\n");
+    try std.testing.expectEqual(@as(i64, 4), tab.get("a").?.value.int);
+}
