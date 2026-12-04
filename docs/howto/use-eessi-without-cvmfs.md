@@ -106,6 +106,17 @@ $ eb-local mirror exec --mirror /project/eessi-mirror -- sh -c 'exit 7'; echo $?
 7
 ```
 
+The command is put in its own process group.
+On a terminal that group is in the foreground, so Ctrl-C reaches the command, and `exec` takes the terminal back when the command has finished.
+A `TERM` or `HUP` sent to `exec`, as a batch system does when time runs out, goes to the whole group.
+When the command exits, `exec` stops anything it left running in the background and reaps it before the copy is unmounted; the status is still the command's.
+
+A signal that arrives while `exec` is preparing the mount stops it before the command runs.
+It exits 128 plus the signal and removes its staging directory.
+
+If `exec` cannot enter the working directory, it prints `eb-local: mirror: exec: cannot enter DIR: ...` and exits 125.
+The command is not started in the staging directory, which is a writable tmpfs.
+
 To build into your own prefix on top of the copy, run eb-local itself under `exec`, in a Slurm job on the node type the software is for:
 
 ```bash

@@ -2,6 +2,7 @@
 """mirror: the plan from a stand-in Lmod, the checks of sync, and exec in a namespace."""
 import os
 import platform
+import shlex
 import signal
 import subprocess
 import tarfile
@@ -264,6 +265,125 @@ class MirrorExec(unittest.TestCase):
             child.wait()
             child.stderr.close()
         self.assertEqual(self.staging(), [])
+
+    def test_a_symlinked_ancestor_of_the_repository_is_followed(self):
+        real = self.root / "realparent"
+        real.mkdir()
+        (real / "note").write_text("noted\n")
+        link = self.root / "linkparent"
+        link.symlink_to(real.name)
+        repo = link / "software.eessi.io"
+        # The staging directory is not a sibling of the link, so this is the
+        # open of the symlink and not the bind of the staging tmpfs.
+        vard = self.root / "vartmp"
+        vard.mkdir()
+        env = dict(self.env, EESSI_CVMFS_REPO=str(repo), TMPDIR=str(vard))
+        run = tool(["exec", "--mirror", str(self.mirror), "--", "cat", f"{repo}/versions/v/hello"], env)
+        self.assertEqual((run.returncode, run.stdout), (0, "from the mirror\n"), run.stderr)
+
+    def test_a_repository_under_tmpdir_keeps_the_other_entries(self):
+        (self.root / "sibling.txt").write_text("sib\n")
+        (self.root / "other").mkdir()
+        (self.root / "other" / "f").write_text("f\n")
+        repo = self.root / "repo"
+        env = dict(self.env, EESSI_CVMFS_REPO=str(repo), TMPDIR=str(self.root))
+        run = tool(["exec", "--mirror", str(self.mirror), "--", "sh", "-c",
+                    f"cat {repo}/versions/v/hello; echo ---; cat {self.root}/sibling.txt; echo ---; cat {self.root}/other/f"],
+                   env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "from the mirror\n---\nsib\n---\nf\n")
+
+    def test_a_term_at_spawn_leaves_no_staging_directory(self):
+        for _ in range(20):
+            child = subprocess.Popen(
+                [binary.ZIG, "mirror", "exec", "--mirror", str(self.mirror), "--", "sleep", "60"],
+                env=self.env, stderr=subprocess.DEVNULL)
+            child.send_signal(signal.SIGTERM)
+            try:
+                child.wait(timeout=30)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+            self.assertEqual(self.staging(), [])
+
+    def test_a_background_sleep_is_gone_when_exec_returns(self):
+        pidfile = self.root / "sleep.pid"
+        run = self.run_in("sh", "-c", f"sleep 30 & echo $! > {pidfile}")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("error while loading shared libraries", run.stderr)
+        pid = int(pidfile.read_text().strip())
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.assertEqual(self.staging(), [])
+
+    def test_term_reaches_a_shell_and_leaves_no_sleep(self):
+        child = subprocess.Popen(
+            [binary.ZIG, "mirror", "exec", "--mirror", str(self.mirror), "--", "sh", "-c", "sleep 30; true"],
+            env=self.env, stderr=subprocess.DEVNULL)
+        sleeps = []
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                sleeps = []
+                for sh in children_named(child.pid, "sh"):
+                    sleeps.extend(children_named(sh, "sleep"))
+                if sleeps:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(sleeps, "sleep did not start")
+            child.send_signal(signal.SIGTERM)
+            self.assertEqual(child.wait(timeout=30), 128 + signal.SIGTERM)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        for pid in sleeps:
+            self.assertFalse(Path(f"/proc/{pid}").exists(), pid)
+        self.assertEqual(self.staging(), [])
+
+    def test_a_removed_working_directory_is_refused(self):
+        gone = self.root / "gone"
+        gone.mkdir()
+        back = os.getcwd()
+        os.chdir(gone)
+        subprocess.run(["rmdir", str(gone)], check=True)
+        try:
+            marker = self.root / "ran"
+            run = tool(["exec", "--mirror", str(self.mirror), "--", "sh", "-c", f"echo ran > {marker}"], self.env)
+            self.assertEqual(run.returncode, 125, run.stderr)
+            self.assertIn("cannot enter", run.stderr)
+            self.assertIn(str(gone), run.stderr)
+            self.assertIn("No such file", run.stderr)
+            self.assertFalse(marker.exists())
+        finally:
+            os.chdir(back)
+
+    def test_a_submount_of_the_mirror_is_read_only(self):
+        extra = self.mirror / "versions" / "with space"
+        extra.mkdir()
+        repo_file = f"{self.repo}/versions/with space/f"
+        repo_new = f"{self.repo}/versions/with space/new"
+        inner = "cat {file}; touch {new}; echo TOUCH:$?".format(
+            file=shlex.quote(repo_file), new=shlex.quote(repo_new))
+        script = "\n".join([
+            "set +e",
+            f"mkdir -p {shlex.quote(str(extra))}",
+            f"mount -t tmpfs t {shlex.quote(str(extra))}",
+            "if test $? -ne 0; then echo NOMOUNT; exit 0; fi",
+            f"echo secret > {shlex.quote(str(extra / 'f'))}",
+            f"export PATH=/usr/bin:/bin HOME={shlex.quote(str(self.root))}",
+            f"export EESSI_CVMFS_REPO={shlex.quote(self.repo)} TMPDIR={shlex.quote(str(self.root))}",
+            f"{shlex.quote(binary.ZIG)} mirror exec --mirror {shlex.quote(str(self.mirror))} -- sh -c {shlex.quote(inner)}",
+            "echo EXEC:$?",
+        ])
+        run = subprocess.run(["unshare", "-Urm", "bash", "-c", script], capture_output=True, text=True)
+        if "NOMOUNT" in run.stdout:
+            self.skipTest("this host does not let an unprivileged user mount in a user namespace")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("secret", run.stdout)
+        self.assertIn("Read-only", run.stderr)
+        self.assertIn("TOUCH:1", run.stdout)
+        self.assertFalse((extra / "new").exists())
 
     def test_exec_refuses_a_missing_mirror_and_a_mounted_repository(self):
         run = tool(["exec", "--mirror", str(self.root / "absent"), "--", "true"], self.env)

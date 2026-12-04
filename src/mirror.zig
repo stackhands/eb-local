@@ -21,11 +21,14 @@
 //! warns and goes on, and rsync exits 23 after copying everything else.
 //!
 //! `exec` runs a command with a copy mounted read-only at the repository
-//! path. EESSI's binaries name their loader and libraries by that absolute
-//! path, so the copy cannot be used from anywhere else. The command runs
-//! under the caller's own uid in a user and mount namespace whose root is a
-//! tmpfs holding bind mounts of the host's top-level entries, so nothing on
-//! the host changes and no privilege is needed.
+//! path, mounts inside the copy included. EESSI's binaries name their loader
+//! and libraries by that absolute path, so the copy cannot be used from
+//! anywhere else. The command runs under the caller's own uid, in its own
+//! process group, in a user and mount namespace whose root is a tmpfs holding
+//! bind mounts of the host's top-level entries, so nothing on the host
+//! changes and no privilege is needed. A signal during setup is held so the
+//! staging directory can be removed; after the command exits, its group is
+//! reaped before that directory is unmounted.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -34,6 +37,7 @@ const sys = common.sys;
 const fsx = common.fsx;
 const cli = common.cli;
 const proc = common.proc;
+const mount_table = @import("mountinfo.zig");
 const Allocator = std.mem.Allocator;
 
 /// Refused before anything ran: usage, a malformed, absent or foreign target, a
@@ -673,6 +677,88 @@ fn isDir(path: []const u8) bool {
     return st.isDir();
 }
 
+/// The errno of `call_err`. The call stores it in `sys.last_errno`.
+/// Reporting EACCES for every open, and EIO for every read, turned ELOOP
+/// from a symlink into "Permission denied".
+fn failureErrno(call_err: anyerror) linux.E {
+    if (call_err == error.OutOfMemory) return .NOMEM;
+    const se = sys.asError(call_err) orelse return .IO;
+    const e = sys.last_errno;
+    if (e != .SUCCESS and e != .INTR and std.mem.eql(u8, sys.describe(se), sys.describeErrno(e))) return e;
+    return switch (se) {
+        error.NotFound => .NOENT,
+        error.AccessDenied => .ACCES,
+        error.SymLink => .LOOP,
+        error.NotDir => .NOTDIR,
+        error.InvalidArgument => .INVAL,
+        error.NameTooLong => .NAMETOOLONG,
+        else => .IO,
+    };
+}
+
+/// True when `a_path` and `b_path` name the same directory. Links are
+/// followed, so a repository ancestor that is a symlink still matches the
+/// staging directory's parent.
+fn samePlace(a_path: []const u8, b_path: []const u8) bool {
+    const a = fsx.statAt(fsx.cwd, a_path, true) catch return false;
+    const b = fsx.statAt(fsx.cwd, b_path, true) catch return false;
+    return a.dev == b.dev and a.ino == b.ino;
+}
+
+/// `path` is `root` or a path under it. A longer prefix that only shares
+/// the text, such as `/mirror/repo-extra` beside `/mirror/repo`, does not.
+fn mountCovers(path: []const u8, root: []const u8) bool {
+    if (std.mem.eql(u8, path, root)) return true;
+    return path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/';
+}
+
+/// Mount points in `text` that are `target` or sit under it. `text` is
+/// `/proc/self/mountinfo`; a space in a mount point is the kernel's `\040`.
+fn mountsUnder(a: Allocator, text: []const u8, target: []const u8) Allocator.Error![]const []const u8 {
+    const list = try mount_table.entries(a, text);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (list) |e| if (mountCovers(e.target, target)) try out.append(a, e.target);
+    return try out.toOwnedSlice(a);
+}
+
+test "mountsUnder keeps points at and under the target, including a space" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text =
+        \\36 35 0:35 / /mirror/repo rw,nosuid - ext4 /dev/sda1 rw
+        \\37 36 0:36 / /mirror/repo/versions/with\040space rw,nodev - tmpfs tmpfs rw
+        \\38 35 0:38 / /mirror/repo-extra rw - tmpfs tmpfs rw
+        \\39 36 0:39 / /other rw - tmpfs tmpfs rw
+        \\40 36 0:40 / /mirror/repo/nested rw - tmpfs tmpfs rw
+        \\
+    ;
+    const got = try mountsUnder(a, text, "/mirror/repo");
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    try std.testing.expectEqualStrings("/mirror/repo", got[0]);
+    try std.testing.expectEqualStrings("/mirror/repo/versions/with space", got[1]);
+    try std.testing.expectEqualStrings("/mirror/repo/nested", got[2]);
+}
+
+/// Remount every mount at or under `target` read-only. A recursive bind
+/// copies a mount that sits inside the mirror, and a remount of the parent
+/// does not make that child read-only. Each mount keeps the flags it was
+/// locked with.
+fn remountTree(a: Allocator, target: []const u8) ?Failure {
+    const opened = fsx.openRegular(fsx.cwd, "/proc/self/mountinfo", false) catch |e|
+        return fail("read", "/proc/self/mountinfo", failureErrno(e));
+    defer sys.close(opened.fd);
+    const text = fsx.readAll(a, opened.fd, 4 << 20) catch |e|
+        return fail("read", "/proc/self/mountinfo", failureErrno(e));
+    const points = mountsUnder(a, text, target) catch return fail("read", "/proc/self/mountinfo", .NOMEM);
+    if (points.len == 0) return fail("read-only remount", target, .NOENT);
+    for (points) |point| {
+        const ro = remountReadonly(cstr(a, point));
+        if (ro != .SUCCESS) return fail("read-only remount", point, ro);
+    }
+    return null;
+}
+
 fn writeText(path: [*:0]const u8, text: []const u8) linux.E {
     const fd = sys.openat(fsx.cwd, std.mem.span(path), .{ .ACCMODE = .WRONLY }, 0) catch |e|
         return if (e == error.AccessDenied) .ACCES else .IO;
@@ -698,13 +784,29 @@ fn cstr(a: Allocator, s: []const u8) [*:0]const u8 {
 
 /// Mirror every entry of host directory `host` into `new`, which is on the
 /// tmpfs: a directory or file by a recursive bind of the host's, a link by
-/// a link with the same target. The entry named `skip` is left out.
-fn populate(a: Allocator, host: []const u8, new: []const u8, skip: []const u8) ?Failure {
-    const fd = fsx.openDir(fsx.cwd, host, false) catch return fail("open", host, .ACCES);
+/// a link with the same target. The entry named `skip` is left out, and so
+/// is `staging` when `host` is its parent: that directory is the unbindable
+/// tmpfs this new root is built on.
+fn populate(a: Allocator, host: []const u8, new: []const u8, skip: []const u8, staging: []const u8) ?Failure {
+    // Follow the final symlink. isDir does, and an ancestor of the repository
+    // that links to a directory has to be read. O_NOFOLLOW fails there with
+    // ELOOP, which a fixed EACCES reported as "Permission denied".
+    const fd = fsx.openDir(fsx.cwd, host, true) catch |e| return fail("open", host, failureErrno(e));
     defer sys.close(fd);
+    const staging_name = std.fs.path.basename(staging);
+    const staging_parent = std.fs.path.dirname(staging) orelse "/";
+    var hide_staging: ?bool = null;
     var it = fsx.DirIter.init(a, fd) catch return fail("read", host, .NOMEM);
-    while (it.next() catch return fail("read", host, .IO)) |e| {
+    while (it.next() catch |e| return fail("read", host, failureErrno(e))) |e| {
         if (std.mem.eql(u8, e.name, skip)) continue;
+        // A recursive bind of the unbindable staging tmpfs returns EINVAL.
+        // Skipping the entry, as the next component of the repository is
+        // skipped, lets the rest of this directory be bound. Ignoring the
+        // error would leave an empty directory where the mount point was.
+        if (std.mem.eql(u8, e.name, staging_name)) {
+            if (hide_staging == null) hide_staging = samePlace(host, staging_parent);
+            if (hide_staging.?) continue;
+        }
         const src = std.fmt.allocPrint(a, "{s}/{s}", .{ if (std.mem.eql(u8, host, "/")) "" else host, e.name }) catch return fail("path", host, .NOMEM);
         const dst = std.fmt.allocPrint(a, "{s}/{s}", .{ new, e.name }) catch return fail("path", new, .NOMEM);
         const kind = fsx.entryType(fd, e) catch continue;
@@ -744,7 +846,7 @@ fn buildRoot(a: Allocator, root: []const u8, repo: []const u8, mirror: []const u
     var from_host = true;
     while (parts.next()) |part| {
         if (from_host) {
-            if (populate(a, host, new, part)) |f| return f;
+            if (populate(a, host, new, part, root)) |f| return f;
         }
         host = std.fmt.allocPrint(a, "{s}/{s}", .{ if (std.mem.eql(u8, host, "/")) "" else host, part }) catch return fail("path", host, .NOMEM);
         new = std.fmt.allocPrint(a, "{s}/{s}", .{ new, part }) catch return fail("path", new, .NOMEM);
@@ -755,8 +857,7 @@ fn buildRoot(a: Allocator, root: []const u8, repo: []const u8, mirror: []const u
     const target = cstr(a, new);
     const rc = linux.mount(cstr(a, mirror), target, null, linux.MS.BIND | linux.MS.REC, 0);
     if (linux.errno(rc) != .SUCCESS) return fail("bind", mirror, linux.errno(rc));
-    const ro = remountReadonly(target);
-    if (ro != .SUCCESS) return fail("read-only remount", new, ro);
+    if (remountTree(a, new)) |f| return f;
     return null;
 }
 
@@ -785,12 +886,118 @@ fn report(f: Failure) u8 {
     return status_failed;
 }
 
-/// The command `exec` waits for, so a signal to the parent reaches it.
-var child_pid: std.atomic.Value(i32) = .init(0);
+/// Signals that would otherwise kill exec before its defers remove the
+/// staging directory. TERM and HUP are what a batch system sends; INT and
+/// QUIT are what a terminal sends.
+const stop_signals = [_]linux.SIG{ .TERM, .HUP, .INT, .QUIT };
+
+/// Process group of the command. The handler signals the group, not only
+/// the direct child, so a grandchild is not left running when the root goes
+/// away. Zero until the parent has published the group, and after it has
+/// reaped the group.
+var child_pgid: std.atomic.Value(i32) = .init(0);
 
 fn passOn(sig: linux.SIG) callconv(.c) void {
-    const pid = child_pid.load(.acquire);
-    if (pid > 0) _ = linux.kill(pid, sig);
+    proc.killGroup(child_pgid.load(.acquire), sig);
+}
+
+fn blockStopSignals() linux.sigset_t {
+    var block = linux.sigemptyset();
+    for (stop_signals) |sig| linux.sigaddset(&block, sig);
+    var prev: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &block, &prev);
+    return prev;
+}
+
+fn sigpending(set: *linux.sigset_t) linux.E {
+    return linux.errno(linux.syscall2(.rt_sigpending, @intFromPtr(set), linux.NSIG / 8));
+}
+
+/// A stop signal delivered while it was blocked, so the handler has not run.
+fn pendingStop() ?linux.SIG {
+    var pending: linux.sigset_t = undefined;
+    if (sigpending(&pending) != .SUCCESS) return null;
+    for (stop_signals) |sig| if (linux.sigismember(&pending, sig)) return sig;
+    return null;
+}
+
+fn signalStatus(sig: linux.SIG) u8 {
+    return @truncate(128 + @as(u32, @intCast(@backingInt(sig))));
+}
+
+/// `status`, unless a stop signal is already pending: that one exits
+/// 128+sig and the command is not run. The caller has the signals blocked,
+/// so returning here still lets the defers remove the staging directory.
+fn finishBeforeFork(status: u8) u8 {
+    if (pendingStop()) |sig| return signalStatus(sig);
+    return status;
+}
+
+fn installStopHandlers() [stop_signals.len]linux.Sigaction {
+    var old: [stop_signals.len]linux.Sigaction = undefined;
+    var during = linux.sigemptyset();
+    for (stop_signals) |sig| linux.sigaddset(&during, sig);
+    const pass: linux.Sigaction = .{
+        .handler = .{ .handler = passOn },
+        .mask = during,
+        .flags = linux.SA.RESTART,
+    };
+    for (stop_signals, 0..) |sig, i| _ = linux.sigaction(sig, &pass, &old[i]);
+    return old;
+}
+
+fn restoreStopHandlers(old: *const [stop_signals.len]linux.Sigaction) void {
+    for (stop_signals, 0..) |sig, i| _ = linux.sigaction(sig, &old[i], null);
+}
+
+fn defaultStopHandlers() void {
+    const dfl: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+    for (stop_signals) |sig| _ = linux.sigaction(sig, &dfl, null);
+}
+
+fn selfPgrp() linux.pid_t {
+    const rc: isize = @bitCast(linux.getpgid(0));
+    return if (rc > 0) @intCast(rc) else 0;
+}
+
+/// A controlling terminal whose foreground group is this process, if we
+/// have one. Handing that terminal to the command is what makes Ctrl-C
+/// reach a process group of the command's own.
+fn foregroundTty() ?sys.fd_t {
+    const pgrp = selfPgrp();
+    if (pgrp <= 0) return null;
+    for ([_]sys.fd_t{ 0, 1, 2 }) |fd| {
+        var fg: linux.pid_t = 0;
+        if (linux.errno(linux.tcgetpgrp(fd, &fg)) == .SUCCESS and fg == pgrp) return fd;
+    }
+    return null;
+}
+
+/// `tcsetpgrp` from a background group delivers SIGTTOU and stops the
+/// caller. Ignore it across the call that moves the terminal.
+fn handOffTty(fd: sys.fd_t, pgrp: linux.pid_t) void {
+    var ign: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
+    var old: linux.Sigaction = undefined;
+    _ = linux.sigaction(.TTOU, &ign, &old);
+    defer _ = linux.sigaction(.TTOU, &old, null);
+    var pg: linux.pid_t = pgrp;
+    _ = linux.tcsetpgrp(fd, &pg);
+}
+
+/// SIGKILL whatever remains of `pgid` and reap until no child of it is
+/// left. The direct child has already been waited for; a grandchild the
+/// command backgrounded is still in the group, and unmounting under it
+/// makes it fail to load its libraries.
+fn reapGroup(pgid: linux.pid_t) void {
+    if (pgid <= 0) return;
+    proc.killGroup(pgid, .KILL);
+    while (true) {
+        var raw: i32 = 0;
+        switch (linux.errno(linux.wait4(-pgid, &raw, 0, null))) {
+            .SUCCESS, .INTR => continue,
+            else => return,
+        }
+    }
 }
 
 fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, cwd: []const u8, repo: []const u8, args: []const []const u8) u8 {
@@ -840,68 +1047,113 @@ fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
         err("exec: {s} is not on PATH", .{command[0]});
         return 127;
     };
+    // Blocked before the staging directory exists, and the handlers installed
+    // while they are blocked, so a signal during setup stays pending instead
+    // of killing the process before the defers run. The child puts the
+    // default dispositions back before exec; the parent unblocks only once
+    // the process group is published, so a pending signal is forwarded.
+    const old_mask = blockStopSignals();
+    const old_actions = installStopHandlers();
+    defer restoreStopHandlers(&old_actions);
+    child_pgid.store(0, .release);
+
     const tmp_parent = nonEmpty(env.get("TMPDIR")) orelse "/tmp";
     const root = fsx.mkdtemp(a, tmp_parent, "eb-local-mirror.") catch |e| {
         err("exec: cannot create a directory under {s}: {s}", .{ tmp_parent, @errorName(e) });
-        return status_failed;
+        return finishBeforeFork(status_failed);
     };
     const root_z = cstr(a, root);
     defer _ = linux.rmdir(root_z);
 
-    if (enterNamespace(a)) |f| return report(f);
+    if (enterNamespace(a)) |f| return finishBeforeFork(report(f));
     const tm = linux.mount("tmpfs", root_z, "tmpfs", linux.MS.NOSUID | linux.MS.NODEV, @intFromPtr("mode=0755"));
-    if (linux.errno(tm) != .SUCCESS) return report(fail("mount tmpfs", root, linux.errno(tm)));
+    if (linux.errno(tm) != .SUCCESS) return finishBeforeFork(report(fail("mount tmpfs", root, linux.errno(tm))));
     defer _ = linux.umount2(root_z, linux.MNT.DETACH);
-    // The staging directory sits under the host's /tmp, which the new root
-    // binds whole; an unbindable tmpfs is left out of that bind, so the
-    // command sees no second, writable view of its own root.
+    // The staging directory sits under a host directory the new root may
+    // bind whole. An unbindable tmpfs is left out of that bind, so the
+    // command sees the empty mount point rather than a second, writable
+    // view of its own root. Binding the staging directory itself still
+    // returns EINVAL; populate skips that entry.
     const ub = linux.mount(null, root_z, null, linux.MS.UNBINDABLE, 0);
-    if (linux.errno(ub) != .SUCCESS) return report(fail("make unbindable", root, linux.errno(ub)));
-    if (buildRoot(a, root, repo, mirror)) |f| return report(f);
+    if (linux.errno(ub) != .SUCCESS) return finishBeforeFork(report(fail("make unbindable", root, linux.errno(ub))));
+    if (buildRoot(a, root, repo, mirror)) |f| return finishBeforeFork(report(f));
 
-    const zargv = a.allocSentinel(?[*:0]const u8, command.len, null) catch return oom();
+    const zargv = a.allocSentinel(?[*:0]const u8, command.len, null) catch return finishBeforeFork(oom());
     for (command, 0..) |x, n| zargv[n] = cstr(a, x);
     const exe_z = cstr(a, exe);
     const cwd_z = cstr(a, cwd);
 
-    // The parent waits and then removes the tmpfs and its mount point. A
-    // terminal's interrupt goes to the command, as with system(); a TERM or
-    // HUP sent to the parent alone, as a batch system sends at a time limit,
-    // is passed to the command, so the parent still outlives it and cleans up.
-    const ign: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
-    const pass: linux.Sigaction = .{ .handler = .{ .handler = passOn }, .mask = linux.sigemptyset(), .flags = linux.SA.RESTART };
+    if (pendingStop()) |sig| return signalStatus(sig);
+
+    // Orphans of the command come back here, so they can be reaped before
+    // the root is unmounted. The child drops the flag: the command itself
+    // is not a subreaper.
+    var was_subreaper: c_int = 0;
+    const set_sub = linux.errno(linux.prctl(@backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&was_subreaper), 0, 0, 0)) == .SUCCESS and
+        was_subreaper == 0 and
+        linux.errno(linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0)) == .SUCCESS;
     const parent = linux.getpid();
     const rc = linux.fork();
-    if (linux.errno(rc) != .SUCCESS) return report(fail("fork", "", linux.errno(rc)));
+    if (linux.errno(rc) != .SUCCESS) {
+        if (set_sub) _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 0, 0, 0, 0);
+        return finishBeforeFork(report(fail("fork", "", linux.errno(rc))));
+    }
     if (rc == 0) {
+        if (set_sub) _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 0, 0, 0, 0);
+        _ = linux.setpgid(0, 0);
         _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @intCast(@backingInt(linux.SIG.KILL)), 0, 0, 0);
         // A parent that died before the line above leaves no one to clean up.
         if (linux.getppid() != parent) linux.exit_group(status_failed);
+        // Caught signals would be reset by exec, but an ignored one would
+        // not, and a blocked signal would stay blocked. Put the defaults
+        // and the caller's mask back while the signal is still blocked, so
+        // one that arrived during setup kills this process instead of being
+        // handled here or delivered to the command.
+        defaultStopHandlers();
+        _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
         if (linux.errno(linux.chroot(root_z)) != .SUCCESS) linux.exit_group(status_failed);
-        if (linux.errno(linux.chdir(cwd_z)) != .SUCCESS) _ = linux.chdir("/");
+        // `/` is the writable staging tmpfs. A failed chdir must not land
+        // there: the command would run with a root it can write.
+        const chdir_err = linux.errno(linux.chdir(cwd_z));
+        if (chdir_err != .SUCCESS) {
+            err("exec: cannot enter {s}: {s}", .{ cwd, sys.describeErrno(chdir_err) });
+            linux.exit_group(status_failed);
+        }
         const e = linux.execve(exe_z, zargv.ptr, envp);
         err("exec: cannot run {s}: {s}", .{ exe, sys.describeErrno(linux.errno(e)) });
         linux.exit_group(127);
     }
-    child_pid.store(@intCast(rc), .release);
-    defer child_pid.store(0, .release);
-    var old: [4]linux.Sigaction = undefined;
-    _ = linux.sigaction(.INT, &ign, &old[0]);
-    _ = linux.sigaction(.QUIT, &ign, &old[1]);
-    _ = linux.sigaction(.TERM, &pass, &old[2]);
-    _ = linux.sigaction(.HUP, &pass, &old[3]);
-    defer _ = linux.sigaction(.INT, &old[0], null);
-    defer _ = linux.sigaction(.QUIT, &old[1], null);
-    defer _ = linux.sigaction(.TERM, &old[2], null);
-    defer _ = linux.sigaction(.HUP, &old[3], null);
+    const pid: linux.pid_t = @intCast(rc);
+    _ = linux.setpgid(pid, pid);
+    const ours = selfPgrp();
+    const tty = foregroundTty();
+    if (tty) |fd| handOffTty(fd, pid);
+    child_pgid.store(pid, .release);
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &old_mask, null);
+
     var raw: i32 = 0;
+    var wait_err: linux.E = .SUCCESS;
     while (true) {
-        const w = linux.errno(linux.wait4(@intCast(rc), &raw, 0, null));
+        const w = linux.errno(linux.wait4(pid, &raw, 0, null));
         if (w == .SUCCESS) break;
-        if (w != .INTR) return report(fail("wait", "", w));
+        if (w != .INTR) {
+            wait_err = w;
+            break;
+        }
     }
+    // The direct child's status is the one we return. Anything it left in
+    // the group is killed and reaped first, so the unmount does not pull
+    // the root out from under a live process.
+    reapGroup(pid);
+    if (tty) |fd| if (ours > 0) handOffTty(fd, ours);
+    if (set_sub) _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 0, 0, 0, 0);
+    var block = linux.sigemptyset();
+    for (stop_signals) |sig| linux.sigaddset(&block, sig);
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &block, null);
+    child_pgid.store(0, .release);
+    if (wait_err != .SUCCESS) return report(fail("wait", "", wait_err));
     const st: u32 = @bitCast(raw);
     if (linux.W.IFEXITED(st)) return linux.W.EXITSTATUS(st);
-    if (linux.W.IFSIGNALED(st)) return @truncate(128 + @as(u32, @intCast(@backingInt(linux.W.TERMSIG(st)))));
+    if (linux.W.IFSIGNALED(st)) return signalStatus(linux.W.TERMSIG(st));
     return status_failed;
 }

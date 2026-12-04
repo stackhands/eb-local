@@ -850,10 +850,17 @@ These commands do not read the site file.
 |------------|---------|
 | =plan= | For each =--target= CPU, such as =x86_64/intel/icelake=, load =EESSI/<version>= and then each =--module= with the repository's own Lmod, and list the paths they need, relative to the repository root: the =host_injections= link, the =defaults= tree through which the compatibility layer reaches the host's =/etc/resolv.conf= and =/etc/passwd=, the =init= tree of the version, the compatibility layer of the target's architecture without the subtrees only Gentoo's package tools read (=var/db/repos=, =var/cache=, =usr/share/doc=, =usr/share/gtk-doc=, =usr/share/info=, =usr/share/man=), the target's Lmod configuration without its spider cache, =EESSI-extend=, the module files Lmod loaded with the =.modulerc.lua=, =.modulerc=, =.version= and =default= files beside them, and every =EBROOT*= directory. =--output FILE= writes the list there instead of standard output. The target's architecture must be the host's, since its Lmod runs from the compatibility layer. |
 | =sync= | Copy the paths that =--plan FILE= lists into =DEST= with =rsync -aHr --numeric-ids --files-from=FILE=, or write them to standard output as a tar stream when =DEST= is =-=. A plan line that is absolute or has a =.=, =..= or empty component is refused before anything is copied. A few files of the compatibility layer, such as =etc/ssl/private=, only root can read: rsync copies everything else and exits 23, the tar stream warns and exits 0. |
-| =exec= | Run =COMMAND= with the directory =--mirror DIR= mounted read-only at the repository path, under the caller's own uid, in a user and mount namespace of its own. The root it sees holds the host's top-level entries, so the working directory, home, =/tmp=, =/proc= and Slurm's environment are as outside. The exit status is the command's, or 128 plus the signal that ended it; 127 when =COMMAND= is not on =PATH=. It refuses with status 2 when the repository path already exists on the host. |
+| =exec= | Run =COMMAND= with the directory =--mirror DIR= mounted read-only at the repository path, mounts inside that directory included, under the caller's own uid, in a user and mount namespace of its own. The root it sees holds the host's top-level entries, so the working directory, home, =/tmp=, =/proc= and Slurm's environment are as outside. The command is its own process group; when =exec= has the controlling terminal, that group is the foreground for the command and =exec= takes the terminal back afterwards, so Ctrl-C reaches the command. The exit status is the command's, or 128 plus the signal that ended it; 127 when =COMMAND= is not on =PATH=. It refuses with status 2 when the repository path already exists on the host. |
 
 A malformed =--target=, one the version does not have, or one of another architecture than the host's, is refused with status 2.
-Status 125 means Lmod failed to load a module, a namespace step failed (the message names it, such as =unshare=), or the plan could not be written.
+Status 125 means Lmod failed to load a module, a namespace step failed (the message names it, such as =unshare=), the working directory could not be entered, or the plan could not be written.
+
+=TERM= and =HUP= delivered to =exec= are forwarded to the command's process group, which is what a batch system sends at a time limit.
+A signal that arrives while the mount is being prepared is not dropped: =exec= exits 128 plus that signal, without running the command, and removes the staging directory.
+After the command itself has exited, =exec= ends any process still in the group and reaps it before unmounting, so a program the command started in the background does not keep running after the copy is gone.
+The exit status stays the command's.
+If the working directory cannot be entered, the message is =exec: cannot enter DIR: ...= and the status is 125.
+The staging directory is a writable tmpfs, and the command is not run from there.
 
 See [[file:../howto/use-eessi-without-cvmfs.org][Use EESSI on a host without CernVM-FS]].
 
@@ -964,7 +971,7 @@ A value with a quote, a backslash or a control character is refused.
 | 1       | =check= found a problem; =doctor= printed a =FAIL=; =config --check= could not read a secret or use the project directory; =lmod-cache --verify= failed or =lmod-cache --prefix= found no target; =modulerc --check= would update the file; =overlay materialize --check= would update the outputs; =clean= or =uninstall= had something to remove and no way to, or =clean= failed to remove some items or build workspaces; =audit-isa= found an instruction beyond the target; =rpath-wrappers= found nothing to wrap; =submit=: =sbatch= refused a job. |
 | 2       | Refused, with the reason on stderr after =eb-local:=, or the command line was wrong; a build outside a Slurm job; =check= could not read a file; =audit-isa= found no disassembler for the architecture or =objdump= failed. |
 | 3       | =eb= or =--explain eb=: more than one install variable is set.                                                                                  |
-| 125     | =mirror=: Lmod failed to load a module, a namespace step failed, or the plan could not be written.                                              |
+| 125     | =mirror=: Lmod failed to load a module, a namespace step failed, the working directory could not be entered, or the plan could not be written. |
 | 127     | =mirror exec=: the command is not on =PATH=.                                                                                                    |
 | N       | A build or =eb=: =eb= exited N.                                                                                                                 |
 
