@@ -4,9 +4,13 @@
 //! repository's own Lmod in its python mode, loads the EESSI module, then
 //! the named modules, and lists, relative to the repository root, every
 //! path they need: the root's `host_injections` link, the version's init
-//! tree, the compatibility layer of the target's architecture, the target's
-//! Lmod configuration without its spider cache, the module files Lmod
-//! loaded and every `EBROOT*` directory they set.
+//! tree, the compatibility layer of the target's architecture without the
+//! subtrees only Gentoo's package tools read (`var/db/repos`, `var/cache`,
+//! `usr/share/doc`, `usr/share/gtk-doc`, `usr/share/info`, `usr/share/man`),
+//! the target's Lmod configuration without its spider cache, `EESSI-extend`,
+//! the module files Lmod loaded with the `.modulerc.lua`, `.modulerc`,
+//! `.version` and `default` files beside them, and every `EBROOT*`
+//! directory they set.
 //!
 //! `sync` copies the paths of a plan with rsync, or writes them to standard
 //! output as a tar stream for hosts that cannot reach each other. The
@@ -30,9 +34,11 @@ const cli = common.cli;
 const proc = common.proc;
 const Allocator = std.mem.Allocator;
 
-/// Refused before anything ran: usage, a missing repository, mirror or tool.
+/// Refused before anything ran: usage, a malformed, absent or foreign target, a
+/// missing repository, mirror or tool, or a repository path already present.
 pub const status_refused: u8 = 2;
-/// Lmod failed to load a module, or a namespace step failed.
+/// Lmod failed to load a module, a namespace step failed, or a file could
+/// not be written.
 pub const status_failed: u8 = 125;
 
 pub const default_repo = "/cvmfs/software.eessi.io";
@@ -344,20 +350,10 @@ fn addTreeExcept(a: Allocator, out: *std.ArrayList([]const u8), repo: []const u8
 
 /// The paths one target needs, relative to the repository root.
 fn targetPaths(a: Allocator, env: *const std.process.Environ.Map, repo: []const u8, version: []const u8, target: []const u8, modules: []const []const u8, out: *std.ArrayList([]const u8)) bool {
-    const arch = targetArch(target) orelse {
-        err("plan: a target is a path such as x86_64/intel/icelake, not '{s}'", .{target});
-        return false;
-    };
-    if (!std.mem.eql(u8, arch, @tagName(builtin.cpu.arch))) {
-        err("plan: {s} needs a {s} host to run its Lmod; this one is {s}", .{ target, arch, @tagName(builtin.cpu.arch) });
-        return false;
-    }
+    // cmdPlan checked the target's form, architecture and presence.
+    const arch = targetArch(target).?;
     const software = std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}", .{ repo, version, target }) catch return false;
     const all = std.fmt.allocPrint(a, "{s}/modules/all", .{software}) catch return false;
-    if (!isDir(all)) {
-        err("plan: EESSI {s} has no target {s}", .{ version, target });
-        return false;
-    }
     const lmod = std.fmt.allocPrint(a, "{s}/versions/{s}/compat/linux/{s}/usr/share/Lmod/libexec/lmod", .{ repo, version, arch }) catch return false;
 
     // A clean environment, as EESSI's init sets it, so the caller's modules
@@ -475,6 +471,21 @@ fn cmdPlan(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, r
     if (!isDir(init_dir)) {
         err("plan: {s} is missing; run plan where EESSI {s} is mounted", .{ init_dir, version });
         return status_refused;
+    }
+    for (targets.items) |t| {
+        const arch = targetArch(t) orelse {
+            err("plan: a target is a path such as x86_64/intel/icelake, not '{s}'", .{t});
+            return status_refused;
+        };
+        if (!std.mem.eql(u8, arch, @tagName(builtin.cpu.arch))) {
+            err("plan: {s} needs a {s} host to run its Lmod; this one is {s}", .{ t, arch, @tagName(builtin.cpu.arch) });
+            return status_refused;
+        }
+        const all = std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}/modules/all", .{ repo, version, t }) catch return oom();
+        if (!isDir(all)) {
+            err("plan: EESSI {s} has no target {s}", .{ version, t });
+            return status_refused;
+        }
     }
     var paths: std.ArrayList([]const u8) = .empty;
     const link = std.fmt.allocPrint(a, "{s}/host_injections", .{repo}) catch return oom();

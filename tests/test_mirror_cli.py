@@ -139,9 +139,10 @@ class MirrorPlan(unittest.TestCase):
 
     def test_plan_refuses_a_missing_target_and_a_bad_one(self):
         run = tool(["plan", "--target", f"{ARCH}/amd/zen9"], self.env)
-        self.assertEqual(run.returncode, 125)
+        self.assertEqual(run.returncode, 2)
         self.assertIn("has no target", run.stderr)
         run = tool(["plan", "--target", "icelake"], self.env)
+        self.assertEqual(run.returncode, 2)
         self.assertIn("is a path such as", run.stderr)
         run = tool(["plan"], self.env)
         self.assertEqual(run.returncode, 2)
