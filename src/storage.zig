@@ -560,6 +560,37 @@ test "a negative available-block count is no free space" {
     try testing.expect(!open.exhausted());
 }
 
+test "a negative available-block count is no free bytes for every signed pattern" {
+    var stat = StatFs{
+        .fs_type = 0,
+        .block_size = 512,
+        .blocks = 1000,
+        .blocks_free = 40,
+        .blocks_available = 0,
+        .files = 10,
+        .files_free = 9,
+        .fsid = .{ 3, 4 },
+        .name_max = 255,
+        .fragment_size = 4096,
+        .flags = 0,
+        .spare = .{ 0, 0, 0, 0 },
+    };
+    const negative = [_]i64{ -2, -100, std.math.minInt(i64), @as(i64, @bitCast(@as(u64, 1) << 63)) };
+    for (negative) |count| {
+        stat.blocks_available = @bitCast(count);
+        const got = capacityOf(stat);
+        try testing.expectEqual(@as(u64, 0), got.bytes);
+        try testing.expect(got.exhausted());
+        try testing.expectEqual(@as(u64, 9), got.inodes);
+        try testing.expect(got.inodes_counted);
+    }
+    stat.blocks_available = 3;
+    stat.fragment_size = 0;
+    const by_block = capacityOf(stat);
+    try testing.expectEqual(@as(u64, 3 * 512), by_block.bytes);
+    try testing.expect(!by_block.exhausted());
+}
+
 /// Free bytes and inodes on the file system containing `path`.
 pub fn capacity(path: []const u8) sys.Error!Capacity {
     var path_buf: [sys.path_max:0]u8 = undefined;
