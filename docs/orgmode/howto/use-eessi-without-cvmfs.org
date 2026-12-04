@@ -11,7 +11,7 @@ On a cluster without a CernVM-FS client, and without root, =eb-local mirror= cop
 - On the cluster, unprivileged user namespaces, which most distributions allow.
   Once a copy exists, =eb-local mirror exec --mirror DIR -- true= checks it: where they are disabled it exits 125 and names the step, for example
   =eb-local: mirror: exec: unshare: ...= followed by =this kernel or site does not let an unprivileged user create a user namespace=.
-- Space for the copy: the foss toolchain, EasyBuild and EESSI-extend for two CPU targets take about 10 GB, of which the compatibility layer is 1.4 GB.
+- Space for the copy: the foss toolchain, EasyBuild and EESSI-extend for two CPU targets took 11 GB, of which the compatibility layer is 1.4 GB.
 
 * Find the CPU targets
 

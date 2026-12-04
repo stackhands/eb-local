@@ -242,6 +242,16 @@ class MirrorExec(unittest.TestCase):
         self.assertFalse(Path("/eb-local-mirror-test").exists())
         self.assertEqual(self.staging(), [])
 
+    def test_an_empty_mount_point_at_the_repository_path_is_covered(self):
+        # A CernVM-FS client that does not mount this repository leaves an
+        # empty directory there; the copy goes over it.
+        empty = self.root / "empty-mount-point"
+        empty.mkdir()
+        run = tool(["exec", "--mirror", str(self.mirror), "--", "cat", f"{empty}/versions/v/hello"],
+                   dict(self.env, EESSI_CVMFS_REPO=str(empty)))
+        self.assertEqual((run.returncode, run.stdout), (0, "from the mirror\n"), run.stderr)
+        self.assertEqual(list(empty.iterdir()), [])
+
     def staging(self):
         return [p for p in self.root.iterdir() if p.name.startswith("eb-local-mirror.")]
 
@@ -390,7 +400,11 @@ class MirrorExec(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         run = tool(["exec", "--mirror", str(self.root), "--", "true"], self.env)
         self.assertIn("holds no versions directory", run.stderr)
-        run = tool(["exec", "--mirror", str(self.mirror), "--", "true"], dict(self.env, EESSI_CVMFS_REPO=str(self.root)))
+        live = self.root / "live"
+        (live / "versions" / "v" / "init").mkdir(parents=True)
+        run = tool(["exec", "--mirror", str(self.mirror), "--", "true"],
+                   dict(self.env, EESSI_CVMFS_REPO=str(live), EESSI_VERSION="v"))
+        self.assertEqual(run.returncode, 2)
         self.assertIn("already present", run.stderr)
         run = tool(["exec", "--mirror", str(self.mirror)], self.env)
         self.assertIn("name a command", run.stderr)

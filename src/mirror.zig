@@ -86,7 +86,7 @@ pub fn run(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
     const rest = args[1..];
     if (std.mem.eql(u8, action, "plan")) return cmdPlan(a, env, cwd, repo, version, rest);
     if (std.mem.eql(u8, action, "sync")) return cmdSync(a, env, envp, repo, rest);
-    if (std.mem.eql(u8, action, "exec")) return cmdExec(a, env, envp, cwd, repo, rest);
+    if (std.mem.eql(u8, action, "exec")) return cmdExec(a, env, envp, cwd, repo, version, rest);
     err("unknown action '{s}'; use plan, sync or exec", .{action});
     return status_refused;
 }
@@ -1000,7 +1000,7 @@ fn reapGroup(pgid: linux.pid_t) void {
     }
 }
 
-fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, cwd: []const u8, repo: []const u8, args: []const []const u8) u8 {
+fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, cwd: []const u8, repo: []const u8, version: []const u8, args: []const []const u8) u8 {
     var mirror_arg: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -1038,7 +1038,11 @@ fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
         err("exec: {s} holds no versions directory; fill it with eb-local mirror sync", .{mirror});
         return status_refused;
     }
-    if (isDir(repo)) {
+    // A live repository has its version's init tree. An empty mount point
+    // left by a CernVM-FS client that does not mount this repository is
+    // covered by the copy like any other path.
+    const live = std.fmt.allocPrint(a, "{s}/versions/{s}/init", .{ repo, version }) catch return oom();
+    if (isDir(live)) {
         err("exec: {s} is already present on this host; run the command without a mirror", .{repo});
         return status_refused;
     }
