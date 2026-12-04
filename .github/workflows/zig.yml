@@ -62,7 +62,7 @@ jobs:
           bin_dir="$install_dir/${archive%.tar.xz}"
           "$bin_dir/eb-stack" --version | grep -Fx "eb-stack 0.8.0"
           echo "$bin_dir" >> "$GITHUB_PATH"
-      - run: zig fmt --check src build.zig
+      - run: zig fmt --check src build.zig tests/cli
       - name: Run the Zig unit tests and fail when virtiofsd is missing
         run: |
           set -euo pipefail
@@ -71,6 +71,7 @@ jobs:
           zig build unit --summary all 2>&1 | tee "$log"
           ! grep -Fq 'virtiofsd is not installed' "$log"
       - run: zig build -Dtest-ops=true
+      - run: EB_LOCAL_REQUIRE_TOOLS=1 zig build -Dtest-ops=true cli --summary all
       # tests/site is not a package, so this discover leaves out
       # tests/site/test_dev_locked_eessi.py. The live-eessi job runs
       # that file. A missing mount fails the file.

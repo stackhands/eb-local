@@ -91,7 +91,37 @@ pub fn build(b: *std.Build) void {
     suite.setCwd(b.path("."));
     suite.stdio = .inherit;
 
+    // Command-line tests written in Zig. They run the same test-ops binary
+    // the Python suite runs, and zig build test runs them too.
+    const double_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/double.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const double_exe = b.addExecutable(.{ .name = "eb-double", .root_module = double_mod });
+    const cli_options = b.addOptions();
+    cli_options.addOptionPath("suite_exe", suite_exe.getEmittedBin());
+    cli_options.addOptionPath("eb_double", double_exe.getEmittedBin());
+    cli_options.addOptionPathDirectory("repo_root", b.path("."));
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/main.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "build_options", .module = cli_options.createModule() },
+        },
+    });
+    const cli_tests = b.addTest(.{ .root_module = cli_mod });
+    const cli_run = b.addRunArtifact(cli_tests);
+    cli_run.step.dependOn(&suite_exe.step);
+    cli_run.step.dependOn(&double_exe.step);
+    cli_run.setCwd(b.path("."));
+
+    const cli_step = b.step("cli", "Run the command-line tests written in Zig");
+    cli_step.dependOn(&cli_run.step);
+
     const test_step = b.step("test", "Run the unit tests and the command-line suite against the binary");
     test_step.dependOn(&b.addRunArtifact(unit).step);
     test_step.dependOn(&suite.step);
+    test_step.dependOn(cli_step);
 }
