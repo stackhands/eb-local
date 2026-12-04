@@ -93,6 +93,8 @@ class MirrorPlan(unittest.TestCase):
         (tree / ".lmod" / "cache").mkdir(parents=True)
         (tree / ".lmod" / "lmodrc.lua").write_text("-- rc\n")
         (self.repo / "host_injections").symlink_to("/opt/eessi")
+        (self.repo / "defaults" / "compat" / "etc").mkdir(parents=True)
+        (self.repo / "defaults" / "compat" / "etc" / "resolv.conf").symlink_to("/etc/resolv.conf")
         self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.root),
                     "EESSI_CVMFS_REPO": str(self.repo), "EESSI_VERSION": VERSION}
 
@@ -104,6 +106,7 @@ class MirrorPlan(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         tree = f"versions/{VERSION}/software/linux/{TARGET}"
         self.assertEqual(run.stdout.splitlines(), sorted([
+            "defaults",
             "host_injections",
             f"init/modules/EESSI/{VERSION}.lua",
             f"versions/{VERSION}/compat/linux/{ARCH}/bin",
@@ -118,7 +121,7 @@ class MirrorPlan(unittest.TestCase):
             f"{tree}/software/FFTW/3.3.10",
             f"{tree}/software/foss/2026.1",
         ]))
-        self.assertIn("13 paths for 1 target(s)", run.stderr)
+        self.assertIn("14 paths for 1 target(s)", run.stderr)
         self.assertNotIn("repos", run.stdout)
         self.assertNotIn("share/man", run.stdout)
 

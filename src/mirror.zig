@@ -3,7 +3,9 @@
 //! `plan` runs where EESSI is mounted. For each CPU target it starts the
 //! repository's own Lmod in its python mode, loads the EESSI module, then
 //! the named modules, and lists, relative to the repository root, every
-//! path they need: the root's `host_injections` link, the version's init
+//! path they need: the root's `host_injections` link, the root's `defaults`
+//! tree, through which the compatibility layer reaches the host's
+//! `/etc/resolv.conf`, `/etc/passwd` and the like, the version's init
 //! tree, the compatibility layer of the target's architecture without the
 //! subtrees only Gentoo's package tools read (`var/db/repos`, `var/cache`,
 //! `usr/share/doc`, `usr/share/gtk-doc`, `usr/share/info`, `usr/share/man`),
@@ -492,6 +494,11 @@ fn cmdPlan(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, r
     if (fsx.statAt(fsx.cwd, link, false)) |st| {
         if (st.isLink()) paths.append(a, "host_injections") catch return oom();
     } else |_| {}
+    // The compatibility layer's etc/resolv.conf, nsswitch.conf, hosts and
+    // passwd are links into defaults/compat, whose links name the host's own
+    // files; without it a program on the copy cannot resolve a host name.
+    const defaults = std.fmt.allocPrint(a, "{s}/defaults", .{repo}) catch return oom();
+    if (isDir(defaults)) paths.append(a, "defaults") catch return oom();
     paths.append(a, std.fmt.allocPrint(a, "versions/{s}/init", .{version}) catch return oom()) catch return oom();
     for (targets.items) |t| {
         if (!targetPaths(a, env, repo, version, t, modules.items, &paths)) return status_failed;

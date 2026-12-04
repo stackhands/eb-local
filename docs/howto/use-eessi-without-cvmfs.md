@@ -44,6 +44,7 @@ eb-local: mirror plan: N paths for 2 target(s) of EESSI 2026.06
 The plan is a list of paths under the repository root, one per line, which you can read before copying anything:
 
 ```text
+defaults
 host_injections
 init/modules/EESSI/2026.06.lua
 versions/2026.06/compat/linux/x86_64/bin
