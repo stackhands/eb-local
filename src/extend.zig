@@ -276,6 +276,18 @@ const script_after =
     \\  echo "  The install variable did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. ${see}" >&2
     \\  exit 2
     \\fi
+    \\# An eb from an isolated install (uv tool, pipx) stands beside the only
+    \\# python that imports easybuild, and its launcher searches PATH instead.
+    \\if [ -z "${EB_PYTHON:-}" ]; then
+    \\  eb_launcher=$(command -v eb 2>/dev/null) || eb_launcher=
+    \\  if [ -n "$eb_launcher" ]; then
+    \\    eb_launcher=$(readlink -f "$eb_launcher" 2>/dev/null) || eb_launcher=
+    \\    eb_beside=${eb_launcher%/*}/python
+    \\    if [ -n "$eb_launcher" ] && [ -x "$eb_beside" ] && "$eb_beside" -c 'import easybuild.main' 2>/dev/null; then
+    \\      export EB_PYTHON=$eb_beside
+    \\    fi
+    \\  fi
+    \\fi
     \\trap - INT
     \\exec eb "$@"
 ;
@@ -569,6 +581,32 @@ test "without a version it loads the current EESSI" {
     const path = envVar(out.stdout, "PATH").?;
     try testing.expect(std.mem.startsWith(u8, path, compat));
     try testing.expectEqualStrings("0077", firstLine(out.stdout));
+}
+
+test "an eb beside a python that imports easybuild runs with that python" {
+    var r = try Run.init();
+    defer r.deinit();
+    try r.fake("2026.06", null);
+    try r.write("bin/python", "#!/bin/sh\nexit 0\n", 0o755);
+    const out = try r.launch(&.{});
+    try ok(out);
+    const beside = try std.fs.path.join(r.arena.allocator(), &.{ r.root, "bin", "python" });
+    try testing.expectEqualStrings(beside, envVar(out.stdout, "EB_PYTHON").?);
+}
+
+test "a python beside eb that lacks easybuild or a set EB_PYTHON is left alone" {
+    var r = try Run.init();
+    defer r.deinit();
+    try r.fake("2026.06", null);
+    try r.write("bin/python", "#!/bin/sh\nexit 1\n", 0o755);
+    const out = try r.launch(&.{});
+    try ok(out);
+    try testing.expect(envVar(out.stdout, "EB_PYTHON") == null);
+    try r.write("bin/python", "#!/bin/sh\nexit 0\n", 0o755);
+    try put(&r.env, "EB_PYTHON", "/opt/chosen/python");
+    const kept_out = try r.launch(&.{});
+    try ok(kept_out);
+    try testing.expectEqualStrings("/opt/chosen/python", envVar(kept_out.stdout, "EB_PYTHON").?);
 }
 
 test "the compat layer comes from the init" {

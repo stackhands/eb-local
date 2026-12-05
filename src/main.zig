@@ -5497,6 +5497,18 @@ const build_script_tail =
     \\            ;;
     \\    esac
     \\fi
+    \\# An eb from an isolated install (uv tool, pipx) stands beside the only
+    \\# python that imports easybuild, and its launcher searches PATH instead.
+    \\if [ -z "${EB_PYTHON:-}" ]; then
+    \\    eb_launcher=$(command -v eb 2>/dev/null) || eb_launcher=
+    \\    if [ -n "$eb_launcher" ]; then
+    \\        eb_launcher=$(readlink -f "$eb_launcher" 2>/dev/null) || eb_launcher=
+    \\        eb_beside=${eb_launcher%/*}/python
+    \\        if [ -n "$eb_launcher" ] && [ -x "$eb_beside" ] && "$eb_beside" -c 'import easybuild.main' 2>/dev/null; then
+    \\            export EB_PYTHON=$eb_beside
+    \\        fi
+    \\    fi
+    \\fi
     \\trap - INT
     \\exec eb "$@"
 ;
