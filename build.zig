@@ -113,6 +113,7 @@ pub fn build(b: *std.Build) void {
     });
     const cli_tests = b.addTest(.{ .root_module = cli_mod });
     const cli_run = b.addRunArtifact(cli_tests);
+    cli_run.has_side_effects = true;
     cli_run.step.dependOn(&suite_exe.step);
     cli_run.step.dependOn(&double_exe.step);
     cli_run.setCwd(b.path("."));
