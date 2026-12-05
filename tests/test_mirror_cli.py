@@ -88,6 +88,7 @@ class MirrorPlan(unittest.TestCase):
         for kept in ("var/db/pkg/sys-libs", "usr/lib64", "usr/share/man/man1"):
             (compat / kept).mkdir(parents=True)
         (compat / "var" / "db" / "repos" / "gentoo").mkdir(parents=True)
+        (compat / "var" / "db" / ".pkg.portage_lockfile").write_text("")
         (compat / "bin").mkdir()
         tree = versions / "software" / "linux" / TARGET
         (tree / "modules" / "all" / "EESSI-extend").mkdir(parents=True)
@@ -124,6 +125,7 @@ class MirrorPlan(unittest.TestCase):
         ]))
         self.assertIn("14 paths for 1 target(s)", run.stderr)
         self.assertNotIn("repos", run.stdout)
+        self.assertNotIn("portage_lockfile", run.stdout)
         self.assertNotIn("share/man", run.stdout)
 
     def test_plan_writes_the_output_file(self):
@@ -155,6 +157,59 @@ class MirrorPlan(unittest.TestCase):
         run = tool(["plan", "--target", TARGET], dict(self.env, EESSI_CVMFS_REPO=str(self.root / "absent")))
         self.assertEqual(run.returncode, 2)
         self.assertIn("run plan where EESSI", run.stderr)
+
+
+@unittest.skipUnless(binary.ZIG, "mirror is part of the Zig build")
+class MirrorMissing(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.copy = self.root / "copy"
+        (self.copy / "versions" / "v" / "init").mkdir(parents=True)
+        (self.copy / "host_injections").symlink_to("/opt/absent-on-purpose")
+        self.plan = self.root / "full.plan"
+        self.plan.write_text("defaults\nhost_injections\nversions/v/init\nversions/v/software/Rust\n")
+        self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_missing_lists_what_the_copy_lacks_in_plan_order(self):
+        run = tool(["missing", "--plan", str(self.plan), "--mirror", str(self.copy)], self.env)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), ["defaults", "versions/v/software/Rust"])
+        self.assertIn("2 of 4 paths", run.stderr)
+
+    def test_a_dangling_link_counts_as_held(self):
+        run = tool(["missing", "--plan", str(self.plan), "--mirror", str(self.copy)], self.env)
+        self.assertNotIn("host_injections", run.stdout)
+
+    def test_a_complete_copy_exits_0_and_lists_nothing(self):
+        (self.copy / "defaults").mkdir()
+        (self.copy / "versions" / "v" / "software" / "Rust").mkdir(parents=True)
+        run = tool(["missing", "--plan", str(self.plan)], dict(self.env, EB_LOCAL_MIRROR=str(self.copy)))
+        self.assertEqual((run.returncode, run.stdout), (0, ""), run.stderr)
+        self.assertIn("0 of 4 paths", run.stderr)
+
+    def test_the_output_file_is_a_plan_sync_reads(self):
+        run = tool(["missing", "--plan", str(self.plan), "--mirror", str(self.copy), "--output", "topup.plan"],
+                   self.env, cwd=self.root)
+        self.assertEqual((run.returncode, run.stdout), (1, ""), run.stderr)
+        self.assertEqual((self.root / "topup.plan").read_text(), "defaults\nversions/v/software/Rust\n")
+
+    def test_missing_refuses_without_a_plan_or_a_copy(self):
+        run = tool(["missing", "--mirror", str(self.copy)], self.env)
+        self.assertEqual(run.returncode, 2)
+        run = tool(["missing", "--plan", str(self.plan)], self.env)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("EB_LOCAL_MIRROR", run.stderr)
+        run = tool(["missing", "--plan", str(self.plan), "--mirror", str(self.root / "absent")], self.env)
+        self.assertEqual(run.returncode, 2)
+        bad = self.root / "bad.plan"
+        bad.write_text("../etc\n")
+        run = tool(["missing", "--plan", str(bad), "--mirror", str(self.copy)], self.env)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("not a path inside the repository", run.stderr)
 
 
 @unittest.skipUnless(binary.ZIG, "mirror is part of the Zig build")
@@ -394,6 +449,17 @@ class MirrorExec(unittest.TestCase):
         self.assertIn("Read-only", run.stderr)
         self.assertIn("TOUCH:1", run.stdout)
         self.assertFalse((extra / "new").exists())
+
+    def test_eb_local_mirror_names_the_copy_and_the_option_wins(self):
+        run = tool(["exec", "--", "cat", f"{self.repo}/versions/v/hello"],
+                   dict(self.env, EB_LOCAL_MIRROR=str(self.mirror)))
+        self.assertEqual((run.returncode, run.stdout), (0, "from the mirror\n"), run.stderr)
+        run = tool(["exec", "--mirror", str(self.mirror), "--", "cat", f"{self.repo}/versions/v/hello"],
+                   dict(self.env, EB_LOCAL_MIRROR=str(self.root / "absent")))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        run = tool(["exec", "--", "true"], self.env)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("EB_LOCAL_MIRROR", run.stderr)
 
     def test_exec_refuses_a_missing_mirror_and_a_mounted_repository(self):
         run = tool(["exec", "--mirror", str(self.root / "absent"), "--", "true"], self.env)

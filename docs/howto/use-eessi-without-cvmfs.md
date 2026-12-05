@@ -126,6 +126,65 @@ srun -p PARTITION -c 16 -t 2:00:00 \
 
 The modules it installs load from the same `exec`, as [Load EESSI and the software you installed](load-eessi.md) describes.
 
+## Compile your own code on the copy
+
+`eb-local dev` works under `exec` as on a host with the real mount: it loads the modules and puts EasyBuild's RPATH compiler wrappers first, so what you build runs later from the same copy with no modules loaded.
+Put the build in a script and run the script under `exec`:
+
+```bash
+cat > build.sh <<'EOF'
+eval "$(eb-local dev GCC/15.2.0 Meson/1.10.2-GCCcore-15.2.0 Ninja/1.13.2-GCCcore-15.2.0)"
+meson setup build -Dbuildtype=release && ninja -C build
+EOF
+srun -p PARTITION -c 16 -t 1:00:00 eb-local mirror exec -- bash build.sh
+```
+
+Name in the plan every module the build loads.
+For modules of the GCC toolchain `dev` also loads the build environment of that toolchain, `buildenv/default-foss-2026.1` for GCC 15.2.0, so plan it as well: on a copy without it Lmod prints an error, and eb-local's RPATH wrappers stand in, with a warning that no build environment module is available.
+
+## Share one copy with a group
+
+One copy serves everyone who can read it.
+Put it where the group can read it, such as a project directory, and name it once in `EB_LOCAL_MIRROR`, from a login script or the group's module, so `exec` and `missing` need no `--mirror`:
+
+```bash
+export EB_LOCAL_MIRROR=/project/eessi-mirror
+eb-local mirror exec -- bash -c 'source /cvmfs/software.eessi.io/versions/2026.06/init/lmod/bash; module avail'
+```
+
+`--mirror DIR` still takes precedence, for a second copy.
+
+## Add modules to a copy in use
+
+A copy that jobs are reading is topped up with the paths it lacks, so nothing those jobs have open is rewritten.
+On the host with EESSI, plan every module the copy should hold, old and new, for every target it serves:
+
+```bash
+eb-local mirror plan --target x86_64/intel/cascadelake --target x86_64/intel/icelake \
+  --module foss/2026.1 --module buildenv/default-foss-2026.1 \
+  --module Rust/1.95.0-GCCcore-15.2.0 --output full.plan
+```
+
+Copy `full.plan` to the cluster and list what the copy does not have yet:
+
+```bash
+eb-local mirror missing --plan full.plan --output topup.plan
+```
+
+```text
+eb-local: mirror missing: 32 of 195 paths of full.plan are absent from /project/eessi-mirror
+```
+
+The status is 1 while a path is absent and 0 once the copy holds them all, so a script can check a copy before it runs a job.
+Bring `topup.plan` back to the host with EESSI and copy those paths, as in [Copy it](#org5c038ef):
+
+```bash
+ssh eessi-host eb-local mirror sync --plan topup.plan - | ssh cluster tar -C /project/eessi-mirror -xf -
+```
+
+A path counts as held when it exists in the copy, so a copy that stopped part-way through a directory still lists that directory as held.
+Copy that directory again with a plan that names it, after the jobs reading it have finished.
+
 ## What the copy does not do
 
 -   The copy is read-only, so EasyBuild installs into a prefix outside it, such as one under your home or project directory, which `exec` leaves writable.
@@ -134,3 +193,6 @@ The modules it installs load from the same `exec`, as [Load EESSI and the softwa
 -   Inside `exec` your supplementary groups and files owned by other users show as `65534`: an unprivileged user namespace maps only your own uid and gid.
     The kernel still checks access with your real groups, so only programs that compare group ids themselves see a difference.
 -   A library that a module's programs link to but that no loaded module names is absent; plan with the module that provides it as another `--module`.
+-   On an automounted directory, such as a `/proj` served by autofs, the kernel does not mount on behalf of `exec`'s namespace.
+    Directories already mounted outside, such as `/proj/yourgroup`, work as before; a name that is neither mounted nor present fails with `Operation not permitted` instead of `No such file or directory`.
+    A tool that searches parent directories for a configuration file can stop on that error: uv does at `/proj/uv.toml`, and `UV_NO_CONFIG=1` keeps it from searching.

@@ -217,9 +217,13 @@ const usage_text =
     \\                                       named modules need for each CPU target
     \\  eb-local mirror sync --plan FILE DEST
     \\                                       copy them with rsync, or as a tar stream to - (stdout)
-    \\  eb-local mirror exec --mirror DIR [--] COMMAND...
+    \\  eb-local mirror missing --plan FILE [--mirror DIR] [--output FILE]
+    \\                                       list the paths of a plan that a copy lacks, a plan
+    \\                                       that tops the copy up without rewriting it
+    \\  eb-local mirror exec [--mirror DIR] [--] COMMAND...
     \\                                       run COMMAND with the copy read-only at the EESSI path,
-    \\                                       in a user namespace, on a host without CernVM-FS
+    \\                                       in a user namespace, on a host without CernVM-FS;
+    \\                                       EB_LOCAL_MIRROR names the copy without --mirror
     \\  eb-local help | --version
     \\
     \\Every configured command, including eb, takes --profile NAME, --project DIR

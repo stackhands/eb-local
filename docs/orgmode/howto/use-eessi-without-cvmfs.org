@@ -124,6 +124,65 @@ srun -p PARTITION -c 16 -t 2:00:00 \
 
 The modules it installs load from the same =exec=, as [[file:load-eessi.org][Load EESSI and the software you installed]] describes.
 
+* Compile your own code on the copy
+
+=eb-local dev= works under =exec= as on a host with the real mount: it loads the modules and puts EasyBuild's RPATH compiler wrappers first, so what you build runs later from the same copy with no modules loaded.
+Put the build in a script and run the script under =exec=:
+
+#+begin_src bash
+cat > build.sh <<'EOF'
+eval "$(eb-local dev GCC/15.2.0 Meson/1.10.2-GCCcore-15.2.0 Ninja/1.13.2-GCCcore-15.2.0)"
+meson setup build -Dbuildtype=release && ninja -C build
+EOF
+srun -p PARTITION -c 16 -t 1:00:00 eb-local mirror exec -- bash build.sh
+#+end_src
+
+Name in the plan every module the build loads.
+For modules of the GCC toolchain =dev= also loads the build environment of that toolchain, =buildenv/default-foss-2026.1= for GCC 15.2.0, so plan it as well: on a copy without it Lmod prints an error, and eb-local's RPATH wrappers stand in, with a warning that no build environment module is available.
+
+* Share one copy with a group
+
+One copy serves everyone who can read it.
+Put it where the group can read it, such as a project directory, and name it once in =EB_LOCAL_MIRROR=, from a login script or the group's module, so =exec= and =missing= need no =--mirror=:
+
+#+begin_src bash
+export EB_LOCAL_MIRROR=/project/eessi-mirror
+eb-local mirror exec -- bash -c 'source /cvmfs/software.eessi.io/versions/2026.06/init/lmod/bash; module avail'
+#+end_src
+
+=--mirror DIR= still takes precedence, for a second copy.
+
+* Add modules to a copy in use
+
+A copy that jobs are reading is topped up with the paths it lacks, so nothing those jobs have open is rewritten.
+On the host with EESSI, plan every module the copy should hold, old and new, for every target it serves:
+
+#+begin_src bash
+eb-local mirror plan --target x86_64/intel/cascadelake --target x86_64/intel/icelake \
+  --module foss/2026.1 --module buildenv/default-foss-2026.1 \
+  --module Rust/1.95.0-GCCcore-15.2.0 --output full.plan
+#+end_src
+
+Copy =full.plan= to the cluster and list what the copy does not have yet:
+
+#+begin_src bash
+eb-local mirror missing --plan full.plan --output topup.plan
+#+end_src
+
+#+begin_example
+eb-local: mirror missing: 32 of 195 paths of full.plan are absent from /project/eessi-mirror
+#+end_example
+
+The status is 1 while a path is absent and 0 once the copy holds them all, so a script can check a copy before it runs a job.
+Bring =topup.plan= back to the host with EESSI and copy those paths, as in [[*Copy it][Copy it]]:
+
+#+begin_src bash
+ssh eessi-host eb-local mirror sync --plan topup.plan - | ssh cluster tar -C /project/eessi-mirror -xf -
+#+end_src
+
+A path counts as held when it exists in the copy, so a copy that stopped part-way through a directory still lists that directory as held.
+Copy that directory again with a plan that names it, after the jobs reading it have finished.
+
 * What the copy does not do
 
 - The copy is read-only, so EasyBuild installs into a prefix outside it, such as one under your home or project directory, which =exec= leaves writable.

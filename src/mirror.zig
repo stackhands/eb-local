@@ -20,6 +20,11 @@
 //! `etc/ssl/private`, that no user can read on the real mount either; tar
 //! warns and goes on, and rsync exits 23 after copying everything else.
 //!
+//! `missing` runs on the host that holds a copy. It prints the paths of a
+//! plan that the copy does not have yet, so one copy that a group shares is
+//! topped up with a plan of only those paths, and a copy other jobs are
+//! reading is never rewritten.
+//!
 //! `exec` runs a command with a copy mounted read-only at the repository
 //! path, mounts inside the copy included. EESSI's binaries name their loader
 //! and libraries by that absolute path, so the copy cannot be used from
@@ -53,11 +58,14 @@ pub const default_version = "2026.06";
 const usage =
     \\usage: eb-local mirror plan --target CPU [--target CPU ...] [--module NAME ...] [--output FILE]
     \\       eb-local mirror sync --plan FILE DEST
-    \\       eb-local mirror exec --mirror DIR [--] COMMAND [ARGUMENT ...]
+    \\       eb-local mirror missing --plan FILE [--mirror DIR] [--output FILE]
+    \\       eb-local mirror exec [--mirror DIR] [--] COMMAND [ARGUMENT ...]
     \\
     \\EESSI_CVMFS_REPO and EESSI_VERSION choose the repository path and version
     \\(default /cvmfs/software.eessi.io and 2026.06). DEST of sync is a directory,
     \\an rsync destination such as host:/path, or - for a tar stream on stdout.
+    \\EB_LOCAL_MIRROR names the copy when --mirror is not given. missing exits 1
+    \\when the copy lacks a path of the plan and 0 when it has them all.
     \\
 ;
 
@@ -86,8 +94,9 @@ pub fn run(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
     const rest = args[1..];
     if (std.mem.eql(u8, action, "plan")) return cmdPlan(a, env, cwd, repo, version, rest);
     if (std.mem.eql(u8, action, "sync")) return cmdSync(a, env, envp, repo, rest);
+    if (std.mem.eql(u8, action, "missing")) return cmdMissing(a, env, cwd, rest);
     if (std.mem.eql(u8, action, "exec")) return cmdExec(a, env, envp, cwd, repo, version, rest);
-    err("unknown action '{s}'; use plan, sync or exec", .{action});
+    err("unknown action '{s}'; use plan, sync, missing or exec", .{action});
     return status_refused;
 }
 
@@ -336,6 +345,8 @@ fn addTreeExcept(a: Allocator, out: *std.ArrayList([]const u8), repo: []const u8
         err("plan: cannot read {s}", .{dir});
         return false;
     }) |e| {
+        // Portage's lock files are root-only and hold nothing a user reads.
+        if (portageLock(e.name)) continue;
         const child = std.fmt.allocPrint(a, "{s}/{s}", .{ rel, e.name }) catch return false;
         var skip = false;
         var below: std.ArrayList([]const u8) = .empty;
@@ -352,6 +363,19 @@ fn addTreeExcept(a: Allocator, out: *std.ArrayList([]const u8), repo: []const u8
         }
     }
     return true;
+}
+
+/// A lock file Portage leaves beside its databases, such as
+/// `.pkg.portage_lockfile`: readable by root only, on the real mount too.
+pub fn portageLock(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".portage_lockfile");
+}
+
+test "portageLock names only Portage's lock files" {
+    try std.testing.expect(portageLock(".pkg.portage_lockfile"));
+    try std.testing.expect(portageLock(".world.portage_lockfile"));
+    try std.testing.expect(!portageLock("pkg"));
+    try std.testing.expect(!portageLock("portage_lockfile.txt"));
 }
 
 /// The paths one target needs, relative to the repository root.
@@ -510,23 +534,30 @@ fn cmdPlan(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, r
     const reduced = reducePaths(a, paths.items) catch return oom();
     var text: std.ArrayList(u8) = .empty;
     for (reduced) |p| text.print(a, "{s}\n", .{p}) catch return oom();
-    if (output) |o| {
-        const abs = if (o.len > 0 and o[0] == '/') o else std.fmt.allocPrint(a, "{s}/{s}", .{ cwd, o }) catch return oom();
-        const dir = std.fs.path.dirname(abs) orelse "/";
-        const dfd = fsx.openDir(fsx.cwd, dir, true) catch |e| {
-            err("plan: cannot open {s}: {s}", .{ dir, sys.describe(e) });
-            return status_failed;
-        };
-        defer sys.close(dfd);
-        common.atomic.atomicWriteAt(a, dfd, std.fs.path.basename(abs), text.items, 0o644) catch |e| {
-            err("plan: cannot write {s}: {s}", .{ abs, @errorName(e) });
-            return status_failed;
-        };
-    } else {
-        sys.writeAll(1, text.items) catch return status_failed;
-    }
+    if (writeList(a, cwd, output, text.items, "plan")) |status| return status;
     cli.err("eb-local: mirror plan: {d} paths for {d} target(s) of EESSI {s}\n", .{ reduced.len, targets.items.len, version });
     return 0;
+}
+
+/// Write `text` atomically to `output`, relative to `cwd`, or to standard
+/// output when there is none. Null on success, else the status to return.
+fn writeList(a: Allocator, cwd: []const u8, output: ?[]const u8, text: []const u8, action: []const u8) ?u8 {
+    const o = output orelse {
+        sys.writeAll(1, text) catch return status_failed;
+        return null;
+    };
+    const abs = if (o.len > 0 and o[0] == '/') o else std.fmt.allocPrint(a, "{s}/{s}", .{ cwd, o }) catch return oom();
+    const dir = std.fs.path.dirname(abs) orelse "/";
+    const dfd = fsx.openDir(fsx.cwd, dir, true) catch |e| {
+        err("{s}: cannot open {s}: {s}", .{ action, dir, sys.describe(e) });
+        return status_failed;
+    };
+    defer sys.close(dfd);
+    common.atomic.atomicWriteAt(a, dfd, std.fs.path.basename(abs), text, 0o644) catch |e| {
+        err("{s}: cannot write {s}: {s}", .{ action, abs, @errorName(e) });
+        return status_failed;
+    };
+    return null;
 }
 
 // ---------------------------------------------------------------- sync
@@ -549,6 +580,128 @@ test "safePlanPath refuses absolute, dotted and empty components" {
     try std.testing.expect(!safePlanPath("versions/../../etc"));
     try std.testing.expect(!safePlanPath("versions//init"));
     try std.testing.expect(!safePlanPath(""));
+}
+
+/// The paths a plan file lists, each checked with `safePlanPath`, or null
+/// after a message naming `action` when the file cannot be read, lists a
+/// path outside the repository, or lists none.
+fn readPlan(a: Allocator, pf: []const u8, action: []const u8) ?[]const []const u8 {
+    const opened = fsx.openRegular(fsx.cwd, pf, true) catch |e| {
+        err("{s}: cannot open {s}: {s}", .{ action, pf, sys.describe(e) });
+        return null;
+    };
+    defer sys.close(opened.fd);
+    const text = fsx.readAll(a, opened.fd, 16 << 20) catch {
+        err("{s}: cannot read {s}", .{ action, pf });
+        return null;
+    };
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (!safePlanPath(line)) {
+            err("{s}: {s} lists '{s}', which is not a path inside the repository", .{ action, pf, line });
+            return null;
+        }
+        out.append(a, line) catch {
+            _ = oom();
+            return null;
+        };
+    }
+    if (out.items.len == 0) {
+        err("{s}: {s} lists no paths", .{ action, pf });
+        return null;
+    }
+    return out.items;
+}
+
+/// The copy `--mirror` names, else `EB_LOCAL_MIRROR`.
+fn mirrorDir(arg: ?[]const u8, env: *const std.process.Environ.Map) ?[]const u8 {
+    return nonEmpty(arg) orelse nonEmpty(env.get("EB_LOCAL_MIRROR"));
+}
+
+// ---------------------------------------------------------------- missing
+
+/// The entries of `plan` that `has` reports absent, in plan order.
+pub fn absentPaths(a: Allocator, plan: []const []const u8, ctx: anytype, comptime has: fn (@TypeOf(ctx), []const u8) bool) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(a);
+    for (plan) |p| if (!has(ctx, p)) try out.append(a, p);
+    return out.toOwnedSlice(a);
+}
+
+test "absentPaths keeps plan order and drops what the copy has" {
+    const Have = struct {
+        fn has(set: []const []const u8, p: []const u8) bool {
+            for (set) |x| if (std.mem.eql(u8, x, p)) return true;
+            return false;
+        }
+    };
+    const plan = [_][]const u8{ "defaults", "versions/2026.06/init", "host_injections", "versions/2026.06/software/x" };
+    const have = [_][]const u8{ "defaults", "host_injections" };
+    const got = try absentPaths(std.testing.allocator, &plan, @as([]const []const u8, &have), Have.has);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("versions/2026.06/init", got[0]);
+    try std.testing.expectEqualStrings("versions/2026.06/software/x", got[1]);
+}
+
+const CopyRoot = struct {
+    dir: []const u8,
+    a: Allocator,
+};
+
+/// The copy holds `rel` when the path exists there; a symlink counts as
+/// itself, as sync copies it.
+fn copyHas(root: CopyRoot, rel: []const u8) bool {
+    const full = std.fmt.allocPrint(root.a, "{s}/{s}", .{ root.dir, rel }) catch return false;
+    _ = fsx.statAt(fsx.cwd, full, false) catch return false;
+    return true;
+}
+
+fn cmdMissing(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, args: []const []const u8) u8 {
+    var plan_file: ?[]const u8 = null;
+    var mirror_arg: ?[]const u8 = null;
+    var output: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (optionValue(args, &i, "--plan")) |v| {
+            plan_file = v;
+        } else if (optionValue(args, &i, "--mirror")) |v| {
+            mirror_arg = v;
+        } else if (optionValue(args, &i, "--output")) |v| {
+            output = v;
+        } else if (isOption(x, "--plan") or isOption(x, "--mirror") or isOption(x, "--output")) {
+            err("missing: {s} needs a value", .{x});
+            return status_refused;
+        } else {
+            err("missing: unknown argument '{s}'", .{x});
+            return status_refused;
+        }
+    }
+    const pf = plan_file orelse {
+        err("missing: --plan names the file mirror plan wrote", .{});
+        return status_refused;
+    };
+    const m = mirrorDir(mirror_arg, env) orelse {
+        err("missing: --mirror or EB_LOCAL_MIRROR names the copy", .{});
+        return status_refused;
+    };
+    if (!isDir(m)) {
+        err("missing: {s} is not a directory", .{m});
+        return status_refused;
+    }
+    const plan = readPlan(a, pf, "missing") orelse return status_refused;
+    const absent = absentPaths(a, plan, CopyRoot{ .dir = m, .a = a }, copyHas) catch return oom();
+    var text: std.ArrayList(u8) = .empty;
+    for (absent) |p| {
+        text.appendSlice(a, p) catch return oom();
+        text.append(a, '\n') catch return oom();
+    }
+    if (writeList(a, cwd, output, text.items, "missing")) |status| return status;
+    cli.err("eb-local: mirror missing: {d} of {d} paths of {s} are absent from {s}\n", .{ absent.len, plan.len, pf, m });
+    return if (absent.len == 0) 0 else 1;
 }
 
 fn cmdSync(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, repo: []const u8, args: []const []const u8) u8 {
@@ -580,29 +733,7 @@ fn cmdSync(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, r
         err("sync: name a destination directory, an rsync destination, or - for a tar stream", .{});
         return status_refused;
     };
-    const opened = fsx.openRegular(fsx.cwd, pf, true) catch |e| {
-        err("sync: cannot open {s}: {s}", .{ pf, sys.describe(e) });
-        return status_refused;
-    };
-    defer sys.close(opened.fd);
-    const text = fsx.readAll(a, opened.fd, 16 << 20) catch {
-        err("sync: cannot read {s}", .{pf});
-        return status_refused;
-    };
-    var count: usize = 0;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        if (!safePlanPath(line)) {
-            err("sync: {s} lists '{s}', which is not a path inside the repository", .{ pf, line });
-            return status_refused;
-        }
-        count += 1;
-    }
-    if (count == 0) {
-        err("sync: {s} lists no paths", .{pf});
-        return status_refused;
-    }
+    _ = readPlan(a, pf, "sync") orelse return status_refused;
     const path_env = env.get("PATH") orelse "/usr/bin:/bin";
     const files_from = std.fmt.allocPrint(a, "--files-from={s}", .{pf}) catch return oom();
     const src = std.fmt.allocPrint(a, "{s}/", .{repo}) catch return oom();
@@ -1024,8 +1155,8 @@ fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
         err("exec: name a command to run", .{});
         return status_refused;
     }
-    const m = mirror_arg orelse {
-        err("exec: --mirror names the directory sync filled", .{});
+    const m = mirrorDir(mirror_arg, env) orelse {
+        err("exec: --mirror or EB_LOCAL_MIRROR names the directory sync filled", .{});
         return status_refused;
     };
     var mbuf: [sys.path_max]u8 = undefined;
