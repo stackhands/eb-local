@@ -515,7 +515,7 @@ test "doctor fails on a secret every build would stop on" {
             try expectHas(run, "FAIL secret MY_LICENCE_KEY: MY_LICENCE_SRC is not set");
             try expectHas(run, "every build stops there, whether or not it uses MY_LICENCE_KEY. Name in build.secrets the secrets builds need, or in EB_LOCAL_BUILD_SECRETS those one build needs\n");
             try expectEnds(run, "Something above says FAIL; builds stop there.");
-            const build = try fx.runTool(&.{"recipe.eb"}, &secret);
+            const build = try fx.runWrapper(&.{"recipe.eb"}, &secret);
             try expectCode(build, 2);
             try harness.expectIn(build, build.stderr, "MY_LICENCE_SRC is not set");
 
@@ -909,6 +909,89 @@ test "xdg config overlays project while the site toml still beats a legacy conf"
             try expectHas(run, "/etc/eb-local/config.toml");
             try expectHas(run, "/local/from-site-toml");
             try expectLacks(run, "/local/from-legacy-conf");
+        }
+    }.body);
+}
+
+test "withoutHostPaths hides injected site files and symlinks" {
+    var outer = try Fixture.init();
+    defer outer.deinit();
+    try harness.withInjectedSiteFile(&outer, struct {
+        fn body(fx: *Fixture) !void {
+            const init = try fx.path(&.{ "repo", "versions", "2026.06", "init", "lmod", "bash" });
+            try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(init).?);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = init, .data = "" });
+
+            // With /etc/eb-local/config.toml visible, the explicit-install check sees its project setting.
+            const exposed = try withoutSiteFile(fx, &.{.{ "EESSI_USER_INSTALL", fx.prefix }});
+            try expectHas(exposed, "/opt/eb-local-hostile-project");
+            try expectHas(exposed, "does not match configured");
+
+            // Hiding only /etc/eb-local/config.toml covers /etc/eb-local with a tmpfs.
+            try harness.withoutHostPaths(fx, &.{ "/etc/eb-local/config.toml", "/etc/eb-local.conf" }, struct {
+                fn hidden(inner: *Fixture) !void {
+                    try std.testing.expect(!harness.exists("/etc/eb-local/config.toml"));
+                    const clean = try withoutSiteFile(inner, &.{.{ "EESSI_USER_INSTALL", inner.prefix }});
+                    try expectCode(clean, 0);
+                    try expectLacks(clean, "/opt/eb-local-hostile-project");
+                    try expectLacks(clean, "does not match configured");
+                }
+            }.hidden);
+
+            // Adding /etc/eb-local.conf exercises selective omission and the /etc overlay.
+            const conf = "/etc/eb-local.conf";
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = conf, .data = "project = /opt/from-legacy\n" });
+            try harness.chmodPath(conf, 0o644);
+
+            try harness.withoutHostPaths(fx, &.{"/etc/eb-local.conf"}, struct {
+                fn onlyConf(inner: *Fixture) !void {
+                    _ = inner;
+                    try std.testing.expect(!harness.exists("/etc/eb-local.conf"));
+                    try std.testing.expect(harness.exists("/etc/eb-local/config.toml"));
+                }
+            }.onlyConf);
+
+            try harness.withoutHostPaths(fx, &.{ "/etc/eb-local/config.toml", "/etc/eb-local.conf" }, struct {
+                fn bothHidden(inner: *Fixture) !void {
+                    _ = inner;
+                    try std.testing.expect(!harness.exists("/etc/eb-local/config.toml"));
+                    try std.testing.expect(!harness.exists("/etc/eb-local.conf"));
+                }
+            }.bothHidden);
+
+            // Re-injecting drops a pre-existing /etc/eb-local.conf and a plain file at /etc/eb-local.
+            try std.Io.Dir.cwd().deleteTree(io, "/etc/eb-local");
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "/etc/eb-local", .data = "not a directory\n" });
+            try harness.withInjectedSiteFile(fx, struct {
+                fn reinjected(inner: *Fixture) !void {
+                    _ = inner;
+                    try std.testing.expect(!harness.exists("/etc/eb-local.conf"));
+                    try std.testing.expect(harness.exists("/etc/eb-local/config.toml"));
+                }
+            }.reinjected);
+
+            // Symlinks at /etc/eb-local and /etc/eb-local.conf are hidden too.
+            const target_dir = try fx.path(&.{"link-site-dir"});
+            try std.Io.Dir.cwd().createDirPath(io, target_dir);
+            try std.Io.Dir.cwd().writeFile(io, .{
+                .sub_path = try std.fs.path.join(fx.a, &.{ target_dir, "config.toml" }),
+                .data = "project = \"/opt/from-linked-dir\"\n",
+            });
+            const target_conf = try fx.path(&.{"link-site.conf"});
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_conf, .data = "project = /opt/from-linked-conf\n" });
+            try std.Io.Dir.cwd().deleteFile(io, "/etc/eb-local");
+            try std.Io.Dir.cwd().deleteFile(io, "/etc/eb-local.conf");
+            try std.Io.Dir.cwd().symLink(io, target_dir, "/etc/eb-local", .{});
+            try std.Io.Dir.cwd().symLink(io, target_conf, "/etc/eb-local.conf", .{});
+
+            try harness.withoutHostPaths(fx, &.{ "/etc/eb-local/config.toml", "/etc/eb-local.conf" }, struct {
+                fn linksHidden(inner: *Fixture) !void {
+                    _ = inner;
+                    try std.testing.expect(!harness.exists("/etc/eb-local/config.toml"));
+                    try std.testing.expect(!harness.exists("/etc/eb-local"));
+                    try std.testing.expect(!harness.exists("/etc/eb-local.conf"));
+                }
+            }.linksHidden);
         }
     }.body);
 }
