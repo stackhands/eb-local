@@ -4594,6 +4594,11 @@ fn sudoRemove(a: Allocator, path: []const u8) void {
 }
 
 fn modeShare(a: Allocator, prefix: []const u8, mode: linux.mode_t, flag_mode: []const u8) !void {
+    // The share is chowned to nobody, which takes root.
+    if (!sudoOk(a)) {
+        std.debug.print("mode {s}: skipped, sudo is unavailable\n", .{flag_mode});
+        return error.SkipZigTest;
+    }
     const parent = try fsx.mkdtemp(a, "/tmp", prefix);
     defer sudoRemove(a, parent);
     const dir = try std.fmt.allocPrint(a, "{s}/work", .{parent});

@@ -1,0 +1,1 @@
+`zig build unit` passes on a cluster compute node: the static-link CPU test compiles with the Zig that runs the build, named in `EB_LOCAL_TEST_ZIG`, rather than a `zig` on `PATH`, and the mode 0733 and 0751 share tests skip when `sudo -n` is unavailable, as the other tests that need root already do.
