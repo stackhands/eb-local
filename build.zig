@@ -136,4 +136,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit.step);
     test_step.dependOn(&suite.step);
     test_step.dependOn(cli_step);
+
+    const lmod_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/lmod_double.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const lmod_exe = b.addExecutable(.{ .name = "lmod-double", .root_module = lmod_mod });
+    cli_options.addOptionPath("lmod_double", lmod_exe.getEmittedBin());
+    cli_run.step.dependOn(&lmod_exe.step);
 }

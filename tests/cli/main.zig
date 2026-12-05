@@ -14,4 +14,5 @@ test {
     _ = @import("list_modes.zig");
     _ = @import("list_accel.zig");
     _ = @import("overlay.zig");
+    _ = @import("lmod_cache.zig");
 }
