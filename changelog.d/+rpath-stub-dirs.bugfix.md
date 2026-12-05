@@ -1,0 +1,2 @@
+The RPATH wrappers leave stub directories, such as `stubs/lib64` of a CUDA toolkit, off the run path. With the stub `libcuda.so` on it, an OpenMP offload program built by LLVM under `eb-local dev` found no device (`CUDA error code 34`).
+Run paths the command passes itself (`-Wl,-rpath,LIST`, `-Wl,-rpath=LIST`, the `-Wl,-rpath -Wl,LIST` pair, and `-rpath` to a linker) lose their stub entries too, which covers the `targets/x86_64-linux/lib/stubs` directory CMake's CUDA package records when it links the stub `libcuda.so` by full path.
