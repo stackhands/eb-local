@@ -2564,9 +2564,14 @@ fn buildenvLines(c: Ctx, s: config.Settings, wrappers: bool) []const u8 {
         add(a, &out, str(a, "    {s}) eb_local_buildenv={s} eb_local_level={s} ;;\n", .{ f.name, if (b.value.len == 0) "''" else q(a, b.value), level }));
     }
     add(a, &out, "    *) eb_local_buildenv= eb_local_level= ;;\nesac\n");
+    // No build environment for the family, or a GCC one this stack lacks,
+    // as on a partial copy of EESSI: eb-local's wrappers stand in and say so.
+    const family_wrappers = if (wrappers) rpathEval(a, str(a, "{s} rpath-wrappers --for \"$eb_local_family\"", .{exe})) else ":";
     add(a, &out, str(a,
         \\if [ "$eb_local_family" = gcc ]; then
-        \\    module load {s}
+        \\    if ! module load {s}; then
+        \\    {s}
+        \\    fi
         \\elif [ -n "$eb_local_buildenv" ] && module is-avail "$eb_local_buildenv" >/dev/null 2>&1; then
         \\    module load "$eb_local_buildenv"
         \\elif [ -n "$eb_local_level" ] && module is-avail "$eb_local_level" >/dev/null 2>&1; then
@@ -2578,7 +2583,7 @@ fn buildenvLines(c: Ctx, s: config.Settings, wrappers: bool) []const u8 {
         \\fi
         \\unset eb_local_family eb_local_buildenv eb_local_level
         \\
-    , .{ gcc, gcc, if (wrappers) rpathEval(a, str(a, "{s} rpath-wrappers --for \"$eb_local_family\"", .{exe})) else ":" }));
+    , .{ gcc, family_wrappers, gcc, family_wrappers }));
     add(a, &out, pin_python);
     add(a, &out, unwrapped);
     return out.items;

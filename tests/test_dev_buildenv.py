@@ -23,6 +23,7 @@ module() {
         load)
             shift
             for m in "$@"; do
+                case " ${CONTROL_UNLOADABLE-} " in *" $m "*) return 1 ;; esac
                 case $m in
                     llvm-compilers/*) export EBROOTLLVMMINCOMPILERS=/eessi/llvm ;;
                     intel-compilers/*) export EBROOTINTELMINCOMPILERS=/eessi/intel ;;
@@ -82,6 +83,14 @@ class DevBuildenv(StorageFixture):
     def test_gcc_modules_load_the_configured_buildenv_as_before(self):
         calls, _ = self.dev("GSL/2.8-GCC-15.2.0")
         self.assertEqual(calls[-2:], ["load GSL/2.8-GCC-15.2.0", "load buildenv/default-foss-2026.1"])
+
+    def test_a_gcc_buildenv_the_stack_lacks_falls_back_to_rpath_wrappers(self):
+        calls, replay = self.dev("GSL/2.8-GCC-15.2.0",
+                                 after='printf %s "${EB_LOCAL_RPATH_WRAPPERS-}" > "$CONTROL_ROOT/wrappers"\n',
+                                 CONTROL_UNLOADABLE="buildenv/default-foss-2026.1")
+        self.assertEqual(calls[-1], "load buildenv/default-foss-2026.1")
+        self.assertIn("no build environment module for the gcc compilers is available", replay.stderr)
+        self.assertNotEqual((self.root / "wrappers").read_text(), "")
 
     def test_opt_in_pin_uses_only_the_compatibility_python(self):
         compat = self.root / "compat"
