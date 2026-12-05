@@ -102,9 +102,16 @@ pub fn build(b: *std.Build) void {
         .optimize = .Debug,
     });
     const double_exe = b.addExecutable(.{ .name = "eb-double", .root_module = double_mod });
+    const eb_stack_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/eb_stack_double.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const eb_stack_exe = b.addExecutable(.{ .name = "eb-stack-double", .root_module = eb_stack_mod });
     const cli_options = b.addOptions();
     cli_options.addOptionPath("suite_exe", suite_exe.getEmittedBin());
     cli_options.addOptionPath("eb_double", double_exe.getEmittedBin());
+    cli_options.addOptionPath("eb_stack_double", eb_stack_exe.getEmittedBin());
     cli_options.addOptionPathDirectory("repo_root", b.path("."));
     const cli_mod = b.createModule(.{
         .root_source_file = b.path("tests/cli/main.zig"),
@@ -119,6 +126,7 @@ pub fn build(b: *std.Build) void {
     cli_run.has_side_effects = true;
     cli_run.step.dependOn(&suite_exe.step);
     cli_run.step.dependOn(&double_exe.step);
+    cli_run.step.dependOn(&eb_stack_exe.step);
     cli_run.setCwd(b.path("."));
 
     const cli_step = b.step("cli", "Run the command-line tests written in Zig");
