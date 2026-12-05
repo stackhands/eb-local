@@ -218,6 +218,52 @@ pub const Fixture = struct {
         if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
         return !std.ascii.eqlIgnoreCase(v, "false");
     }
+
+    /// Run the test-ops binary from the caller environment plus explicit overrides, in `cwd`.
+    /// `runTool` copies the fixture map, which adds a site file, `SLURM_JOB_ID`, `XDG_CONFIG_HOME`, `MODULEPATH` and a mount table.
+    /// `runToolBare` builds a four-variable map and drops the caller environment.
+    /// Overlay and lmod-cache start from the caller environment.
+    /// Python's runner starts there too when `env` is omitted.
+    /// This helper leaves `BASH_ENV` unchanged and writes no mount table.
+    pub fn runCallerEnv(self: *Fixture, cwd: []const u8, args: []const []const u8, overrides: []const [2][]const u8) !Run {
+        var env = try std.testing.environ.createMap(self.a);
+        for (overrides) |pair| try env.put(pair[0], pair[1]);
+        return spawnTool(self.a, cwd, args, &env);
+    }
+
+    /// Run the test-ops binary with `stdout_path` open as standard output and capture standard error.
+    /// The caller environment is kept, plus `overrides`, and the working directory is `cwd`.
+    /// The overlay short-write cases pass `/dev/full` here so the result line fails in the child.
+    pub fn runCallerEnvStdoutFile(self: *Fixture, cwd: []const u8, args: []const []const u8, overrides: []const [2][]const u8, stdout_path: []const u8) !Run {
+        var env = try std.testing.environ.createMap(self.a);
+        for (overrides) |pair| try env.put(pair[0], pair[1]);
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.append(self.a, try absolutePath(self.a, build_options.suite_exe));
+        try argv.appendSlice(self.a, args);
+        const full = try std.Io.Dir.openFileAbsolute(io, stdout_path, .{ .mode = .write_only });
+        var child = std.process.spawn(io, .{
+            .argv = argv.items,
+            .cwd = .{ .path = cwd },
+            .environ_map = &env,
+            .stdin = .ignore,
+            .stdout = .{ .file = full },
+            .stderr = .pipe,
+        }) catch |err| {
+            full.close(io);
+            return err;
+        };
+        full.close(io);
+        const err_file = child.stderr orelse return error.NoStderr;
+        var scratch: [4096]u8 = undefined;
+        var reader = err_file.readerStreaming(io, &scratch);
+        const stderr = try reader.interface.allocRemaining(self.a, .limited(2 << 20));
+        const term = try child.wait(io);
+        const code: u8 = switch (term) {
+            .exited => |c| c,
+            else => 255,
+        };
+        return .{ .code = code, .stdout = "", .stderr = stderr };
+    }
 };
 
 fn currentUser(a: std.mem.Allocator) ![]u8 {
@@ -812,4 +858,36 @@ fn copyLink(from: []const u8, to: []const u8) void {
 fn copyMode(from: []const u8, to: []const u8) void {
     const st = std.Io.Dir.cwd().statFile(io, from, .{ .follow_symlinks = false }) catch return;
     chmodPath(to, st.permissions.toMode() & 0o7777) catch {};
+}
+
+/// `ModeGuard` stores the mode `readonlyDir` restores.
+pub const ModeGuard = struct {
+    path: []const u8,
+    previous: linux.mode_t,
+
+    /// Restore the mode captured when the directory was made read-only.
+    pub fn restore(self: ModeGuard) void {
+        chmodPath(self.path, self.previous) catch {};
+    }
+};
+
+/// Make `path` mode 0555 until `restore` runs.
+/// A read-only output directory is how the overlay tests refuse a write without a mount.
+pub fn readonlyDir(path: []const u8) !ModeGuard {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return error.Stat;
+    const previous = st.permissions.toMode() & 0o7777;
+    try chmodPath(path, 0o555);
+    return .{ .path = path, .previous = previous };
+}
+
+/// Create a symlink at `link_path` that points at an absent `target_path`.
+pub fn danglingSymlink(link_path: []const u8, target_path: []const u8) !void {
+    if (exists(target_path)) return error.TargetExists;
+    try std.Io.Dir.cwd().symLink(io, target_path, link_path, .{});
+}
+
+/// Skip, or fail under `EB_LOCAL_REQUIRE_TOOLS`, when the process is root.
+/// Mode 0555 does not stop root from creating a file.
+pub fn requireNonRoot(fx: *Fixture) !void {
+    if (linux.getuid() == 0) return skipOrFail(fx, "a read-only directory does not stop root");
 }
