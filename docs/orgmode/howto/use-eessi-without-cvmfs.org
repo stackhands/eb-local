@@ -68,6 +68,9 @@ Beside each module file the plan takes the =.modulerc.lua=, =.modulerc=, =.versi
 A module that is not in the plan is absent from the copy, and a build that needs it builds it into your own prefix.
 
 * Copy it
+:PROPERTIES:
+:CUSTOM_ID: copy-it
+:END:
 
 When the cluster can reach the EESSI host, copy with rsync:
 
