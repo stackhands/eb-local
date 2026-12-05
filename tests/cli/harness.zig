@@ -91,6 +91,7 @@ pub const Fixture = struct {
         try env.put("SLURM_JOB_ID", "123");
         try env.put("TMPDIR", job);
         try env.put("EB_LOCAL_CONFIG", config);
+        try env.put("XDG_CONFIG_HOME", try join(a, &.{ root, "xdg" }));
         try env.put("EESSI_ARCH_GUARD", "0");
         try env.put("EESSI_CVMFS_REPO", "/nonexistent/eb-local-eessi");
         try env.put("LMOD_CMD", "/usr/share/lmod/lmod/libexec/lmod");
@@ -197,8 +198,10 @@ pub const Fixture = struct {
     }
 
     pub fn requireTools(self: *Fixture) bool {
-        const v = self.env.get("EB_LOCAL_REQUIRE_TOOLS") orelse return false;
-        return std.mem.eql(u8, v, "1");
+        const raw = self.env.get("EB_LOCAL_REQUIRE_TOOLS") orelse return false;
+        const v = std.mem.trim(u8, raw, " \t\r\n");
+        if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
+        return !std.ascii.eqlIgnoreCase(v, "false");
     }
 };
 
@@ -456,14 +459,13 @@ fn forkNamespace(fx: *Fixture, paths: []const []const u8, kind: NsKind, body: an
     _ = linux.close(go[0]);
     _ = linux.close(result[1]);
     var mark: [1]u8 = .{0};
-    const nread = linux.read(ready[0], &mark, 1);
-    if (!(linux.errno(nread) == .SUCCESS and nread == 1 and mark[0] == 'R')) {
+    const ready_ok = readByte(ready[0], &mark) and mark[0] == 'R';
+    if (!ready_ok) {
         _ = linux.close(ready[0]);
         _ = linux.close(go[1]);
         const msg = readPipe(result[0]);
         _ = linux.close(result[0]);
-        var status: i32 = 0;
-        _ = linux.waitpid(pid, &status, 0);
+        _ = waitChild(pid);
         if (msg.len > 0 and msg[0] == 'S') return skipOrFail(fx, msg[1..]);
         std.debug.print("namespace child failed before the id map: {s}\n", .{msg});
         return error.TestExpectedEqual;
@@ -473,16 +475,14 @@ fn forkNamespace(fx: *Fixture, paths: []const []const u8, kind: NsKind, body: an
         _ = linux.write(go[1], "X", 1);
         _ = linux.close(go[1]);
         _ = linux.close(result[0]);
-        var status: i32 = 0;
-        _ = linux.waitpid(pid, &status, 0);
+        _ = waitChild(pid);
         return error.TestExpectedEqual;
     }
     _ = linux.write(go[1], "G", 1);
     _ = linux.close(go[1]);
     const msg = readPipe(result[0]);
     _ = linux.close(result[0]);
-    var status: i32 = 0;
-    _ = linux.waitpid(pid, &status, 0);
+    const status = waitChild(pid);
     const raw: u32 = @bitCast(status);
     if (!linux.W.IFEXITED(raw)) {
         std.debug.print("namespace child signalled\n{s}\n", .{msg});
@@ -499,6 +499,23 @@ fn forkNamespace(fx: *Fixture, paths: []const []const u8, kind: NsKind, body: an
     }
 }
 
+fn readByte(fd: i32, out: *[1]u8) bool {
+    while (true) {
+        const n = linux.read(fd, out, 1);
+        switch (linux.errno(n)) {
+            .SUCCESS => return n == 1,
+            .INTR => continue,
+            else => return false,
+        }
+    }
+}
+
+fn waitChild(pid: i32) i32 {
+    var status: i32 = 0;
+    while (linux.errno(linux.waitpid(pid, &status, 0)) == .INTR) {}
+    return status;
+}
+
 fn childEnter(fx: *Fixture, paths: []const []const u8, kind: NsKind, body: anytype, ready_w: i32, go_r: i32, result_w: i32) noreturn {
     const un = linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS);
     if (linux.errno(un) != .SUCCESS) {
@@ -507,8 +524,7 @@ fn childEnter(fx: *Fixture, paths: []const []const u8, kind: NsKind, body: anyty
     }
     _ = linux.write(ready_w, "R", 1);
     var b: [1]u8 = undefined;
-    const ng = linux.read(go_r, &b, 1);
-    if (!(linux.errno(ng) == .SUCCESS and ng == 1 and b[0] == 'G')) childReport(result_w, 'F', "parent did not map ids");
+    if (!(readByte(go_r, &b) and b[0] == 'G')) childReport(result_w, 'F', "parent did not map ids");
     if (linux.errno(linux.mount("none", "/", null, linux.MS.REC | linux.MS.PRIVATE, 0)) != .SUCCESS)
         childReport(result_w, 'S', "recursive private mount of / refused");
     const setup_err = switch (kind) {
@@ -616,16 +632,30 @@ pub fn pathIsFile(path: []const u8) bool {
     return kindOf(path) == .file;
 }
 
+pub fn pathIsFileOrLink(path: []const u8) bool {
+    const k = kindOf(path) orelse return false;
+    return k == .file or k == .sym_link;
+}
+
 fn hideHostPaths(fx: *Fixture, paths: []const []const u8) !void {
     var hide_dir = false;
     var files: std.ArrayList([]const u8) = .empty;
     const etc_dir = pathIsDir("/etc/eb-local");
+    const etc_link = kindOf("/etc/eb-local") == .sym_link;
     for (paths) |p| {
         if (!exists(p)) continue;
-        switch (hostHideAction(p, etc_dir, pathIsFile(p))) {
+        if (etc_link and (std.mem.eql(u8, p, "/etc/eb-local") or std.mem.startsWith(u8, p, "/etc/eb-local/"))) {
+            try files.append(fx.a, "/etc/eb-local");
+            continue;
+        }
+        switch (hostHideAction(p, etc_dir, pathIsFileOrLink(p))) {
             .tmpfs => hide_dir = true,
             .omit_file => try files.append(fx.a, p),
-            .skip => {},
+            .skip => {
+                if (std.mem.startsWith(u8, p, "/etc/") and p.len > "/etc/".len) {
+                    try files.append(fx.a, p);
+                }
+            },
         }
     }
     if (!hide_dir and files.items.len == 0) return error.Skip;
@@ -682,14 +712,12 @@ fn reapEarlyChild(fx: *Fixture, signal_ready: bool) !void {
     _ = linux.close(go[0]);
     _ = linux.close(result[1]);
     var mark: [1]u8 = .{0};
-    const nread = linux.read(ready[0], &mark, 1);
-    const ready_ok = linux.errno(nread) == .SUCCESS and nread == 1 and mark[0] == 'R';
+    const ready_ok = readByte(ready[0], &mark) and mark[0] == 'R';
     _ = linux.close(ready[0]);
     if (!ready_ok) {
         _ = linux.close(go[1]);
         _ = linux.close(result[0]);
-        var status: i32 = 0;
-        _ = linux.waitpid(pid, &status, 0);
+        _ = waitChild(pid);
         return;
     }
     if (!writeIdMap(pid)) {
@@ -699,8 +727,7 @@ fn reapEarlyChild(fx: *Fixture, signal_ready: bool) !void {
     }
     _ = linux.close(go[1]);
     _ = linux.close(result[0]);
-    var status: i32 = 0;
-    _ = linux.waitpid(pid, &status, 0);
+    _ = waitChild(pid);
 }
 
 fn overlayEtc(fx: *Fixture, omit: []const []const u8, site_text: ?[]const u8) !void {
@@ -741,7 +768,8 @@ fn copyTree(a: std.mem.Allocator, src: []const u8, dst: []const u8, omit: []cons
         const from = join(a, &.{ src, ent.name }) catch continue;
         if (omitted(from, omit)) continue;
         const to = join(a, &.{ dst, ent.name }) catch continue;
-        switch (ent.kind) {
+        const kind = if (ent.kind == .unknown) (kindOf(from) orelse continue) else ent.kind;
+        switch (kind) {
             .directory => {
                 std.Io.Dir.cwd().createDirPath(io, to) catch continue;
                 copyMode(from, to);
