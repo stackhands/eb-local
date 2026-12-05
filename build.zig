@@ -59,7 +59,10 @@ pub fn build(b: *std.Build) void {
     b.step("docs", "Generate the Zig autodoc site").dependOn(&docs.step);
 
     const unit = b.addTest(.{ .root_module = mod });
-    b.step("unit", "Run the unit tests").dependOn(&b.addRunArtifact(unit).step);
+    const run_unit = b.addRunArtifact(unit);
+    // Tests that compile with `zig cc` use this Zig, not whichever is on PATH.
+    run_unit.setEnvironmentVariable("EB_LOCAL_TEST_ZIG", b.graph.zig_exe);
+    b.step("unit", "Run the unit tests").dependOn(&run_unit.step);
 
     // The 1.x command-line suite needs the test artifact. With -Dtest-ops it
     // runs against this binary; without, against a debug build of its own
@@ -122,7 +125,7 @@ pub fn build(b: *std.Build) void {
     cli_step.dependOn(&cli_run.step);
 
     const test_step = b.step("test", "Run the unit tests and the command-line suite against the binary");
-    test_step.dependOn(&b.addRunArtifact(unit).step);
+    test_step.dependOn(&run_unit.step);
     test_step.dependOn(&suite.step);
     test_step.dependOn(cli_step);
 }

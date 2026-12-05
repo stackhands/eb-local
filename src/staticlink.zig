@@ -990,9 +990,11 @@ test "one musl object per uname stays inside that cpu" {
     defer sys.close(fd);
     try sys.writeAll(fd, "int pick(int a, int b) { return a < b ? a : b; }\nfloat addf(float a, float b) { return a + b; }\n");
     const rows = [_][]const u8{ "armv6l", "armv7l", "i386", "i586", "i686" };
+    // `zig build unit` names the Zig running it, which need not be on PATH.
+    const zig = std.process.Environ.getPosix(std.testing.environ, "EB_LOCAL_TEST_ZIG") orelse "zig";
     for (rows) |machine| {
         const obj = try std.fmt.allocPrint(a, "{s}/{s}.o", .{ dir, machine });
-        const argv = try muslArgv(a, "zig", "cc", machine, false, &.{ "-c", "-O1", src, "-o", obj });
+        const argv = try muslArgv(a, zig, "cc", machine, false, &.{ "-c", "-O1", src, "-o", obj });
         const built = try toolText(a, argv);
         a.free(built);
         const spec = targetCpu(machine);
