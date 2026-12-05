@@ -52,7 +52,9 @@ pub const status_refused: u8 = 2;
 /// not be written.
 pub const status_failed: u8 = 125;
 
+/// Repository path when EESSI_CVMFS_REPO is unset or empty.
 pub const default_repo = "/cvmfs/software.eessi.io";
+/// EESSI version when EESSI_VERSION is unset or empty.
 pub const default_version = "2026.06";
 
 const usage =
