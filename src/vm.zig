@@ -3460,6 +3460,7 @@ const preload_c =
     \\#define _GNU_SOURCE
     \\#include <dlfcn.h>
     \\#include <fcntl.h>
+    \\#include <limits.h>
     \\#include <stdarg.h>
     \\#include <stdio.h>
     \\#include <stdlib.h>
@@ -3618,6 +3619,19 @@ const preload_c =
     \\typedef char *(*realpath_fn)(const char *, char *);
     \\static realpath_fn real_realpath;
     \\
+    \\/* dlsym can return the GLIBC_2.2.5 realpath, which refuses a NULL buffer
+    \\   with EINVAL, so always hand it one. */
+    \\static char *call_realpath(const char *path, char *resolved) {
+    \\    char *buf;
+    \\    char *r;
+    \\    if (resolved) return real_realpath(path, resolved);
+    \\    buf = malloc(PATH_MAX);
+    \\    if (!buf) return NULL;
+    \\    r = real_realpath(path, buf);
+    \\    if (!r) free(buf);
+    \\    return r;
+    \\}
+    \\
     \\static int swap_wanted(void) {
     \\    return getenv("EBVM_PIN_SWAP_FROM") && getenv("EBVM_PIN_SWAP_TO") && getenv("EBVM_PIN_SWAP_EVIL");
     \\}
@@ -3626,11 +3640,11 @@ const preload_c =
     \\    char *r;
     \\    int fd;
     \\    if (!real_realpath) real_realpath = (realpath_fn)dlsym(RTLD_NEXT, "realpath");
-    \\    if (!swap_wanted() || in_hook) return real_realpath(path, resolved);
+    \\    if (!swap_wanted() || in_hook) return call_realpath(path, resolved);
     \\    in_hook = 1;
     \\    if (!real_openat) real_openat = (openat_fn)dlsym(RTLD_NEXT, "openat");
     \\    if (is_pin(path)) swap_job();
-    \\    r = real_realpath(path, resolved);
+    \\    r = call_realpath(path, resolved);
     \\    if (r && is_pin(path)) {
     \\        fd = real_openat(AT_FDCWD, r, O_RDONLY | O_DIRECTORY, 0);
     \\        if (fd >= 0) {
