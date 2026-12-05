@@ -176,7 +176,7 @@ eb-local: mirror missing: 32 of 195 paths of full.plan are absent from /project/
 ```
 
 The status is 1 while a path is absent and 0 once the copy holds them all, so a script can check a copy before it runs a job.
-Bring `topup.plan` back to the host with EESSI and copy those paths, as in [Copy it](#org5c038ef):
+Bring `topup.plan` back to the host with EESSI and copy those paths, as in [Copy it](#copy-it):
 
 ```bash
 ssh eessi-host eb-local mirror sync --plan topup.plan - | ssh cluster tar -C /project/eessi-mirror -xf -
