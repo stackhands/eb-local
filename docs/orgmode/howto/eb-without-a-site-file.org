@@ -1,7 +1,8 @@
 #+title: Run EasyBuild through EESSI-extend without a site file
 
 =eb-local eb= runs EasyBuild with EESSI-extend loaded without a Slurm job: on a login node, inside =eessi_container.sh=, or on a machine with the CernVM File System (CVMFS) mount of EESSI.
-It sources the EESSI init, loads =EESSI-extend=, and runs =eb= with the arguments after =--=.
+It sources the EESSI init, loads the configured EESSI-extend module (=stack.extend=, =EESSI-extend/2026.06-easybuild= by default), and runs =eb= with the arguments after =--=.
+It loads that module with =LMOD_EXACT_MATCH=no=, so a site that sets it to =yes= does not refuse the load.
 EESSI-extend keeps EESSI's hooks, RPATH and compatibility layer, and installs where its install variables say; with none set, eb-local exports the configured prefix or project, the same one =env= uses.
 
 * Before you start

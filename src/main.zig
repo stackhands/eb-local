@@ -9526,7 +9526,7 @@ fn cmdExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
     };
     extend.apply(&ext.env);
     for (shell_startup) |name| _ = ext.env.swapRemove(name);
-    const argv = extend.commandLine(c.a, sel, eb_args) catch oom();
+    const argv = extend.commandLine(c.a, sel, s.extend_module.value, eb_args) catch oom();
     return stop(runAttached(c.a, argv, envpOf(c.a, &ext.env)));
 }
 
@@ -9546,7 +9546,7 @@ fn explainExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
             return 3;
         },
     };
-    const argv = extend.commandLine(a, sel, eb_args) catch oom();
+    const argv = extend.commandLine(a, sel, s.extend_module.value, eb_args) catch oom();
     var out: std.ArrayList(u8) = .empty;
     out.appendSlice(a, "# eb-local --explain eb: the script eb-local eb runs, with its arguments. Nothing was run.\n") catch oom();
     const name = extend.variable(sel.mode);
