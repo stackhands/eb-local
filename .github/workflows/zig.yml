@@ -35,32 +35,32 @@ jobs:
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != "0" ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Install eb-stack 0.8.0
+      - name: Install eb-stack 0.10.0
         run: |
           set -euo pipefail
           case "$(uname -m)" in
             x86_64)
               archive=eb_stack-x86_64-unknown-linux-musl.tar.xz
-              sha256=0df22a1371be00294ab9e0fa50b5966dda4b39a2d9bd77c9c31cff0627208555
+              sha256=79a2d38c570a2950f160a541b75be6519d6bbeef00c348b716deb331ba7d65c7
               ;;
             aarch64)
               archive=eb_stack-aarch64-unknown-linux-gnu.tar.xz
-              sha256=99c8b76fca2b47d080c35c7e2d4d0379bc791a91d41341212918072e0daaaad8
+              sha256=89499384340bf85ded44721cdbaf88e7ebf250f703d1026d2ce5eedef169920f
               ;;
             *)
               echo "unsupported architecture: $(uname -m)" >&2
               exit 1
               ;;
           esac
-          install_dir="${RUNNER_TEMP:-/tmp}/eb-stack-0.8.0"
+          install_dir="${RUNNER_TEMP:-/tmp}/eb-stack-0.10.0"
           rm -rf "$install_dir"
           mkdir -p "$install_dir"
-          curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/stackhands/eb-stack/releases/download/v0.8.0/$archive" -o "$install_dir/$archive"
+          curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/stackhands/eb-stack/releases/download/v0.10.0/$archive" -o "$install_dir/$archive"
           printf '%s  %s\n' "$sha256" "$install_dir/$archive" | sha256sum --check -
           tar -xJf "$install_dir/$archive" -C "$install_dir"
           rm -f "$install_dir/$archive"
           bin_dir="$install_dir/${archive%.tar.xz}"
-          "$bin_dir/eb-stack" --version | grep -Fx "eb-stack 0.8.0"
+          "$bin_dir/eb-stack" --version | grep -Fx "eb-stack 0.10.0"
           echo "$bin_dir" >> "$GITHUB_PATH"
       - run: zig fmt --check src build.zig tests/cli
       - name: Run the Zig unit tests and fail when virtiofsd is missing
