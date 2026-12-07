@@ -335,6 +335,7 @@ const Ctx = struct {
     env: *const std.process.Environ.Map,
     envp: proc.Envp,
     cwd: []const u8,
+    argv0: []const u8 = "",
 };
 
 // ---- shell output ---------------------------------------------------------
@@ -661,6 +662,33 @@ fn selfDir(a: Allocator) []const u8 {
     return a.dupe(u8, std.fs.path.dirname(exe) orelse "/") catch oom();
 }
 
+/// Directory containing the invoked symlink (e.g. `~/.local/bin` when
+/// `~/.local/bin/eb-local -> ../opt/eb-local-<ver>/bin/eb-local`), when it
+/// differs from `self_dir`. Only trusted when the link entry is owned by root
+/// or `selfOwner()` and resolves to the same device and inode as `/proc/self/exe`.
+fn invokeDir(c: Ctx, self_dir: []const u8) ?[]const u8 {
+    if (c.argv0.len == 0) return null;
+    const invoked: []const u8 = if (std.mem.indexOfScalar(u8, c.argv0, '/') != null) blk: {
+        if (c.argv0[0] == '/') break :blk c.argv0;
+        break :blk std.fs.path.join(c.a, &.{ c.cwd, c.argv0 }) catch oom();
+    } else (proc.which(c.a, c.argv0, c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse return null;
+
+    var exe_buf: [sys.path_max]u8 = undefined;
+    const exe = selfExe(&exe_buf) orelse return null;
+    const self_st = fsx.statAt(fsx.cwd, exe, true) catch return null;
+    const link_st = fsx.statAt(fsx.cwd, invoked, false) catch return null;
+    const owner = selfOwner();
+    if (link_st.uid != 0 and link_st.uid != owner) return null;
+    const target_st = fsx.statAt(fsx.cwd, invoked, true) catch return null;
+    if (target_st.dev != self_st.dev or target_st.ino != self_st.ino) return null;
+
+    const raw_parent = std.fs.path.dirname(invoked) orelse return null;
+    var parent_buf: [sys.path_max]u8 = undefined;
+    const parent = fsx.realpath(fsx.cwd, raw_parent, &parent_buf) catch raw_parent;
+    if (std.mem.eql(u8, parent, self_dir)) return null;
+    return c.a.dupe(u8, parent) catch oom();
+}
+
 /// Set in main from EB_LOCAL_TEST_SELF_OWNER, only in the test artifact,
 /// so a test can make this program look installed by another account.
 var test_self_owner: ?linux.uid_t = null;
@@ -793,16 +821,27 @@ fn checkoutRoot(dir: []const u8) ?[]const u8 {
     return if (root.len > 0) root else null;
 }
 
-/// Ordered site-layer candidates for a binary in `dir`. A build inside
+/// Ordered site-layer candidates for a binary in `dir` (and optionally invoked
+/// via a trusted symlink in `invoke_dir`). A build inside
 /// `<checkout>/zig-out/bin` also checks `<checkout>` before `/etc`.
-fn siteConfigCandidates(a: Allocator, dir: []const u8) []const []const u8 {
+fn siteConfigCandidates(a: Allocator, dir: []const u8, invoke_dir: ?[]const u8) []const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
+    const distinct_invoke: ?[]const u8 = if (invoke_dir) |id|
+        (if (id.len > 0 and !std.mem.eql(u8, id, dir)) id else null)
+    else
+        null;
     list.append(a, std.fs.path.join(a, &.{ dir, "config.toml" }) catch oom()) catch oom();
+    if (distinct_invoke) |id| {
+        list.append(a, std.fs.path.join(a, &.{ id, "config.toml" }) catch oom()) catch oom();
+    }
     if (checkoutRoot(dir)) |root| {
         list.append(a, std.fs.path.join(a, &.{ root, "config.toml" }) catch oom()) catch oom();
     }
     list.append(a, "/etc/eb-local/config.toml") catch oom();
     list.append(a, std.fs.path.join(a, &.{ dir, "eb-local.conf" }) catch oom()) catch oom();
+    if (distinct_invoke) |id| {
+        list.append(a, std.fs.path.join(a, &.{ id, "eb-local.conf" }) catch oom()) catch oom();
+    }
     if (checkoutRoot(dir)) |root| {
         list.append(a, std.fs.path.join(a, &.{ root, "eb-local.conf" }) catch oom()) catch oom();
     }
@@ -822,7 +861,8 @@ fn configSources(c: Ctx, g: Global) []const config.Source {
     if (explicit_trust == .site) {
         sources.append(c.a, sourceFrom(c, explicit.?, .site)) catch oom();
     } else {
-        for (siteConfigCandidates(c.a, selfDir(c.a))) |p| if (exists(p)) {
+        const self_dir = selfDir(c.a);
+        for (siteConfigCandidates(c.a, self_dir, invokeDir(c, self_dir))) |p| if (exists(p)) {
             sources.append(c.a, sourceFrom(c, p, .site)) catch oom();
             break;
         };
@@ -3625,7 +3665,8 @@ fn cmdSite(c: Ctx, o: SiteOpts) u8 {
         error.Invalid => die("{s}", .{d.message}),
         error.OutOfMemory => oom(),
     };
-    const target = o.to orelse std.fs.path.join(a, &.{ selfDir(a), "config.toml" }) catch oom();
+    const self_dir = selfDir(a);
+    const target = o.to orelse std.fs.path.join(a, &.{ invokeDir(c, self_dir) orelse self_dir, "config.toml" }) catch oom();
     // The file must load as the site file it is about to become. A refusal
     // names the template's line, which is the rendered file's: no value
     // holds a newline, and the target is not written yet.
@@ -8772,7 +8813,14 @@ fn runMain(init: std.process.Init) u8 {
     const argv_all = init.minimal.args.toSlice(a) catch die("cannot read the arguments", .{});
     var cwd_buf: [sys.path_max]u8 = undefined;
     const cwd = a.dupe(u8, fsx.realpath(fsx.cwd, ".", &cwd_buf) catch "/") catch oom();
-    const c: Ctx = .{ .a = a, .io = init.io, .env = init.environ_map, .envp = init.minimal.environ.block.slice.ptr, .cwd = cwd };
+    const c: Ctx = .{
+        .a = a,
+        .io = init.io,
+        .env = init.environ_map,
+        .envp = init.minimal.environ.block.slice.ptr,
+        .cwd = cwd,
+        .argv0 = if (argv_all.len > 0) argv_all[0] else "",
+    };
     if (comptime build_options.test_ops) {
         if (nonEmpty(c.env.get("EB_LOCAL_TEST_STDOUT_WRITES"))) |v| test_stdout_writes = std.fmt.parseInt(usize, v, 10) catch null;
         if (nonEmpty(c.env.get("EB_LOCAL_TEST_SELF_OWNER"))) |v| test_self_owner = std.fmt.parseInt(linux.uid_t, v, 10) catch null;
@@ -10171,19 +10219,31 @@ test "shell quoting reads back as the same word" {
     try std.testing.expectEqualStrings("''", try shellQuote(a, ""));
 }
 
-test "siteConfigCandidates checks checkout root when running from zig-out/bin" {
+test "siteConfigCandidates checks checkout root and symlink invoke dir" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const installed = siteConfigCandidates(a, "/opt/eb-local/bin");
+    const installed = siteConfigCandidates(a, "/opt/eb-local/bin", null);
     try std.testing.expectEqual(@as(usize, 4), installed.len);
     try std.testing.expectEqualStrings("/opt/eb-local/bin/config.toml", installed[0]);
     try std.testing.expectEqualStrings("/etc/eb-local/config.toml", installed[1]);
     try std.testing.expectEqualStrings("/opt/eb-local/bin/eb-local.conf", installed[2]);
     try std.testing.expectEqualStrings("/etc/eb-local.conf", installed[3]);
 
-    const checkout = siteConfigCandidates(a, "/work/eb-local/zig-out/bin");
+    const symlinked = siteConfigCandidates(a, "/home/u/.local/opt/eb-local-3.6/bin", "/home/u/.local/bin");
+    try std.testing.expectEqual(@as(usize, 6), symlinked.len);
+    try std.testing.expectEqualStrings("/home/u/.local/opt/eb-local-3.6/bin/config.toml", symlinked[0]);
+    try std.testing.expectEqualStrings("/home/u/.local/bin/config.toml", symlinked[1]);
+    try std.testing.expectEqualStrings("/etc/eb-local/config.toml", symlinked[2]);
+    try std.testing.expectEqualStrings("/home/u/.local/opt/eb-local-3.6/bin/eb-local.conf", symlinked[3]);
+    try std.testing.expectEqualStrings("/home/u/.local/bin/eb-local.conf", symlinked[4]);
+    try std.testing.expectEqualStrings("/etc/eb-local.conf", symlinked[5]);
+
+    const same_dir = siteConfigCandidates(a, "/opt/eb-local/bin", "/opt/eb-local/bin");
+    try std.testing.expectEqual(@as(usize, 4), same_dir.len);
+
+    const checkout = siteConfigCandidates(a, "/work/eb-local/zig-out/bin", null);
     try std.testing.expectEqual(@as(usize, 6), checkout.len);
     try std.testing.expectEqualStrings("/work/eb-local/zig-out/bin/config.toml", checkout[0]);
     try std.testing.expectEqualStrings("/work/eb-local/config.toml", checkout[1]);
