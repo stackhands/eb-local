@@ -12,6 +12,8 @@
     "modules",
     "delta_required",
     "eessi_base_refs",
+    "external_deps",
+    "host_warnings",
     "missing",
     "restricted_blocked",
     "sources"
@@ -61,6 +63,30 @@
     },
     "delta_required": { "type": "array" },
     "eessi_base_refs": { "type": "array" },
+    "external_deps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["module", "file", "path"],
+        "properties": {
+          "module": { "type": "string" },
+          "file": { "type": "string" },
+          "path": { "type": "string" }
+        }
+      }
+    },
+    "host_warnings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["module", "file", "soname"],
+        "properties": {
+          "module": { "type": "string" },
+          "file": { "type": "string" },
+          "soname": { "type": "string" }
+        }
+      }
+    },
     "missing": { "type": "array", "items": { "type": "string" } },
     "restricted_blocked": { "type": "array", "items": { "type": "string" } },
     "sources": { "type": "array", "items": { "type": "string" } }

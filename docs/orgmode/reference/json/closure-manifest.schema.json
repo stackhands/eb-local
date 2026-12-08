@@ -31,6 +31,7 @@
     "include_sources": { "type": "boolean" },
     "include_logs": { "type": "boolean" },
     "used_eb_stack": { "type": "boolean" },
+    "easystack_path": { "type": ["string", "null"] },
     "grant": {
       "type": ["object", "null"],
       "required": ["grantee", "expires_at", "packages"],
@@ -121,6 +122,30 @@
         }
       }
     },
+    "external_deps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["module", "file", "path"],
+        "properties": {
+          "module": { "type": "string" },
+          "file": { "type": "string" },
+          "path": { "type": "string" }
+        }
+      }
+    },
+    "host_warnings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["module", "file", "soname"],
+        "properties": {
+          "module": { "type": "string" },
+          "file": { "type": "string" },
+          "soname": { "type": "string" }
+        }
+      }
+    },
     "sources": { "type": "array", "items": { "type": "string" } },
     "entries": {
       "type": "array",
@@ -133,7 +158,8 @@
           "mode": { "type": "integer", "minimum": 0 },
           "size": { "type": "integer", "minimum": 0 },
           "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-          "linkname": { "type": "string" }
+          "linkname": { "type": "string" },
+          "prefix_offsets": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
         }
       }
     }
