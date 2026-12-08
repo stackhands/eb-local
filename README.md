@@ -97,6 +97,7 @@ Without `rtrash` on `PATH`, `clean` and `uninstall` refuse and remove nothing un
 - `eb-local lmod-cache` writes Lmod's spider cache and a timestamp one second older, so new modules show in `module avail`: [Refresh the Lmod spider cache](docs/howto/refresh-the-module-cache.md).
 - `eb-local modulerc` writes the defaults, aliases and hidden versions you name to a module tree's `.modulerc.lua`: [Set module defaults and aliases](docs/howto/set-module-defaults-and-aliases.md).
 - `eb-local overlay` applies a digest-pinned overlay of site changes to an upstream easyconfig: [Overlay a recipe](docs/howto/overlay-a-recipe.md).
+- `eb-local closure` exports, signs (`SSHSIG`), verifies (including `eb-stack` RFC 9162 Merkle ledger proofs), relocates, promotes, or runs self-contained software closures across prefixes and clusters: [Transfer and promote software closures](docs/howto/transfer-closures.md).
 - `eb-local site` lists, shows, installs and checks site-file templates: [Write the site file for a cluster](docs/howto/write-a-site-file.md).
 - `eb-local doctor --cvmfs` also checks the CernVM-FS client, and `--mpi` reports libfabric and UCX and, inside an allocation, runs a small MPI test; [The eb-local command](docs/reference/cli.md) has both.
 

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local closure have --json",
+  "type": "object",
+  "required": ["schema_version", "kind", "prefix", "entries"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "closure-have" },
+    "prefix": { "type": "string" },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["eessi_version", "target", "module", "tree_sha256"],
+        "properties": {
+          "eessi_version": { "type": "string" },
+          "target": { "type": "string" },
+          "module": { "type": "string" },
+          "tree_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

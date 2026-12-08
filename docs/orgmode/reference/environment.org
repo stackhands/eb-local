@@ -32,6 +32,10 @@ An empty variable is ignored, unless the table says what it does.
 | =EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS= | =clean.logs_older_than_days=                                             |
 | =EB_LOCAL_NIMVAULT_PROGRAM=           | =nimvault.program=; empty, it empties it                                 |
 | =EB_LOCAL_NIMVAULT_VAULT=             | =nimvault.vault=; empty, it empties it                                   |
+| =EB_LOCAL_CLOSURE_FORMAT=             | =closure.format=: =tar.zst=, =tar.gz= or =tar=                           |
+| =EB_LOCAL_CLOSURE_IMPORT_MODE=        | =closure.import_mode=: =auto=, =rewrite= or =rebuild=                    |
+| =EB_LOCAL_CLOSURE_ALLOWED_SIGNERS=    | =closure.allowed_signers=; empty, it empties it                          |
+| =EB_LOCAL_CLOSURE_LEDGER_PUBKEYS=     | =closure.ledger_pubkeys=; empty, it empties it                           |
 | =EB_LOCAL_SECRET_<NAME>=              | the secret NAME, whose source is the value, as in =[secrets]=            |
 
 The site settings, =storage.*=, =build.site_toolchains= and =build.node_types=, have no variable.

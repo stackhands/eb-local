@@ -19,6 +19,29 @@ pub const Trash = enum { auto, rtrash, none };
 /// allocation when one is configured, and a workstation otherwise.
 pub const StorageMode = enum { auto, local };
 
+/// Default archive compression for `eb-local closure export`.
+pub const ClosureFormat = enum { zst, gz, tar };
+
+/// Parse a closure archive format name (`tar.zst`/`zst`, `tar.gz`/`gz`, or `tar`).
+pub fn parseClosureFormat(v: []const u8) ?ClosureFormat {
+    if (std.mem.eql(u8, v, "tar.zst") or std.mem.eql(u8, v, "zst")) return .zst;
+    if (std.mem.eql(u8, v, "tar.gz") or std.mem.eql(u8, v, "gz")) return .gz;
+    if (std.mem.eql(u8, v, "tar")) return .tar;
+    return null;
+}
+
+/// Canonical string form of a `ClosureFormat` (`tar.zst`, `tar.gz`, or `tar`).
+pub fn closureFormatName(f: ClosureFormat) []const u8 {
+    return switch (f) {
+        .zst => "tar.zst",
+        .gz => "tar.gz",
+        .tar => "tar",
+    };
+}
+
+/// Default prefix-relocation strategy for `eb-local closure import` and `promote`.
+pub const ClosureMode = enum { auto, rewrite, rebuild };
+
 /// A value and where it came from, as `eb-local config` shows it: `default`,
 /// a file and line with its layer and profile, a variable or an option.
 pub fn Setting(comptime T: type) type {
@@ -141,6 +164,22 @@ pub const Settings = struct {
     /// Transports `doctor --mpi` may hello inside an allocation: `ofi`, `ucx`.
     /// Site file only. Empty runs no hello. A build never reads this.
     mpi_transports: Setting([]const []const u8) = .{ .value = &.{} },
+    /// Default archive format for `closure export`.
+    closure_format: Setting(ClosureFormat) = .{ .value = .zst },
+    /// Default prefix relocation mode for `closure import` and `promote`.
+    closure_import_mode: Setting(ClosureMode) = .{ .value = .auto },
+    /// Whether `closure export` bundles EasyBuild source tarballs by default.
+    closure_include_sources: Setting(bool) = .{ .value = false },
+    /// Whether `closure export` bundles scrubbed EasyBuild logs by default.
+    closure_include_logs: Setting(bool) = .{ .value = false },
+    /// Software names that require a signed `--grant` to export. Site file only.
+    closure_restricted_packages: Setting([]const []const u8) = .{ .value = &.{} },
+    /// Source filename prefixes/globs excluded without `--grant`. Site file only.
+    closure_restricted_sources: Setting([]const []const u8) = .{ .value = &.{} },
+    /// Path to an OpenSSH `allowed_signers` file for `closure verify`/`import`.
+    closure_allowed_signers: Setting([]const u8) = .{ .value = "" },
+    /// Path to a trusted Ed25519 ledger public key file for `closure verify --ledger`.
+    closure_ledger_pubkeys: Setting([]const u8) = .{ .value = "" },
     eessi: std.ArrayList(EessiVar) = .empty,
 };
 
@@ -687,6 +726,50 @@ const Loader = struct {
                         l.s.shared_scratch = .{ .value = v, .from = ff };
                     } else return l.fail("{s}:{d}: unknown key storage.{s}", .{ src.path, f.line, f.key });
                 }
+            } else if (std.mem.eql(u8, k, "closure")) {
+                const sub = try l.table(src, e, "closure");
+                for (sub.entries.items) |*f| {
+                    const ff = try l.where(src, f.line, profile);
+                    if (std.mem.eql(u8, f.key, "format")) {
+                        const v = try l.string(src, f, "closure.format");
+                        const parsed = parseClosureFormat(v) orelse
+                            return l.fail("{s}:{d}: closure.format is tar.zst, tar.gz or tar", .{ src.path, f.line });
+                        l.s.closure_format = .{ .value = parsed, .from = ff };
+                    } else if (std.mem.eql(u8, f.key, "import_mode")) {
+                        const v = try l.string(src, f, "closure.import_mode");
+                        const parsed = std.meta.stringToEnum(ClosureMode, v) orelse
+                            return l.fail("{s}:{d}: closure.import_mode is auto, rewrite or rebuild", .{ src.path, f.line });
+                        l.s.closure_import_mode = .{ .value = parsed, .from = ff };
+                    } else if (std.mem.eql(u8, f.key, "include_sources")) {
+                        l.s.closure_include_sources = .{ .value = try l.boolean(src, f, "closure.include_sources"), .from = ff };
+                    } else if (std.mem.eql(u8, f.key, "include_logs")) {
+                        l.s.closure_include_logs = .{ .value = try l.boolean(src, f, "closure.include_logs"), .from = ff };
+                    } else if (std.mem.eql(u8, f.key, "restricted_packages")) {
+                        if (src.layer != .site or profile != null)
+                            return l.fail("{s}:{d}: closure.restricted_packages is a site setting; a user file or a profile cannot change it", .{ src.path, f.line });
+                        const v = try l.stringList(src, f, "closure.restricted_packages");
+                        for (v) |name| if (name.len == 0 or std.mem.indexOfAny(u8, name, " \t\n\r\x00/") != null)
+                            return l.fail("{s}:{d}: closure.restricted_packages takes software names", .{ src.path, f.line });
+                        l.s.closure_restricted_packages = .{ .value = v, .from = try l.where(src, f.line, null) };
+                    } else if (std.mem.eql(u8, f.key, "restricted_sources")) {
+                        if (src.layer != .site or profile != null)
+                            return l.fail("{s}:{d}: closure.restricted_sources is a site setting; a user file or a profile cannot change it", .{ src.path, f.line });
+                        const v = try l.stringList(src, f, "closure.restricted_sources");
+                        for (v) |pat| if (pat.len == 0 or std.mem.indexOfAny(u8, pat, "\n\r\x00") != null)
+                            return l.fail("{s}:{d}: closure.restricted_sources takes non-empty patterns", .{ src.path, f.line });
+                        l.s.closure_restricted_sources = .{ .value = v, .from = try l.where(src, f.line, null) };
+                    } else if (std.mem.eql(u8, f.key, "allowed_signers")) {
+                        const v = try l.string(src, f, "closure.allowed_signers");
+                        if (v.len > 0 and !validHomePath(v))
+                            return l.fail("{s}:{d}: closure.allowed_signers must be an absolute path or start with ~/", .{ src.path, f.line });
+                        l.s.closure_allowed_signers = .{ .value = v, .from = ff };
+                    } else if (std.mem.eql(u8, f.key, "ledger_pubkeys")) {
+                        const v = try l.string(src, f, "closure.ledger_pubkeys");
+                        if (v.len > 0 and !validHomePath(v))
+                            return l.fail("{s}:{d}: closure.ledger_pubkeys must be an absolute path or start with ~/", .{ src.path, f.line });
+                        l.s.closure_ledger_pubkeys = .{ .value = v, .from = ff };
+                    } else return l.fail("{s}:{d}: unknown key closure.{s}", .{ src.path, f.line, f.key });
+                }
             } else if (std.mem.eql(u8, k, "default_profile") or std.mem.eql(u8, k, "profile")) {
                 if (profile != null) return l.fail("{s}:{d}: {s} cannot be set inside a profile", .{ src.path, e.line, k });
             } else return l.fail("{s}:{d}: unknown key {s}", .{ src.path, e.line, k });
@@ -902,6 +985,22 @@ pub fn load(
         if (n > 8) return l.fail("EB_LOCAL_DOCTOR_CVMFS_PARALLEL is an integer from 0 to 8", .{});
         s.cvmfs_parallel = .{ .value = n, .from = "environment EB_LOCAL_DOCTOR_CVMFS_PARALLEL" };
     };
+    if (env.get("EB_LOCAL_CLOSURE_FORMAT")) |v| if (v.len > 0) {
+        const parsed = parseClosureFormat(v) orelse return l.fail("EB_LOCAL_CLOSURE_FORMAT is tar.zst, tar.gz or tar", .{});
+        s.closure_format = .{ .value = parsed, .from = "environment EB_LOCAL_CLOSURE_FORMAT" };
+    };
+    if (env.get("EB_LOCAL_CLOSURE_IMPORT_MODE")) |v| if (v.len > 0) {
+        const parsed = std.meta.stringToEnum(ClosureMode, v) orelse return l.fail("EB_LOCAL_CLOSURE_IMPORT_MODE is auto, rewrite or rebuild", .{});
+        s.closure_import_mode = .{ .value = parsed, .from = "environment EB_LOCAL_CLOSURE_IMPORT_MODE" };
+    };
+    if (env.get("EB_LOCAL_CLOSURE_ALLOWED_SIGNERS")) |v| {
+        if (v.len > 0 and !validHomePath(v)) return l.fail("EB_LOCAL_CLOSURE_ALLOWED_SIGNERS must be an absolute path or start with ~/", .{});
+        s.closure_allowed_signers = .{ .value = v, .from = "environment EB_LOCAL_CLOSURE_ALLOWED_SIGNERS" };
+    }
+    if (env.get("EB_LOCAL_CLOSURE_LEDGER_PUBKEYS")) |v| {
+        if (v.len > 0 and !validHomePath(v)) return l.fail("EB_LOCAL_CLOSURE_LEDGER_PUBKEYS must be an absolute path or start with ~/", .{});
+        s.closure_ledger_pubkeys = .{ .value = v, .from = "environment EB_LOCAL_CLOSURE_LEDGER_PUBKEYS" };
+    }
     // A present empty value clears an [eessi] setting. `config --env` exports
     // that empty value so a profile's clear survives where the files are
     // still read and no profile is selected. Unset leaves the file value.

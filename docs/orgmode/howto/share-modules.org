@@ -46,8 +46,11 @@ You need a relocatable closure transfer instead when:
 - you built and tested a stack in your personal prefix first and want to promote that exact dependency closure into a project directory without rebuilding;
 - you need a verifiable archive containing the modulefiles, software trees, EasyBuild records, and provenance hashes.
 
+Use =eb-local closure promote MODULE --to /path/to/project/eessi= for promotion into a shared project tree, or =eb-local closure export= / =verify= / =import= / =exec= for cross-cluster transfers. See [[file:transfer-closures.org][Transfer and promote software closures]].
+
 * Related
 
+- [[file:transfer-closures.org][Transfer and promote software closures]]
 - [[file:install-software.org][Install software on top of EESSI with EasyBuild]]
 - [[file:load-eessi.org][Load EESSI and the software you installed]]
 - [[file:../explanation/where-things-go.org][Where things go]]

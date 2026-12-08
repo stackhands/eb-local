@@ -1,0 +1,69 @@
+#+title: Closure archive and CLI reference
+
+=eb-local closure= packages, verifies, relocates, promotes, and executes self-contained EasyBuild installations layered on top of EESSI.
+
+* Archive format
+
+Every closure archive is a deterministic PAX =tar= stream optionally compressed with Zstandard (=.tar.zst=, default) or gzip (=.tar.gz=):
+
+- Entry 0 is always =closure-manifest.json= (=schema_version: 1=, =kind: "eb-local-closure-manifest"=).
+- All remaining entries are sorted lexicographically by archive path with normalized metadata (=uid=0=, =gid=0=, =mtime=0=, =uname=""=, =gname=""=, setuid/setgid/sticky bits stripped).
+- Paths or link targets longer than 100 bytes use PAX =x= extended headers (=path== / =linkpath==).
+- =closure_id= is the lowercase hex SHA-256 over the canonical table of payload entry kinds, modes, sizes, paths, and digests.
+- Extraction rejects absolute paths, =..= components, NUL bytes, control characters, duplicate paths, special device/FIFO entries, and symlinks or hardlinks escaping the extraction root, walking parent directories with =O_NOFOLLOW=.
+
+* Signatures and ledger proofs
+
+| Artifact | Format | Default path |
+|----------+--------+--------------|
+| Archive signature | OpenSSH =SSHSIG= v1 Ed25519, namespace =eb-local-closure-v1= | =<archive>.sig= |
+| Restricted export grant | JSON (=kind: "closure-grant"=) signed under =eb-local-closure-grant-v1= | =--grant FILE= |
+| Transparency proof | =eb-stack= RFC 9162 §2.1.3.2 inclusion proof + =eb-stack-ledger-v1= Ed25519 signed head | =<archive>.ledger-proof.json= |
+
+Both =SSHSIG= verification and RFC 9162 Merkle proof verification execute in pure Zig with no external subprocesses.
+
+* JSON schemas
+
+Machine-readable =--json= outputs follow =schema_version: 1= schemas shipped under =docs/orgmode/reference/json/=:
+
+- [[file:json/closure-manifest.schema.json][closure-manifest.schema.json]] (=closure-manifest.json= entry 0)
+- [[file:json/closure-plan.schema.json][closure-plan.schema.json]] (=eb-local closure plan --json=)
+- [[file:json/closure-have.schema.json][closure-have.schema.json]] (=eb-local closure have --json=)
+- [[file:json/closure-verify.schema.json][closure-verify.schema.json]] (=eb-local closure verify --json=)
+- [[file:json/closure-import.schema.json][closure-import.schema.json]] (=eb-local closure import --json=)
+- [[file:json/closure-list.schema.json][closure-list.schema.json]] (=eb-local closure list --json=)
+
+* Configuration keys
+
+All keys live under =[closure]= in =config.toml= (see [[file:configuration.org][The configuration files]] and [[file:environment.org][Environment variables]]):
+
+| Key | Layer | Environment variable | Default |
+|-----+-------+----------------------+---------|
+| =closure.format= | site or user | =EB_LOCAL_CLOSURE_FORMAT= | =tar.zst= |
+| =closure.import_mode= | site or user | =EB_LOCAL_CLOSURE_IMPORT_MODE= | =auto= |
+| =closure.include_sources= | site or user | (none) | =false= |
+| =closure.include_logs= | site or user | (none) | =false= |
+| =closure.restricted_packages= | site only | (none) | =(none)= |
+| =closure.restricted_sources= | site only | (none) | =(none)= |
+| =closure.allowed_signers= | site or user | =EB_LOCAL_CLOSURE_ALLOWED_SIGNERS= | =(none)= |
+| =closure.ledger_pubkeys= | site or user | =EB_LOCAL_CLOSURE_LEDGER_PUBKEYS= | =(none)= |
+
+* Receipts and locks
+
+- Imported closures write an atomic JSON receipt to =<prefix>/.eb-local/closures/<closure_id>.json=.
+- Staging happens under =<prefix>/.eb-local/staging/= on the same filesystem so directory moves and =renameat2(RENAME_EXCHANGE)= swaps are atomic.
+- User prefixes lock with =RootLock=; shared project directories (setgid or =--project= / =promote --to=) lock with =GroupLock=.
+
+* Exit codes
+
+| Status | Meaning |
+|--------+---------|
+| =0= | Success |
+| =1= | Verification, decompression, ELF audit, signature, ledger, or I/O failure |
+| =2= | Refused before changing state (invalid options, missing modules, restricted package without valid grant, longer destination prefix for binary rewrite, collision without =--force=, missing delta prerequisite, or unsafe project directory permissions) |
+
+* See also
+
+- [[file:cli.org][The eb-local command]]
+- [[file:../howto/transfer-closures.org][Transfer and promote software closures]]
+- [[file:../explanation/closures.org][How software closures work]]

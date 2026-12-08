@@ -47,6 +47,16 @@ pub const recipe_overlay = @import("recipe_overlay.zig");
 pub const vm = @import("vm.zig");
 /// `eb-local mirror`: a partial EESSI copy for a host without CernVM-FS.
 pub const mirror = @import("mirror.zig");
+/// Deterministic PAX tar + gzip/zstd codec for `eb-local closure`.
+pub const closure_tar = @import("closure_tar.zig");
+/// Pure-Zig OpenSSH SSHSIG Ed25519 signature verifier/signer for closures.
+pub const closure_sig = @import("closure_sig.zig");
+/// Pure-Zig RFC 9162 Merkle ledger proof verifier for closures.
+pub const closure_ledger = @import("closure_ledger.zig");
+/// Closure dependency planning, hashing, grant verification, and log scrubbing.
+pub const closure_plan = @import("closure_plan.zig");
+/// `eb-local closure`: signed, relocatable software closure export/import/promote/exec.
+pub const closure = @import("closure.zig");
 /// `--json` for scriptable commands.
 const jsonout = @import("jsonout.zig");
 const Allocator = std.mem.Allocator;
@@ -224,6 +234,10 @@ const usage_text =
     \\                                       run COMMAND with the copy read-only at the EESSI path,
     \\                                       in a user namespace, on a host without CernVM-FS;
     \\                                       EB_LOCAL_MIRROR names the copy without --mirror
+    \\  eb-local closure <plan|have|export|verify|import|promote|list|sign|exec|view> [options]
+    \\                                       package, sign, verify, relocate, promote, or execute
+    \\                                       self-contained software closures across user prefixes,
+    \\                                       shared project trees, and air-gapped hosts
     \\  eb-local help | --version
     \\
     \\Every configured command, including eb, takes --profile NAME, --project DIR
@@ -3141,9 +3155,9 @@ fn auditFile(
     };
     defer sys.close(opened.fd);
     const elf = elfcheck.parse(c.a, opened.fd) catch |e| {
-        if (skip_non_elf and (e == error.NotElf64 or e == error.Unsupported)) return false;
+        if (skip_non_elf and (e == error.NotElf or e == error.Unsupported)) return false;
         switch (e) {
-            error.NotElf64 => warn("{s} is not an ELF file", .{path}),
+            error.NotElf => warn("{s} is not an ELF file", .{path}),
             error.Unsupported => warn("{s} is not a supported ELF file", .{path}),
             else => warn("cannot read {s} as ELF ({s})", .{ path, @errorName(e) }),
         }
@@ -3374,6 +3388,16 @@ fn cmdConfig(c: Ctx, s: config.Settings, check: bool, json: bool) u8 {
     row(&settings, a, json, "storage.node_local_fstype", s.node_local_fstype.value, s.node_local_fstype.from);
     const scratch = std.mem.join(a, " ", s.shared_scratch.value) catch oom();
     row(&settings, a, json, "storage.shared_scratch", if (scratch.len == 0) "(none)" else scratch, s.shared_scratch.from);
+    row(&settings, a, json, "closure.format", config.closureFormatName(s.closure_format.value), s.closure_format.from);
+    row(&settings, a, json, "closure.import_mode", @tagName(s.closure_import_mode.value), s.closure_import_mode.from);
+    row(&settings, a, json, "closure.include_sources", if (s.closure_include_sources.value) "true" else "false", s.closure_include_sources.from);
+    row(&settings, a, json, "closure.include_logs", if (s.closure_include_logs.value) "true" else "false", s.closure_include_logs.from);
+    const rpkgs = std.mem.join(a, " ", s.closure_restricted_packages.value) catch oom();
+    row(&settings, a, json, "closure.restricted_packages", if (rpkgs.len == 0) "(none)" else rpkgs, s.closure_restricted_packages.from);
+    const rsrcs = std.mem.join(a, " ", s.closure_restricted_sources.value) catch oom();
+    row(&settings, a, json, "closure.restricted_sources", if (rsrcs.len == 0) "(none)" else rsrcs, s.closure_restricted_sources.from);
+    row(&settings, a, json, "closure.allowed_signers", if (s.closure_allowed_signers.value.len == 0) "(none)" else s.closure_allowed_signers.value, s.closure_allowed_signers.from);
+    row(&settings, a, json, "closure.ledger_pubkeys", if (s.closure_ledger_pubkeys.value.len == 0) "(none)" else s.closure_ledger_pubkeys.value, s.closure_ledger_pubkeys.from);
     if (s.eessi.items.len == 0) {
         if (!json) say("{s: <28} (none)", .{"eessi"});
     } else for (s.eessi.items) |v| row(&settings, a, json, str(a, "eessi.{s}", .{v.name}), q(a, v.value), v.from);
@@ -3469,6 +3493,10 @@ fn cmdConfigEnv(c: Ctx, s: config.Settings) u8 {
     if (s.build_secrets.value) |names| line(a, &out, "EB_LOCAL_BUILD_SECRETS", std.mem.join(a, " ", names) catch oom());
     line(a, &out, "EB_LOCAL_BUILD_CLEAR_FOREIGN_PREFIXES", if (s.clear_foreign_prefixes.value) "true" else "false");
     line(a, &out, "EB_LOCAL_DOCTOR_CVMFS_PARALLEL", str(a, "{d}", .{s.cvmfs_parallel.value}));
+    line(a, &out, "EB_LOCAL_CLOSURE_FORMAT", config.closureFormatName(s.closure_format.value));
+    line(a, &out, "EB_LOCAL_CLOSURE_IMPORT_MODE", @tagName(s.closure_import_mode.value));
+    if (s.closure_allowed_signers.value.len > 0) line(a, &out, "EB_LOCAL_CLOSURE_ALLOWED_SIGNERS", s.closure_allowed_signers.value);
+    if (s.closure_ledger_pubkeys.value.len > 0) line(a, &out, "EB_LOCAL_CLOSURE_LEDGER_PUBKEYS", s.closure_ledger_pubkeys.value);
     // [eessi] settings are environment for EESSI already; they travel as
     // themselves. An empty one is a profile clearing a site setting; the
     // clear has to be exported or the site value stays in the job.
@@ -3561,6 +3589,22 @@ fn cmdConfigGet(c: Ctx, s: config.Settings, key: []const u8) u8 {
         return scalar(s.node_local_fstype.value);
     } else if (std.mem.eql(u8, key, "storage.shared_scratch")) {
         return list(s.shared_scratch.value);
+    } else if (std.mem.eql(u8, key, "closure.format")) {
+        return scalar(config.closureFormatName(s.closure_format.value));
+    } else if (std.mem.eql(u8, key, "closure.import_mode")) {
+        return scalar(@tagName(s.closure_import_mode.value));
+    } else if (std.mem.eql(u8, key, "closure.include_sources")) {
+        return scalar(if (s.closure_include_sources.value) "true" else "false");
+    } else if (std.mem.eql(u8, key, "closure.include_logs")) {
+        return scalar(if (s.closure_include_logs.value) "true" else "false");
+    } else if (std.mem.eql(u8, key, "closure.restricted_packages")) {
+        return list(s.closure_restricted_packages.value);
+    } else if (std.mem.eql(u8, key, "closure.restricted_sources")) {
+        return list(s.closure_restricted_sources.value);
+    } else if (std.mem.eql(u8, key, "closure.allowed_signers")) {
+        return scalar(s.closure_allowed_signers.value);
+    } else if (std.mem.eql(u8, key, "closure.ledger_pubkeys")) {
+        return scalar(s.closure_ledger_pubkeys.value);
     } else if (std.mem.startsWith(u8, key, "eessi.")) {
         const name = key["eessi.".len..];
         if (name.len == 0) die("unknown configuration key '{s}'", .{key});
@@ -8812,7 +8856,7 @@ fn cmdRestore(c: Ctx, s: config.Settings, modules: []const []const u8, dry_run: 
 
 // ---- entry ----------------------------------------------------------------
 
-const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit };
+const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure };
 
 /// The command a word names, other than the default build.
 fn subcommand(word: []const u8) ?Command {
@@ -9011,6 +9055,33 @@ fn runMain(init: std.process.Init) u8 {
             overlay_forward.append(a, x) catch oom();
             continue;
         }
+        if (command == .closure) {
+            if (std.mem.eql(u8, x, "--")) {
+                for (args[i..]) |arg| rest.append(a, arg) catch oom();
+                break;
+            }
+            if (std.mem.eql(u8, x, "--project")) {
+                g.project = value(args, &i, "--project");
+                continue;
+            } else if (joined(x, "--project")) |v| {
+                g.project = v;
+                continue;
+            } else if (std.mem.eql(u8, x, "--profile")) {
+                g.profile = value(args, &i, "--profile");
+                continue;
+            } else if (joined(x, "--profile")) |v| {
+                g.profile = v;
+                continue;
+            } else if (std.mem.eql(u8, x, "--config")) {
+                g.config_file = value(args, &i, "--config");
+                continue;
+            } else if (joined(x, "--config")) |v| {
+                g.config_file = v;
+                continue;
+            }
+            rest.append(a, x) catch oom();
+            continue;
+        }
         if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "--help")) {
             return if (emit(usage_text)) 0 else 1;
         } else if (std.mem.eql(u8, x, "--project")) {
@@ -9049,6 +9120,7 @@ fn runMain(init: std.process.Init) u8 {
             command = subcommand(x).?;
         } else switch (command) {
             .build, .eb => rest.append(a, x) catch oom(),
+            .closure => unreachable,
             .@"rpath-wrappers" => {
                 if (std.mem.eql(u8, x, "--for") or joined(x, "--for") != null) {
                     family = if (joined(x, "--for")) |v| v else value(args, &i, "--for");
@@ -9499,6 +9571,19 @@ fn runMain(init: std.process.Init) u8 {
         },
         .doctor => cmdDoctor(c, s, g, .{ .strict = doctor_strict, .cvmfs = doctor_cvmfs, .parallel = doctor_parallel, .mpi = doctor_mpi, .profiling = doctor_profiling, .cpu_target = doctor_cpu_target, .workspace = doctor_workspace }),
         .submit => cmdSubmit(c, s, g, rest.items, submit),
+        .closure => blk: {
+            const p = place(c, s);
+            break :blk closure.run(.{
+                .a = a,
+                .env = c.env,
+                .envp = c.envp,
+                .cwd = cwd,
+                .settings = s,
+                .prefix = p.prefix,
+                .is_project = p.project,
+                .tool_version = version,
+            }, rest.items);
+        },
         .eb, .leave, .profiles, .site, .@"rpath-wrappers", .check, .@"audit-isa", .@"lmod-cache", .modulerc, .overlay => unreachable,
     };
 }
@@ -9533,6 +9618,11 @@ test {
     _ = recipe_overlay;
     _ = vm;
     _ = mirror;
+    _ = closure_tar;
+    _ = closure_sig;
+    _ = closure_ledger;
+    _ = closure_plan;
+    _ = closure;
     _ = isa_audit;
 }
 

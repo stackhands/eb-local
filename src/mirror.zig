@@ -1179,6 +1179,28 @@ fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
         err("exec: {s} is already present on this host; run the command without a mirror", .{repo});
         return status_refused;
     }
+    return execBindMounted(a, env, envp, cwd, repo, mirror, command);
+}
+
+/// Run `command` inside an unprivileged Linux user + mount namespace with
+/// `source_dir` recursively bind-mounted read-only at `mount_target`.
+pub fn execBindMounted(
+    a: Allocator,
+    env: *const std.process.Environ.Map,
+    envp: proc.Envp,
+    cwd: []const u8,
+    mount_target: []const u8,
+    source_dir: []const u8,
+    command: []const []const u8,
+) u8 {
+    if (command.len == 0) {
+        err("exec: name a command to run", .{});
+        return status_refused;
+    }
+    if (mount_target.len < 2 or mount_target[0] != '/') {
+        err("exec: mount target must be an absolute path other than /", .{});
+        return status_refused;
+    }
     const path_env = env.get("PATH") orelse "/usr/bin:/bin";
     const exe = (proc.resolveExecutable(a, command[0], path_env) catch return oom()) orelse {
         err("exec: {s} is not on PATH", .{command[0]});
@@ -1213,7 +1235,7 @@ fn cmdExec(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
     // returns EINVAL; populate skips that entry.
     const ub = linux.mount(null, root_z, null, linux.MS.UNBINDABLE, 0);
     if (linux.errno(ub) != .SUCCESS) return finishBeforeFork(report(fail("make unbindable", root, linux.errno(ub))));
-    if (buildRoot(a, root, repo, mirror)) |f| return finishBeforeFork(report(f));
+    if (buildRoot(a, root, mount_target, source_dir)) |f| return finishBeforeFork(report(f));
 
     const zargv = a.allocSentinel(?[*:0]const u8, command.len, null) catch return finishBeforeFork(oom());
     for (command, 0..) |x, n| zargv[n] = cstr(a, x);

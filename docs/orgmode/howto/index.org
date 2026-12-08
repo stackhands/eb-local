@@ -16,6 +16,7 @@ The title names the task.
    nix
    install-software
    share-modules
+   transfer-closures
    install-your-own-recipe
    eb-without-a-site-file
    build-for-every-node-type

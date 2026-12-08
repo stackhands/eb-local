@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local closure verify --json",
+  "type": "object",
+  "required": ["schema_version", "kind", "ok", "archive"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "closure-verify" },
+    "ok": { "type": "boolean" },
+    "archive": { "type": "string" },
+    "format": { "enum": ["tar", "gz", "zst"] },
+    "closure_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "archive_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "source_prefix": { "type": "string" },
+    "module_count": { "type": "integer", "minimum": 0 },
+    "entry_count": { "type": "integer", "minimum": 0 },
+    "sig_verified": { "type": "boolean" },
+    "signer": { "type": ["string", "null"] },
+    "ledger_verified": { "type": "boolean" },
+    "ledger_tree_size": { "type": ["integer", "null"] },
+    "ledger_root": { "type": ["string", "null"] },
+    "error_code": { "type": "string" }
+  },
+  "additionalProperties": false
+}

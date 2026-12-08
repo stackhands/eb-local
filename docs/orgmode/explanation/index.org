@@ -8,6 +8,7 @@ Start with [[file:vs-stock-eessi.org][Why eb-local over stock EESSI-extend and m
    :maxdepth: 1
 
    vs-stock-eessi
+   closures
    dev-environment-lifecycle
    eb-local-and-eb-stack
    install-variables
