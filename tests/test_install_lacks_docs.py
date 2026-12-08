@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PAGE = ROOT / "docs" / "howto" / "install-what-eessi-lacks.md"
+PAGE = ROOT / "docs" / "orgmode" / "howto" / "install-what-eessi-lacks.org"
 
 
 class InstallLacksDocsTests(unittest.TestCase):

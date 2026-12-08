@@ -1,24 +1,26 @@
 #+title: eb-local
 
-#+begin_export md
-<div class="sh-hero">
-  <div class="sh-hero-brand">
-    <img class="sh-hero-mark" src="_static/mark.svg" width="56" height="56" alt="" />
-    <div>
-      <p class="sh-hero-name">eb-local</p>
-      <p class="sh-hero-sub">Build your own code with RPATH and install software on top of EESSI</p>
-    </div>
-  </div>
-  <p class="sh-hero-tagline">Compile C/C++/Fortran/MPI code against EESSI libraries so binaries run without <code>LD_LIBRARY_PATH</code>, build EasyBuild recipes on node-local scratch across CPU targets, and list or uninstall user modules cleanly.</p>
-  <div class="sh-hero-pills">
-    <span>Static Zig binary</span>
-    <span>RPATH dev shell</span>
-    <span>Node-local disk guard</span>
-    <span>Per-arch list &amp; uninstall</span>
-    <span>Workstation &amp; Slurm</span>
-  </div>
-  <p class="sh-hero-flow">eb-local dev MODULE  ->  RPATH binary   |   eb-local RECIPE.eb  ->  node-local build  ->  eb-local env / list / uninstall</p>
-</div>
+#+begin_export rst
+.. raw:: html
+
+   <div class="sh-hero">
+     <div class="sh-hero-brand">
+       <img class="sh-hero-mark" src="_static/mark.svg" width="56" height="56" alt="" />
+       <div>
+         <p class="sh-hero-name">eb-local</p>
+         <p class="sh-hero-sub">Build your own code with RPATH and install software on top of EESSI</p>
+       </div>
+     </div>
+     <p class="sh-hero-tagline">Compile C/C++/Fortran/MPI code against EESSI libraries so binaries run without <code>LD_LIBRARY_PATH</code>, build EasyBuild recipes on node-local scratch across CPU targets, and list or uninstall user modules cleanly.</p>
+     <div class="sh-hero-pills">
+       <span>Static Zig binary</span>
+       <span>RPATH dev shell</span>
+       <span>Node-local disk guard</span>
+       <span>Per-arch list &amp; uninstall</span>
+       <span>Workstation &amp; Slurm</span>
+     </div>
+     <p class="sh-hero-flow">eb-local dev MODULE  -&gt;  RPATH binary   |   eb-local RECIPE.eb  -&gt;  node-local build  -&gt;  eb-local env / list / uninstall</p>
+   </div>
 #+end_export
 
 eb-local builds your own code and installs software on top of the European Environment for Scientific Software Installations (EESSI) 2026.06 into a directory you or your project own.
@@ -60,42 +62,37 @@ Read [[file:explanation/vs-stock-eessi.org][Why eb-local over stock EESSI-extend
 
 These pages follow Diátaxis: tutorials for learning, how-to guides for specific tasks, explanation for design and trade-offs, and reference for exact commands, schemas, and APIs.
 
-#+begin_export md
-::::{grid} 1 1 2 2
-:gutter: 2
+#+begin_export rst
+.. grid:: 1 1 2 2
+   :gutter: 2
 
-:::{grid-item-card} Tutorials
-:link: tutorials/index
-:link-type: doc
-:class-card: sd-shadow-sm
+   .. grid-item-card:: Tutorials
+      :link: tutorials/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
 
-**Learn by doing.** Install software on top of EESSI and load it in a fresh shell from start to finish.
-:::
+      **Learn by doing.** Install software on top of EESSI and load it in a fresh shell from start to finish.
 
-:::{grid-item-card} How-to guides
-:link: howto/index
-:link-type: doc
-:class-card: sd-shadow-sm
+   .. grid-item-card:: How-to guides
+      :link: howto/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
 
-**Solve one task.** Recipes for RPATH compilation, multi-arch builds, GPU modules, overlays, secrets, Nix, and cleanup.
-:::
+      **Solve one task.** Recipes for RPATH compilation, multi-arch builds, GPU modules, overlays, secrets, Nix, and cleanup.
 
-:::{grid-item-card} Explanation
-:link: explanation/index
-:link-type: doc
-:class-card: sd-shadow-sm
+   .. grid-item-card:: Explanation
+      :link: explanation/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
 
-**Understand the model.** Compare against bare EESSI-extend, inspect RPATH mechanics, install variables, and secret scoping.
-:::
+      **Understand the model.** Compare against bare EESSI-extend, inspect RPATH mechanics, install variables, and secret scoping.
 
-:::{grid-item-card} Reference
-:link: reference/index
-:link-type: doc
-:class-card: sd-shadow-sm
+   .. grid-item-card:: Reference
+      :link: reference/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
 
-**Look up exact contracts.** CLI flags, site configuration, JSON schemas, environment scrubbing, refusal codes, and Zig API.
-:::
-::::
+      **Look up exact contracts.** CLI flags, site configuration, JSON schemas, environment scrubbing, refusal codes, and Zig API.
 #+end_export
 
 * How eb-local fits in stackhands
@@ -105,40 +102,35 @@ These pages follow Diátaxis: tutorials for learning, how-to guides for specific
 - [[https://eb-stack.rgoswami.me/][eb-stack]] generates EasyBuild recipes from foreign ecosystems for ~eb-local~ to build ([[file:explanation/eb-local-and-eb-stack.org][eb-local and eb-stack]]).
 - [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] covers the complete researcher and site-operator workflow.
 
-#+begin_export md
-```{toctree}
-:hidden:
-:caption: Tutorials
+#+begin_export rst
+.. toctree::
+   :hidden:
+   :caption: Tutorials
 
-tutorials/index
-```
+   tutorials/index
 
-```{toctree}
-:hidden:
-:caption: How-to guides
+.. toctree::
+   :hidden:
+   :caption: How-to guides
 
-howto/index
-```
+   howto/index
 
-```{toctree}
-:hidden:
-:caption: Explanation
+.. toctree::
+   :hidden:
+   :caption: Explanation
 
-explanation/index
-```
+   explanation/index
 
-```{toctree}
-:hidden:
-:caption: Reference
+.. toctree::
+   :hidden:
+   :caption: Reference
 
-reference/index
-```
+   reference/index
 
-```{toctree}
-:hidden:
-:caption: Project
+.. toctree::
+   :hidden:
+   :caption: Project
 
-contributing
-changelog
-```
+   contributing
+   changelog
 #+end_export
