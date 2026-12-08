@@ -103,7 +103,11 @@ pub fn validateSymlinkTarget(entry_path: []const u8, target: []const u8, allow_a
         if (c == 0 or c == '\n' or c == '\r') return error.UnsafePath;
     }
     if (target[0] == '/') {
-        if (!allow_absolute) return error.UnsafePath;
+        // Absolute symlink targets are only permitted inside software/ trees
+        // where relocation rewrites source prefixes or targets point into /cvmfs.
+        const in_software = std.mem.startsWith(u8, entry_path, "software/") or
+            std.mem.indexOf(u8, entry_path, "/software/") != null;
+        if (!allow_absolute or !in_software) return error.UnsafePath;
         return;
     }
     // Depth of parent directory of entry_path.
@@ -269,10 +273,13 @@ fn isZeroBlock(blk: *const [512]u8) bool {
 fn parseOctal(raw: []const u8) Error!u64 {
     const trimmed = std.mem.trim(u8, raw, " \x00");
     if (trimmed.len == 0) return 0;
-    // GNU base-256 extension (high bit set)
+    // GNU base-256 extension (high bit set); reject negative values and >64-bit overflow.
     if (raw[0] & 0x80 != 0) {
+        if (raw[0] & 0x40 != 0) return error.InvalidArchive;
+        if (raw[0] & 0x3f != 0) return error.InvalidArchive;
         var v: u64 = 0;
         for (raw[1..]) |b| {
+            if (v > (std.math.maxInt(u64) >> 8)) return error.InvalidArchive;
             v = (v << 8) | b;
         }
         return v;
@@ -319,7 +326,7 @@ fn parsePaxPayload(payload: []const u8, out: *PaxOverrides) Error!void {
     while (pos < payload.len) {
         const sp = std.mem.indexOfScalarPos(u8, payload, pos, ' ') orelse return error.InvalidArchive;
         const rec_len = std.fmt.parseInt(usize, payload[pos..sp], 10) catch return error.InvalidArchive;
-        if (rec_len == 0 or pos + rec_len > payload.len or sp + 1 >= pos + rec_len) return error.InvalidArchive;
+        if (rec_len == 0 or rec_len > payload.len - pos or (sp - pos) + 1 >= rec_len) return error.InvalidArchive;
         const rec = payload[sp + 1 .. pos + rec_len];
         if (rec[rec.len - 1] != '\n') return error.InvalidArchive;
         const body = rec[0 .. rec.len - 1];
@@ -637,11 +644,17 @@ pub fn extractEntries(a: Allocator, dest_dir: []const u8, entries: []const Entry
         }
     }
 
-    // Apply directory modes deepest-first so read-only dirs do not block child writes.
-    var idx = deferred_dir_modes.items.len;
-    while (idx > 0) {
-        idx -= 1;
-        const dm = deferred_dir_modes.items[idx];
+    // Apply directory modes deepest-first (sorted by descending slash depth, then length)
+    // so read-only parent dirs never block child fchmod regardless of archive order.
+    std.mem.sort(DirMode, deferred_dir_modes.items, {}, struct {
+        fn gt(_: void, x: DirMode, y: DirMode) bool {
+            const dx = std.mem.count(u8, x.path, "/");
+            const dy = std.mem.count(u8, y.path, "/");
+            if (dx != dy) return dx > dy;
+            return x.path.len > y.path.len;
+        }
+    }.gt);
+    for (deferred_dir_modes.items) |dm| {
         const opened = ensureSubdir(root_fd, dm.path) catch continue;
         defer if (opened.own) sys.close(opened.fd);
         sys.fchmod(opened.fd, @intCast(dm.mode & 0o777)) catch {};
@@ -701,4 +714,31 @@ test "tar parser refuses Tar-Slip, symlink escape, and duplicate entries" {
     const eof = std.mem.zeroes([1024]u8);
     try raw.appendSlice(a, &eof);
     try std.testing.expectError(error.UnsafePath, parseTar(a, raw.items, .{}));
+
+    // Absolute symlinks outside software/ trees are refused even with allow_absolute = true.
+    try std.testing.expectError(error.UnsafePath, validateSymlinkTarget("modules/all/Foo/1.lua", "/etc/passwd", true));
+    try validateSymlinkTarget("versions/2026.06/software/linux/x86_64/generic/software/Foo/1/lib/a.so", "/cvmfs/software.eessi.io/x", true);
+
+    // PAX integer overflow in record length must be refused without arithmetic panic.
+    var pax: PaxOverrides = .{};
+    try std.testing.expectError(error.InvalidArchive, parsePaxPayload("18446744073709551615 path=x\n", &pax));
+
+    // Negative / overflowing GNU base-256 sizes are refused.
+    const neg_raw = [12]u8{ 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectError(error.InvalidArchive, parseOctal(&neg_raw));
+}
+
+test "fuzz parseTar never panics on arbitrary bytes" {
+    try std.testing.fuzz({}, struct {
+        fn testOne(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [2048]u8 = undefined;
+            const n = smith.slice(&buf);
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            _ = parseTar(arena.allocator(), buf[0..n], .{
+                .max_entries = 64,
+                .max_total_bytes = 256 * 1024,
+            }) catch return;
+        }
+    }.testOne, .{});
 }

@@ -43,6 +43,7 @@ pub const ParsedSig = struct {
 pub const AllowedSigner = struct {
     principal: []const u8,
     pubkey: [32]u8,
+    namespaces: ?[]const u8 = null,
 };
 
 /// Principal and public-key hex confirmed by signature verification.
@@ -182,6 +183,61 @@ pub fn verifySshSig(a: Allocator, armored: []const u8, message: []const u8, expe
     return parsed.pubkey;
 }
 
+fn isKeyType(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "ssh-ed25519") or
+        std.mem.startsWith(u8, tok, "ssh-") or
+        std.mem.startsWith(u8, tok, "ecdsa-") or
+        std.mem.startsWith(u8, tok, "sk-");
+}
+
+fn nextAllowedSignersField(line: []const u8, pos: *usize) ?[]const u8 {
+    while (pos.* < line.len and (line[pos.*] == ' ' or line[pos.*] == '\t')) : (pos.* += 1) {}
+    if (pos.* >= line.len) return null;
+    const start = pos.*;
+    var in_quotes = false;
+    while (pos.* < line.len) : (pos.* += 1) {
+        const c = line[pos.*];
+        if (c == '"') {
+            in_quotes = !in_quotes;
+        } else if (!in_quotes and (c == ' ' or c == '\t')) {
+            break;
+        }
+    }
+    return line[start..pos.*];
+}
+
+fn extractNamespacesOption(opts: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < opts.len) {
+        while (i < opts.len and opts[i] == ',') : (i += 1) {}
+        if (i >= opts.len) break;
+        const start = i;
+        var in_quotes = false;
+        while (i < opts.len) : (i += 1) {
+            if (opts[i] == '"') in_quotes = !in_quotes else if (!in_quotes and opts[i] == ',') break;
+        }
+        const item = opts[start..i];
+        if (std.mem.startsWith(u8, item, "namespaces=")) {
+            var val = item["namespaces=".len..];
+            if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+                val = val[1 .. val.len - 1];
+            }
+            return val;
+        }
+    }
+    return null;
+}
+
+fn namespaceMatchesList(ns_list: []const u8, target: []const u8) bool {
+    var it = std.mem.splitScalar(u8, ns_list, ',');
+    while (it.next()) |pat| {
+        if (pat.len == 0) continue;
+        if (std.mem.eql(u8, pat, "*") or std.mem.eql(u8, pat, target)) return true;
+        if (pat[pat.len - 1] == '*' and std.mem.startsWith(u8, target, pat[0 .. pat.len - 1])) return true;
+    }
+    return false;
+}
+
 /// Parse an OpenSSH `allowed_signers` file (lines of
 /// `<principal> [options] ssh-ed25519 <base64> [comment]`).
 pub fn parseAllowedSigners(a: Allocator, text: []const u8) Error![]AllowedSigner {
@@ -192,17 +248,18 @@ pub fn parseAllowedSigners(a: Allocator, text: []const u8) Error![]AllowedSigner
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
-        var toks = std.mem.tokenizeAny(u8, line, " \t");
-        const principal = toks.next() orelse continue;
-        // Skip optional comma-separated options field until we hit a key type.
-        var ktype = toks.next() orelse continue;
-        if (!std.mem.eql(u8, ktype, "ssh-ed25519") and !std.mem.startsWith(u8, ktype, "ssh-") and !std.mem.startsWith(u8, ktype, "ecdsa-")) {
-            ktype = toks.next() orelse continue;
+        var pos: usize = 0;
+        const principal = nextAllowedSignersField(line, &pos) orelse continue;
+        var ktype = nextAllowedSignersField(line, &pos) orelse continue;
+        var namespaces: ?[]const u8 = null;
+        if (!isKeyType(ktype)) {
+            namespaces = extractNamespacesOption(ktype);
+            ktype = nextAllowedSignersField(line, &pos) orelse continue;
         }
         if (!std.mem.eql(u8, ktype, "ssh-ed25519")) continue;
-        const b64 = toks.next() orelse continue;
+        const b64 = nextAllowedSignersField(line, &pos) orelse continue;
         const pk = parseSshEd25519Base64(a, b64) catch continue;
-        try out.append(a, .{ .principal = principal, .pubkey = pk });
+        try out.append(a, .{ .principal = principal, .pubkey = pk, .namespaces = namespaces });
     }
     return out.toOwnedSlice(a);
 }
@@ -218,6 +275,9 @@ pub fn verifyAllowed(
     const pk = try verifySshSig(a, armored, message, expected_namespace);
     for (allowed) |entry| {
         if (std.mem.eql(u8, &entry.pubkey, &pk)) {
+            if (entry.namespaces) |ns_list| {
+                if (!namespaceMatchesList(ns_list, expected_namespace)) continue;
+            }
             return .{
                 .principal = entry.principal,
                 .pubkey_hex = std.fmt.bytesToHex(pk, .lower),
@@ -332,4 +392,14 @@ test "SSHSIG v1 Ed25519 pure-Zig sign, verify, allowed_signers, and tamper rejec
     const other_text = try formatAllowedSignerLine(a, "other@site.example", other.public_key.bytes);
     const other_allowed = try parseAllowedSigners(a, other_text);
     try std.testing.expectError(error.UntrustedSigner, verifyAllowed(a, armored, msg, default_namespace, other_allowed));
+
+    // OpenSSH namespaces="..." option is enforced on allowed_signers entries
+    const pub_tok = std.mem.trim(u8, allowed_text["builder@site.example ".len..], "\r\n");
+    const ns_restricted = try std.fmt.allocPrint(a, "builder@site.example namespaces=\"other-ns\" {s}\n", .{pub_tok});
+    const ns_allowed = try parseAllowedSigners(a, ns_restricted);
+    try std.testing.expectError(error.UntrustedSigner, verifyAllowed(a, armored, msg, default_namespace, ns_allowed));
+    const ns_matching = try std.fmt.allocPrint(a, "builder@site.example namespaces=\"eb-local-closure-*,file\" {s}\n", .{pub_tok});
+    const ns_ok = try parseAllowedSigners(a, ns_matching);
+    const v2 = try verifyAllowed(a, armored, msg, default_namespace, ns_ok);
+    try std.testing.expectEqualStrings("builder@site.example", v2.principal);
 }

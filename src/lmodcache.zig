@@ -742,7 +742,7 @@ fn softwareRoots(a: std.mem.Allocator, prefix: []const u8, version: []const u8) 
         var it = fsx.DirIter.init(a, fd) catch return try roots.toOwnedSlice(a);
         defer it.deinit(a);
         while (it.next() catch null) |e| {
-            if (e.type != fsx.DT.DIR) continue;
+            if (!isDirEntry(fd, e.name, e.type)) continue;
             const sw = try std.fs.path.join(a, &.{ versions, e.name, "software" });
             if (isDir(sw)) try roots.append(a, sw);
         }

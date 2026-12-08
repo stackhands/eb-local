@@ -710,7 +710,10 @@ fn performExport(
             return error.RestrictedPackage;
         };
         const grant_json = try readFileAll(a, gp, 1024 * 1024);
-        const allowed = loadAllowedSigners(rc, null) catch &.{};
+        const allowed = loadAllowedSigners(rc, null) catch |e| {
+            err("export: cannot load closure.allowed_signers ({s})", .{@errorName(e)});
+            return error.RestrictedPackage;
+        };
         const verified = closure_plan.verifyGrant(a, grant_json, allowed, plan.restricted_blocked, now_iso) catch |e| {
             err("export: --grant verification failed ({s})", .{@errorName(e)});
             return error.RestrictedPackage;
@@ -1117,6 +1120,7 @@ fn verifyArchiveFile(
     for (payload_entries, manifest.entries) |actual, expected| {
         if (!std.mem.eql(u8, actual.path, expected.path)) return error.ManifestPathMismatch;
         if (!std.mem.eql(u8, entryKindStr(actual.kind), expected.kind)) return error.ManifestKindMismatch;
+        if ((actual.mode & 0o777) != (expected.mode & 0o777)) return error.ManifestModeMismatch;
         if (actual.kind == .file and actual.data.len != expected.size) return error.ManifestSizeMismatch;
         const got_hex = entryDigestHex(actual);
         if (!std.mem.eql(u8, &got_hex, expected.sha256)) return error.ManifestDigestMismatch;
@@ -1508,7 +1512,8 @@ fn ensureGroupPerms(a: Allocator, path: []const u8, gid: u32) void {
             _ = linux.fchownat(linux.AT.FDCWD, z.ptr, std.math.maxInt(u32), gid, linux.AT.SYMLINK_NOFOLLOW);
         } else |_| {}
         if (st.isDir()) {
-            const new_mode = (st.perm() & 0o777) | 0o2770;
+            const owner_bits = (st.perm() >> 6) & 0o7;
+            const new_mode = (st.perm() & 0o777) | (owner_bits << 3) | 0o2050;
             if (sys.z(&zb, cur)) |z| {
                 _ = linux.fchmodat(linux.AT.FDCWD, z.ptr, new_mode);
             } else |_| {}
@@ -1520,7 +1525,9 @@ fn ensureGroupPerms(a: Allocator, path: []const u8, gid: u32) void {
                 stack.append(a, child) catch continue;
             }
         } else if (st.isReg()) {
-            const new_mode = (st.perm() & 0o777) | 0o0660;
+            // Mirror owner permission bits onto group without making read-only files writable.
+            const owner_bits = (st.perm() >> 6) & 0o7;
+            const new_mode = (st.perm() & 0o777) | (owner_bits << 3);
             if (sys.z(&zb, cur)) |z| {
                 _ = linux.fchmodat(linux.AT.FDCWD, z.ptr, new_mode);
             } else |_| {}
@@ -1533,15 +1540,19 @@ fn checkDeltaRequirements(a: Allocator, dest_prefix: []const u8, reqs: []const c
         const slash = std.mem.indexOfScalar(u8, req.module, '/') orelse return error.DeltaMissing;
         const name = req.module[0..slash];
         const ver = req.module[slash + 1 ..];
-        const sw = try std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}/software/{s}/{s}", .{
-            dest_prefix, req.eessi_version, req.target, name, ver,
+        const rel_tree = if (req.rel_tree.len > 0)
+            req.rel_tree
+        else
+            try std.fmt.allocPrint(a, "versions/{s}/software/linux/{s}", .{ req.eessi_version, req.target });
+        const sw = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}", .{
+            dest_prefix, rel_tree, name, ver,
         });
-        const mf = try std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}/modules/all/{s}/{s}.lua", .{
-            dest_prefix, req.eessi_version, req.target, name, ver,
+        const mf = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{
+            dest_prefix, rel_tree, name, ver,
         });
         var tb: u64 = 0;
         var tf: usize = 0;
-        const got = closure_plan.hashModuleTree(a, sw, mf, &tb, &tf) catch return error.DeltaMissing;
+        const got = closure_plan.hashModuleTreeNormalized(a, sw, mf, dest_prefix, &tb, &tf) catch return error.DeltaMissing;
         if (!std.mem.eql(u8, &got, req.tree_sha256)) {
             err("import: delta prerequisite {s} [{s}/{s}] missing or digest mismatch in {s}", .{
                 req.module, req.eessi_version, req.target, dest_prefix,
@@ -1740,7 +1751,7 @@ fn performImport(
         if (sw_exists or mf_exists) {
             var tb: u64 = 0;
             var tf: usize = 0;
-            const cur_dig = closure_plan.hashModuleTree(a, dst_sw, dst_mf, &tb, &tf) catch @as([64]u8, @splat(0));
+            const cur_dig = closure_plan.hashModuleTreeNormalized(a, dst_sw, dst_mf, dest_prefix, &tb, &tf) catch @as([64]u8, @splat(0));
             if (same_prefix and std.mem.eql(u8, &cur_dig, m.tree_sha256)) {
                 try skipped_names.append(a, m.id);
                 continue;
@@ -1930,7 +1941,17 @@ fn performImport(
             if (fsx.statAt(fsx.cwd, src_sw, false)) |_| {
                 const exists_dst = if (fsx.statAt(fsx.cwd, dst_sw, false)) |_| true else |_| false;
                 if (exists_dst) {
-                    const bk = try std.fmt.allocPrint(a, "{s}.staged.{d}", .{ dst_sw, linux.getpid() });
+                    var rand_bytes: [6]u8 = @splat(0);
+                    const gr = linux.getrandom(&rand_bytes, rand_bytes.len, 0);
+                    if (linux.errno(gr) != .SUCCESS or gr < rand_bytes.len) {
+                        var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+                        _ = linux.clock_gettime(.MONOTONIC, &ts);
+                        var fallback: [8]u8 = undefined;
+                        std.mem.writeInt(i64, &fallback, ts.nsec ^ (ts.sec << 20), .little);
+                        @memcpy(&rand_bytes, fallback[0..6]);
+                    }
+                    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+                    const bk = try std.fmt.allocPrint(a, "{s}.staged.{d}.{s}", .{ dst_sw, linux.getpid(), rand_hex });
                     var zsrc: [sys.path_max:0]u8 = undefined;
                     var zbk: [sys.path_max:0]u8 = undefined;
                     _ = try sys.call(linux.renameat, .{
@@ -1972,16 +1993,28 @@ fn performImport(
             try committed_mf.append(a, dst_mf);
         }
 
-        // 3. Install category symlinks and `.modulerc.lua` from staged tree.
+        // 3. Install category symlinks and `.modulerc.lua` from staged tree
+        // (reading relocated symlink targets from stage_dir rather than pre-relocation archive entries).
         for (verified.entries[1..]) |e| {
             if (e.kind == .symlink and std.mem.indexOf(u8, e.path, "/modules/") != null and std.mem.indexOf(u8, e.path, "/modules/all/") == null) {
+                const src_link = try std.fs.path.join(a, &.{ stage_dir, e.path });
                 const dst_link = try std.fs.path.join(a, &.{ dest_prefix, e.path });
                 if (std.fs.path.dirname(dst_link)) |p| try atomic.makedirs(p);
+                var zsl: [sys.path_max:0]u8 = undefined;
+                var lbuf: [sys.path_max]u8 = undefined;
+                const target_str = blk: {
+                    if (sys.z(&zsl, src_link)) |zs| {
+                        if (sys.call(linux.readlinkat, .{ linux.AT.FDCWD, zs.ptr, &lbuf, lbuf.len })) |n| {
+                            break :blk lbuf[0..n];
+                        } else |_| {}
+                    } else |_| {}
+                    break :blk e.link_target;
+                };
                 var zt: [sys.path_max:0]u8 = undefined;
                 var zl: [sys.path_max:0]u8 = undefined;
                 const zlp = try sys.z(&zl, dst_link);
                 _ = linux.unlinkat(linux.AT.FDCWD, zlp.ptr, 0);
-                _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, e.link_target)).ptr, linux.AT.FDCWD, zlp.ptr });
+                _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, target_str)).ptr, linux.AT.FDCWD, zlp.ptr });
             } else if (e.kind == .file and std.mem.endsWith(u8, e.path, "/modules/all/.modulerc.lua")) {
                 const src_mrc = try std.fs.path.join(a, &.{ stage_dir, e.path });
                 const dst_mrc = try std.fs.path.join(a, &.{ dest_prefix, e.path });
@@ -2432,6 +2465,8 @@ fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
     var expect_raw: ?[]const u8 = null;
     var sig_path: ?[]const u8 = null;
     var allowed_path: ?[]const u8 = null;
+    var ledger_proof: ?[]const u8 = null;
+    var ledger_pubkey: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const x = args[i];
@@ -2445,6 +2480,10 @@ fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
             sig_path = v;
         } else if (optionValue(args, &i, "--allowed-signers")) |v| {
             allowed_path = v;
+        } else if (optionValue(args, &i, "--ledger-proof")) |v| {
+            ledger_proof = v;
+        } else if (optionValue(args, &i, "--ledger-pubkey")) |v| {
+            ledger_pubkey = v;
         } else if (x.len > 0 and x[0] == '-') {
             err("exec: unknown option '{s}'", .{x});
             return status_refused;
@@ -2467,10 +2506,15 @@ fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
         return status_refused;
     }
 
-    const verified = verifyArchiveFile(rc, arch, expect_raw, sig_path, allowed_path, null, null) catch |e| {
+    const verified = verifyArchiveFile(rc, arch, expect_raw, sig_path, allowed_path, ledger_proof, ledger_pubkey) catch |e| {
         err("exec: archive verification failed ({s})", .{@errorName(e)});
         return status_failed;
     };
+    // #486 trust invariant: refuse to extract or execute an unverified closure.
+    if (!verified.expect_verified and !verified.sig_trusted and !verified.ledger_trusted) {
+        err("exec: refusing unverified archive; pass --expect sha256:{s} or configure --allowed-signers / --ledger-pubkey", .{verified.manifest.closure_id});
+        return status_refused;
+    }
 
     const tmp_parent = nonEmpty(rc.env.get("TMPDIR")) orelse "/tmp";
     const extract_dir = fsx.mkdtemp(rc.a, tmp_parent, "eb-local-closure-exec.") catch return status_failed;
