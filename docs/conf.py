@@ -19,7 +19,7 @@ project = "eb-local"
 author = "eb-local developers"
 copyright = "Copyright (c) eb-local developers"
 
-extensions = ["myst_parser", "sphinx_copybutton", "zig_domain"]
+extensions = ["myst_parser", "sphinx_copybutton", "sphinx_design", "zig_domain"]
 myst_enable_extensions = ["colon_fence", "deflist"]
 myst_heading_anchors = 3
 exclude_patterns = ["_build"]
@@ -67,6 +67,7 @@ def setup(app):
 html_theme = "shibuya"
 html_title = "eb-local"
 html_static_path = ["_static"]
+html_css_files = ["stackhands.css"]
 html_favicon = "_static/favicon.svg"
 html_baseurl = "https://stackhands.github.io/eb-local/"
 html_theme_options = {
@@ -80,6 +81,11 @@ html_theme_options = {
         {
             "title": "stackhands",
             "children": [
+                {
+                    "title": "Stack guide (supersurf)",
+                    "url": "https://supersurf.rgoswami.me/",
+                    "summary": "Hands-on HPC guide and side-by-side comparison of stackhands against stock EasyBuild, EESSI and Slurm",
+                },
                 {
                     "title": "eb-stack",
                     "url": "https://eb-stack.rgoswami.me/",
@@ -114,6 +120,11 @@ html_theme_options = {
                     "title": "zig-common",
                     "url": "https://stackhands.github.io/zig-common/",
                     "summary": "The shared Zig library under the Zig tools: system calls, checked files, child processes",
+                },
+                {
+                    "title": "easybuild-workflow-template",
+                    "url": "https://stackhands.github.io/easybuild-workflow-template/",
+                    "summary": "Content-addressed Snakemake workflow template for reproducible EasyBuild user prefixes on EESSI",
                 },
             ],
         },

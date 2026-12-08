@@ -701,7 +701,7 @@ pub fn execTool(a: Allocator, env: *const std.process.Environ.Map, envp: proc.En
         var full = a.alloc([]const u8, args.len + 1) catch stop(2, "out of memory");
         full[0] = real;
         @memcpy(full[1..], args);
-        execAt(a, envp, full);
+        execAt(a, envp, tool, full);
     }
     const kept = filterOrStop(a, tool, args);
     const with_flag = appendMode(a, mode, tool, kept);
@@ -709,7 +709,7 @@ pub fn execTool(a: Allocator, env: *const std.process.Environ.Map, envp: proc.En
     const full = a.alloc([]const u8, packed_args.len + 1) catch stop(2, "out of memory");
     full[0] = real;
     @memcpy(full[1..], packed_args);
-    execAt(a, envp, full);
+    execAt(a, envp, tool, full);
 }
 
 fn cOrCxx(tool: []const u8) bool {
@@ -807,7 +807,7 @@ fn execZig(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, t
     const machine = std.mem.sliceTo(&uts.machine, 0);
     const driver = if (std.mem.eql(u8, tool, "g++") or std.mem.eql(u8, tool, "c++")) "c++" else "cc";
     const argv = muslArgv(a, zig, driver, machine, link, args) catch stop(2, "out of memory");
-    execAt(a, envp, argv);
+    execAt(a, envp, tool, argv);
 }
 
 /// `zig DRIVER -target ARCH-linux-musl [-mcpu=CPU] [-static]`, then `args`.
@@ -834,17 +834,37 @@ fn muslArgv(a: Allocator, zig: []const u8, driver: []const u8, machine: []const 
     return argv;
 }
 
-fn execAt(a: Allocator, envp: proc.Envp, argv: []const []const u8) noreturn {
+fn execAt(a: Allocator, envp: proc.Envp, tool: []const u8, argv: []const []const u8) noreturn {
     const zargv = a.allocSentinel(?[*:0]const u8, argv.len, null) catch stop(2, "out of memory");
     for (argv, 0..) |x, i| zargv[i] = (a.dupeSentinel(u8, x, 0) catch stop(2, "out of memory")).ptr;
-    _ = linux.execve(zargv[0].?, zargv.ptr, withoutRunPath(a, envp));
+    _ = linux.execve(zargv[0].?, zargv.ptr, cleanEnv(a, envp, tool));
     stop(127, "cannot run the real tool");
 }
 
-/// `LD_RUN_PATH` is not passed to the real compiler. After `-Wl,-rpath` is
-/// dropped, gcc would record it as `DT_RUNPATH` on a `-static-pie` link.
-fn withoutRunPath(a: Allocator, envp: proc.Envp) proc.Envp {
-    const prefix = "LD_RUN_PATH=";
+/// Strip `eb-local` static/RPATH shim directories from `PATH` so a compiler
+/// shim ahead of the real binary (such as `ccache`) cannot search `PATH` and
+/// re-enter this wrapper in an infinite loop.
+fn cleanPath(a: Allocator, path: []const u8, name: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var first = true;
+    var it = std.mem.splitScalar(u8, path, ':');
+    while (it.next()) |ent| {
+        const dir = if (ent.len == 0) "." else ent;
+        if (dirMarked(a, dir) or isWrapperDir(dir, name)) continue;
+        if (!first) out.append(a, ':') catch stop(2, "out of memory");
+        out.appendSlice(a, ent) catch stop(2, "out of memory");
+        first = false;
+    }
+    return out.toOwnedSlice(a) catch stop(2, "out of memory");
+}
+
+/// `LD_RUN_PATH` is not passed to the real compiler (after `-Wl,-rpath` is
+/// dropped, gcc would record it as `DT_RUNPATH` on a `-static-pie` link),
+/// and wrapper directories are removed from `PATH` so a shim such as `ccache`
+/// cannot loop back into `__static-link`.
+fn cleanEnv(a: Allocator, envp: proc.Envp, tool: []const u8) proc.Envp {
+    const run_prefix = "LD_RUN_PATH=";
+    const path_prefix = "PATH=";
     var n: usize = 0;
     while (envp[n] != null) n += 1;
     const out = a.allocSentinel(?[*:0]const u8, n, null) catch stop(2, "out of memory");
@@ -852,8 +872,15 @@ fn withoutRunPath(a: Allocator, envp: proc.Envp) proc.Envp {
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const entry = envp[i].?;
-        if (std.mem.startsWith(u8, std.mem.span(entry), prefix)) continue;
-        out[w] = entry;
+        const span = std.mem.span(entry);
+        if (std.mem.startsWith(u8, span, run_prefix)) continue;
+        if (std.mem.startsWith(u8, span, path_prefix)) {
+            const cleaned = cleanPath(a, span[path_prefix.len..], tool);
+            const joined = std.fmt.allocPrintSentinel(a, "PATH={s}", .{cleaned}, 0) catch stop(2, "out of memory");
+            out[w] = joined.ptr;
+        } else {
+            out[w] = entry;
+        }
         w += 1;
     }
     out[w] = null;
@@ -1215,6 +1242,26 @@ test "an empty -Wl,-rpath, operand does not consume the next word" {
     }
     try std.testing.expectEqual(@as(usize, 1), word.len);
     try std.testing.expectEqualStrings("-Wl,/tmp/OBJ", word[0]);
+}
+
+test "cleanPath strips marked shim and wrapper directories so ccache cannot recurse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/static-clean-path-{d}", .{ cwd, linux.getpid() });
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const shim_dir = try std.fs.path.join(a, &.{ root, "static" });
+    const rpath_dir = try std.fs.path.join(a, &.{ root, "rpath" });
+    const wrap_dir = try std.fs.path.join(a, &.{ root, "rpath_wrappers", "gcc_wrapper" });
+    try common.atomic.makedirs(shim_dir);
+    try common.atomic.makedirs(rpath_dir);
+    try common.atomic.makedirs(wrap_dir);
+    try putShim(a, try std.fs.path.join(a, &.{ shim_dir, marker }), "", 0o600);
+    try putShim(a, try std.fs.path.join(a, &.{ rpath_dir, rpath.marker }), "", 0o600);
+    const raw = try std.fmt.allocPrint(a, "{s}:{s}:{s}:/usr/lib/ccache/bin:/usr/bin:/bin", .{ shim_dir, rpath_dir, wrap_dir });
+    try std.testing.expectEqualStrings("/usr/lib/ccache/bin:/usr/bin:/bin", cleanPath(a, raw, "gcc"));
 }
 
 fn expectWords(tool: []const u8, args: []const []const u8, want: []const []const u8) !void {

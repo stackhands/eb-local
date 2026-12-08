@@ -63,17 +63,29 @@ pub const script =
     \\    _eb_path_rest="${_eb_path_rest#*:}"
     \\done
     \\unset _eb_path_rest
-    \\for d in "${path_dirs[@]}"; do
+    \\clean_path=
+    \\have_clean=0
+    \\for raw_d in "${path_dirs[@]}"; do
+    \\    d=$raw_d
     \\    [ -n "$d" ] || d=.
-    \\    if [ ! -e "$d/.eb-local-rpath" ] && [ -f "$d/$name" ] && [ -x "$d/$name" ]; then
+    \\    if [ -e "$d/.eb-local-rpath" ]; then
+    \\        continue
+    \\    fi
+    \\    if [ $have_clean = 0 ]; then
+    \\        clean_path=$raw_d
+    \\        have_clean=1
+    \\    else
+    \\        clean_path="$clean_path:$raw_d"
+    \\    fi
+    \\    if [ -z "$real" ] && [ -f "$d/$name" ] && [ -x "$d/$name" ]; then
     \\        real=$d/$name
-    \\        break
     \\    fi
     \\done
     \\if [ -z "$real" ]; then
     \\    echo "eb-local RPATH wrapper: no $name on PATH after the wrappers" >&2
     \\    exit 127
     \\fi
+    \\if [ -n "${PATH+x}" ]; then export PATH="$clean_path"; fi
     \\case $name in ld | ld.*) linker=1 ;; *) linker=0 ;; esac
     \\link=1 info_only=1 want_dir=0
     \\[ $# -eq 0 ] && link=0
@@ -998,4 +1010,75 @@ test "a response file past 8MiB is still read" {
     defer freeWords(a, words);
     try std.testing.expectEqual(@as(usize, 1), words.len);
     try std.testing.expectEqualStrings("hello.o", words[0]);
+}
+
+test "wrapper strips its own directory from PATH so a shim like ccache does not recurse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-ccache-{d}", .{ cwd, linux.getpid() });
+    defer fsx.deleteTree(std.testing.allocator, fsx.cwd, root) catch {};
+    const wrap = try std.fs.path.join(a, &.{ root, "wrap" });
+    const ccache_dir = try std.fs.path.join(a, &.{ root, "ccache" });
+    const real = try std.fs.path.join(a, &.{ root, "real" });
+    const dep = try std.fs.path.join(a, &.{ root, "dep", "lib" });
+    try common.atomic.makedirs(wrap);
+    try common.atomic.makedirs(ccache_dir);
+    try common.atomic.makedirs(real);
+    try common.atomic.makedirs(dep);
+
+    const writeBytes = struct {
+        fn f(path: []const u8, bytes: []const u8, mode: u32) !void {
+            const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, mode);
+            defer sys.close(fd);
+            try sys.writeAll(fd, bytes);
+        }
+    }.f;
+
+    const wrap_gcc = try std.fs.path.join(a, &.{ wrap, "gcc" });
+    const shim_gcc = try std.fs.path.join(a, &.{ ccache_dir, "gcc" });
+    const real_gcc = try std.fs.path.join(a, &.{ real, "gcc" });
+    const libfoo = try std.fs.path.join(a, &.{ dep, "libfoo.so.3" });
+    try writeBytes(wrap_gcc, script, 0o755);
+    try writeBytes(try std.fs.path.join(a, &.{ wrap, marker }), "", 0o644);
+    try writeBytes(libfoo, "", 0o644);
+    // Simulate ccache: searches PATH from the start, skipping only its own directory.
+    const shim_src = try std.fmt.allocPrint(a,
+        \\#!/bin/bash
+        \\self="{s}"
+        \\IFS=: read -r -a ds <<< "$PATH"
+        \\for d in "${{ds[@]}}"; do
+        \\    [ "$d" = "$self" ] && continue
+        \\    if [ -x "$d/gcc" ]; then exec "$d/gcc" "$@"; fi
+        \\done
+        \\exit 127
+        \\
+    , .{ccache_dir});
+    try writeBytes(shim_gcc, shim_src, 0o755);
+    try writeBytes(real_gcc, "#!/bin/bash\nprintf '%s\\n' \"$@\"\n", 0o755);
+
+    var envb: common.env.Builder = .init(std.testing.allocator);
+    defer envb.deinit();
+    try envb.set("PATH", try std.fmt.allocPrint(a, "{s}:{s}:{s}:/usr/bin:/bin", .{ wrap, ccache_dir, real }));
+    const envp = try envb.envp();
+
+    const r = try proc.run(std.testing.allocator, wrap_gcc, &.{ wrap_gcc, "main.c", libfoo, "-o", "prog" }, envp, .{
+        .stdout_limit = 1 << 16,
+        .stderr_limit = 4096,
+        .timeout_ms = 10_000,
+    });
+    defer std.testing.allocator.free(r.stdout);
+    defer std.testing.allocator.free(r.stderr);
+    const exit_code: u8 = switch (r.term) {
+        .exited => |code| code,
+        .signaled => 255,
+    };
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+    const flag = try std.fmt.allocPrint(a, "-Wl,-rpath,{s}", .{dep});
+    const first = std.mem.indexOf(u8, r.stdout, flag);
+    try std.testing.expect(first != null);
+    // Flag must appear exactly once (no wrapper re-entry through ccache).
+    try std.testing.expect(std.mem.indexOfPos(u8, r.stdout, first.? + flag.len, flag) == null);
 }

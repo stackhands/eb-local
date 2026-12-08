@@ -1,40 +1,111 @@
 #+title: eb-local
 
 #+begin_export md
-```{image} _static/logo-light.svg
-:alt: eb-local
-:width: 420px
-:class: light-only
-```
-
-```{image} _static/logo-dark.svg
-:alt: eb-local
-:width: 420px
-:class: dark-only
-```
+<div class="sh-hero">
+  <div class="sh-hero-brand">
+    <img class="sh-hero-mark" src="_static/mark.svg" width="56" height="56" alt="" />
+    <div>
+      <p class="sh-hero-name">eb-local</p>
+      <p class="sh-hero-sub">Build your own code with RPATH and install software on top of EESSI</p>
+    </div>
+  </div>
+  <p class="sh-hero-tagline">Compile C/C++/Fortran/MPI code against EESSI libraries so binaries run without <code>LD_LIBRARY_PATH</code>, build EasyBuild recipes on node-local scratch across CPU targets, and list or uninstall user modules cleanly.</p>
+  <div class="sh-hero-pills">
+    <span>Static Zig binary</span>
+    <span>RPATH dev shell</span>
+    <span>Node-local disk guard</span>
+    <span>Per-arch list &amp; uninstall</span>
+    <span>Workstation &amp; Slurm</span>
+  </div>
+  <p class="sh-hero-flow">eb-local dev MODULE  ->  RPATH binary   |   eb-local RECIPE.eb  ->  node-local build  ->  eb-local env / list / uninstall</p>
+</div>
 #+end_export
 
-eb-local builds your own code and installs software on top of the European Environment for Scientific Software Installations (EESSI) 2026.06, into a directory you or your project own.
-=eval "$(eb-local dev MODULE...)"= sets up a shell in which =gcc=, =make= and CMake link against EESSI's libraries, so the programs run without =LD_LIBRARY_PATH=.
-=eb-local RECIPE.eb= installs a recipe with EasyBuild and EESSI-extend, inside a Slurm allocation, and builds on the allocation's node-local disk.
-=eval "$(eb-local env)"= makes what you installed visible in a new shell or job.
-eb-local is one static binary.
-It needs EESSI 2026.06 from the CernVM File System (CVMFS); a build also needs a site file and a Slurm allocation.
+eb-local builds your own code and installs software on top of the European Environment for Scientific Software Installations (EESSI) 2026.06 into a directory you or your project own.
+It is one static Zig binary with zero runtime dependencies beyond EESSI on CVMFS (and a Slurm allocation for cluster builds).
 
-| You want to                       | Read                                        |
-|-----------------------------------+---------------------------------------------|
-| learn by doing, start to finish   | [[file:tutorials/index.org][Tutorials]]     |
-| get one task done                 | [[file:howto/index.org][How-to guides]]     |
-| understand why it works this way  | [[file:explanation/index.org][Explanation]] |
-| look up a command, setting or API | [[file:reference/index.org][Reference]]     |
+#+begin_src sh
+eval "$(eb-local dev FFTW/3.3.10-GCC-15.2.0)"     # RPATH wrappers; binary runs with no modules loaded
+eb-local pigz-2.8-GCCcore-15.2.0.eb --robot       # node-local build on workstation or Slurm allocation
+eval "$(eb-local env)"                            # load installed modules in a new shell or job
+#+end_src
+
+* Why eb-local over stock EESSI-extend and manual EasyBuild
+
+eb-local loads EESSI's own =EESSI-extend= module unchanged and runs =eb= with EESSI's hooks.
+If you build interactively on one CPU type and need none of the guardrails below, =module load EESSI-extend && eb= produces the same install.
+
+| Task or failure mode | Stock =EESSI-extend= / manual =eb= | ~eb-local~ |
+|----------------------+------------------------------------+------------|
+| Compiling your own code against EESSI | Manual =LD_LIBRARY_PATH= breaks in new shells and jobs | =eb-local dev= wraps =gcc=/=mpicc= with EasyBuild's RPATH wrappers |
+| Scratch disk safety | =eb= builds on shared scratch or RAM-backed =tmpfs= | Verifies filesystem before creating files; requires node-local disk |
+| Tracking multi-arch installs | Separate trees per =EESSI_SOFTWARE_SUBDIR= with no overview | =eb-local list= shows installed modules per CPU target |
+| Uninstalling read-only EB trees | Neither =eb= nor Lmod removes read-only installs or modules | =eb-local uninstall= removes tree and module file across targets |
+| Running without Slurm or a site file | Hand-set =EESSI_*_INSTALL= variables | =eb-local eb -- ...= and =--workstation= work cleanly; =--explain= previews the script |
+
+Read [[file:explanation/vs-stock-eessi.org][Why eb-local over stock EESSI-extend and manual EasyBuild]] for the full comparison.
+
+* Choose where to start
+
+| Need | Read |
+|------+------|
+| Walk through installing and loading software start to finish | [[file:tutorials/index.org][Tutorials]] |
+| Compile your own C/C++/Fortran/MPI code with RPATH | [[file:howto/compile.org][Compile your code against EESSI]] |
+| Install an EasyBuild recipe on a cluster or workstation | [[file:howto/install-software.org][Install software]], [[file:howto/eb-without-a-site-file.org][Without a site file]] |
+| Build for every node type, another CPU, GPU modules, or profiling | [[file:howto/build-for-every-node-type.org][Every node type]], [[file:howto/build-against-a-site-gpu-module.org][Site GPU module]] |
+| Diagnose failures, inspect targets, or uninstall cleanly | [[file:howto/find-what-is-wrong.org][Find what is wrong]], [[file:howto/clean-up.org][Clean up]] |
+| Look up CLI flags, config keys, refusal codes, or Zig APIs | [[file:reference/cli.org][CLI]], [[file:reference/refusals.org][Refusals]], [[file:reference/api.org][API]] |
+
+* Documentation map
+
+These pages follow Diátaxis: tutorials for learning, how-to guides for specific tasks, explanation for design and trade-offs, and reference for exact commands, schemas, and APIs.
 
 #+begin_export md
-```{include} ../README.md
-:start-after: <!-- docs:start -->
-:end-before: <!-- stackhands:begin -->
-:relative-docs: docs/
-```
+::::{grid} 1 1 2 2
+:gutter: 2
 
+:::{grid-item-card} Tutorials
+:link: tutorials/index
+:link-type: doc
+:class-card: sd-shadow-sm
+
+**Learn by doing.** Install software on top of EESSI and load it in a fresh shell from start to finish.
+:::
+
+:::{grid-item-card} How-to guides
+:link: howto/index
+:link-type: doc
+:class-card: sd-shadow-sm
+
+**Solve one task.** Recipes for RPATH compilation, multi-arch builds, GPU modules, overlays, secrets, Nix, and cleanup.
+:::
+
+:::{grid-item-card} Explanation
+:link: explanation/index
+:link-type: doc
+:class-card: sd-shadow-sm
+
+**Understand the model.** Compare against bare EESSI-extend, inspect RPATH mechanics, install variables, and secret scoping.
+:::
+
+:::{grid-item-card} Reference
+:link: reference/index
+:link-type: doc
+:class-card: sd-shadow-sm
+
+**Look up exact contracts.** CLI flags, site configuration, JSON schemas, environment scrubbing, refusal codes, and Zig API.
+:::
+::::
+#+end_export
+
+* How eb-local fits in stackhands
+
+- [[https://stackhands.github.io/eessi-arch-guard/][eessi-arch-guard]] runs inside =eb-local env= when present and reports target selection in =eb-local doctor=.
+- [[https://stackhands.github.io/easybuild-workflow-template/][easybuild-workflow-template]] drives ~eb-local~ under Snakemake into content-addressed prefixes.
+- [[https://eb-stack.rgoswami.me/][eb-stack]] generates EasyBuild recipes from foreign ecosystems for ~eb-local~ to build ([[file:explanation/eb-local-and-eb-stack.org][eb-local and eb-stack]]).
+- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] covers the complete researcher and site-operator workflow.
+
+#+begin_export md
 ```{toctree}
 :hidden:
 :caption: Tutorials

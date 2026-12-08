@@ -63,6 +63,7 @@ def run_with_stdout(argv, sink, *, env, cwd):
 
 # The second, or that second plus the submitting process id after a dot.
 EPOCH = re.compile(rb"(?<!\d)1\d{9}(?:\.\d+)?(?!\d)")
+LOCK_PID = re.compile(rb"\bpid=\d+\b")
 
 
 def snapshot(root):
@@ -70,7 +71,8 @@ def snapshot(root):
 
     A job script is named for the second it was made in and the process that
     wrote it, and a double that records the call names it too, so that stamp
-    is written as <epoch> and two runs compare equal.
+    is written as <epoch> and two runs compare equal. Lock files record the
+    holding process id (`pid=<n>`), which is normalized to `pid=<pid>`.
     """
     state = {}
     for dirpath, dirnames, filenames in os.walk(root):
@@ -85,6 +87,8 @@ def snapshot(root):
                 state[rel] = ("dir", mode)
             else:
                 text = EPOCH.sub(b"<epoch>", path.read_bytes().replace(str(root).encode(), b"<root>"))
+                if name in {".lock", ".eb-local.lock"}:
+                    text = LOCK_PID.sub(b"pid=<pid>", text)
                 state[rel] = ("file", mode, hashlib.sha256(text).hexdigest())
     return state
 

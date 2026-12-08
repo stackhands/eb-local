@@ -2,12 +2,13 @@
 
 # Explanation
 
-These pages say why eb-local works the way it does: the model behind it, the choices made and the ones turned down.
-Nothing here is a step to follow.
+These pages explain how eb-local works with EESSI-extend, RPATH wrappers, node-local disks, and sibling stackhands tools.
+Start with [Why eb-local over stock EESSI-extend and manual EasyBuild](vs-stock-eessi.md) for the direct comparison against bare EESSI-extend.
 
 ```{toctree}
 :maxdepth: 1
 
+vs-stock-eessi
 dev-environment-lifecycle
 eb-local-and-eb-stack
 install-variables
