@@ -7522,6 +7522,11 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
             if (site) failed = true;
         }
     }
+    if (nonEmpty(c.env.get("LMOD_EXACT_MATCH"))) |exact| {
+        if (lmodExactMatchEnabled(exact)) {
+            note(a, &out, lines_ptr, "warn", "LMOD_EXACT_MATCH={s} is set; bare `module load {s}` fails in manual shells, so builds and `eb-local eb` export LMOD_EXACT_MATCH=no", .{ exact, s.extend_module.value });
+        }
+    }
     if (proc.which(a, "rtrash", c.env.get("PATH") orelse "") catch null) |_| {
         note(a, &out, lines_ptr, "ok  ", "rtrash is on PATH: clean and uninstall move files to the trash", .{});
     } else note(a, &out, lines_ptr, "warn", "rtrash is not on PATH: clean and uninstall remove nothing unless given --delete", .{});
@@ -7563,6 +7568,14 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     out.appendSlice(a, "\n") catch oom();
     if (!emit(out.items)) return 1;
     return if (any_failed) 1 else 0;
+}
+
+/// Whether an `LMOD_EXACT_MATCH` value enables exact module matching.
+fn lmodExactMatchEnabled(value: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(value, "yes") or
+        std.ascii.eqlIgnoreCase(value, "true") or
+        std.ascii.eqlIgnoreCase(value, "on") or
+        std.mem.eql(u8, value, "1");
 }
 
 // ---- submit ---------------------------------------------------------------

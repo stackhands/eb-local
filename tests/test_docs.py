@@ -1,25 +1,19 @@
 #!/usr/bin/env python3
-"""The pages docs/export.el writes from docs/orgmode.
+"""Check the Org documentation sources under docs/orgmode/ and docs/source/conf.py.
 
-Each Org source has its page, listed once in the table of contents of
-the front page or of its section's index, and each written page has its
-source. Where Emacs is installed, a fresh export must match the
-committed pages; another Org than the one that wrote them may lay a
-page out differently, and then the comparison is skipped.
+Each Org source is listed once in the table of contents of the front page or of
+its section's index, generated RST and API pages are not committed, and every
+site URL referenced in src/*.zig points to a real Org page.
 """
-import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
-import tempfile
 import unittest
 
-DOCS = Path(__file__).resolve().parents[1] / "docs"
+ROOT = Path(__file__).resolve().parents[1]
+DOCS = ROOT / "docs"
 ORG = DOCS / "orgmode"
-GENERATED = "<!-- Generated from docs/orgmode/"
-WRITTEN_WITH = "9.6."
-# Written from the code as the site is built; neither committed nor from Org.
+CONF = DOCS / "source" / "conf.py"
 API = "reference/api/"
 
 
@@ -27,97 +21,53 @@ def sources():
     return sorted(path.relative_to(ORG) for path in ORG.rglob("*.org"))
 
 
-def toctree_entries(page):
-    """The pages the toctrees of PAGE list, as paths under docs/ without a suffix."""
+def toctree_entries(rel):
+    """The pages the toctrees of REL list, as paths under docs/orgmode/ without a suffix."""
     entries = []
-    for toctree in re.findall(r"```\{toctree\}\n(.*?)```", (DOCS / page).read_text(), re.S):
-        for line in toctree.splitlines():
-            if line and not line.startswith(":"):
-                entries.append(str(Path(page).parent / line))
+    text = (ORG / rel).read_text(encoding="utf-8")
+    for block in re.findall(r"#\+begin_export rst\n(.*?)#\+end_export", text, re.S):
+        for body in re.findall(r"\.\. toctree::\n((?:(?:   .*)?\n)*)", block):
+            for raw in body.splitlines():
+                line = raw.strip()
+                if not line or line.startswith(":"):
+                    continue
+                entries.append(str((Path(rel).parent / line).as_posix()))
     return entries
 
 
 class OrgPages(unittest.TestCase):
     def test_each_org_source_has_its_page_in_one_table_of_contents(self):
-        listed, pending = [], ["index.md"]
+        listed, pending = [], [Path("index.org")]
         while pending:
-            entries = [entry for entry in toctree_entries(pending.pop()) if not entry.startswith(API)]
+            current = pending.pop()
+            entries = [entry for entry in toctree_entries(current) if not entry.startswith(API) and not entry.startswith("api/")]
             listed += entries
-            pending += [entry + ".md" for entry in entries]
-        self.assertEqual(sorted(listed), sorted(str(rel.with_suffix("")) for rel in sources() if rel != Path("index.org")))
-        for rel in sources():
-            page = DOCS / rel.with_suffix(".md")
-            self.assertTrue(page.read_text().startswith(f"{GENERATED}{rel} by docs/export.el; edit that file. -->\n"), page)
+            pending += [Path(entry + ".org") for entry in entries]
+        self.assertEqual(
+            sorted(listed),
+            sorted(str(rel.with_suffix("")) for rel in sources() if rel != Path("index.org")),
+        )
 
-    def test_each_written_page_has_its_org_source(self):
-        for page in DOCS.rglob("*.md"):
-            if "_build" not in page.parts and page.read_text().startswith(GENERATED):
-                self.assertTrue((ORG / page.relative_to(DOCS).with_suffix(".org")).is_file(), page)
-
-    def test_no_written_page_has_a_character_reference(self):
-        # Outside verbatim, Org writes -- as &#x2013; and ... as &#x2026;, so
-        # a heading --explain came out as an en dash and explain.
-        found = [f"{rel.with_suffix('.md')}:{n}" for rel in sources()
-                 for n, line in enumerate((DOCS / rel.with_suffix(".md")).read_text().splitlines(), 1) if "&#x" in line]
-        self.assertEqual(found, [])
-
-    def test_the_api_pages_are_not_committed(self):
-        tracked = subprocess.run(["git", "ls-files", "docs/" + API], cwd=DOCS.parent, capture_output=True, text=True)
-        if tracked.returncode != 0:
+    def test_no_generated_rst_or_md_or_api_pages_are_committed(self):
+        tracked_rst = subprocess.run(
+            ["git", "ls-files", "docs/source/**/*.rst", "docs/source/*.rst", "docs/source/" + API, "docs/**/*.md", "docs/*.md"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if tracked_rst.returncode != 0:
             self.skipTest("not in a git checkout")
-        self.assertEqual(tracked.stdout, "")
-        ignored = subprocess.run(["git", "check-ignore", "-q", "docs/" + API + "zig/index.md"], cwd=DOCS.parent)
-        self.assertEqual(ignored.returncode, 0, "docs/.gitignore or .gitignore should ignore the API pages")
+        self.assertEqual(tracked_rst.stdout, "")
+        for ignored_path in ("docs/source/index.rst", "docs/source/" + API + "zig/index.md"):
+            ignored = subprocess.run(["git", "check-ignore", "-q", ignored_path], cwd=ROOT)
+            self.assertEqual(ignored.returncode, 0, f".gitignore should ignore {ignored_path}")
 
     def test_each_address_of_the_site_in_the_code_names_a_page(self):
-        site = re.search(r'^html_baseurl = "(.*)"$', (DOCS / "conf.py").read_text(), re.M).group(1)
-        code = "".join(path.read_text() for path in sorted((DOCS.parent / "src").glob("*.zig")))
+        site = re.search(r'^html_baseurl = "(.*)"$', CONF.read_text(encoding="utf-8"), re.M).group(1)
+        code = "".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "src").glob("*.zig")))
         pages = re.findall(re.escape(site) + r"([\w/-]+)\.html", code)
         self.assertIn("explanation/install-variables", pages)
         self.assertEqual([page for page in pages if not (ORG / f"{page}.org").is_file()], [])
-
-    @unittest.skipUnless(shutil.which("emacs"), "exporting the Org sources needs Emacs")
-    def test_the_pages_are_what_their_org_sources_export_to(self):
-        with tempfile.TemporaryDirectory() as out:
-            run = subprocess.run(["emacs", "--batch", "-Q", "-l", str(DOCS / "export.el")],
-                                 env=dict(os.environ, EB_LOCAL_DOCS_OUT=out), capture_output=True, text=True)
-            self.assertEqual(run.returncode, 0, run.stderr)
-            stale = [str(rel) for rel in sources()
-                     if (Path(out) / rel.with_suffix(".md")).read_text() != (DOCS / rel.with_suffix(".md")).read_text()]
-        if stale:
-            org = subprocess.run(["emacs", "--batch", "-Q", "--eval", "(progn (require 'org) (princ (org-version)))"],
-                                 capture_output=True, text=True).stdout
-            if not org.startswith(WRITTEN_WITH):
-                self.skipTest(f"Org {org} lays pages out differently from Org {WRITTEN_WITH}x")
-        self.assertEqual(stale, [], "run: emacs --batch -Q -l docs/export.el")
-
-    @unittest.skipUnless(shutil.which("emacs"), "exporting the Org sources needs Emacs")
-    def test_a_three_page_fixture_exports_in_one_batch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "docs-tree"
-            cwd = Path(tmp) / "caller-cwd"
-            (root / "orgmode").mkdir(parents=True)
-            cwd.mkdir()
-            shutil.copy(DOCS / "export.el", root)
-            (root / "orgmode" / "inline.org").write_text("#+TITLE: Inline\n\nRun src_sh{eb-local env} first.\n")
-            (root / "orgmode" / "blank.org").write_text(
-                "#+TITLE: Blank\n\n1. Run it:\n\n   #+begin_src bash\n   eb-local env\n   #+end_src\n\n2. Then this.\n")
-            (root / "orgmode" / "fallback.org").write_text("#+TITLE: Fallback\n\nBody.\n")
-            run = subprocess.run(
-                ["emacs", "--batch", "-Q", "-l", str(root / "export.el")],
-                cwd=cwd,
-                env=dict(os.environ, EB_LOCAL_DOCS_OUT=""),
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(run.returncode, 0, run.stderr)
-            inline = (root / "inline.md").read_text()
-            blank = (root / "blank.md").read_text()
-            self.assertIn("Run `eb-local env` first.\n", inline)
-            self.assertIn("1.  Run it:\n\n    ```bash\n    eb-local env\n    ```\n\n2.  Then this.\n", blank)
-            self.assertEqual([line for line in blank.splitlines() if line != line.rstrip()], [])
-            self.assertTrue((root / "fallback.md").is_file())
-            self.assertEqual(list(cwd.iterdir()), [])
 
 
 if __name__ == "__main__":

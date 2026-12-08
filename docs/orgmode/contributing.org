@@ -86,26 +86,16 @@ Each script ends with a line that counts the checks that passed and failed, and 
 * Build the documentation
 
 The pages are Org files under =docs/orgmode/=.
-=docs/export.el= writes each as the MyST Markdown page that Sphinx builds: =docs/orgmode/PART/NAME.org= as =docs/PART/NAME.md=.
-Edit the Org file, then run, from the top of the repository, with Emacs 29 or newer:
+=docs/export.el= exports them through =ox-rst= to =docs/source/=, =docs/tools/zig_api.zig= writes the Zig API reference, and Sphinx builds the site into =docs/build/html/=.
+Neither the exported reStructuredText nor the generated API pages are committed; =pixi.toml= and =pixi.lock= pin the toolchain.
 
 #+begin_src bash
-emacs --batch -Q -l docs/export.el
+pixi run -e docs docbld
+pixi run -e docs linkcheck
 #+end_src
 
-Commit the Org file with the page it writes.
-=tests/test_docs.py= fails when a page has no Org source, when an Org source has no place in a table of contents, and on a character reference or a blank at the end of a line.
-Where Emacs is installed, it also fails when a page is not what its Org source exports to.
-
-To build the site, with Python 3.12, and Zig 0.17.1 on =PATH= to write the API reference from the code:
-
-#+begin_src bash
-python -m pip install -r docs/requirements.txt
-python -m sphinx -W -b html docs docs/_build/html
-#+end_src
-
-The site is in =docs/_build/html/=.
-The build fails on any Sphinx warning, and the =pages= workflow builds it the same way and publishes it.
+=docbld= runs the Org export, API generation, =sphinx-build -W -n --keep-going=, Zig autodoc, =docs/tools/test_export.py=, and =docs/tools/check_site.py=.
+The =pages= workflow runs the same tasks and publishes =docs/build/html/= on =main=.
 
 * Where things are
 
@@ -114,10 +104,11 @@ The build fails on any Sphinx warning, and the =pages= workflow builds it the sa
 | =src/=                   | the Zig source of eb-local                                        |
 | =tests/=                 | the command-line suite, the tests of the pages, and =tests/site/= |
 | =docs/orgmode/=          | the pages, in Org: edit these                                     |
-| =docs/export.el=         | the Org to MyST Markdown export                                   |
-| =docs/conf.py=           | the Sphinx configuration                                          |
-| =docs/_ext/=             | the Sphinx domain for Zig declarations                            |
-| =docs/tools/zig_api.zig= | writes the Zig API pages from the doc comments                    |
+| =docs/export.el=         | the Org to reStructuredText export via pinned =ox-rst=            |
+| =docs/source/conf.py=    | the Sphinx configuration                                          |
+| =docs/source/_ext/=      | the Sphinx domain for Zig declarations                            |
+| =docs/tools/=            | =zig_api.zig=, =check_site.py=, and =test_export.py=              |
+| =pixi.toml= / =pixi.lock= | the pinned documentation environment                             |
 | =examples/sites/=        | a worked site file, for a site that does not exist                |
 | =tools/sbom.py=          | writes the CycloneDX SBOM of a release binary                     |
 | =changelog.d/=           | the news fragments of the next release                            |

@@ -5,7 +5,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
-HOWTO = ROOT / "docs" / "howto" / "install-software.md"
+HOWTO = ROOT / "docs" / "orgmode" / "howto" / "install-software.org"
 
 
 class ReadmeInstallExampleTests(unittest.TestCase):

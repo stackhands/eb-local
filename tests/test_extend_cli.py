@@ -246,6 +246,15 @@ class ExtendCli(unittest.TestCase):
         self.assertIn("exec ", submitted.stdout)
         self.assertFalse((self.root / "eb-ran").exists())
 
+    def test_doctor_warns_when_lmod_exact_match_is_enabled(self):
+        warned = self.run_tool(["doctor"], LMOD_EXACT_MATCH="yes")
+        self.assertIn("warn LMOD_EXACT_MATCH=yes is set", warned.stdout)
+        self.assertIn("EESSI-extend", warned.stdout)
+        self.assertIn("export LMOD_EXACT_MATCH=no", warned.stdout)
+
+        quiet = self.run_tool(["doctor"], LMOD_EXACT_MATCH="no")
+        self.assertNotIn("LMOD_EXACT_MATCH=", quiet.stdout)
+
     def test_eb_accepts_trailing_slash_in_install_variable(self):
         mine = self.root / "mine"
         run = self.run_tool(

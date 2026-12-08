@@ -3,16 +3,15 @@
 These pages explain how eb-local works with EESSI-extend, RPATH wrappers, node-local disks, and sibling stackhands tools.
 Start with [[file:vs-stock-eessi.org][Why eb-local over stock EESSI-extend and manual EasyBuild]] for the direct comparison against bare EESSI-extend.
 
-#+begin_export md
-```{toctree}
-:maxdepth: 1
+#+begin_export rst
+.. toctree::
+   :maxdepth: 1
 
-vs-stock-eessi
-dev-environment-lifecycle
-eb-local-and-eb-stack
-install-variables
-run-paths
-secrets
-where-things-go
-```
+   vs-stock-eessi
+   dev-environment-lifecycle
+   eb-local-and-eb-stack
+   install-variables
+   run-paths
+   secrets
+   where-things-go
 #+end_export

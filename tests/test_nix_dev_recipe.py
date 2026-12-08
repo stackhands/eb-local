@@ -15,7 +15,7 @@ class NixRecipeTests(unittest.TestCase):
     def test_page_states_the_recipe(self):
         page = PAGE.read_text(encoding="utf-8")
         index = INDEX.read_text(encoding="utf-8")
-        self.assertIn("\nnix\n", index)
+        self.assertIn("   nix\n", index)
         for phrase in (
             "nix-shell -p gcc",
             "nix-shell --pure -p gcc",
