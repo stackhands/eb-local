@@ -600,7 +600,7 @@ const DirHold = struct {
                 },
                 error.TimedOut => {
                     sys.close(fd);
-                    fail("timed out after {d} ms waiting for lock on {s}", .{ timeout_ms, dir_path });
+                    fail("timed out after {d} ms waiting for lock on {s}; set EB_LOCAL_LOCK_TIMEOUT_MS to wait longer", .{ timeout_ms, dir_path });
                     return error.TimedOut;
                 },
                 else => |se| {

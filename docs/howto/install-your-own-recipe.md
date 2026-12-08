@@ -126,13 +126,13 @@ A build holds a lock on its install prefix for as long as it runs, so two builds
 The second prints, while it waits:
 
 ```text
-eb-local: waiting for lock /home/alice/eessi/.eb-local/.lock; another eb-local run holds it
+eb-local: waiting for lock /home/alice/eessi/.eb-local/.lock; another eb-local run holds it (pid=4821 host=node01 slurm_job_id=123456)
 ```
 
 It waits five minutes, and then stops:
 
 ```text
-eb-local: timed out after 300000 ms waiting for lock /home/alice/eessi/.eb-local/.lock
+eb-local: timed out after 300000 ms waiting for lock /home/alice/eessi/.eb-local/.lock (held by pid=4821 host=node01 slurm_job_id=123456); set EB_LOCAL_LOCK_TIMEOUT_MS to wait longer
 ```
 
 A build that takes longer than that needs the second job to wait longer, in milliseconds; this is three hours:

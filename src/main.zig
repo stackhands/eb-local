@@ -4817,7 +4817,10 @@ fn acquirePrefixLock(c: Ctx, prefix: []const u8) ?sys.fd_t {
     common.atomic.makedirs(dir) catch |e| die("cannot create {s} ({s})", .{ dir, sys.describe(e) });
     const lock_path = prefixLockPath(c, prefix);
     return switch (storage.acquireBoundedLock(a, lock_path, timeout_ms, true, &err_msg)) {
-        .held => |fd| fd,
+        .held => |fd| blk: {
+            if (nonEmpty(c.env.get("SLURM_JOB_ID"))) |job| storage.writeLockHolder(fd, job);
+            break :blk fd;
+        },
         .unlocked => null,
         .failed => die("{s}", .{err_msg}),
     };
@@ -6337,7 +6340,10 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         if (canceled_sig) |sig| _ = first_signal.cmpxchgStrong(0, @backingInt(sig), .seq_cst, .seq_cst);
         _ = linux.sigprocmask(linux.SIG.SETMASK, &post_mask, null);
         break :blk switch (acquired) {
-            .held => |fd| fd,
+            .held => |fd| blk_fd: {
+                if (nonEmpty(c.env.get("SLURM_JOB_ID"))) |job| storage.writeLockHolder(fd, job);
+                break :blk_fd fd;
+            },
             .unlocked => null,
             .canceled => {
                 const sig = canceled_sig orelse guard.received() orelse .TERM;
