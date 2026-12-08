@@ -41,6 +41,7 @@ eb-local mirror plan --target CPU... [--module NAME...] [--output FILE]
 eb-local mirror sync --plan FILE DEST
 eb-local mirror missing --plan FILE [--mirror DIR] [--output FILE]
 eb-local mirror exec [--mirror DIR] [--] COMMAND...
+eb-local [OPTION]... closure <plan|have|export|verify|import|promote|list|sign|exec|view> [options]
 eb-local help | -h | --help | --version
 #+end_example
 
@@ -217,6 +218,10 @@ directory you own.
                                        run COMMAND with the copy read-only at the EESSI path,
                                        in a user namespace, on a host without CernVM-FS;
                                        EB_LOCAL_MIRROR names the copy without --mirror
+  eb-local closure <plan|have|export|verify|import|promote|list|sign|exec|view> [options]
+                                       package, sign, verify, relocate, promote, or execute
+                                       self-contained software closures across user prefixes,
+                                       shared project trees, and air-gapped hosts
   eb-local help | --version
 
 Every configured command, including eb, takes --profile NAME, --project DIR
@@ -872,6 +877,25 @@ If the working directory cannot be entered, the message is =exec: cannot enter D
 The staging directory is a writable tmpfs, and the command is not run from there.
 
 See [[file:../howto/use-eessi-without-cvmfs.org][Use EESSI on a host without CernVM-FS]].
+
+** closure
+
+Package, cryptographically sign, verify, relocate, promote, or run self-contained EasyBuild software closures built on top of EESSI.
+Global options (=--project DIR=, =--profile NAME=, =--config FILE=) may appear either before or after =closure=.
+
+| Subcommand | Meaning |
+|------------+---------|
+| =plan= | Resolve transitive local dependencies (using =eb-stack stack order --installed= when on =PATH=, else parsing Lua modulefiles), separate base EESSI references, scan prefix references and restricted packages, and report what =export= would bundle. Accepts =--target CPU=, =--have FILE=, =--include-sources=, =--include-logs=, and =--json=. |
+| =have= | Emit a deterministic JSON inventory of installed modules and their SHA-256 tree digests for delta transfers. Accepts =--target CPU=, =--output FILE= (=-o=), and =--json=. |
+| =export= | Produce a deterministic PAX tar archive (=.tar.zst=, =.tar.gz=, or =.tar=) with =closure-manifest.json= as entry 0. Excludes EasyBuild build logs unless =--include-logs= is passed (in which case configured secrets, tokens, URL credentials, and PEM private keys are redacted before hashing). Refuses restricted packages unless a valid signed =--grant FILE= is supplied. Accepts =-o= / =--output PATH=, =--format= (=zst=, =gz=, =tar=), =--target CPU=, =--have FILE=, =--include-sources=, =--include-logs=, =--grant FILE=, =--sign KEY=, =--ledger-proof FILE=, and =--json=. |
+| =verify= | Decompress and validate archive structure, entry SHA-256 digests, =closure_id=, optional OpenSSH =SSHSIG= Ed25519 signature (=--sig FILE=, =--allowed-signers FILE=), and optional =eb-stack= RFC 9162 Merkle ledger inclusion proof (=--ledger-proof FILE=, =--ledger-pubkey FILE=). Accepts =--json=. |
+| =import= | Verify and atomically install a closure into the configured prefix or =--dest DIR= under =flock= (using a group lock on shared project trees), relocating prefixes with ELF-safe =.dynstr= tail-merge preservation, dropping stale =__pycache__= bytecode, auditing relocated ELFs, committing software trees before modulefiles, invalidating stale Lmod caches, and writing a receipt under =.eb-local/closures/<id>.json=. Accepts =--mode= (=auto=, =rewrite=, =rebuild=), =--dest DIR=, =--sig FILE=, =--allowed-signers FILE=, =--ledger-proof FILE=, =--ledger-pubkey FILE=, =--force=, =--dry-run=, =--no-elfcheck=, and =--json=. |
+| =promote= | Stage and atomically import modules from the active prefix into a shared setgid project directory named by =--to PROJECT_DIR= under a group lock with group-writable permissions. Accepts =--target CPU=, =--mode= (=auto=, =rewrite=, =rebuild=), =--force=, =--dry-run=, =--no-elfcheck=, and =--json=. |
+| =list= | List imported closure receipts recorded under =<prefix>/.eb-local/closures/=. Accepts =--json=. |
+| =sign= | Create a detached OpenSSH =SSHSIG= signature (=eb-local-closure-v1= by default) for an existing archive using =--key FILE= (=-k=), optional =--sig FILE= (=-o=), =--namespace NS=, and =--json=. |
+| =exec=, =view= | Verify and extract an archive into a temporary directory and run =COMMAND= inside an unprivileged Linux user and mount namespace with the archive bind-mounted read-only at its original =source_prefix=, avoiding binary relocation altogether when prefixes grow longer. |
+
+See [[file:closure.org][Closure archive and CLI reference]] and [[file:../howto/transfer-closures.org][Transfer and promote software closures]].
 
 ** clean
 

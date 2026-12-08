@@ -1,0 +1,335 @@
+//! OpenSSH `SSHSIG` v1 Ed25519 signature verification and signing for
+//! `eb-local closure` (namespace `"eb-local-closure-v1"`).
+//!
+//! Wire format reference: OpenSSH `PROTOCOL.sshsig` (version 1).
+//! Verification is pure Zig (`std.crypto.sign.Ed25519` + `Sha512`/`Sha256`)
+//! so `closure verify` and `closure import` need no external `ssh-keygen`.
+const std = @import("std");
+const common = @import("zig_common");
+const proc = common.proc;
+const Ed25519 = std.crypto.sign.Ed25519;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha512 = std.crypto.hash.sha2.Sha512;
+const Allocator = std.mem.Allocator;
+
+/// Default SSHSIG namespace for `eb-local closure` archive signatures.
+pub const default_namespace = "eb-local-closure-v1";
+/// SSHSIG namespace for signed restricted-package export grants.
+pub const grant_namespace = "eb-local-closure-grant-v1";
+
+/// Errors returned while parsing, signing, or verifying an SSHSIG signature.
+pub const Error = error{
+    InvalidArmor,
+    InvalidBase64,
+    InvalidFormat,
+    UnsupportedVersion,
+    UnsupportedKeyType,
+    UnsupportedHash,
+    NamespaceMismatch,
+    BadSignature,
+    UntrustedSigner,
+    SignFailed,
+} || Allocator.Error;
+
+/// Decoded fields of an OpenSSH `SSHSIG` v1 Ed25519 signature blob.
+pub const ParsedSig = struct {
+    pubkey: [32]u8,
+    namespace: []const u8,
+    hash_alg: []const u8,
+    sig_bytes: [64]u8,
+};
+
+/// One principal-to-Ed25519-key mapping from an `allowed_signers` file.
+pub const AllowedSigner = struct {
+    principal: []const u8,
+    pubkey: [32]u8,
+};
+
+/// Principal and public-key hex confirmed by signature verification.
+pub const VerifiedSigner = struct {
+    principal: []const u8,
+    pubkey_hex: [64]u8,
+};
+
+fn readU32Be(buf: []const u8, pos: *usize) Error!u32 {
+    if (pos.* + 4 > buf.len) return error.InvalidFormat;
+    const v = std.mem.readInt(u32, buf[pos.*..][0..4], .big);
+    pos.* += 4;
+    return v;
+}
+
+fn readSshString(buf: []const u8, pos: *usize) Error![]const u8 {
+    const n = try readU32Be(buf, pos);
+    if (pos.* + n > buf.len) return error.InvalidFormat;
+    const s = buf[pos.* .. pos.* + n];
+    pos.* += n;
+    return s;
+}
+
+fn appendSshString(out: *std.ArrayList(u8), a: Allocator, s: []const u8) Allocator.Error!void {
+    var len_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_buf, @intCast(s.len), .big);
+    try out.appendSlice(a, &len_buf);
+    try out.appendSlice(a, s);
+}
+
+fn decodeArmor(a: Allocator, armored: []const u8) Error![]u8 {
+    const begin_marker = "-----BEGIN SSH SIGNATURE-----";
+    const end_marker = "-----END SSH SIGNATURE-----";
+    const b_idx = std.mem.indexOf(u8, armored, begin_marker) orelse return error.InvalidArmor;
+    const after_begin = armored[b_idx + begin_marker.len ..];
+    const e_idx = std.mem.indexOf(u8, after_begin, end_marker) orelse return error.InvalidArmor;
+    const middle = after_begin[0..e_idx];
+
+    var b64: std.ArrayList(u8) = .empty;
+    defer b64.deinit(a);
+    for (middle) |c| {
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') continue;
+        try b64.append(a, c);
+    }
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64.items) catch return error.InvalidBase64;
+    const out = try a.alloc(u8, dec_len);
+    errdefer a.free(out);
+    std.base64.standard.Decoder.decode(out, b64.items) catch return error.InvalidBase64;
+    return out;
+}
+
+/// Parse an OpenSSH `ssh-ed25519` public key blob (`string "ssh-ed25519" || string key[32]`).
+pub fn parseSshEd25519KeyBlob(blob: []const u8) Error![32]u8 {
+    var pos: usize = 0;
+    const ktype = try readSshString(blob, &pos);
+    if (!std.mem.eql(u8, ktype, "ssh-ed25519")) return error.UnsupportedKeyType;
+    const raw = try readSshString(blob, &pos);
+    if (raw.len != 32 or pos != blob.len) return error.InvalidFormat;
+    var out: [32]u8 = undefined;
+    @memcpy(&out, raw);
+    return out;
+}
+
+/// Parse a base64-encoded OpenSSH `ssh-ed25519` public key field.
+pub fn parseSshEd25519Base64(a: Allocator, b64: []const u8) Error![32]u8 {
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidBase64;
+    const blob = try a.alloc(u8, dec_len);
+    defer a.free(blob);
+    std.base64.standard.Decoder.decode(blob, b64) catch return error.InvalidBase64;
+    return parseSshEd25519KeyBlob(blob);
+}
+
+/// Parse an armored OpenSSH `SSHSIG` v1 Ed25519 signature.
+pub fn parseSshSig(a: Allocator, armored: []const u8) Error!ParsedSig {
+    const blob = try decodeArmor(a, armored);
+    // Keep blob owned by caller arena; namespace/hash_alg slice into it.
+    if (blob.len < 10 or !std.mem.eql(u8, blob[0..6], "SSHSIG")) return error.InvalidFormat;
+    var pos: usize = 6;
+    const version = try readU32Be(blob, &pos);
+    if (version != 1) return error.UnsupportedVersion;
+
+    const pk_blob = try readSshString(blob, &pos);
+    const pubkey = try parseSshEd25519KeyBlob(pk_blob);
+    const namespace = try readSshString(blob, &pos);
+    _ = try readSshString(blob, &pos); // reserved
+    const hash_alg = try readSshString(blob, &pos);
+    const sig_blob = try readSshString(blob, &pos);
+    if (pos != blob.len) return error.InvalidFormat;
+
+    var spos: usize = 0;
+    const stype = try readSshString(sig_blob, &spos);
+    if (!std.mem.eql(u8, stype, "ssh-ed25519")) return error.UnsupportedKeyType;
+    const raw_sig = try readSshString(sig_blob, &spos);
+    if (raw_sig.len != 64 or spos != sig_blob.len) return error.InvalidFormat;
+
+    var sig_bytes: [64]u8 = undefined;
+    @memcpy(&sig_bytes, raw_sig);
+    return .{
+        .pubkey = pubkey,
+        .namespace = namespace,
+        .hash_alg = hash_alg,
+        .sig_bytes = sig_bytes,
+    };
+}
+
+fn buildSignedPreimage(a: Allocator, namespace: []const u8, hash_alg: []const u8, message: []const u8) Error![]u8 {
+    var digest_buf: [64]u8 = undefined;
+    const digest: []const u8 = if (std.mem.eql(u8, hash_alg, "sha512")) blk: {
+        Sha512.hash(message, digest_buf[0..64], .{});
+        break :blk digest_buf[0..64];
+    } else if (std.mem.eql(u8, hash_alg, "sha256")) blk: {
+        Sha256.hash(message, digest_buf[0..32], .{});
+        break :blk digest_buf[0..32];
+    } else return error.UnsupportedHash;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "SSHSIG");
+    try appendSshString(&out, a, namespace);
+    try appendSshString(&out, a, ""); // reserved
+    try appendSshString(&out, a, hash_alg);
+    try appendSshString(&out, a, digest);
+    return out.toOwnedSlice(a);
+}
+
+/// Verify an armored `SSHSIG` over `message` under `expected_namespace`.
+/// Returns the verified signer's 32-byte Ed25519 public key.
+pub fn verifySshSig(a: Allocator, armored: []const u8, message: []const u8, expected_namespace: []const u8) Error![32]u8 {
+    const parsed = try parseSshSig(a, armored);
+    if (!std.mem.eql(u8, parsed.namespace, expected_namespace)) return error.NamespaceMismatch;
+    const preimage = try buildSignedPreimage(a, parsed.namespace, parsed.hash_alg, message);
+    defer a.free(preimage);
+
+    const pk = Ed25519.PublicKey.fromBytes(parsed.pubkey) catch return error.BadSignature;
+    const sig = Ed25519.Signature.fromBytes(parsed.sig_bytes);
+    sig.verifyStrict(preimage, pk) catch return error.BadSignature;
+    return parsed.pubkey;
+}
+
+/// Parse an OpenSSH `allowed_signers` file (lines of
+/// `<principal> [options] ssh-ed25519 <base64> [comment]`).
+pub fn parseAllowedSigners(a: Allocator, text: []const u8) Error![]AllowedSigner {
+    var out: std.ArrayList(AllowedSigner) = .empty;
+    errdefer out.deinit(a);
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        const principal = toks.next() orelse continue;
+        // Skip optional comma-separated options field until we hit a key type.
+        var ktype = toks.next() orelse continue;
+        if (!std.mem.eql(u8, ktype, "ssh-ed25519") and !std.mem.startsWith(u8, ktype, "ssh-") and !std.mem.startsWith(u8, ktype, "ecdsa-")) {
+            ktype = toks.next() orelse continue;
+        }
+        if (!std.mem.eql(u8, ktype, "ssh-ed25519")) continue;
+        const b64 = toks.next() orelse continue;
+        const pk = parseSshEd25519Base64(a, b64) catch continue;
+        try out.append(a, .{ .principal = principal, .pubkey = pk });
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// Verify an armored `SSHSIG` against an `allowed_signers` list.
+pub fn verifyAllowed(
+    a: Allocator,
+    armored: []const u8,
+    message: []const u8,
+    expected_namespace: []const u8,
+    allowed: []const AllowedSigner,
+) Error!VerifiedSigner {
+    const pk = try verifySshSig(a, armored, message, expected_namespace);
+    for (allowed) |entry| {
+        if (std.mem.eql(u8, &entry.pubkey, &pk)) {
+            return .{
+                .principal = entry.principal,
+                .pubkey_hex = std.fmt.bytesToHex(pk, .lower),
+            };
+        }
+    }
+    return error.UntrustedSigner;
+}
+
+/// Produce a standard OpenSSH `SSHSIG` v1 armored signature using an Ed25519
+/// `KeyPair` directly in pure Zig (compatible with `ssh-keygen -Y verify`).
+pub fn signRaw(a: Allocator, kp: Ed25519.KeyPair, message: []const u8, namespace: []const u8) Error![]u8 {
+    const hash_alg = "sha512";
+    const preimage = try buildSignedPreimage(a, namespace, hash_alg, message);
+    defer a.free(preimage);
+    const sig = kp.sign(preimage, null) catch return error.SignFailed;
+
+    var pk_blob: std.ArrayList(u8) = .empty;
+    defer pk_blob.deinit(a);
+    try appendSshString(&pk_blob, a, "ssh-ed25519");
+    try appendSshString(&pk_blob, a, &kp.public_key.bytes);
+
+    var sig_blob: std.ArrayList(u8) = .empty;
+    defer sig_blob.deinit(a);
+    try appendSshString(&sig_blob, a, "ssh-ed25519");
+    try appendSshString(&sig_blob, a, &sig.toBytes());
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(a);
+    try wire.appendSlice(a, "SSHSIG");
+    var ver_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ver_buf, 1, .big);
+    try wire.appendSlice(a, &ver_buf);
+    try appendSshString(&wire, a, pk_blob.items);
+    try appendSshString(&wire, a, namespace);
+    try appendSshString(&wire, a, "");
+    try appendSshString(&wire, a, hash_alg);
+    try appendSshString(&wire, a, sig_blob.items);
+
+    const enc = std.base64.standard.Encoder;
+    const b64 = try a.alloc(u8, enc.calcSize(wire.items.len));
+    defer a.free(b64);
+    _ = enc.encode(b64, wire.items);
+
+    var armored: std.ArrayList(u8) = .empty;
+    errdefer armored.deinit(a);
+    try armored.appendSlice(a, "-----BEGIN SSH SIGNATURE-----\n");
+    var i: usize = 0;
+    while (i < b64.len) : (i += 70) {
+        const end = @min(i + 70, b64.len);
+        try armored.appendSlice(a, b64[i..end]);
+        try armored.append(a, '\n');
+    }
+    try armored.appendSlice(a, "-----END SSH SIGNATURE-----\n");
+    return armored.toOwnedSlice(a);
+}
+
+/// Format an Ed25519 public key as an OpenSSH `allowed_signers` line.
+pub fn formatAllowedSignerLine(a: Allocator, principal: []const u8, pubkey: [32]u8) Allocator.Error![]u8 {
+    var pk_blob: std.ArrayList(u8) = .empty;
+    defer pk_blob.deinit(a);
+    try appendSshString(&pk_blob, a, "ssh-ed25519");
+    try appendSshString(&pk_blob, a, &pubkey);
+    const enc = std.base64.standard.Encoder;
+    const b64 = try a.alloc(u8, enc.calcSize(pk_blob.items.len));
+    defer a.free(b64);
+    _ = enc.encode(b64, pk_blob.items);
+    return std.fmt.allocPrint(a, "{s} ssh-ed25519 {s}\n", .{ principal, b64 });
+}
+
+/// Sign `message` with an OpenSSH private key file via `ssh-keygen -Y sign`.
+pub fn signWithSshKeygen(
+    a: Allocator,
+    key_path: []const u8,
+    message: []const u8,
+    namespace: []const u8,
+    path_env: []const u8,
+    envp: proc.Envp,
+) Error![]u8 {
+    const exe = (proc.which(a, "ssh-keygen", path_env) catch return error.SignFailed) orelse return error.SignFailed;
+    const r = proc.run(a, exe, &.{ exe, "-Y", "sign", "-n", namespace, "-f", key_path }, envp, .{
+        .stdin = message,
+        .stdout_limit = 64 * 1024,
+        .stderr_limit = 8192,
+        .timeout_ms = 60_000,
+    }) catch return error.SignFailed;
+    if (r.term.code() != 0) return error.SignFailed;
+    return r.stdout;
+}
+
+test "SSHSIG v1 Ed25519 pure-Zig sign, verify, allowed_signers, and tamper rejection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const seed: [32]u8 = @splat(0x42);
+    const kp = try Ed25519.KeyPair.generateDeterministic(seed);
+    const msg = "{\"schema_version\":1,\"closure_id\":\"abc\"}\n";
+    const armored = try signRaw(a, kp, msg, default_namespace);
+
+    const allowed_text = try formatAllowedSignerLine(a, "builder@site.example", kp.public_key.bytes);
+    const allowed = try parseAllowedSigners(a, allowed_text);
+    const v = try verifyAllowed(a, armored, msg, default_namespace, allowed);
+    try std.testing.expectEqualStrings("builder@site.example", v.principal);
+
+    // Wrong namespace rejected
+    try std.testing.expectError(error.NamespaceMismatch, verifySshSig(a, armored, msg, "wrong-ns"));
+    // Tampered payload rejected
+    try std.testing.expectError(error.BadSignature, verifySshSig(a, armored, "tampered", default_namespace));
+    // Untrusted key rejected
+    const other = try Ed25519.KeyPair.generateDeterministic(@splat(0x99));
+    const other_text = try formatAllowedSignerLine(a, "other@site.example", other.public_key.bytes);
+    const other_allowed = try parseAllowedSigners(a, other_text);
+    try std.testing.expectError(error.UntrustedSigner, verifyAllowed(a, armored, msg, default_namespace, other_allowed));
+}

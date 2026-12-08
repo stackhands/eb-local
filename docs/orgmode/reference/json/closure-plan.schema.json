@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local closure plan --json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "prefix",
+    "include_sources",
+    "include_logs",
+    "used_eb_stack",
+    "modules",
+    "delta_required",
+    "eessi_base_refs",
+    "missing",
+    "restricted_blocked",
+    "sources"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "closure-plan" },
+    "prefix": { "type": "string" },
+    "include_sources": { "type": "boolean" },
+    "include_logs": { "type": "boolean" },
+    "used_eb_stack": { "type": "boolean" },
+    "modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "eessi_version",
+          "target",
+          "tree_sha256",
+          "size_bytes",
+          "file_count",
+          "has_binary_prefix_refs",
+          "elf_files",
+          "text_files",
+          "pycache_files",
+          "restricted",
+          "restricted_reason",
+          "deps"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "eessi_version": { "type": "string" },
+          "target": { "type": "string" },
+          "tree_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "file_count": { "type": "integer", "minimum": 0 },
+          "has_binary_prefix_refs": { "type": "boolean" },
+          "elf_files": { "type": "integer", "minimum": 0 },
+          "text_files": { "type": "integer", "minimum": 0 },
+          "pycache_files": { "type": "integer", "minimum": 0 },
+          "restricted": { "type": "boolean" },
+          "restricted_reason": { "type": ["string", "null"] },
+          "deps": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "delta_required": { "type": "array" },
+    "eessi_base_refs": { "type": "array" },
+    "missing": { "type": "array", "items": { "type": "string" } },
+    "restricted_blocked": { "type": "array", "items": { "type": "string" } },
+    "sources": { "type": "array", "items": { "type": "string" } }
+  },
+  "additionalProperties": false
+}

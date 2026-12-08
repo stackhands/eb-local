@@ -1,0 +1,2135 @@
+//! `eb-local closure`: signed, relocatable, verifiable EasyBuild software
+//! closures for transfer between user prefixes, shared project directories,
+//! clusters, and air-gapped hosts.
+const std = @import("std");
+const linux = std.os.linux;
+const common = @import("zig_common");
+const sys = common.sys;
+const fsx = common.fsx;
+const cli = common.cli;
+const proc = common.proc;
+const atomic = common.atomic;
+const state = common.state;
+const relocate = common.relocate;
+const swap = common.swap;
+const config = @import("config.zig");
+const secrets = @import("secrets.zig");
+const elfcheck = @import("elfcheck.zig");
+const mirror = @import("mirror.zig");
+const jsonout = @import("jsonout.zig");
+const closure_tar = @import("closure_tar.zig");
+const closure_sig = @import("closure_sig.zig");
+const closure_ledger = @import("closure_ledger.zig");
+const closure_plan = @import("closure_plan.zig");
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Allocator = std.mem.Allocator;
+
+/// Exit code for a successful closure command.
+pub const status_ok: u8 = 0;
+/// Exit code when verification, I/O, or execution fails.
+pub const status_failed: u8 = 1;
+/// Exit code when arguments, permissions, or policy refuse an operation.
+pub const status_refused: u8 = 2;
+
+/// Archive path of the JSON manifest placed as entry 0 of every closure.
+pub const manifest_path = "closure-manifest.json";
+
+const usage_text =
+    \\usage: eb-local closure <action> [options]
+    \\
+    \\Actions:
+    \\  plan    [MODULE...] [--target CPU] [--have FILE] [--include-sources] [--include-logs] [--json]
+    \\  have    [--target CPU] [--output FILE] [--json]
+    \\  export  [MODULE...] -o|--output PATH [--format zst|gz|tar] [--target CPU] [--have FILE]
+    \\          [--include-sources] [--include-logs] [--grant FILE] [--sign KEY] [--ledger-proof FILE] [--json]
+    \\  verify  ARCHIVE [--sig FILE] [--allowed-signers FILE] [--ledger-proof FILE] [--ledger-pubkey FILE] [--json]
+    \\  import  ARCHIVE [--mode auto|rewrite|rebuild] [--dest DIR] [--sig FILE] [--allowed-signers FILE]
+    \\          [--ledger-proof FILE] [--ledger-pubkey FILE] [--force] [--dry-run] [--no-elfcheck] [--json]
+    \\  promote [MODULE...] --to PROJECT_DIR [--mode auto|rewrite|rebuild] [--target CPU] [--force] [--dry-run] [--json]
+    \\  list    [--json]
+    \\  sign    ARCHIVE --key FILE [--sig FILE] [--namespace NS] [--json]
+    \\  exec    ARCHIVE [--] COMMAND [ARG...]
+    \\  view    ARCHIVE [--] COMMAND [ARG...]
+    \\
+;
+
+fn err(comptime fmt: []const u8, args: anytype) void {
+    cli.err("eb-local: closure: " ++ fmt ++ "\n", args);
+}
+
+fn oom() u8 {
+    err("out of memory", .{});
+    return status_failed;
+}
+
+/// Execution context supplied by `main.zig` for `eb-local closure`.
+pub const RunCtx = struct {
+    a: Allocator,
+    env: *const std.process.Environ.Map,
+    envp: proc.Envp,
+    cwd: []const u8,
+    settings: config.Settings,
+    prefix: []const u8,
+    is_project: bool,
+    tool_version: []const u8,
+};
+
+// ------------------------------------------------------------ manifest types
+
+/// One archived filesystem entry recorded inside `closure-manifest.json`.
+pub const ManifestEntry = struct {
+    path: []const u8,
+    kind: []const u8,
+    mode: u32,
+    size: u64,
+    sha256: []const u8,
+    linkname: []const u8 = "",
+};
+
+/// Metadata and relocation inventory for one module in `closure-manifest.json`.
+pub const ManifestModule = struct {
+    name: []const u8,
+    version: []const u8,
+    id: []const u8,
+    eessi_version: []const u8,
+    target: []const u8,
+    rel_tree: []const u8,
+    tree_sha256: []const u8,
+    size_bytes: u64,
+    file_count: usize,
+    has_binary_prefix_refs: bool,
+    elf_files: usize,
+    text_files: usize,
+    pycache_files: usize,
+    symlinks: usize,
+    max_shebang_len: usize,
+    deps: []const []const u8 = &.{},
+};
+
+/// One EESSI version/target tree covered by `closure-manifest.json`.
+pub const ManifestTree = struct {
+    eessi_version: []const u8,
+    target: []const u8,
+    rel_root: []const u8,
+};
+
+/// Verified grant summary embedded when exporting restricted packages.
+pub const ManifestGrant = struct {
+    grantee: []const u8,
+    expires_at: []const u8,
+    packages: []const []const u8,
+    issuer: []const u8 = "",
+};
+
+/// Canonical top-level JSON document stored as entry 0 of every closure archive.
+pub const Manifest = struct {
+    schema_version: u32 = 1,
+    kind: []const u8 = "eb-local-closure-manifest",
+    closure_id: []const u8,
+    created_at: []const u8,
+    tool_version: []const u8,
+    source_prefix: []const u8,
+    format: []const u8,
+    include_sources: bool = false,
+    include_logs: bool = false,
+    used_eb_stack: bool = false,
+    grant: ?ManifestGrant = null,
+    trees: []const ManifestTree = &.{},
+    modules: []const ManifestModule = &.{},
+    delta_required: []const closure_plan.DeltaReq = &.{},
+    eessi_base_refs: []const closure_plan.BaseRef = &.{},
+    sources: []const []const u8 = &.{},
+    entries: []const ManifestEntry = &.{},
+};
+
+/// Receipt written atomically under `<prefix>/.eb-local/closures/<id>.json`.
+pub const Receipt = struct {
+    schema_version: u32 = 1,
+    kind: []const u8 = "eb-local-closure-receipt",
+    closure_id: []const u8,
+    imported_at: []const u8,
+    source_prefix: []const u8,
+    dest_prefix: []const u8,
+    mode_used: []const u8,
+    archive_sha256: []const u8,
+    signer: ?[]const u8 = null,
+    ledger_verified: bool = false,
+    modules: []const []const u8 = &.{},
+};
+
+// ------------------------------------------------------------ entry point
+
+/// Dispatch `eb-local closure <action> [options]` and return the process exit code.
+pub fn run(rc: RunCtx, args: []const []const u8) u8 {
+    if (args.len == 0 or std.mem.eql(u8, args[0], "help") or std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "--help")) {
+        _ = sys.writeAll(1, usage_text) catch {};
+        return if (args.len == 0) status_refused else status_ok;
+    }
+    const action = args[0];
+    const rest = args[1..];
+    if (std.mem.eql(u8, action, "plan")) return cmdPlan(rc, rest);
+    if (std.mem.eql(u8, action, "have")) return cmdHave(rc, rest);
+    if (std.mem.eql(u8, action, "export")) return cmdExport(rc, rest);
+    if (std.mem.eql(u8, action, "verify")) return cmdVerify(rc, rest);
+    if (std.mem.eql(u8, action, "import")) return cmdImport(rc, rest);
+    if (std.mem.eql(u8, action, "promote")) return cmdPromote(rc, rest);
+    if (std.mem.eql(u8, action, "list")) return cmdList(rc, rest);
+    if (std.mem.eql(u8, action, "sign")) return cmdSign(rc, rest);
+    if (std.mem.eql(u8, action, "exec") or std.mem.eql(u8, action, "view")) return cmdExec(rc, rest);
+
+    err("unknown action '{s}' (expected plan, have, export, verify, import, promote, list, sign, exec, or view)", .{action});
+    return status_refused;
+}
+
+// ------------------------------------------------------------ helpers
+
+fn optionValue(args: []const []const u8, i: *usize, name: []const u8) ?[]const u8 {
+    const x = args[i.*];
+    if (std.mem.eql(u8, x, name)) {
+        if (i.* + 1 >= args.len) return null;
+        i.* += 1;
+        return args[i.*];
+    }
+    if (x.len > name.len + 1 and std.mem.startsWith(u8, x, name) and x[name.len] == '=') {
+        return x[name.len + 1 ..];
+    }
+    return null;
+}
+
+fn isOption(x: []const u8, name: []const u8) bool {
+    return std.mem.eql(u8, x, name) or (x.len > name.len and std.mem.startsWith(u8, x, name) and x[name.len] == '=');
+}
+
+fn nonEmpty(v: ?[]const u8) ?[]const u8 {
+    const s = v orelse return null;
+    return if (s.len == 0) null else s;
+}
+
+fn readFileAll(a: Allocator, path: []const u8, limit: usize) ![]u8 {
+    const f = try fsx.openRegular(fsx.cwd, path, true);
+    defer sys.close(f.fd);
+    return try fsx.readAll(a, f.fd, limit);
+}
+
+fn writeAtomicFile(a: Allocator, path: []const u8, data: []const u8, mode: u32) !void {
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const base = std.fs.path.basename(path);
+    if (parent.len > 0 and !std.mem.eql(u8, parent, ".")) {
+        try atomic.makedirs(parent);
+    }
+    const dfd = try fsx.openDir(fsx.cwd, parent, true);
+    defer sys.close(dfd);
+    try atomic.atomicWriteAt(a, dfd, base, data, mode);
+}
+
+fn sha256Hex(bytes: []const u8) [64]u8 {
+    var d: [32]u8 = undefined;
+    Sha256.hash(bytes, &d, .{});
+    return std.fmt.bytesToHex(d, .lower);
+}
+
+fn utcNowIso(a: Allocator) ![]u8 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    const secs: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const es = std.time.epoch.EpochSeconds{ .secs = secs };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    });
+}
+
+fn expandHome(a: Allocator, raw: []const u8, env: *const std.process.Environ.Map) ![]const u8 {
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        const h = nonEmpty(env.get("HOME")) orelse return raw;
+        return std.fs.path.join(a, &.{ h, raw[2..] });
+    }
+    return raw;
+}
+
+fn resolveConfiguredSecrets(rc: RunCtx) []const secrets.Resolved {
+    if (rc.settings.secrets.items.len == 0) return &.{};
+    var f: secrets.Failure = .{};
+    const nv: secrets.Nimvault = .{
+        .program = rc.settings.nimvault_program.value,
+        .vault = rc.settings.nimvault_vault.value,
+    };
+    return secrets.resolve(rc.a, rc.settings.secrets.items, rc.env, rc.envp, nv, &f) catch &.{};
+}
+
+fn loadAllowedSigners(rc: RunCtx, override_path: ?[]const u8) ![]closure_sig.AllowedSigner {
+    const raw_path = override_path orelse rc.settings.closure_allowed_signers.value;
+    if (raw_path.len == 0) return &.{};
+    const p = try expandHome(rc.a, raw_path, rc.env);
+    const text = try readFileAll(rc.a, p, 4 * 1024 * 1024);
+    return try closure_sig.parseAllowedSigners(rc.a, text);
+}
+
+fn loadLedgerPubkeys(rc: RunCtx, override_path: ?[]const u8) ![][32]u8 {
+    const raw_path = override_path orelse rc.settings.closure_ledger_pubkeys.value;
+    if (raw_path.len == 0) return &.{};
+    const p = try expandHome(rc.a, raw_path, rc.env);
+    const text = try readFileAll(rc.a, p, 1024 * 1024);
+    var out: std.ArrayList([32]u8) = .empty;
+    // Try single PEM / key blob first.
+    if (closure_ledger.parsePublicKey(rc.a, text)) |pk| {
+        try out.append(rc.a, pk);
+        return out.toOwnedSlice(rc.a);
+    } else |_| {}
+    // Otherwise parse line-by-line (hex or ssh-ed25519 lines).
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (closure_ledger.parsePublicKey(rc.a, line)) |pk| {
+            try out.append(rc.a, pk);
+        } else |_| {}
+    }
+    return out.toOwnedSlice(rc.a);
+}
+
+fn loadHaveFile(a: Allocator, path: ?[]const u8) !?closure_plan.HaveDoc {
+    const p = path orelse return null;
+    const text = try readFileAll(a, p, 32 * 1024 * 1024);
+    const parsed = try std.json.parseFromSlice(closure_plan.HaveDoc, a, text, .{ .ignore_unknown_fields = true });
+    return parsed.value;
+}
+
+fn computeClosureId(entries: []const ManifestEntry) [64]u8 {
+    var h = Sha256.init(.{});
+    h.update("eb-local-closure-v1\n");
+    for (entries) |e| {
+        var mb: [48]u8 = undefined;
+        const meta = std.fmt.bufPrint(&mb, "{s}\t{o}\t{d}\t", .{ e.kind, e.mode, e.size }) catch unreachable;
+        h.update(meta);
+        h.update(e.path);
+        h.update("\t");
+        h.update(e.sha256);
+        if (e.linkname.len > 0) {
+            h.update("\t");
+            h.update(e.linkname);
+        }
+        h.update("\n");
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+fn entryKindStr(k: closure_tar.Kind) []const u8 {
+    return switch (k) {
+        .file => "file",
+        .dir => "dir",
+        .symlink => "symlink",
+        .hardlink => "hardlink",
+    };
+}
+
+fn entryDigestHex(e: closure_tar.Entry) [64]u8 {
+    return switch (e.kind) {
+        .file => sha256Hex(e.data),
+        .symlink, .hardlink => sha256Hex(e.link_target),
+        .dir => sha256Hex(""),
+    };
+}
+
+// ------------------------------------------------------------ plan & have
+
+fn cmdPlan(rc: RunCtx, args: []const []const u8) u8 {
+    var target: ?[]const u8 = null;
+    var have_path: ?[]const u8 = null;
+    var include_sources = rc.settings.closure_include_sources.value;
+    var include_logs = rc.settings.closure_include_logs.value;
+    var json_flag = false;
+    var modules: std.ArrayList([]const u8) = .empty;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (optionValue(args, &i, "--target")) |v| {
+            target = v;
+        } else if (optionValue(args, &i, "--have")) |v| {
+            have_path = v;
+        } else if (std.mem.eql(u8, x, "--include-sources")) {
+            include_sources = true;
+        } else if (std.mem.eql(u8, x, "--include-logs")) {
+            include_logs = true;
+        } else if (std.mem.eql(u8, x, "--json")) {
+            json_flag = true;
+        } else if (isOption(x, "--target") or isOption(x, "--have")) {
+            err("plan: {s} needs a value", .{x});
+            return status_refused;
+        } else if (x.len > 0 and x[0] == '-') {
+            err("plan: unknown option '{s}'", .{x});
+            return status_refused;
+        } else {
+            modules.append(rc.a, x) catch return oom();
+        }
+    }
+
+    const have_doc = loadHaveFile(rc.a, have_path) catch |e| {
+        err("plan: cannot read --have file: {s}", .{@errorName(e)});
+        return status_refused;
+    };
+
+    const plan = closure_plan.buildPlan(
+        rc.a,
+        rc.settings,
+        rc.prefix,
+        modules.items,
+        target,
+        have_doc,
+        nonEmpty(rc.env.get("EESSI_CVMFS_REPO")),
+        rc.env.get("PATH") orelse "/usr/bin:/bin",
+        rc.envp,
+    ) catch |e| {
+        err("plan: failed to resolve closure: {s}", .{@errorName(e)});
+        return status_failed;
+    };
+
+    if (json_flag) {
+        const PlanModuleJson = struct {
+            id: []const u8,
+            eessi_version: []const u8,
+            target: []const u8,
+            tree_sha256: []const u8,
+            size_bytes: u64,
+            file_count: usize,
+            has_binary_prefix_refs: bool,
+            elf_files: usize,
+            text_files: usize,
+            pycache_files: usize,
+            restricted: bool,
+            restricted_reason: ?[]const u8,
+            deps: []const []const u8,
+        };
+        var mods_json: std.ArrayList(PlanModuleJson) = .empty;
+        for (plan.nodes) |n| {
+            mods_json.append(rc.a, .{
+                .id = n.id,
+                .eessi_version = n.eessi_version,
+                .target = n.target,
+                .tree_sha256 = n.tree_sha256,
+                .size_bytes = n.size_bytes,
+                .file_count = n.file_count,
+                .has_binary_prefix_refs = n.has_binary_prefix_refs,
+                .elf_files = n.elf_files,
+                .text_files = n.text_files,
+                .pycache_files = n.pycache_files,
+                .restricted = n.restricted,
+                .restricted_reason = n.restricted_reason,
+                .deps = n.deps,
+            }) catch return oom();
+        }
+        const Report = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-plan",
+            prefix: []const u8,
+            include_sources: bool,
+            include_logs: bool,
+            used_eb_stack: bool,
+            modules: []const PlanModuleJson,
+            delta_required: []const closure_plan.DeltaReq,
+            eessi_base_refs: []const closure_plan.BaseRef,
+            missing: []const []const u8,
+            restricted_blocked: []const []const u8,
+            sources: []const []const u8,
+        };
+        jsonout.emit(rc.a, Report{
+            .prefix = plan.prefix,
+            .include_sources = include_sources,
+            .include_logs = include_logs,
+            .used_eb_stack = plan.used_eb_stack,
+            .modules = mods_json.items,
+            .delta_required = plan.delta_required,
+            .eessi_base_refs = plan.eessi_base_refs,
+            .missing = plan.missing,
+            .restricted_blocked = plan.restricted_blocked,
+            .sources = if (include_sources) plan.source_files else &.{},
+        });
+    } else {
+        var out: std.ArrayList(u8) = .empty;
+        out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "closure plan for {s}\n", .{plan.prefix}) catch return oom()) catch return oom();
+        out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  modules to bundle: {d} (delta skipped: {d}, base EESSI refs: {d}, missing: {d})\n", .{
+            plan.nodes.len, plan.delta_required.len, plan.eessi_base_refs.len, plan.missing.len,
+        }) catch return oom()) catch return oom();
+        for (plan.nodes) |n| {
+            out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  + {s} [{s}/{s}] {d}B {d} files elf={d} bin_refs={s}{s}\n", .{
+                n.id,
+                n.eessi_version,
+                n.target,
+                n.size_bytes,
+                n.file_count,
+                n.elf_files,
+                if (n.has_binary_prefix_refs) "yes" else "no",
+                if (n.restricted) " RESTRICTED" else "",
+            }) catch return oom()) catch return oom();
+        }
+        for (plan.delta_required) |d| {
+            out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  = {s} [{s}/{s}] (already present via --have)\n", .{ d.module, d.eessi_version, d.target }) catch return oom()) catch return oom();
+        }
+        for (plan.eessi_base_refs) |b| {
+            out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  ~ {s} [{s}/{s}] (base EESSI)\n", .{ b.module, b.eessi_version, b.target }) catch return oom()) catch return oom();
+        }
+        for (plan.missing) |m| {
+            out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  ! {s} (missing)\n", .{m}) catch return oom()) catch return oom();
+        }
+        _ = sys.writeAll(1, out.items) catch {};
+    }
+
+    if (plan.missing.len > 0 or plan.restricted_blocked.len > 0) return status_failed;
+    return status_ok;
+}
+
+fn cmdHave(rc: RunCtx, args: []const []const u8) u8 {
+    var target: ?[]const u8 = null;
+    var output: ?[]const u8 = null;
+    var json_flag = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (optionValue(args, &i, "--target")) |v| {
+            target = v;
+        } else if (optionValue(args, &i, "--output") orelse optionValue(args, &i, "-o")) |v| {
+            output = v;
+        } else if (std.mem.eql(u8, x, "--json")) {
+            json_flag = true;
+        } else if (isOption(x, "--target") or isOption(x, "--output") or isOption(x, "-o")) {
+            err("have: {s} needs a value", .{x});
+            return status_refused;
+        } else {
+            err("have: unknown option '{s}'", .{x});
+            return status_refused;
+        }
+    }
+
+    const doc = closure_plan.buildHaveDoc(rc.a, rc.prefix, target) catch |e| {
+        err("have: cannot scan {s}: {s}", .{ rc.prefix, @errorName(e) });
+        return status_failed;
+    };
+
+    const rendered = jsonout.renderLine(rc.a, doc) catch return oom();
+    if (output) |out_path| {
+        writeAtomicFile(rc.a, out_path, rendered, 0o644) catch |e| {
+            err("have: cannot write {s}: {s}", .{ out_path, @errorName(e) });
+            return status_failed;
+        };
+        if (json_flag) _ = sys.writeAll(1, rendered) catch {};
+    } else {
+        _ = sys.writeAll(1, rendered) catch {};
+    }
+    return status_ok;
+}
+
+// ------------------------------------------------------------ export
+
+fn collectDirTarEntries(
+    a: Allocator,
+    abs_root: []const u8,
+    archive_prefix: []const u8,
+    include_logs: bool,
+    configured_secrets: []const secrets.Resolved,
+    out: *std.ArrayList(closure_tar.Entry),
+) !void {
+    const WalkItem = struct { abs: []const u8, arc: []const u8 };
+    var stack: std.ArrayList(WalkItem) = .empty;
+    defer stack.deinit(a);
+    try stack.append(a, .{ .abs = abs_root, .arc = archive_prefix });
+
+    var zb: [sys.path_max:0]u8 = undefined;
+    var lbuf: [sys.path_max]u8 = undefined;
+
+    while (stack.pop()) |dir| {
+        const dfd = fsx.openDir(fsx.cwd, dir.abs, false) catch continue;
+        defer sys.close(dfd);
+        const dst = fsx.fstat(dfd) catch continue;
+        try out.append(a, .{
+            .path = dir.arc,
+            .kind = .dir,
+            .mode = dst.perm() & 0o777,
+        });
+        var it = try fsx.DirIter.init(a, dfd);
+        while (try it.next()) |e| {
+            const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
+            const c_arc = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.arc, e.name });
+            const st = fsx.statAt(dfd, e.name, false) catch continue;
+            if (st.isDir()) {
+                try stack.append(a, .{ .abs = c_abs, .arc = c_arc });
+            } else if (st.isLink()) {
+                const z = try sys.z(&zb, c_abs);
+                const n = try sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &lbuf, lbuf.len });
+                try out.append(a, .{
+                    .path = c_arc,
+                    .kind = .symlink,
+                    .mode = 0o777,
+                    .link_target = try a.dupe(u8, lbuf[0..n]),
+                });
+            } else if (st.isReg()) {
+                // Skip EasyBuild build logs unless --include-logs was requested.
+                const is_eb_log = isEasyBuildLog(c_arc);
+                if (is_eb_log and !include_logs) continue;
+                const rf = try fsx.openRegular(dfd, e.name, false);
+                defer sys.close(rf.fd);
+                var data = try fsx.readAll(a, rf.fd, 512 * 1024 * 1024);
+                if (is_eb_log) {
+                    data = try closure_plan.scrubLogBytes(a, data, configured_secrets);
+                }
+                try out.append(a, .{
+                    .path = c_arc,
+                    .kind = .file,
+                    .mode = st.perm() & 0o777,
+                    .data = data,
+                });
+            }
+        }
+    }
+}
+
+fn isEasyBuildLog(arc_path: []const u8) bool {
+    if (std.mem.indexOf(u8, arc_path, "/easybuild/") == null) return false;
+    const base = std.fs.path.basename(arc_path);
+    return std.mem.startsWith(u8, base, "easybuild-") and
+        (std.mem.endsWith(u8, base, ".log") or std.mem.endsWith(u8, base, ".log.gz") or
+            std.mem.endsWith(u8, base, ".log.bz2") or std.mem.endsWith(u8, base, ".log.zst"));
+}
+
+const ExportResult = struct {
+    closure_id: []const u8,
+    archive_sha256: []const u8,
+    output_path: []const u8,
+    sig_path: ?[]const u8 = null,
+    format: []const u8,
+    module_count: usize,
+    entry_count: usize,
+    archive_bytes: usize,
+    delta_skipped: usize,
+};
+
+fn performExport(
+    rc: RunCtx,
+    requested: []const []const u8,
+    out_path: []const u8,
+    fmt: config.ClosureFormat,
+    target: ?[]const u8,
+    have_path: ?[]const u8,
+    include_sources: bool,
+    include_logs: bool,
+    grant_path: ?[]const u8,
+    sign_key: ?[]const u8,
+    ledger_proof_in: ?[]const u8,
+) !ExportResult {
+    const a = rc.a;
+    const have_doc = try loadHaveFile(a, have_path);
+    const plan = try closure_plan.buildPlan(
+        a,
+        rc.settings,
+        rc.prefix,
+        requested,
+        target,
+        have_doc,
+        nonEmpty(rc.env.get("EESSI_CVMFS_REPO")),
+        rc.env.get("PATH") orelse "/usr/bin:/bin",
+        rc.envp,
+    );
+
+    if (plan.missing.len > 0) {
+        err("export: missing requested/dependency modules: {s}", .{try std.mem.join(a, ", ", plan.missing)});
+        return error.MissingModules;
+    }
+    if (plan.nodes.len == 0 and plan.delta_required.len == 0) {
+        err("export: no installed modules matched under {s}", .{rc.prefix});
+        return error.EmptyClosure;
+    }
+
+    const now_iso = try utcNowIso(a);
+    var manifest_grant: ?ManifestGrant = null;
+    if (plan.restricted_blocked.len > 0) {
+        const gp = grant_path orelse {
+            err("export: restricted package(s) ({s}) require a signed --grant FILE", .{try std.mem.join(a, ", ", plan.restricted_blocked)});
+            return error.RestrictedPackage;
+        };
+        const grant_json = try readFileAll(a, gp, 1024 * 1024);
+        const allowed = loadAllowedSigners(rc, null) catch &.{};
+        const verified = closure_plan.verifyGrant(a, grant_json, allowed, plan.restricted_blocked, now_iso) catch |e| {
+            err("export: --grant verification failed ({s})", .{@errorName(e)});
+            return error.RestrictedPackage;
+        };
+        manifest_grant = .{
+            .grantee = verified.grantee,
+            .expires_at = verified.expires_at,
+            .packages = verified.packages,
+            .issuer = verified.issuer,
+        };
+    }
+
+    const configured_secrets = resolveConfiguredSecrets(rc);
+
+    // Gather all payload entries (excluding manifest which is prepended as entry 0).
+    var entries: std.ArrayList(closure_tar.Entry) = .empty;
+    var path_seen = std.StringHashMap(void).init(a);
+
+    var m_modules: std.ArrayList(ManifestModule) = .empty;
+    var m_trees: std.ArrayList(ManifestTree) = .empty;
+
+    for (plan.trees) |t| {
+        try m_trees.append(a, .{
+            .eessi_version = t.eessi_version,
+            .target = t.target,
+            .rel_root = t.rel_root,
+        });
+        // Preserve .modulerc.lua if present in this tree.
+        const mrc_abs = try std.fs.path.join(a, &.{ t.abs_root, "modules", "all", ".modulerc.lua" });
+        if (fsx.openRegular(fsx.cwd, mrc_abs, false)) |mf| {
+            defer sys.close(mf.fd);
+            const data = try fsx.readAll(a, mf.fd, 4 * 1024 * 1024);
+            const arc = try std.fmt.allocPrint(a, "{s}/modules/all/.modulerc.lua", .{t.rel_root});
+            if (!path_seen.contains(arc)) {
+                try path_seen.put(arc, {});
+                try entries.append(a, .{ .path = arc, .kind = .file, .mode = mf.stat.perm() & 0o777, .data = data });
+            }
+        } else |_| {}
+    }
+
+    for (plan.nodes) |n| {
+        try m_modules.append(a, .{
+            .name = n.name,
+            .version = n.version,
+            .id = n.id,
+            .eessi_version = n.eessi_version,
+            .target = n.target,
+            .rel_tree = n.rel_tree,
+            .tree_sha256 = n.tree_sha256,
+            .size_bytes = n.size_bytes,
+            .file_count = n.file_count,
+            .has_binary_prefix_refs = n.has_binary_prefix_refs,
+            .elf_files = n.elf_files,
+            .text_files = n.text_files,
+            .pycache_files = n.pycache_files,
+            .symlinks = n.symlinks,
+            .max_shebang_len = n.max_shebang_len,
+            .deps = n.deps,
+        });
+
+        // Software subtree.
+        const sw_arc = try std.fmt.allocPrint(a, "{s}/software/{s}/{s}", .{ n.rel_tree, n.name, n.version });
+        if (fsx.statAt(fsx.cwd, n.software_abs, false)) |st| {
+            if (st.isDir()) {
+                try collectDirTarEntries(a, n.software_abs, sw_arc, include_logs, configured_secrets, &entries);
+            }
+        } else |_| {}
+
+        // Primary modulefile under modules/all/<name>/<ver>.lua.
+        const mf_arc = try std.fmt.allocPrint(a, "{s}/modules/all/{s}/{s}.lua", .{ n.rel_tree, n.name, n.version });
+        if (fsx.openRegular(fsx.cwd, n.modulefile_abs, false)) |mf| {
+            defer sys.close(mf.fd);
+            const data = try fsx.readAll(a, mf.fd, 16 * 1024 * 1024);
+            if (!path_seen.contains(mf_arc)) {
+                try path_seen.put(mf_arc, {});
+                try entries.append(a, .{ .path = mf_arc, .kind = .file, .mode = mf.stat.perm() & 0o777, .data = data });
+            }
+        } else |_| {}
+
+        // Category symlinks under modules/<cat>/<name>/<ver>.lua.
+        for (n.category_links) |cl| {
+            const cl_arc = try std.fmt.allocPrint(a, "{s}/modules/{s}", .{ n.rel_tree, cl.rel_path });
+            if (!path_seen.contains(cl_arc)) {
+                try path_seen.put(cl_arc, {});
+                try entries.append(a, .{ .path = cl_arc, .kind = .symlink, .mode = 0o777, .link_target = cl.target });
+            }
+        }
+    }
+
+    // Optional source tarballs under sources/...
+    var included_sources: std.ArrayList([]const u8) = .empty;
+    if (include_sources) {
+        for (plan.source_files) |rel| {
+            const abs = try std.fs.path.join(a, &.{ rc.prefix, rel });
+            if (fsx.openRegular(fsx.cwd, abs, false)) |sf| {
+                defer sys.close(sf.fd);
+                const data = try fsx.readAll(a, sf.fd, 512 * 1024 * 1024);
+                if (!path_seen.contains(rel)) {
+                    try path_seen.put(rel, {});
+                    try entries.append(a, .{ .path = rel, .kind = .file, .mode = sf.stat.perm() & 0o777, .data = data });
+                    try included_sources.append(a, rel);
+                }
+            } else |_| {}
+        }
+    }
+
+    // Deterministic sort of all payload entries before manifest hashing.
+    std.mem.sort(closure_tar.Entry, entries.items, {}, struct {
+        fn lt(_: void, x: closure_tar.Entry, y: closure_tar.Entry) bool {
+            return std.mem.order(u8, x.path, y.path) == .lt;
+        }
+    }.lt);
+
+    var m_entries: std.ArrayList(ManifestEntry) = .empty;
+    for (entries.items) |e| {
+        const dhex = entryDigestHex(e);
+        try m_entries.append(a, .{
+            .path = e.path,
+            .kind = entryKindStr(e.kind),
+            .mode = e.mode,
+            .size = if (e.kind == .file) e.data.len else 0,
+            .sha256 = try a.dupe(u8, &dhex),
+            .linkname = e.link_target,
+        });
+    }
+
+    const closure_id_arr = computeClosureId(m_entries.items);
+    const closure_id = try a.dupe(u8, &closure_id_arr);
+
+    const manifest = Manifest{
+        .closure_id = closure_id,
+        .created_at = now_iso,
+        .tool_version = rc.tool_version,
+        .source_prefix = rc.prefix,
+        .format = config.closureFormatName(fmt),
+        .include_sources = include_sources,
+        .include_logs = include_logs,
+        .used_eb_stack = plan.used_eb_stack,
+        .grant = manifest_grant,
+        .trees = m_trees.items,
+        .modules = m_modules.items,
+        .delta_required = plan.delta_required,
+        .eessi_base_refs = plan.eessi_base_refs,
+        .sources = included_sources.items,
+        .entries = m_entries.items,
+    };
+
+    var m_buf: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(manifest, .{ .whitespace = .indent_2 }, &m_buf.writer);
+    try m_buf.writer.writeByte('\n');
+    const manifest_bytes = try m_buf.toOwnedSlice();
+
+    // Entry 0 MUST be closure-manifest.json so stream verifiers see metadata first.
+    var all_entries: std.ArrayList(closure_tar.Entry) = .empty;
+    try all_entries.append(a, .{
+        .path = manifest_path,
+        .kind = .file,
+        .mode = 0o644,
+        .data = manifest_bytes,
+    });
+    try all_entries.appendSlice(a, entries.items);
+
+    const tar_bytes = try closure_tar.writeDeterministicTar(a, all_entries.items);
+    const tar_fmt: closure_tar.Format = switch (fmt) {
+        .tar => .tar,
+        .gz => .gz,
+        .zst => .zst,
+    };
+    const archive_bytes: []u8 = closure_tar.compressBytes(a, tar_bytes, tar_fmt, rc.env.get("PATH") orelse "/usr/bin:/bin", rc.envp) catch |e| {
+        err("export: compression failed ({s}); for zst install zstd or pass --format gz", .{@errorName(e)});
+        return e;
+    };
+
+    if (std.fs.path.dirname(out_path)) |parent| {
+        if (parent.len > 0) try atomic.makedirs(parent);
+    }
+    try writeAtomicFile(a, out_path, archive_bytes, 0o644);
+    const archive_sha_arr = sha256Hex(archive_bytes);
+    const archive_sha = try a.dupe(u8, &archive_sha_arr);
+
+    // Optional detached SSHSIG signature (`<out_path>.sig`).
+    var sig_path: ?[]const u8 = null;
+    if (sign_key) |kp| {
+        const sp = try std.fmt.allocPrint(a, "{s}.sig", .{out_path});
+        const sig_armored = try closure_sig.signWithSshKeygen(
+            a,
+            kp,
+            archive_bytes,
+            closure_sig.default_namespace,
+            rc.env.get("PATH") orelse "/usr/bin:/bin",
+            rc.envp,
+        );
+        try writeAtomicFile(a, sp, sig_armored, 0o644);
+        sig_path = sp;
+    }
+
+    // Optional detached ledger proof copy (`<out_path>.ledger-proof.json`).
+    if (ledger_proof_in) |lp| {
+        const lp_bytes = try readFileAll(a, lp, 4 * 1024 * 1024);
+        const dest_lp = try std.fmt.allocPrint(a, "{s}.ledger-proof.json", .{out_path});
+        try writeAtomicFile(a, dest_lp, lp_bytes, 0o644);
+    }
+
+    return .{
+        .closure_id = closure_id,
+        .archive_sha256 = archive_sha,
+        .output_path = out_path,
+        .sig_path = sig_path,
+        .format = config.closureFormatName(fmt),
+        .module_count = m_modules.items.len,
+        .entry_count = m_entries.items.len,
+        .archive_bytes = archive_bytes.len,
+        .delta_skipped = plan.delta_required.len,
+    };
+}
+
+fn cmdExport(rc: RunCtx, args: []const []const u8) u8 {
+    var out_path: ?[]const u8 = null;
+    var fmt = rc.settings.closure_format.value;
+    var fmt_explicit = false;
+    var target: ?[]const u8 = null;
+    var have_path: ?[]const u8 = null;
+    var include_sources = rc.settings.closure_include_sources.value;
+    var include_logs = rc.settings.closure_include_logs.value;
+    var grant_path: ?[]const u8 = null;
+    var sign_key: ?[]const u8 = null;
+    var ledger_proof: ?[]const u8 = null;
+    var json_flag = false;
+    var modules: std.ArrayList([]const u8) = .empty;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (optionValue(args, &i, "--output") orelse optionValue(args, &i, "-o")) |v| {
+            out_path = v;
+        } else if (optionValue(args, &i, "--format")) |v| {
+            fmt = config.parseClosureFormat(v) orelse {
+                err("export: --format must be zst, gz, or tar", .{});
+                return status_refused;
+            };
+            fmt_explicit = true;
+        } else if (optionValue(args, &i, "--target")) |v| {
+            target = v;
+        } else if (optionValue(args, &i, "--have")) |v| {
+            have_path = v;
+        } else if (optionValue(args, &i, "--grant")) |v| {
+            grant_path = v;
+        } else if (optionValue(args, &i, "--sign")) |v| {
+            sign_key = v;
+        } else if (optionValue(args, &i, "--ledger-proof")) |v| {
+            ledger_proof = v;
+        } else if (std.mem.eql(u8, x, "--include-sources")) {
+            include_sources = true;
+        } else if (std.mem.eql(u8, x, "--include-logs")) {
+            include_logs = true;
+        } else if (std.mem.eql(u8, x, "--json")) {
+            json_flag = true;
+        } else if (x.len > 0 and x[0] == '-') {
+            err("export: unknown option '{s}'", .{x});
+            return status_refused;
+        } else {
+            modules.append(rc.a, x) catch return oom();
+        }
+    }
+
+    const op = out_path orelse {
+        err("export: --output / -o PATH is required", .{});
+        return status_refused;
+    };
+    if (!fmt_explicit) {
+        if (std.mem.endsWith(u8, op, ".tar.gz") or std.mem.endsWith(u8, op, ".tgz")) {
+            fmt = .gz;
+        } else if (std.mem.endsWith(u8, op, ".tar")) {
+            fmt = .tar;
+        } else if (std.mem.endsWith(u8, op, ".tar.zst") or std.mem.endsWith(u8, op, ".tzst")) {
+            fmt = .zst;
+        }
+    }
+
+    const res = performExport(rc, modules.items, op, fmt, target, have_path, include_sources, include_logs, grant_path, sign_key, ledger_proof) catch |e| switch (e) {
+        error.MissingModules, error.EmptyClosure, error.RestrictedPackage => return status_refused,
+        else => {
+            err("export: failed ({s})", .{@errorName(e)});
+            return status_failed;
+        },
+    };
+
+    if (json_flag) {
+        const Doc = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-export",
+            closure_id: []const u8,
+            archive_sha256: []const u8,
+            output: []const u8,
+            sig: ?[]const u8,
+            format: []const u8,
+            module_count: usize,
+            entry_count: usize,
+            archive_bytes: usize,
+            delta_skipped: usize,
+        };
+        jsonout.emit(rc.a, Doc{
+            .closure_id = res.closure_id,
+            .archive_sha256 = res.archive_sha256,
+            .output = res.output_path,
+            .sig = res.sig_path,
+            .format = res.format,
+            .module_count = res.module_count,
+            .entry_count = res.entry_count,
+            .archive_bytes = res.archive_bytes,
+            .delta_skipped = res.delta_skipped,
+        });
+    } else {
+        const line = std.fmt.allocPrint(rc.a, "exported closure {s} -> {s} ({d} modules, {d} entries, {d} bytes, sha256={s})\n", .{
+            res.closure_id[0..16], res.output_path, res.module_count, res.entry_count, res.archive_bytes, res.archive_sha256,
+        }) catch return oom();
+        _ = sys.writeAll(1, line) catch {};
+    }
+    return status_ok;
+}
+
+// ------------------------------------------------------------ verify
+
+const VerifiedArchive = struct {
+    manifest: Manifest,
+    entries: []closure_tar.Entry,
+    archive_sha256: []const u8,
+    detected_format: []const u8,
+    sig_verified: bool = false,
+    signer: ?[]const u8 = null,
+    ledger_verified: bool = false,
+    ledger_tree_size: ?u64 = null,
+    ledger_root: ?[]const u8 = null,
+};
+
+fn verifyArchiveFile(
+    rc: RunCtx,
+    archive_path: []const u8,
+    sig_override: ?[]const u8,
+    allowed_override: ?[]const u8,
+    ledger_proof_override: ?[]const u8,
+    ledger_pubkey_override: ?[]const u8,
+) !VerifiedArchive {
+    const a = rc.a;
+    const raw = try readFileAll(a, archive_path, 2 * 1024 * 1024 * 1024);
+    const archive_sha_arr = sha256Hex(raw);
+    const archive_sha = try a.dupe(u8, &archive_sha_arr);
+
+    const detected = closure_tar.detectFormat(raw);
+    const tar_bytes = try closure_tar.decompressBytes(a, raw, 2 * 1024 * 1024 * 1024);
+    const entries = try closure_tar.parseTar(a, tar_bytes, .{});
+
+    if (entries.len == 0 or !std.mem.eql(u8, entries[0].path, manifest_path) or entries[0].kind != .file) {
+        return error.MissingManifest;
+    }
+
+    const parsed = std.json.parseFromSlice(Manifest, a, entries[0].data, .{ .ignore_unknown_fields = true }) catch return error.InvalidManifest;
+    const manifest = parsed.value;
+    if (manifest.schema_version != 1 or !std.mem.eql(u8, manifest.kind, "eb-local-closure-manifest")) {
+        return error.InvalidManifest;
+    }
+
+    // Verify exact 1:1 correspondence and SHA-256 of every archived entry.
+    const payload_entries = entries[1..];
+    if (payload_entries.len != manifest.entries.len) {
+        return error.ManifestEntryCountMismatch;
+    }
+    for (payload_entries, manifest.entries) |actual, expected| {
+        if (!std.mem.eql(u8, actual.path, expected.path)) return error.ManifestPathMismatch;
+        if (!std.mem.eql(u8, entryKindStr(actual.kind), expected.kind)) return error.ManifestKindMismatch;
+        if (actual.kind == .file and actual.data.len != expected.size) return error.ManifestSizeMismatch;
+        const got_hex = entryDigestHex(actual);
+        if (!std.mem.eql(u8, &got_hex, expected.sha256)) return error.ManifestDigestMismatch;
+    }
+    const recomputed_id = computeClosureId(manifest.entries);
+    if (!std.mem.eql(u8, &recomputed_id, manifest.closure_id)) {
+        return error.ClosureIdMismatch;
+    }
+
+    // Verify SSHSIG detached signature when provided or required by allowed_signers.
+    const allowed = try loadAllowedSigners(rc, allowed_override);
+    var sig_path = sig_override;
+    if (sig_path == null) {
+        const default_sp = try std.fmt.allocPrint(a, "{s}.sig", .{archive_path});
+        if (fsx.statAt(fsx.cwd, default_sp, true)) |_| {
+            sig_path = default_sp;
+        } else |_| {}
+    }
+
+    var sig_verified = false;
+    var signer: ?[]const u8 = null;
+    if (sig_path) |sp| {
+        const armored = try readFileAll(a, sp, 1024 * 1024);
+        if (allowed.len > 0) {
+            const matched = try closure_sig.verifyAllowed(a, armored, raw, closure_sig.default_namespace, allowed);
+            signer = matched.principal;
+            sig_verified = true;
+        } else {
+            _ = try closure_sig.verifySshSig(a, armored, raw, closure_sig.default_namespace);
+            signer = "(self-verified key; no allowed_signers)";
+            sig_verified = true;
+        }
+    } else if (allowed.len > 0) {
+        return error.MissingRequiredSignature;
+    }
+
+    // Verify optional eb-stack RFC 9162 Merkle ledger proof.
+    const ledger_pks = try loadLedgerPubkeys(rc, ledger_pubkey_override);
+    var lp_path = ledger_proof_override;
+    if (lp_path == null) {
+        const default_lp = try std.fmt.allocPrint(a, "{s}.ledger-proof.json", .{archive_path});
+        if (fsx.statAt(fsx.cwd, default_lp, true)) |_| {
+            lp_path = default_lp;
+        } else |_| {}
+    }
+
+    var ledger_verified = false;
+    var ledger_tree_size: ?u64 = null;
+    var ledger_root: ?[]const u8 = null;
+    if (lp_path) |lpp| {
+        const lp_json = try readFileAll(a, lpp, 4 * 1024 * 1024);
+        var matched_ledger: ?closure_ledger.VerifiedLedger = null;
+        if (ledger_pks.len > 0) {
+            for (ledger_pks) |pk| {
+                if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha)) |v| {
+                    matched_ledger = v;
+                    break;
+                } else |_| {}
+                if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id)) |v| {
+                    matched_ledger = v;
+                    break;
+                } else |_| {}
+            }
+            if (matched_ledger == null) return error.InvalidLedgerProof;
+        } else {
+            // Self-verify using the public key embedded in the signed head.
+            const pkt = std.json.parseFromSlice(closure_ledger.ProofPacket, a, lp_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidLedgerProof;
+            const pk = closure_ledger.parsePublicKey(a, pkt.value.head.public_key) catch return error.InvalidLedgerProof;
+            matched_ledger = closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha) catch
+                (closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id) catch return error.InvalidLedgerProof);
+        }
+        const v_opt = matched_ledger.?;
+        ledger_verified = true;
+        ledger_tree_size = v_opt.head_size;
+        ledger_root = v_opt.head_root;
+    } else if (ledger_pks.len > 0) {
+        return error.MissingRequiredLedgerProof;
+    }
+
+    return .{
+        .manifest = manifest,
+        .entries = entries,
+        .archive_sha256 = archive_sha,
+        .detected_format = @tagName(detected),
+        .sig_verified = sig_verified,
+        .signer = signer,
+        .ledger_verified = ledger_verified,
+        .ledger_tree_size = ledger_tree_size,
+        .ledger_root = ledger_root,
+    };
+}
+
+fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
+    var archive: ?[]const u8 = null;
+    var sig_path: ?[]const u8 = null;
+    var allowed_path: ?[]const u8 = null;
+    var ledger_proof: ?[]const u8 = null;
+    var ledger_pubkey: ?[]const u8 = null;
+    var json_flag = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (optionValue(args, &i, "--sig")) |v| {
+            sig_path = v;
+        } else if (optionValue(args, &i, "--allowed-signers")) |v| {
+            allowed_path = v;
+        } else if (optionValue(args, &i, "--ledger-proof")) |v| {
+            ledger_proof = v;
+        } else if (optionValue(args, &i, "--ledger-pubkey")) |v| {
+            ledger_pubkey = v;
+        } else if (std.mem.eql(u8, x, "--json")) {
+            json_flag = true;
+        } else if (x.len > 0 and x[0] == '-') {
+            err("verify: unknown option '{s}'", .{x});
+            return status_refused;
+        } else if (archive == null) {
+            archive = x;
+        } else {
+            err("verify: expected one archive path", .{});
+            return status_refused;
+        }
+    }
+
+    const arch = archive orelse {
+        err("verify: archive path is required", .{});
+        return status_refused;
+    };
+
+    const res = verifyArchiveFile(rc, arch, sig_path, allowed_path, ledger_proof, ledger_pubkey) catch |e| {
+        if (json_flag) {
+            const FailDoc = struct {
+                schema_version: u32 = jsonout.schema_version,
+                kind: []const u8 = "closure-verify",
+                ok: bool = false,
+                archive: []const u8,
+                error_code: []const u8,
+            };
+            jsonout.emit(rc.a, FailDoc{ .archive = arch, .error_code = @errorName(e) });
+        } else {
+            err("verify: FAILED for {s} ({s})", .{ arch, @errorName(e) });
+        }
+        return status_failed;
+    };
+
+    if (json_flag) {
+        const OkDoc = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-verify",
+            ok: bool = true,
+            archive: []const u8,
+            format: []const u8,
+            closure_id: []const u8,
+            archive_sha256: []const u8,
+            source_prefix: []const u8,
+            module_count: usize,
+            entry_count: usize,
+            sig_verified: bool,
+            signer: ?[]const u8,
+            ledger_verified: bool,
+            ledger_tree_size: ?u64,
+            ledger_root: ?[]const u8,
+        };
+        jsonout.emit(rc.a, OkDoc{
+            .archive = arch,
+            .format = res.detected_format,
+            .closure_id = res.manifest.closure_id,
+            .archive_sha256 = res.archive_sha256,
+            .source_prefix = res.manifest.source_prefix,
+            .module_count = res.manifest.modules.len,
+            .entry_count = res.manifest.entries.len,
+            .sig_verified = res.sig_verified,
+            .signer = res.signer,
+            .ledger_verified = res.ledger_verified,
+            .ledger_tree_size = res.ledger_tree_size,
+            .ledger_root = res.ledger_root,
+        });
+    } else {
+        const msg = std.fmt.allocPrint(rc.a, "OK: {s} closure_id={s} modules={d} entries={d} sig={s} ledger={s}\n", .{
+            arch,
+            res.manifest.closure_id[0..16],
+            res.manifest.modules.len,
+            res.manifest.entries.len,
+            if (res.sig_verified) (res.signer orelse "verified") else "unsigned",
+            if (res.ledger_verified) "verified" else "none",
+        }) catch return oom();
+        _ = sys.writeAll(1, msg) catch {};
+    }
+    return status_ok;
+}
+
+// ------------------------------------------------------------ import
+
+fn ensureGroupPerms(a: Allocator, path: []const u8, gid: u32) void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    var stack: std.ArrayList([]const u8) = .empty;
+    defer stack.deinit(a);
+    stack.append(a, path) catch return;
+
+    while (stack.pop()) |cur| {
+        const st = fsx.statAt(fsx.cwd, cur, false) catch continue;
+        if (st.isLink()) continue;
+        if (sys.z(&zb, cur)) |z| {
+            _ = linux.fchownat(linux.AT.FDCWD, z.ptr, std.math.maxInt(u32), gid, linux.AT.SYMLINK_NOFOLLOW);
+        } else |_| {}
+        if (st.isDir()) {
+            const new_mode = (st.perm() & 0o777) | 0o2770;
+            if (sys.z(&zb, cur)) |z| {
+                _ = linux.fchmodat(linux.AT.FDCWD, z.ptr, new_mode);
+            } else |_| {}
+            const dfd = fsx.openDir(fsx.cwd, cur, false) catch continue;
+            defer sys.close(dfd);
+            var it = fsx.DirIter.init(a, dfd) catch continue;
+            while (it.next() catch null) |e| {
+                const child = std.fs.path.join(a, &.{ cur, e.name }) catch continue;
+                stack.append(a, child) catch continue;
+            }
+        } else if (st.isReg()) {
+            const new_mode = (st.perm() & 0o777) | 0o0660;
+            if (sys.z(&zb, cur)) |z| {
+                _ = linux.fchmodat(linux.AT.FDCWD, z.ptr, new_mode);
+            } else |_| {}
+        }
+    }
+}
+
+fn checkDeltaRequirements(a: Allocator, dest_prefix: []const u8, reqs: []const closure_plan.DeltaReq) !void {
+    for (reqs) |req| {
+        const slash = std.mem.indexOfScalar(u8, req.module, '/') orelse return error.DeltaMissing;
+        const name = req.module[0..slash];
+        const ver = req.module[slash + 1 ..];
+        const sw = try std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}/software/{s}/{s}", .{
+            dest_prefix, req.eessi_version, req.target, name, ver,
+        });
+        const mf = try std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}/modules/all/{s}/{s}.lua", .{
+            dest_prefix, req.eessi_version, req.target, name, ver,
+        });
+        var tb: u64 = 0;
+        var tf: usize = 0;
+        const got = closure_plan.hashModuleTree(a, sw, mf, &tb, &tf) catch return error.DeltaMissing;
+        if (!std.mem.eql(u8, &got, req.tree_sha256)) {
+            err("import: delta prerequisite {s} [{s}/{s}] missing or digest mismatch in {s}", .{
+                req.module, req.eessi_version, req.target, dest_prefix,
+            });
+            return error.DeltaMissing;
+        }
+    }
+}
+
+fn auditStagedElfs(a: Allocator, stage_root: []const u8, source_prefix: []const u8, dest_prefix: []const u8) !usize {
+    const host_machine = elfcheck.hostMachine();
+    var checked: usize = 0;
+    var stack: std.ArrayList([]const u8) = .empty;
+    defer stack.deinit(a);
+    try stack.append(a, stage_root);
+
+    while (stack.pop()) |dir| {
+        const dfd = fsx.openDir(fsx.cwd, dir, false) catch continue;
+        defer sys.close(dfd);
+        var it = try fsx.DirIter.init(a, dfd);
+        while (try it.next()) |e| {
+            const child = try std.fs.path.join(a, &.{ dir, e.name });
+            const st = fsx.statAt(dfd, e.name, false) catch continue;
+            if (st.isDir()) {
+                try stack.append(a, child);
+                continue;
+            }
+            if (!st.isReg() or st.size < 64) continue;
+            const rf = fsx.openRegular(dfd, e.name, false) catch continue;
+            defer sys.close(rf.fd);
+            var hdr: [4]u8 = undefined;
+            const n = sys.read(rf.fd, &hdr) catch continue;
+            if (n < 4 or !std.mem.eql(u8, &hdr, "\x7fELF")) continue;
+            _ = linux.lseek(rf.fd, 0, linux.SEEK.SET);
+            const info = elfcheck.parse(a, rf.fd) catch |pe| {
+                err("import: post-relocation ELF check failed on {s} ({s})", .{ child, @errorName(pe) });
+                return error.ElfCheckFailed;
+            };
+            checked += 1;
+            if (info.machine != host_machine and info.machine != 0) {
+                // Cross-arch closures may be imported onto shared storage; warn only.
+                cli.err("eb-local: closure: note: {s} targets {s} (host {s})\n", .{
+                    child, elfcheck.machineName(info.machine), elfcheck.machineName(host_machine),
+                });
+            }
+            // Verify no stale source_prefix remains in RPATH/RUNPATH when prefixes differ.
+            if (!std.mem.eql(u8, source_prefix, dest_prefix)) {
+                for ([_]?[]const u8{ info.runpath, info.rpath }) |rp_opt| {
+                    if (rp_opt) |rp| {
+                        if (std.mem.indexOf(u8, rp, source_prefix) != null) {
+                            err("import: stale source prefix remained in ELF RUNPATH/RPATH of {s}", .{child});
+                            return error.StaleElfPrefix;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return checked;
+}
+
+const ImportOutcome = struct {
+    closure_id: []const u8,
+    dest_prefix: []const u8,
+    mode_used: []const u8,
+    imported: []const []const u8,
+    skipped: []const []const u8,
+    relocated_files: usize = 0,
+    pycache_removed: usize = 0,
+    elfs_checked: usize = 0,
+    dry_run: bool = false,
+};
+
+fn performImport(
+    rc: RunCtx,
+    archive_path: []const u8,
+    dest_prefix: []const u8,
+    is_project_dest: bool,
+    mode_req: config.ClosureMode,
+    sig_path: ?[]const u8,
+    allowed_path: ?[]const u8,
+    ledger_proof: ?[]const u8,
+    ledger_pubkey: ?[]const u8,
+    force: bool,
+    dry_run: bool,
+    skip_elfcheck: bool,
+) !ImportOutcome {
+    const a = rc.a;
+    const verified = try verifyArchiveFile(rc, archive_path, sig_path, allowed_path, ledger_proof, ledger_pubkey);
+    const manifest = verified.manifest;
+
+    try checkDeltaRequirements(a, dest_prefix, manifest.delta_required);
+
+    // Determine effective relocation mode.
+    const same_prefix = std.mem.eql(u8, manifest.source_prefix, dest_prefix);
+    var any_bin_refs = false;
+    for (manifest.modules) |m| {
+        if (m.has_binary_prefix_refs) any_bin_refs = true;
+    }
+
+    var effective_mode: []const u8 = "direct";
+    if (!same_prefix) {
+        switch (mode_req) {
+            .rebuild => effective_mode = "rebuild",
+            .rewrite => {
+                if (any_bin_refs and dest_prefix.len > manifest.source_prefix.len) {
+                    err("import: destination prefix ({d} B) is longer than source prefix ({d} B) and archive contains ELF binary prefix refs; use --mode rebuild or `eb-local closure exec`", .{
+                        dest_prefix.len, manifest.source_prefix.len,
+                    });
+                    return error.PrefixTooLongForRewrite;
+                }
+                effective_mode = "rewrite";
+            },
+            .auto => {
+                if (any_bin_refs and dest_prefix.len > manifest.source_prefix.len) {
+                    if (manifest.include_sources and (proc.which(a, "eb", rc.env.get("PATH") orelse "/usr/bin:/bin") catch null) != null) {
+                        effective_mode = "rebuild";
+                    } else {
+                        err("import: destination prefix ({d} B) is longer than source prefix ({d} B) and archive contains ELF binary prefix refs; use `eb-local closure exec` or export with --include-sources and import with --mode rebuild", .{
+                            dest_prefix.len, manifest.source_prefix.len,
+                        });
+                        return error.PrefixTooLongForRewrite;
+                    }
+                } else {
+                    effective_mode = "rewrite";
+                }
+            },
+        }
+    }
+
+    // Check collisions and idempotency before acquiring writes.
+    var to_import: std.ArrayList(ManifestModule) = .empty;
+    var imported_names: std.ArrayList([]const u8) = .empty;
+    var skipped_names: std.ArrayList([]const u8) = .empty;
+
+    for (manifest.modules) |m| {
+        const dst_sw = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}", .{ dest_prefix, m.rel_tree, m.name, m.version });
+        const dst_mf = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ dest_prefix, m.rel_tree, m.name, m.version });
+        const sw_exists = if (fsx.statAt(fsx.cwd, dst_sw, false)) |_| true else |_| false;
+        const mf_exists = if (fsx.statAt(fsx.cwd, dst_mf, false)) |_| true else |_| false;
+        if (sw_exists or mf_exists) {
+            var tb: u64 = 0;
+            var tf: usize = 0;
+            const cur_dig = closure_plan.hashModuleTree(a, dst_sw, dst_mf, &tb, &tf) catch @as([64]u8, @splat(0));
+            if (same_prefix and std.mem.eql(u8, &cur_dig, m.tree_sha256)) {
+                try skipped_names.append(a, m.id);
+                continue;
+            }
+            if (!force) {
+                err("import: {s} already exists at {s} (pass --force to replace atomically)", .{ m.id, dst_sw });
+                return error.TargetExists;
+            }
+        }
+        try to_import.append(a, m);
+        try imported_names.append(a, m.id);
+    }
+
+    if (dry_run) {
+        return .{
+            .closure_id = manifest.closure_id,
+            .dest_prefix = dest_prefix,
+            .mode_used = effective_mode,
+            .imported = imported_names.items,
+            .skipped = skipped_names.items,
+            .dry_run = true,
+        };
+    }
+
+    // Ensure `<dest>/.eb-local/{staging,closures}` exist and acquire lock.
+    const meta_dir = try std.fs.path.join(a, &.{ dest_prefix, ".eb-local" });
+    const staging_parent = try std.fs.path.join(a, &.{ meta_dir, "staging" });
+    const closures_dir = try std.fs.path.join(a, &.{ meta_dir, "closures" });
+    try atomic.makedirs(staging_parent);
+    try atomic.makedirs(closures_dir);
+
+    const dest_st = try fsx.statAt(fsx.cwd, dest_prefix, true);
+    const use_group_lock = is_project_dest or (dest_st.mode & 0o2000 != 0);
+
+    var user_lock: ?state.RootLock = null;
+    var group_lock: ?state.GroupLock = null;
+    if (use_group_lock) {
+        group_lock = try state.GroupLock.acquire(a, meta_dir, dest_st.gid, 30_000);
+    } else {
+        user_lock = try state.RootLock.acquire(a, meta_dir, 30_000);
+    }
+    defer {
+        if (group_lock) |gl| gl.release() catch {};
+        if (user_lock) |ul| ul.release() catch {};
+    }
+
+    // Extract payload entries (skip entry 0 manifest) into same-filesystem stage dir.
+    const stage_dir = try fsx.mkdtemp(a, staging_parent, "import-");
+    defer fsx.deleteTree(a, fsx.cwd, stage_dir) catch {};
+
+    try closure_tar.extractEntries(a, stage_dir, verified.entries[1..]);
+
+    var relocated_files: usize = 0;
+    var pycache_removed: usize = 0;
+    var elfs_checked: usize = 0;
+
+    if (std.mem.eql(u8, effective_mode, "rebuild")) {
+        // Rebuild mode: invoke `eb` using archived .eb recipes and staged sources.
+        const eb_exe = (try proc.which(a, "eb", rc.env.get("PATH") orelse "/usr/bin:/bin")) orelse {
+            err("import --mode rebuild: `eb` is not on PATH", .{});
+            return error.EbNotFound;
+        };
+        const staged_sources = try std.fs.path.join(a, &.{ stage_dir, "sources" });
+        for (to_import.items) |m| {
+            const eb_dir = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}/easybuild", .{ stage_dir, m.rel_tree, m.name, m.version });
+            const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch {
+                err("import --mode rebuild: no archived easybuild/*.eb for {s}", .{m.id});
+                return error.MissingEasyconfig;
+            };
+            defer sys.close(dfd);
+            var it = try fsx.DirIter.init(a, dfd);
+            var eb_file: ?[]const u8 = null;
+            while (try it.next()) |e| {
+                if (std.mem.endsWith(u8, e.name, ".eb")) {
+                    eb_file = try std.fs.path.join(a, &.{ eb_dir, e.name });
+                    break;
+                }
+            }
+            const rec = eb_file orelse return error.MissingEasyconfig;
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(a, &.{
+                eb_exe,
+                rec,
+                try std.fmt.allocPrint(a, "--installpath={s}/{s}", .{ dest_prefix, m.rel_tree }),
+                try std.fmt.allocPrint(a, "--sourcepath={s}", .{staged_sources}),
+            });
+            if (force) try argv.append(a, "--force");
+            const r = try proc.run(a, eb_exe, argv.items, rc.envp, .{
+                .stdout_limit = 4 * 1024 * 1024,
+                .stderr_limit = 4 * 1024 * 1024,
+                .timeout_ms = 3600_000,
+            });
+            if (r.term.code() != 0) {
+                err("import --mode rebuild: eb failed for {s} (exit {d})", .{ m.id, r.term.code() });
+                return error.RebuildFailed;
+            }
+        }
+    } else {
+        if (!same_prefix) {
+            var why: []const u8 = "";
+            const pre_scan = relocate.scanTree(a, stage_dir, manifest.source_prefix, .{
+                .mode = .elf_safe,
+                .drop_stale_pycache = true,
+                .allow_equal_len_slash_pad = true,
+            }, &why) catch relocate.ScanReport{};
+            relocate.relocateTree(a, stage_dir, manifest.source_prefix, dest_prefix, .{
+                .mode = .elf_safe,
+                .drop_stale_pycache = true,
+                .allow_equal_len_slash_pad = true,
+            }, &why) catch |e| {
+                err("import: relocation failed ({s}): {s}", .{ @errorName(e), why });
+                return error.RelocationFailed;
+            };
+            relocated_files = pre_scan.elf_files + pre_scan.text_files + pre_scan.symlinks;
+            pycache_removed = pre_scan.pycache_files;
+        }
+
+        if (!skip_elfcheck) {
+            elfs_checked = try auditStagedElfs(a, stage_dir, manifest.source_prefix, dest_prefix);
+        }
+
+        // Atomic software-before-modulefile commit with full rollback tracking.
+        const CommittedSw = struct { dst: []const u8, backup: ?[]const u8 };
+        var committed_sw: std.ArrayList(CommittedSw) = .empty;
+        var committed_mf: std.ArrayList([]const u8) = .empty;
+        var committed_ok = false;
+
+        errdefer if (!committed_ok) {
+            // Roll back modulefiles first (hides broken installs), then software dirs.
+            for (committed_mf.items) |mf_p| {
+                var zb: [sys.path_max:0]u8 = undefined;
+                if (sys.z(&zb, mf_p)) |z| _ = linux.unlinkat(linux.AT.FDCWD, z.ptr, 0) else |_| {}
+            }
+            var idx = committed_sw.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const rec = committed_sw.items[idx];
+                fsx.deleteTree(a, fsx.cwd, rec.dst) catch {};
+                if (rec.backup) |bk| {
+                    var z1: [sys.path_max:0]u8 = undefined;
+                    var z2: [sys.path_max:0]u8 = undefined;
+                    if (sys.z(&z1, bk)) |za| {
+                        if (sys.z(&z2, rec.dst)) |zb| {
+                            _ = linux.renameat(linux.AT.FDCWD, za.ptr, linux.AT.FDCWD, zb.ptr);
+                        } else |_| {}
+                    } else |_| {}
+                }
+            }
+        };
+
+        // 1. Commit every software/<name>/<ver> directory first.
+        for (to_import.items) |m| {
+            const src_sw = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}", .{ stage_dir, m.rel_tree, m.name, m.version });
+            const dst_sw_parent = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}", .{ dest_prefix, m.rel_tree, m.name });
+            const dst_sw = try std.fmt.allocPrint(a, "{s}/{s}", .{ dst_sw_parent, m.version });
+            try atomic.makedirs(dst_sw_parent);
+            if (use_group_lock) ensureGroupPerms(a, src_sw, dest_st.gid);
+
+            if (fsx.statAt(fsx.cwd, src_sw, false)) |_| {
+                const exists_dst = if (fsx.statAt(fsx.cwd, dst_sw, false)) |_| true else |_| false;
+                if (exists_dst) {
+                    const bk = try std.fmt.allocPrint(a, "{s}.staged.{d}", .{ dst_sw, linux.getpid() });
+                    var zsrc: [sys.path_max:0]u8 = undefined;
+                    var zbk: [sys.path_max:0]u8 = undefined;
+                    _ = try sys.call(linux.renameat, .{
+                        linux.AT.FDCWD,
+                        (try sys.z(&zsrc, src_sw)).ptr,
+                        linux.AT.FDCWD,
+                        (try sys.z(&zbk, bk)).ptr,
+                    });
+                    var swap_why: swap.Why = .{};
+                    _ = swap.swapDirectories(a, dst_sw, bk, true, true, .{}, "closure", &swap_why) catch |se| {
+                        err("import: atomic directory swap failed for {s}: {s}", .{ dst_sw, swap_why.msg });
+                        fsx.deleteTree(a, fsx.cwd, bk) catch {};
+                        return se;
+                    };
+                    try committed_sw.append(a, .{ .dst = dst_sw, .backup = bk });
+                } else {
+                    var zsrc: [sys.path_max:0]u8 = undefined;
+                    var zdst: [sys.path_max:0]u8 = undefined;
+                    _ = try sys.call(linux.renameat, .{
+                        linux.AT.FDCWD,
+                        (try sys.z(&zsrc, src_sw)).ptr,
+                        linux.AT.FDCWD,
+                        (try sys.z(&zdst, dst_sw)).ptr,
+                    });
+                    try committed_sw.append(a, .{ .dst = dst_sw, .backup = null });
+                }
+            } else |_| {}
+        }
+
+        // 2. Commit modulefiles under modules/all/<name>/<ver>.lua (makes modules visible).
+        for (to_import.items) |m| {
+            const src_mf = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ stage_dir, m.rel_tree, m.name, m.version });
+            const dst_mf_parent = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}", .{ dest_prefix, m.rel_tree, m.name });
+            const dst_mf = try std.fmt.allocPrint(a, "{s}/{s}.lua", .{ dst_mf_parent, m.version });
+            try atomic.makedirs(dst_mf_parent);
+            const mf_bytes = try readFileAll(a, src_mf, 16 * 1024 * 1024);
+            try writeAtomicFile(a, dst_mf, mf_bytes, if (use_group_lock) @as(u32, 0o664) else 0o644);
+            if (use_group_lock) ensureGroupPerms(a, dst_mf, dest_st.gid);
+            try committed_mf.append(a, dst_mf);
+        }
+
+        // 3. Install category symlinks and `.modulerc.lua` from staged tree.
+        for (verified.entries[1..]) |e| {
+            if (e.kind == .symlink and std.mem.indexOf(u8, e.path, "/modules/") != null and std.mem.indexOf(u8, e.path, "/modules/all/") == null) {
+                const dst_link = try std.fs.path.join(a, &.{ dest_prefix, e.path });
+                if (std.fs.path.dirname(dst_link)) |p| try atomic.makedirs(p);
+                var zt: [sys.path_max:0]u8 = undefined;
+                var zl: [sys.path_max:0]u8 = undefined;
+                const zlp = try sys.z(&zl, dst_link);
+                _ = linux.unlinkat(linux.AT.FDCWD, zlp.ptr, 0);
+                _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, e.link_target)).ptr, linux.AT.FDCWD, zlp.ptr });
+            } else if (e.kind == .file and std.mem.endsWith(u8, e.path, "/modules/all/.modulerc.lua")) {
+                const src_mrc = try std.fs.path.join(a, &.{ stage_dir, e.path });
+                const dst_mrc = try std.fs.path.join(a, &.{ dest_prefix, e.path });
+                if (fsx.statAt(fsx.cwd, dst_mrc, false)) |_| {
+                    // Preserve existing destination .modulerc.lua rather than clobbering site defaults.
+                } else |_| {
+                    if (std.fs.path.dirname(dst_mrc)) |p| try atomic.makedirs(p);
+                    const mrc_bytes = try readFileAll(a, src_mrc, 4 * 1024 * 1024);
+                    try writeAtomicFile(a, dst_mrc, mrc_bytes, if (use_group_lock) @as(u32, 0o664) else 0o644);
+                }
+            }
+        }
+
+        // 4. Clean up swap backups after commit succeeds.
+        for (committed_sw.items) |rec| {
+            if (rec.backup) |bk| fsx.deleteTree(a, fsx.cwd, bk) catch {};
+        }
+
+        // 5. Invalidate stale Lmod spider caches for touched trees so Lmod sees new modules immediately.
+        for (manifest.trees) |t| {
+            const cache_dir = try std.fmt.allocPrint(a, "{s}/{s}/.lmod/cache", .{ dest_prefix, t.rel_root });
+            if (fsx.statAt(fsx.cwd, cache_dir, false)) |st| {
+                if (st.isDir()) {
+                    const spider_lua = try std.fs.path.join(a, &.{ cache_dir, "spiderT.lua" });
+                    var zb: [sys.path_max:0]u8 = undefined;
+                    if (sys.z(&zb, spider_lua)) |z| _ = linux.unlinkat(linux.AT.FDCWD, z.ptr, 0) else |_| {}
+                }
+            } else |_| {}
+        }
+
+        committed_ok = true;
+    }
+
+    // Write atomic receipt under `<dest>/.eb-local/closures/<closure_id>.json`.
+    const receipt = Receipt{
+        .closure_id = manifest.closure_id,
+        .imported_at = try utcNowIso(a),
+        .source_prefix = manifest.source_prefix,
+        .dest_prefix = dest_prefix,
+        .mode_used = effective_mode,
+        .archive_sha256 = verified.archive_sha256,
+        .signer = verified.signer,
+        .ledger_verified = verified.ledger_verified,
+        .modules = imported_names.items,
+    };
+    const rec_bytes = try jsonout.renderLine(a, receipt);
+    const rec_path = try std.fmt.allocPrint(a, "{s}/{s}.json", .{ closures_dir, manifest.closure_id });
+    try writeAtomicFile(a, rec_path, rec_bytes, if (use_group_lock) @as(u32, 0o664) else 0o644);
+    if (use_group_lock) ensureGroupPerms(a, rec_path, dest_st.gid);
+
+    return .{
+        .closure_id = manifest.closure_id,
+        .dest_prefix = dest_prefix,
+        .mode_used = effective_mode,
+        .imported = imported_names.items,
+        .skipped = skipped_names.items,
+        .relocated_files = relocated_files,
+        .pycache_removed = pycache_removed,
+        .elfs_checked = elfs_checked,
+        .dry_run = false,
+    };
+}
+
+fn cmdImport(rc: RunCtx, args: []const []const u8) u8 {
+    var archive: ?[]const u8 = null;
+    var dest: []const u8 = rc.prefix;
+    var dest_is_project = rc.is_project;
+    var mode = rc.settings.closure_import_mode.value;
+    var sig_path: ?[]const u8 = null;
+    var allowed_path: ?[]const u8 = null;
+    var ledger_proof: ?[]const u8 = null;
+    var ledger_pubkey: ?[]const u8 = null;
+    var force = false;
+    var dry_run = false;
+    var no_elfcheck = false;
+    var json_flag = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (optionValue(args, &i, "--dest")) |v| {
+            dest = v;
+            dest_is_project = false;
+        } else if (optionValue(args, &i, "--mode")) |v| {
+            mode = std.meta.stringToEnum(config.ClosureMode, v) orelse {
+                err("import: --mode must be auto, rewrite, or rebuild", .{});
+                return status_refused;
+            };
+        } else if (optionValue(args, &i, "--sig")) |v| {
+            sig_path = v;
+        } else if (optionValue(args, &i, "--allowed-signers")) |v| {
+            allowed_path = v;
+        } else if (optionValue(args, &i, "--ledger-proof")) |v| {
+            ledger_proof = v;
+        } else if (optionValue(args, &i, "--ledger-pubkey")) |v| {
+            ledger_pubkey = v;
+        } else if (std.mem.eql(u8, x, "--force")) {
+            force = true;
+        } else if (std.mem.eql(u8, x, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, x, "--no-elfcheck")) {
+            no_elfcheck = true;
+        } else if (std.mem.eql(u8, x, "--json")) {
+            json_flag = true;
+        } else if (x.len > 0 and x[0] == '-') {
+            err("import: unknown option '{s}'", .{x});
+            return status_refused;
+        } else if (archive == null) {
+            archive = x;
+        } else {
+            err("import: expected one archive path", .{});
+            return status_refused;
+        }
+    }
+
+    const arch = archive orelse {
+        err("import: archive path is required", .{});
+        return status_refused;
+    };
+
+    const res = performImport(
+        rc,
+        arch,
+        dest,
+        dest_is_project,
+        mode,
+        sig_path,
+        allowed_path,
+        ledger_proof,
+        ledger_pubkey,
+        force,
+        dry_run,
+        no_elfcheck,
+    ) catch |e| switch (e) {
+        error.PrefixTooLongForRewrite, error.TargetExists, error.DeltaMissing => return status_refused,
+        else => {
+            err("import: failed ({s})", .{@errorName(e)});
+            return status_failed;
+        },
+    };
+
+    if (json_flag) {
+        const Doc = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-import",
+            closure_id: []const u8,
+            dest_prefix: []const u8,
+            mode_used: []const u8,
+            imported: []const []const u8,
+            skipped: []const []const u8,
+            relocated_files: usize,
+            pycache_removed: usize,
+            elfs_checked: usize,
+            dry_run: bool,
+        };
+        jsonout.emit(rc.a, Doc{
+            .closure_id = res.closure_id,
+            .dest_prefix = res.dest_prefix,
+            .mode_used = res.mode_used,
+            .imported = res.imported,
+            .skipped = res.skipped,
+            .relocated_files = res.relocated_files,
+            .pycache_removed = res.pycache_removed,
+            .elfs_checked = res.elfs_checked,
+            .dry_run = res.dry_run,
+        });
+    } else {
+        const msg = std.fmt.allocPrint(rc.a, "{s} closure {s} into {s} (mode={s}, imported={d}, skipped={d}, relocated={d}, pycache_removed={d}, elfs_checked={d})\n", .{
+            if (res.dry_run) "would import" else "imported",
+            res.closure_id[0..16],
+            res.dest_prefix,
+            res.mode_used,
+            res.imported.len,
+            res.skipped.len,
+            res.relocated_files,
+            res.pycache_removed,
+            res.elfs_checked,
+        }) catch return oom();
+        _ = sys.writeAll(1, msg) catch {};
+    }
+    return status_ok;
+}
+
+// ------------------------------------------------------------ promote
+
+fn cmdPromote(rc: RunCtx, args: []const []const u8) u8 {
+    var to_dir: ?[]const u8 = null;
+    var target: ?[]const u8 = null;
+    var mode = rc.settings.closure_import_mode.value;
+    var force = false;
+    var dry_run = false;
+    var no_elfcheck = false;
+    var json_flag = false;
+    var modules: std.ArrayList([]const u8) = .empty;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (optionValue(args, &i, "--to")) |v| {
+            to_dir = v;
+        } else if (optionValue(args, &i, "--target")) |v| {
+            target = v;
+        } else if (optionValue(args, &i, "--mode")) |v| {
+            mode = std.meta.stringToEnum(config.ClosureMode, v) orelse {
+                err("promote: --mode must be auto, rewrite, or rebuild", .{});
+                return status_refused;
+            };
+        } else if (std.mem.eql(u8, x, "--force")) {
+            force = true;
+        } else if (std.mem.eql(u8, x, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, x, "--no-elfcheck")) {
+            no_elfcheck = true;
+        } else if (std.mem.eql(u8, x, "--json")) {
+            json_flag = true;
+        } else if (x.len > 0 and x[0] == '-') {
+            err("promote: unknown option '{s}'", .{x});
+            return status_refused;
+        } else {
+            modules.append(rc.a, x) catch return oom();
+        }
+    }
+
+    const dst = to_dir orelse {
+        err("promote: --to PROJECT_DIR is required", .{});
+        return status_refused;
+    };
+    const st = fsx.statAt(fsx.cwd, dst, true) catch {
+        err("promote: destination project directory {s} does not exist", .{dst});
+        return status_refused;
+    };
+    if (!st.isDir()) {
+        err("promote: {s} is not a directory", .{dst});
+        return status_refused;
+    }
+    if (st.mode & 0o002 != 0) {
+        err("promote: {s} is world-writable; chmod o-w it before promoting", .{dst});
+        return status_refused;
+    }
+    if (st.mode & 0o2000 == 0) {
+        cli.err("eb-local: closure: note: {s} has no setgid bit; consider chmod g+s\n", .{dst});
+    }
+
+    const tmp_parent = nonEmpty(rc.env.get("TMPDIR")) orelse "/tmp";
+    const tmp_dir = fsx.mkdtemp(rc.a, tmp_parent, "eb-local-promote.") catch return status_failed;
+    defer fsx.deleteTree(rc.a, fsx.cwd, tmp_dir) catch {};
+    const tmp_tar = std.fs.path.join(rc.a, &.{ tmp_dir, "promote.tar" }) catch return oom();
+
+    // Uncompressed local tar eliminates compression overhead during local promote.
+    _ = performExport(rc, modules.items, tmp_tar, .tar, target, null, false, false, null, null, null) catch |e| switch (e) {
+        error.MissingModules, error.EmptyClosure, error.RestrictedPackage => return status_refused,
+        else => {
+            err("promote: staging export failed ({s})", .{@errorName(e)});
+            return status_failed;
+        },
+    };
+
+    const res = performImport(rc, tmp_tar, dst, true, mode, null, null, null, null, force, dry_run, no_elfcheck) catch |e| switch (e) {
+        error.PrefixTooLongForRewrite, error.TargetExists, error.DeltaMissing => return status_refused,
+        else => {
+            err("promote: import into {s} failed ({s})", .{ dst, @errorName(e) });
+            return status_failed;
+        },
+    };
+
+    if (json_flag) {
+        const Doc = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-promote",
+            closure_id: []const u8,
+            source_prefix: []const u8,
+            dest_prefix: []const u8,
+            mode_used: []const u8,
+            imported: []const []const u8,
+            skipped: []const []const u8,
+            relocated_files: usize,
+            pycache_removed: usize,
+            dry_run: bool,
+        };
+        jsonout.emit(rc.a, Doc{
+            .closure_id = res.closure_id,
+            .source_prefix = rc.prefix,
+            .dest_prefix = res.dest_prefix,
+            .mode_used = res.mode_used,
+            .imported = res.imported,
+            .skipped = res.skipped,
+            .relocated_files = res.relocated_files,
+            .pycache_removed = res.pycache_removed,
+            .dry_run = res.dry_run,
+        });
+    } else {
+        const msg = std.fmt.allocPrint(rc.a, "{s} {d} module(s) from {s} -> {s} (closure {s}, mode={s})\n", .{
+            if (res.dry_run) "would promote" else "promoted",
+            res.imported.len,
+            rc.prefix,
+            dst,
+            res.closure_id[0..16],
+            res.mode_used,
+        }) catch return oom();
+        _ = sys.writeAll(1, msg) catch {};
+    }
+    return status_ok;
+}
+
+// ------------------------------------------------------------ list / sign / exec
+
+fn cmdList(rc: RunCtx, args: []const []const u8) u8 {
+    var json_flag = false;
+    for (args) |x| {
+        if (std.mem.eql(u8, x, "--json")) {
+            json_flag = true;
+        } else {
+            err("list: unknown option '{s}'", .{x});
+            return status_refused;
+        }
+    }
+
+    const dir = std.fs.path.join(rc.a, &.{ rc.prefix, ".eb-local", "closures" }) catch return oom();
+    var receipts: std.ArrayList(Receipt) = .empty;
+    if (fsx.openDir(fsx.cwd, dir, false)) |dfd| {
+        defer sys.close(dfd);
+        var it = fsx.DirIter.init(rc.a, dfd) catch return oom();
+        while (it.next() catch null) |e| {
+            if (!std.mem.endsWith(u8, e.name, ".json")) continue;
+            const f = fsx.openRegular(dfd, e.name, false) catch continue;
+            defer sys.close(f.fd);
+            const raw = fsx.readAll(rc.a, f.fd, 4 * 1024 * 1024) catch continue;
+            const parsed = std.json.parseFromSlice(Receipt, rc.a, raw, .{ .ignore_unknown_fields = true }) catch continue;
+            receipts.append(rc.a, parsed.value) catch return oom();
+        }
+    } else |_| {}
+
+    std.mem.sort(Receipt, receipts.items, {}, struct {
+        fn lt(_: void, x: Receipt, y: Receipt) bool {
+            return std.mem.order(u8, x.imported_at, y.imported_at) == .lt;
+        }
+    }.lt);
+
+    if (json_flag) {
+        const Doc = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-list",
+            prefix: []const u8,
+            closures: []const Receipt,
+        };
+        jsonout.emit(rc.a, Doc{ .prefix = rc.prefix, .closures = receipts.items });
+    } else {
+        if (receipts.items.len == 0) {
+            _ = sys.writeAll(1, "(no imported closures recorded)\n") catch {};
+        } else {
+            for (receipts.items) |rec| {
+                const line = std.fmt.allocPrint(rc.a, "{s}  {s}  mode={s}  modules={d}  from={s}\n", .{
+                    rec.closure_id[0..@min(rec.closure_id.len, 16)],
+                    rec.imported_at,
+                    rec.mode_used,
+                    rec.modules.len,
+                    rec.source_prefix,
+                }) catch return oom();
+                _ = sys.writeAll(1, line) catch {};
+            }
+        }
+    }
+    return status_ok;
+}
+
+fn cmdSign(rc: RunCtx, args: []const []const u8) u8 {
+    var archive: ?[]const u8 = null;
+    var key_path: ?[]const u8 = null;
+    var sig_out: ?[]const u8 = null;
+    var namespace: []const u8 = closure_sig.default_namespace;
+    var json_flag = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (optionValue(args, &i, "--key") orelse optionValue(args, &i, "-k")) |v| {
+            key_path = v;
+        } else if (optionValue(args, &i, "--sig") orelse optionValue(args, &i, "-o")) |v| {
+            sig_out = v;
+        } else if (optionValue(args, &i, "--namespace")) |v| {
+            namespace = v;
+        } else if (std.mem.eql(u8, x, "--json")) {
+            json_flag = true;
+        } else if (x.len > 0 and x[0] == '-') {
+            err("sign: unknown option '{s}'", .{x});
+            return status_refused;
+        } else if (archive == null) {
+            archive = x;
+        } else {
+            err("sign: expected one archive path", .{});
+            return status_refused;
+        }
+    }
+
+    const arch = archive orelse {
+        err("sign: archive path is required", .{});
+        return status_refused;
+    };
+    const key = key_path orelse {
+        err("sign: --key FILE (SSH Ed25519 private key) is required", .{});
+        return status_refused;
+    };
+    const out_sig = sig_out orelse (std.fmt.allocPrint(rc.a, "{s}.sig", .{arch}) catch return oom());
+
+    const arch_bytes = readFileAll(rc.a, arch, 2 * 1024 * 1024 * 1024) catch |e| {
+        err("sign: cannot read {s}: {s}", .{ arch, @errorName(e) });
+        return status_failed;
+    };
+    const armored = closure_sig.signWithSshKeygen(
+        rc.a,
+        key,
+        arch_bytes,
+        namespace,
+        rc.env.get("PATH") orelse "/usr/bin:/bin",
+        rc.envp,
+    ) catch |e| {
+        err("sign: ssh-keygen -Y sign failed ({s})", .{@errorName(e)});
+        return status_failed;
+    };
+    writeAtomicFile(rc.a, out_sig, armored, 0o644) catch |e| {
+        err("sign: cannot write {s}: {s}", .{ out_sig, @errorName(e) });
+        return status_failed;
+    };
+
+    if (json_flag) {
+        const Doc = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-sign",
+            archive: []const u8,
+            sig: []const u8,
+            namespace: []const u8,
+        };
+        jsonout.emit(rc.a, Doc{ .archive = arch, .sig = out_sig, .namespace = namespace });
+    } else {
+        const line = std.fmt.allocPrint(rc.a, "signed {s} -> {s} (namespace={s})\n", .{ arch, out_sig, namespace }) catch return oom();
+        _ = sys.writeAll(1, line) catch {};
+    }
+    return status_ok;
+}
+
+fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
+    var archive: ?[]const u8 = null;
+    var sig_path: ?[]const u8 = null;
+    var allowed_path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const x = args[i];
+        if (std.mem.eql(u8, x, "--")) {
+            i += 1;
+            break;
+        }
+        if (optionValue(args, &i, "--sig")) |v| {
+            sig_path = v;
+        } else if (optionValue(args, &i, "--allowed-signers")) |v| {
+            allowed_path = v;
+        } else if (x.len > 0 and x[0] == '-') {
+            err("exec: unknown option '{s}'", .{x});
+            return status_refused;
+        } else if (archive == null) {
+            archive = x;
+            // Remainder after archive (before or after `--`) is the command.
+            i += 1;
+            if (i < args.len and std.mem.eql(u8, args[i], "--")) i += 1;
+            break;
+        }
+    }
+
+    const arch = archive orelse {
+        err("exec: archive path is required", .{});
+        return status_refused;
+    };
+    const command = args[i..];
+    if (command.len == 0) {
+        err("exec: name a command to run", .{});
+        return status_refused;
+    }
+
+    const verified = verifyArchiveFile(rc, arch, sig_path, allowed_path, null, null) catch |e| {
+        err("exec: archive verification failed ({s})", .{@errorName(e)});
+        return status_failed;
+    };
+
+    const tmp_parent = nonEmpty(rc.env.get("TMPDIR")) orelse "/tmp";
+    const extract_dir = fsx.mkdtemp(rc.a, tmp_parent, "eb-local-closure-exec.") catch return status_failed;
+    defer fsx.deleteTree(rc.a, fsx.cwd, extract_dir) catch {};
+
+    closure_tar.extractEntries(rc.a, extract_dir, verified.entries[1..]) catch |e| {
+        err("exec: failed to extract closure ({s})", .{@errorName(e)});
+        return status_failed;
+    };
+
+    return mirror.execBindMounted(rc.a, rc.env, rc.envp, rc.cwd, verified.manifest.source_prefix, extract_dir, command);
+}
+
+test "computeClosureId is deterministic and sensitive to entry changes" {
+    const z64 = "0000000000000000000000000000000000000000000000000000000000000000";
+    const a = [_]ManifestEntry{
+        .{ .path = "a/file", .kind = "file", .mode = 0o644, .size = 3, .sha256 = z64 },
+    };
+    const b = [_]ManifestEntry{
+        .{ .path = "a/file", .kind = "file", .mode = 0o755, .size = 3, .sha256 = z64 },
+    };
+    const h1 = computeClosureId(&a);
+    const h2 = computeClosureId(&a);
+    const h3 = computeClosureId(&b);
+    try std.testing.expectEqualStrings(&h1, &h2);
+    try std.testing.expect(!std.mem.eql(u8, &h1, &h3));
+}
