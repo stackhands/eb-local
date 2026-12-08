@@ -1,0 +1,57 @@
+#+title: Share installed modules with a group or another account
+
+Modules installed into your own prefix (=~/eessi=) are built with =umask 077=, sticky permissions, and absolute paths baked into modulefiles, RPATH/RUNPATH entries, =pkg-config= files, CMake configs, and script shebangs.
+Copying =~/eessi= directly with =cp= or =rsync= leaves binaries and modulefiles pointing back at your home directory, which other accounts cannot read.
+
+Start with a shared project directory when everyone who needs the software shares a cluster group and filesystem.
+
+* Share through a project directory first
+
+A project directory holds one set of builds that every member of the group builds into and loads directly, with no copying or prefix rewriting.
+
+1. Create the directory once with the project group and the setgid bit so new subdirectories inherit the group:
+
+   #+begin_src bash
+   mkdir -p /path/to/project/eessi
+   chgrp myproj /path/to/project/eessi
+   chmod 2770 /path/to/project/eessi
+   #+end_src
+
+   =eb-local= refuses a project directory that is writable by others (=chmod o-w= fixes it) and warns if the setgid bit is missing (=chmod g+s= fixes it).
+
+2. Build into the project directory with =--project=:
+
+   #+begin_src bash
+   eb-local --project /path/to/project/eessi pigz-2.8-GCCcore-15.2.0.eb --robot
+   #+end_src
+
+   A project build runs with =umask 002= (as EESSI-extend configures for project prefixes) so colleagues in =myproj= can read installed software and add new modules under the same tree.
+   EasyBuild still leaves each completed installation directory read-only so accidental edits do not corrupt a shared module.
+
+3. Every group member loads the project tree in their shell or batch script:
+
+   #+begin_src bash
+   eval "$(eb-local --project /path/to/project/eessi env)"
+   module load pigz/2.8-GCCcore-15.2.0
+   #+end_src
+
+   Setting =project_prefix= in =~/.config/eb-local/config.toml= (or passing =--project= per command) avoids repeating the path on every invocation.
+
+* When a project directory is not enough
+
+A shared project directory covers collaborators in the same Unix group on one filesystem.
+You need a relocatable closure transfer instead when:
+
+- a colleague is in a different Unix group or on another cluster with the same EESSI release and CPU target;
+- you built and tested a stack in your personal prefix first and want to promote that exact dependency closure into a project directory without rebuilding;
+- you need a verifiable archive containing the modulefiles, software trees, EasyBuild records, and provenance hashes.
+
+Use =eb-local closure promote MODULE --to /path/to/project/eessi= for promotion into a shared project tree, or =eb-local closure export= / =verify= / =import= / =exec= for cross-cluster transfers. See [[file:transfer-closures.org][Transfer and promote software closures]].
+
+* Related
+
+- [[file:transfer-closures.org][Transfer and promote software closures]]
+- [[file:install-software.org][Install software on top of EESSI with EasyBuild]]
+- [[file:load-eessi.org][Load EESSI and the software you installed]]
+- [[file:../explanation/where-things-go.org][Where things go]]
+- [[file:../explanation/install-variables.org][Where EESSI-extend installs]]

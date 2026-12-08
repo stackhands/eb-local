@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local closure import --json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "closure_id",
+    "dest_prefix",
+    "mode_used",
+    "imported",
+    "skipped",
+    "relocated_files",
+    "pycache_removed",
+    "elfs_checked",
+    "dry_run"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "closure-import" },
+    "closure_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "dest_prefix": { "type": "string" },
+    "mode_used": { "enum": ["direct", "rewrite", "rebuild"] },
+    "imported": { "type": "array", "items": { "type": "string" } },
+    "skipped": { "type": "array", "items": { "type": "string" } },
+    "relocated_files": { "type": "integer", "minimum": 0 },
+    "pycache_removed": { "type": "integer", "minimum": 0 },
+    "elfs_checked": { "type": "integer", "minimum": 0 },
+    "dry_run": { "type": "boolean" }
+  },
+  "additionalProperties": false
+}

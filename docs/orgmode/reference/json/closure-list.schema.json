@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local closure list --json",
+  "type": "object",
+  "required": ["schema_version", "kind", "prefix", "closures"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "closure-list" },
+    "prefix": { "type": "string" },
+    "closures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "kind",
+          "closure_id",
+          "imported_at",
+          "source_prefix",
+          "dest_prefix",
+          "mode_used",
+          "archive_sha256",
+          "ledger_verified",
+          "modules"
+        ],
+        "properties": {
+          "schema_version": { "const": 1 },
+          "kind": { "const": "eb-local-closure-receipt" },
+          "closure_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "imported_at": { "type": "string" },
+          "source_prefix": { "type": "string" },
+          "dest_prefix": { "type": "string" },
+          "mode_used": { "type": "string" },
+          "archive_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "signer": { "type": ["string", "null"] },
+          "ledger_verified": { "type": "boolean" },
+          "modules": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

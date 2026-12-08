@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local closure-manifest.json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "closure_id",
+    "created_at",
+    "tool_version",
+    "source_prefix",
+    "format",
+    "include_sources",
+    "include_logs",
+    "used_eb_stack",
+    "trees",
+    "modules",
+    "delta_required",
+    "eessi_base_refs",
+    "sources",
+    "entries"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "eb-local-closure-manifest" },
+    "closure_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "created_at": { "type": "string" },
+    "tool_version": { "type": "string" },
+    "source_prefix": { "type": "string" },
+    "format": { "enum": ["tar", "tar.gz", "tar.zst"] },
+    "include_sources": { "type": "boolean" },
+    "include_logs": { "type": "boolean" },
+    "used_eb_stack": { "type": "boolean" },
+    "grant": {
+      "type": ["object", "null"],
+      "required": ["grantee", "expires_at", "packages"],
+      "properties": {
+        "grantee": { "type": "string" },
+        "expires_at": { "type": "string" },
+        "packages": { "type": "array", "items": { "type": "string" } },
+        "issuer": { "type": "string" }
+      }
+    },
+    "trees": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["eessi_version", "target", "rel_root"],
+        "properties": {
+          "eessi_version": { "type": "string" },
+          "target": { "type": "string" },
+          "rel_root": { "type": "string" }
+        }
+      }
+    },
+    "modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "version",
+          "id",
+          "eessi_version",
+          "target",
+          "rel_tree",
+          "tree_sha256",
+          "size_bytes",
+          "file_count",
+          "has_binary_prefix_refs",
+          "elf_files",
+          "text_files",
+          "pycache_files",
+          "symlinks",
+          "max_shebang_len",
+          "deps"
+        ],
+        "properties": {
+          "name": { "type": "string" },
+          "version": { "type": "string" },
+          "id": { "type": "string" },
+          "eessi_version": { "type": "string" },
+          "target": { "type": "string" },
+          "rel_tree": { "type": "string" },
+          "tree_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "file_count": { "type": "integer", "minimum": 0 },
+          "has_binary_prefix_refs": { "type": "boolean" },
+          "elf_files": { "type": "integer", "minimum": 0 },
+          "text_files": { "type": "integer", "minimum": 0 },
+          "pycache_files": { "type": "integer", "minimum": 0 },
+          "symlinks": { "type": "integer", "minimum": 0 },
+          "max_shebang_len": { "type": "integer", "minimum": 0 },
+          "deps": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "delta_required": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["eessi_version", "target", "module", "tree_sha256"],
+        "properties": {
+          "eessi_version": { "type": "string" },
+          "target": { "type": "string" },
+          "module": { "type": "string" },
+          "tree_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "eessi_base_refs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["eessi_version", "target", "module", "path"],
+        "properties": {
+          "eessi_version": { "type": "string" },
+          "target": { "type": "string" },
+          "module": { "type": "string" },
+          "path": { "type": "string" }
+        }
+      }
+    },
+    "sources": { "type": "array", "items": { "type": "string" } },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "kind", "mode", "size", "sha256"],
+        "properties": {
+          "path": { "type": "string" },
+          "kind": { "enum": ["file", "dir", "symlink", "hardlink"] },
+          "mode": { "type": "integer", "minimum": 0 },
+          "size": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "linkname": { "type": "string" }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

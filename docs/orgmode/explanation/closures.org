@@ -1,0 +1,39 @@
+#+title: How software closures work
+
+An EasyBuild installation layered on EESSI splits neatly into two parts: the immutable base stack under =/cvmfs/software.eessi.io= (compilers, MPI, compatibility layer, standard libraries) and the small top slice you built into your user or project prefix.
+=eb-local closure= treats that top slice as a deterministic, cryptographically verifiable unit that can move cleanly between prefixes, teams, and clusters.
+
+* Why not =tar= or =rsync= alone
+
+Copying =software/= and =modules/= with plain =tar= or =rsync= breaks in five predictable ways:
+
+1. *Broken =DT_RUNPATH= and scripts*: binaries, wrappers, =.pc= files, and Lua modulefiles embed the original absolute prefix.
+2. *Tail-merged =.dynstr= corruption*: naive byte replacement inside ELF files can corrupt shared suffix strings in =.dynstr= when NUL padding overwrites another symbol's string. =eb-local closure= delegates relocation to =zig-common='s ELF-aware =relocate= engine, which inspects =.dynamic= and =SHT_DYNSYM= string offsets and uses equal-length slash padding when a suffix is shared.
+3. *Stale Python bytecode*: =.pyc= files embed absolute source paths in marshalled =co_filename= objects and cannot be patched in place. Relocation drops stale =__pycache__= entries referencing the old prefix so Python regenerates them cleanly.
+4. *Partial module visibility*: copying modulefiles before software trees (or failing mid-copy) exposes half-installed modules to running Slurm jobs. =closure import= stages on the same filesystem, verifies every relocated ELF binary before commit, moves software trees into place first, installs modulefiles second, and rolls back on failure.
+5. *Unvetted provenance and leaked secrets*: build logs can hold tokens or URL credentials, and shared packages may carry vendor licence restrictions. Closures omit logs by default, scrub configured secrets and common credential patterns before hashing when =--include-logs= is used, refuse restricted packages without a signed =--grant=, and support pure-Zig =SSHSIG= and =eb-stack= RFC 9162 Merkle inclusion verification.
+
+* Choosing between shared prefixes, =promote=, =import=, and =exec=
+
+| Situation | Recommended workflow |
+|-----------+----------------------|
+| Colleagues on the same cluster building together | Install directly into one setgid project tree with =--project DIR= |
+| Moving a verified personal build into a group tree | =eb-local closure promote MODULE --to /projects/team/eessi= |
+| Copying to another cluster or air-gapped site (shorter/equal prefix) | =closure export --sign= -> =closure verify= -> =closure import= |
+| Updating a receiver that already has most dependencies | =closure have= on receiver -> =closure export --have= -> =closure import= |
+| Destination prefix is longer than =source_prefix= and binaries embed it | =closure exec ARCHIVE -- CMD= (userns bind mount) or =--include-sources= + =import --mode rebuild= |
+
+* Shared primitives across stackhands
+
+=eb-local closure= does not duplicate low-level systems code:
+
+- =zig-common= provides =elf= parsing, =relocate= (ELF-safe prefix rewriting), =dirseal= (pinned long-path handles), =swap= (=renameat2(RENAME_EXCHANGE)=), and =state.GroupLock=.
+- =eb-staged-rebuild= shares those same =zig-common= primitives for site-wide staged rebuilds.
+- =eb-stack= optionally supplies installed dependency ordering (=eb-stack stack order --installed=) and records published closures in its RFC 9162 transparency ledger.
+- =eb-pipeline= automates exporting, signing, recording ledger proofs, and verifying closures in CI/CD pipelines.
+
+* See also
+
+- [[file:../howto/transfer-closures.org][Transfer and promote software closures]]
+- [[file:../reference/closure.org][Closure archive and CLI reference]]
+- [[file:eb-local-and-eb-stack.org][eb-local and eb-stack]]

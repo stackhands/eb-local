@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""End-to-end CLI tests for `eb-local closure`."""
+import hashlib
+import json
+import os
+import platform
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+import binary
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMAS = ROOT / "docs" / "orgmode" / "reference" / "json"
+EESSI_VER = "2026.06"
+ARCH = platform.machine()
+TARGET = f"{ARCH}/amd/zen4"
+
+
+def validate_schema_basic(doc, schema_name):
+    schema = json.loads((SCHEMAS / schema_name).read_text())
+    for key in schema.get("required", ()):
+        if key not in doc:
+            raise AssertionError(f"{schema_name}: missing required key {key!r}")
+    if "schema_version" in schema.get("properties", {}):
+        expect = schema["properties"]["schema_version"]["const"]
+        if doc["schema_version"] != expect:
+            raise AssertionError(f"{schema_name}: schema_version {doc['schema_version']} != {expect}")
+    kind = schema.get("properties", {}).get("kind", {})
+    if "const" in kind and doc.get("kind") != kind["const"]:
+        raise AssertionError(f"{schema_name}: kind {doc.get('kind')!r} != {kind['const']!r}")
+
+
+def make_module(
+    prefix: Path,
+    name: str,
+    version: str,
+    deps=(),
+    category: str | None = None,
+    extra_files: dict[str, bytes | str] | None = None,
+    eb_text: str | None = None,
+    log_text: str | None = None,
+):
+    tree = prefix / "versions" / EESSI_VER / "software" / "linux" / TARGET
+    sw = tree / "software" / name / version
+    (sw / "bin").mkdir(parents=True, exist_ok=True)
+    (sw / "lib").mkdir(parents=True, exist_ok=True)
+    (sw / "easybuild").mkdir(parents=True, exist_ok=True)
+
+    # Script referencing the source prefix (tests text & shebang relocation).
+    script = sw / "bin" / f"{name.lower()}-tool"
+    script.write_text(f"#!{sw}/bin/env-sh\necho PREFIX={prefix}\n")
+    script.chmod(0o755)
+
+    # Stale __pycache__ file embedding old co_filename (must be dropped on relocation).
+    pyc_dir = sw / "lib" / "python" / "__pycache__"
+    pyc_dir.mkdir(parents=True, exist_ok=True)
+    (pyc_dir / "mod.cpython-312.pyc").write_bytes(
+        b"\x00\x00\x00\x00" + f"{sw}/lib/python/mod.py\x00".encode()
+    )
+
+    # Archived easyconfig and optional build log.
+    if eb_text is None:
+        eb_text = f"easyblock = 'ConfigureMake'\nname = '{name}'\nversion = '{version}'\n"
+    (sw / "easybuild" / f"{name}-{version}.eb").write_text(eb_text)
+    if log_text is not None:
+        (sw / "easybuild" / f"easybuild-{name}-{version}.log").write_text(log_text)
+
+    if extra_files:
+        for rel, content in extra_files.items():
+            p = sw / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                p.write_bytes(content)
+            else:
+                p.write_text(content)
+
+    # Lua modulefile.
+    mf = tree / "modules" / "all" / name / f"{version}.lua"
+    mf.parent.mkdir(parents=True, exist_ok=True)
+    dep_lines = "\n".join(f'depends_on("{d}")' for d in deps)
+    mf.write_text(
+        f'-- EasyBuild modulefile\n'
+        f'local root = "{sw}"\n'
+        f'prepend_path("PATH", pathJoin(root, "bin"))\n'
+        f'{dep_lines}\n'
+    )
+
+    if category:
+        cat_link = tree / "modules" / category / name / f"{version}.lua"
+        cat_link.parent.mkdir(parents=True, exist_ok=True)
+        rel_target = os.path.relpath(mf, cat_link.parent)
+        if cat_link.is_symlink() or cat_link.exists():
+            cat_link.unlink()
+        cat_link.symlink_to(rel_target)
+
+    return sw, mf
+
+
+def build_tiny_elf(out_bin: Path, rpath: str) -> bool:
+    """Compile a tiny host ELF binary embedding `rpath` in DT_RUNPATH/DT_RPATH."""
+    cc = shutil.which("cc") or shutil.which("gcc")
+    zig = os.environ.get("EB_LOCAL_TEST_ZIG") or shutil.which("zig")
+    if cc:
+        cmd_base = [cc]
+    elif zig:
+        cmd_base = [zig, "cc"]
+    else:
+        return False
+
+    src = out_bin.with_suffix(".c")
+    src.write_text(
+        f'#include <stdio.h>\n'
+        f'int main(void) {{ printf("hello-from-elf\\n"); return 0; }}\n'
+    )
+    cmd = [
+        *cmd_base,
+        str(src),
+        "-o",
+        str(out_bin),
+        f"-Wl,-rpath,{rpath}",
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    src.unlink(missing_ok=True)
+    if r.returncode != 0:
+        return False
+    out_bin.chmod(0o755)
+    return True
+
+
+@unittest.skipUnless(binary.ZIG, "closure is part of the Zig build")
+class ClosureCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        # Use a long source prefix so shorter destination tests always fit!
+        self.src_prefix = self.root / "source_long_prefix_for_relocation_tests"
+        self.src_prefix.mkdir(parents=True)
+        self.site_cfg = self.root / "site.toml"
+        self.site_cfg.write_text("")
+        self.site_cfg.chmod(0o644)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_eb(self, args, prefix=None, extra_env=None, site_cfg=None):
+        env = {
+            "HOME": str(self.home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "TMPDIR": str(self.root),
+            "EB_LOCAL_PREFIX": str(prefix or self.src_prefix),
+        }
+        if extra_env:
+            env.update(extra_env)
+        cfg = site_cfg or self.site_cfg
+        return subprocess.run(
+            [binary.ZIG, "--config", str(cfg), *args],
+            env=env,
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+        )
+
+    def test_plan_have_export_verify_import_and_list_roundtrip(self):
+        # Create a 2-module transitive closure (App -> LibA) plus a base EESSI dep.
+        base_cvmfs = self.root / "fake_cvmfs"
+        base_mod = base_cvmfs / "versions" / EESSI_VER / "software" / "linux" / TARGET / "modules" / "all" / "GCCcore" / "15.2.0.lua"
+        base_mod.parent.mkdir(parents=True)
+        base_mod.write_text("-- base\n")
+
+        make_module(self.src_prefix, "LibA", "1.0-GCCcore-15.2.0", deps=("GCCcore/15.2.0",), category="lib")
+        sw_app, _ = make_module(
+            self.src_prefix,
+            "App",
+            "2.0-GCCcore-15.2.0",
+            deps=("LibA/1.0-GCCcore-15.2.0",),
+            category="tools",
+            log_text="build log with token ghp_0123456789abcdef0123456789abcdef0123 and https://bob:secretpass@git.example/r\n",
+        )
+        # Also include a real ELF binary when a compiler is available.
+        elf_bin = sw_app / "bin" / "app-elf"
+        has_elf = build_tiny_elf(elf_bin, f"{self.src_prefix}/versions/{EESSI_VER}/software/linux/{TARGET}/software/LibA/1.0-GCCcore-15.2.0/lib")
+
+        # 1. Plan resolves transitive local dep + separates base EESSI ref.
+        plan_r = self.run_eb(
+            ["closure", "plan", "App/2.0-GCCcore-15.2.0", "--json"],
+            extra_env={"EESSI_CVMFS_REPO": str(base_cvmfs)},
+        )
+        self.assertEqual(plan_r.returncode, 0, plan_r.stderr)
+        plan_doc = json.loads(plan_r.stdout.strip())
+        validate_schema_basic(plan_doc, "closure-plan.schema.json")
+        self.assertEqual([m["id"] for m in plan_doc["modules"]], ["LibA/1.0-GCCcore-15.2.0", "App/2.0-GCCcore-15.2.0"])
+        self.assertEqual([b["module"] for b in plan_doc["eessi_base_refs"]], ["GCCcore/15.2.0"])
+        if has_elf:
+            self.assertTrue(plan_doc["modules"][1]["has_binary_prefix_refs"])
+            self.assertGreaterEqual(plan_doc["modules"][1]["elf_files"], 1)
+
+        # 2. Export to .tar.gz and verify deterministic manifest + log omission.
+        arc1 = self.root / "app1.tar.gz"
+        arc2 = self.root / "app2.tar.gz"
+        exp1 = self.run_eb(
+            ["closure", "export", "App/2.0-GCCcore-15.2.0", "-o", str(arc1), "--json"],
+            extra_env={"EESSI_CVMFS_REPO": str(base_cvmfs)},
+        )
+        self.assertEqual(exp1.returncode, 0, exp1.stderr)
+        exp1_doc = json.loads(exp1.stdout.strip())
+        self.assertEqual(exp1_doc["module_count"], 2)
+
+        exp2 = self.run_eb(
+            ["closure", "export", "App/2.0-GCCcore-15.2.0", "-o", str(arc2), "--json"],
+            extra_env={"EESSI_CVMFS_REPO": str(base_cvmfs)},
+        )
+        self.assertEqual(exp2.returncode, 0, exp2.stderr)
+        exp2_doc = json.loads(exp2.stdout.strip())
+        self.assertEqual(exp1_doc["closure_id"], exp2_doc["closure_id"])
+
+        # Inspect tar entry 0 = closure-manifest.json and confirm log excluded by default.
+        with tarfile.open(arc1, "r:gz") as tf:
+            names = tf.getnames()
+            self.assertEqual(names[0], "closure-manifest.json")
+            manifest = json.loads(tf.extractfile(names[0]).read().decode())
+            validate_schema_basic(manifest, "closure-manifest.schema.json")
+            self.assertFalse(any(n.endswith(".log") for n in names))
+
+        # 3. Export with --include-logs scrubs built-in tokens & URL credentials.
+        arc_logs = self.root / "app-logs.tar.gz"
+        exp_logs = self.run_eb(
+            ["closure", "export", "App/2.0-GCCcore-15.2.0", "-o", str(arc_logs), "--include-logs"],
+            extra_env={"EESSI_CVMFS_REPO": str(base_cvmfs)},
+        )
+        self.assertEqual(exp_logs.returncode, 0, exp_logs.stderr)
+        with tarfile.open(arc_logs, "r:gz") as tf:
+            log_members = [m for m in tf.getmembers() if m.name.endswith(".log")]
+            self.assertEqual(len(log_members), 1)
+            body = tf.extractfile(log_members[0]).read().decode()
+            self.assertNotIn("ghp_0123456789", body)
+            self.assertNotIn("secretpass", body)
+            self.assertIn("redacted by eb-local", body)
+
+        # 4. Verify archive succeeds and tampering is caught.
+        ver = self.run_eb(["closure", "verify", str(arc1), "--json"])
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        ver_doc = json.loads(ver.stdout.strip())
+        validate_schema_basic(ver_doc, "closure-verify.schema.json")
+        self.assertTrue(ver_doc["ok"])
+        self.assertEqual(ver_doc["closure_id"], exp1_doc["closure_id"])
+
+        tampered = self.root / "tampered.tar.gz"
+        raw = bytearray(arc1.read_bytes())
+        raw[-10] ^= 0xFF
+        tampered.write_bytes(bytes(raw))
+        ver_bad = self.run_eb(["closure", "verify", str(tampered), "--json"])
+        self.assertNotEqual(ver_bad.returncode, 0)
+        self.assertFalse(json.loads(ver_bad.stdout.strip())["ok"])
+
+        # 5. Import into a SHORTER destination prefix -> rewrites text, drops __pycache__, relocates ELF!
+        short_dst = self.root / "dst"
+        short_dst.mkdir()
+        imp = self.run_eb(["closure", "import", str(arc1), "--json"], prefix=short_dst)
+        self.assertEqual(imp.returncode, 0, imp.stderr)
+        imp_doc = json.loads(imp.stdout.strip())
+        validate_schema_basic(imp_doc, "closure-import.schema.json")
+        self.assertEqual(imp_doc["mode_used"], "rewrite")
+        self.assertEqual(imp_doc["imported"], ["LibA/1.0-GCCcore-15.2.0", "App/2.0-GCCcore-15.2.0"])
+        self.assertGreaterEqual(imp_doc["pycache_removed"], 2)
+
+        dst_tree = short_dst / "versions" / EESSI_VER / "software" / "linux" / TARGET
+        # Text script and Lua modulefile rewritten to short_dst.
+        dst_script = (dst_tree / "software/App/2.0-GCCcore-15.2.0/bin/app-tool").read_text()
+        self.assertIn(str(short_dst), dst_script)
+        self.assertNotIn(str(self.src_prefix), dst_script)
+        dst_lua = (dst_tree / "modules/all/App/2.0-GCCcore-15.2.0.lua").read_text()
+        self.assertIn(str(short_dst), dst_lua)
+        self.assertNotIn(str(self.src_prefix), dst_lua)
+        # Category symlink preserved.
+        self.assertTrue((dst_tree / "modules/tools/App/2.0-GCCcore-15.2.0.lua").is_symlink())
+        # Stale __pycache__ removed.
+        self.assertFalse((dst_tree / "software/App/2.0-GCCcore-15.2.0/lib/python/__pycache__/mod.cpython-312.pyc").exists())
+        # Relocated ELF runs cleanly!
+        if has_elf:
+            self.assertGreaterEqual(imp_doc["elfs_checked"], 1)
+            run_elf = subprocess.run([str(dst_tree / "software/App/2.0-GCCcore-15.2.0/bin/app-elf")], capture_output=True, text=True)
+            self.assertEqual(run_elf.returncode, 0, run_elf.stderr)
+            self.assertIn("hello-from-elf", run_elf.stdout)
+
+        # 6. Collision without --force is refused; --force swaps atomically.
+        imp_col = self.run_eb(["closure", "import", str(arc1)], prefix=short_dst)
+        self.assertEqual(imp_col.returncode, 2)
+        imp_force = self.run_eb(["closure", "import", str(arc1), "--force", "--json"], prefix=short_dst)
+        self.assertEqual(imp_force.returncode, 0, imp_force.stderr)
+
+        # 7. Closure list reports receipt matching closure-list.schema.json.
+        lst = self.run_eb(["closure", "list", "--json"], prefix=short_dst)
+        self.assertEqual(lst.returncode, 0, lst.stderr)
+        lst_doc = json.loads(lst.stdout.strip())
+        validate_schema_basic(lst_doc, "closure-list.schema.json")
+        self.assertEqual(len(lst_doc["closures"]), 1)
+        self.assertEqual(lst_doc["closures"][0]["closure_id"], exp1_doc["closure_id"])
+
+        # 8. Longer destination prefix with ELF binary prefix refs is refused in --mode rewrite!
+        if has_elf:
+            long_dst = self.root / ("x" * (len(self.src_prefix.name) + 40))
+            long_dst.mkdir()
+            imp_long = self.run_eb(["closure", "import", str(arc1), "--mode", "rewrite"], prefix=long_dst)
+            self.assertEqual(imp_long.returncode, 2)
+            self.assertIn("longer than source prefix", imp_long.stderr)
+
+    def test_delta_have_export_and_import(self):
+        make_module(self.src_prefix, "LibBase", "1.0")
+        make_module(self.src_prefix, "TopApp", "2.0", deps=("LibBase/1.0",))
+
+        # Populate destination with LibBase/1.0 via same-prefix export/import first.
+        dst = self.root / "dst_delta"
+        dst.mkdir()
+        # Generate `have` from src_prefix containing only a subset? Better: copy LibBase to dst_delta first at same prefix, OR export LibBase to dst with same tree hash!
+        # Since tree_sha256 hashes contents of software/ + modulefile, copy LibBase verbatim to dst first.
+        dst_have_prefix = self.root / "dst_have_same"
+        shutil.copytree(self.src_prefix, dst_have_prefix)
+        # Remove TopApp from dst_have_prefix so dst only has LibBase.
+        t = dst_have_prefix / "versions" / EESSI_VER / "software" / "linux" / TARGET
+        shutil.rmtree(t / "software" / "TopApp")
+        (t / "modules" / "all" / "TopApp" / "2.0.lua").unlink()
+
+        have_file = self.root / "have.json"
+        hv = self.run_eb(["closure", "have", "-o", str(have_file), "--json"], prefix=dst_have_prefix)
+        self.assertEqual(hv.returncode, 0, hv.stderr)
+        hv_doc = json.loads(hv.stdout.strip())
+        validate_schema_basic(hv_doc, "closure-have.schema.json")
+        self.assertEqual([e["module"] for e in hv_doc["entries"]], ["LibBase/1.0"])
+
+        delta_arc = self.root / "delta.tar.gz"
+        exp = self.run_eb(["closure", "export", "TopApp/2.0", "--have", str(have_file), "-o", str(delta_arc), "--json"])
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        exp_doc = json.loads(exp.stdout.strip())
+        self.assertEqual(exp_doc["module_count"], 1)
+        self.assertEqual(exp_doc["delta_skipped"], 1)
+
+        # Importing delta into an EMPTY destination must fail because LibBase/1.0 prerequisite is missing!
+        empty_dst = self.root / "empty_dst"
+        empty_dst.mkdir()
+        fail_imp = self.run_eb(["closure", "import", str(delta_arc)], prefix=empty_dst)
+        self.assertEqual(fail_imp.returncode, 2)
+        self.assertIn("delta prerequisite", fail_imp.stderr)
+
+        # Importing delta into dst_have_prefix (which satisfies LibBase/1.0) succeeds!
+        ok_imp = self.run_eb(["closure", "import", str(delta_arc), "--json"], prefix=dst_have_prefix)
+        self.assertEqual(ok_imp.returncode, 0, ok_imp.stderr)
+        self.assertEqual(json.loads(ok_imp.stdout.strip())["imported"], ["TopApp/2.0"])
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen required for SSHSIG test")
+    def test_ssh_sign_verify_and_restricted_grant(self):
+        make_module(self.src_prefix, "ORCA", "6.0.1", eb_text="name = 'ORCA'\nversion = '6.0.1'\nmanual_download = True\n")
+
+        # Generate real Ed25519 SSH keypair.
+        key = self.root / "id_ed25519"
+        kg = subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key), "-q"], capture_output=True, text=True)
+        self.assertEqual(kg.returncode, 0, kg.stderr)
+        pub_line = (self.root / "id_ed25519.pub").read_text().strip()
+        parts = pub_line.split()
+        allowed = self.root / "allowed_signers"
+        allowed.write_text(f"admin@site.example {parts[0]} {parts[1]}\n")
+
+        # Restricted package refused without --grant.
+        arc = self.root / "orca.tar.gz"
+        ref = self.run_eb(["closure", "export", "ORCA/6.0.1", "-o", str(arc)])
+        self.assertEqual(ref.returncode, 2)
+        self.assertIn("restricted package", ref.stderr)
+
+        # Sign a valid grant with ssh-keygen -Y sign under eb-local-closure-grant-v1!
+        payload_file = self.root / "grant_payload.txt"
+        payload_file.write_text("closure-grant-v1\ngrantee=alice@site.example\nexpires_at=2099-01-01T00:00:00Z\npackages=ORCA\n")
+        sg = subprocess.run(
+            ["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", "eb-local-closure-grant-v1", str(payload_file)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(sg.returncode, 0, sg.stderr)
+        grant_sig = (self.root / "grant_payload.txt.sig").read_text()
+
+        grant_file = self.root / "grant.json"
+        grant_file.write_text(json.dumps({
+            "schema_version": 1,
+            "kind": "closure-grant",
+            "grantee": "alice@site.example",
+            "packages": ["ORCA"],
+            "expires_at": "2099-01-01T00:00:00Z",
+            "issuer": "admin@site.example",
+            "signature": grant_sig,
+        }))
+
+        # Export with valid signed --grant and --sign succeeds!
+        site_cfg = self.root / "site_restricted.toml"
+        site_cfg.write_text(f'[closure]\nallowed_signers = "{allowed}"\n')
+        site_cfg.chmod(0o644)
+        exp = self.run_eb(
+            ["closure", "export", "ORCA/6.0.1", "-o", str(arc), "--grant", str(grant_file), "--sign", str(key), "--json"],
+            site_cfg=site_cfg,
+        )
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        self.assertTrue(Path(f"{arc}.sig").exists())
+
+        # Pure-Zig verify validates the real ssh-keygen SSHSIG signature against allowed_signers!
+        ver = self.run_eb(["closure", "verify", str(arc), "--json"], site_cfg=site_cfg)
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        vdoc = json.loads(ver.stdout.strip())
+        self.assertTrue(vdoc["ok"])
+        self.assertTrue(vdoc["sig_verified"])
+        self.assertEqual(vdoc["signer"], "admin@site.example")
+
+    def test_promote_to_project_dir_and_refuse_world_writable(self):
+        make_module(self.src_prefix, "ToolX", "3.1")
+        proj = self.root / "proj"
+        proj.mkdir()
+        os.chmod(proj, 0o2770)
+
+        pro = self.run_eb(["closure", "promote", "ToolX/3.1", "--to", str(proj), "--json"])
+        self.assertEqual(pro.returncode, 0, pro.stderr)
+        pdoc = json.loads(pro.stdout.strip())
+        self.assertEqual(pdoc["kind"], "closure-promote")
+        self.assertEqual(pdoc["imported"], ["ToolX/3.1"])
+        self.assertTrue((proj / "versions" / EESSI_VER / "software" / "linux" / TARGET / "modules/all/ToolX/3.1.lua").exists())
+
+        # World-writable project directory must be refused.
+        bad_proj = self.root / "bad_proj"
+        bad_proj.mkdir()
+        os.chmod(bad_proj, 0o777)
+        bad = self.run_eb(["closure", "promote", "ToolX/3.1", "--to", str(bad_proj)])
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("world-writable", bad.stderr)
+
+    def test_config_closure_keys_and_site_only_enforcement(self):
+        # User file trying to set site-only closure.restricted_packages must fail.
+        user_cfg = self.home / ".config" / "eb-local" / "config.toml"
+        user_cfg.parent.mkdir(parents=True)
+        user_cfg.write_text('[closure]\nrestricted_packages = ["ORCA"]\n')
+        bad = self.run_eb(["config"])
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("site", bad.stderr.lower())
+
+        user_cfg.write_text('[closure]\nformat = "tar.gz"\nimport_mode = "rewrite"\n')
+        ok_get = self.run_eb(["config", "--get", "closure.format"])
+        self.assertEqual(ok_get.returncode, 0, ok_get.stderr)
+        self.assertEqual(ok_get.stdout.strip(), "tar.gz")
+        ok_env = self.run_eb(["config", "--env"])
+        self.assertEqual(ok_env.returncode, 0, ok_env.stderr)
+        self.assertIn("export EB_LOCAL_CLOSURE_FORMAT=tar.gz", ok_env.stdout)
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd required for .tar.zst test")
+    def test_zstd_archive_roundtrip_and_standalone_sign(self):
+        make_module(self.src_prefix, "ZstMod", "1.0")
+        arc = self.root / "zstmod.tar.zst"
+        exp = self.run_eb(["closure", "export", "ZstMod/1.0", "-o", str(arc), "--json"])
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        self.assertEqual(json.loads(exp.stdout.strip())["format"], "tar.zst")
+
+        ver = self.run_eb(["closure", "verify", str(arc), "--json"])
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        vdoc = json.loads(ver.stdout.strip())
+        self.assertTrue(vdoc["ok"])
+        self.assertEqual(vdoc["format"], "zst")
+
+        if shutil.which("ssh-keygen"):
+            key = self.root / "zst_ed25519"
+            subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key), "-q"], check=True)
+            sgn = self.run_eb(["closure", "sign", str(arc), "--key", str(key), "--json"])
+            self.assertEqual(sgn.returncode, 0, sgn.stderr)
+            pub_parts = (self.root / "zst_ed25519.pub").read_text().strip().split()
+            allowed = self.root / "zst_allowed"
+            allowed.write_text(f"ci@site.example {pub_parts[0]} {pub_parts[1]}\n")
+            ver2 = self.run_eb(["closure", "verify", str(arc), "--allowed-signers", str(allowed), "--json"])
+            self.assertEqual(ver2.returncode, 0, ver2.stderr)
+            self.assertEqual(json.loads(ver2.stdout.strip())["signer"], "ci@site.example")
+
+    def test_closure_exec_userns_when_available(self):
+        probe = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True)
+        if probe.returncode != 0:
+            self.skipTest("unprivileged user namespaces unavailable on this kernel")
+        make_module(self.src_prefix, "ExecMod", "1.0")
+        arc = self.root / "execmod.tar.gz"
+        exp = self.run_eb(["closure", "export", "ExecMod/1.0", "-o", str(arc)])
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        # Remove the original source prefix so only the namespace bind mount provides it!
+        shutil.rmtree(self.src_prefix)
+        probe_file = f"{self.src_prefix}/versions/{EESSI_VER}/software/linux/{TARGET}/modules/all/ExecMod/1.0.lua"
+        run = self.run_eb(["closure", "exec", str(arc), "--", "/bin/sh", "-c", f"test -f '{probe_file}' && echo mounted-ok"])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("mounted-ok", run.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

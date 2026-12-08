@@ -1,0 +1,98 @@
+#+title: Transfer and promote software closures
+
+When you need to hand a self-contained EasyBuild stack to another project, another cluster, or an air-gapped node without rebuilding from source, package it with =eb-local closure=.
+If colleagues on the same cluster share one filesystem, prefer installing directly into a shared project directory ([[file:share-modules.org][Share installed modules with a group]]) or promoting with =eb-local closure promote=.
+
+* Inspect what a closure will bundle
+
+Run =plan= first to verify transitive dependencies, base EESSI references, ELF prefix usage, and licence gating:
+
+#+begin_src sh
+eb-local closure plan MyApp/2.0-GCCcore-15.2.0
+eb-local closure plan MyApp/2.0-GCCcore-15.2.0 --json
+#+end_src
+
+Dependencies already provided by =/cvmfs/software.eessi.io= are recorded in =eessi_base_refs= and are not duplicated into the archive.
+
+* Promote from a personal prefix into a shared project tree
+
+When a build was tested in =$HOME/eessi= and is ready for the whole group:
+
+#+begin_src sh
+eb-local closure promote MyApp/2.0-GCCcore-15.2.0 --to /projects/team/eessi
+#+end_src
+
+=promote= acquires a group-aware =flock= lock on the project tree, relocates prefixes safely, verifies relocated ELF binaries with =elfcheck=, commits software trees before modulefiles with group-writable permissions, invalidates stale Lmod spider caches, and writes a receipt under =/projects/team/eessi/.eb-local/closures/=.
+Pass =--dry-run= to inspect the plan without writing anything, or =--force= to atomically swap an existing installation with =renameat2(RENAME_EXCHANGE)=.
+
+* Export, sign, and transfer to another cluster or air-gapped host
+
+1. Export a deterministic compressed archive and sign it with an Ed25519 SSH key:
+
+#+begin_src sh
+eb-local closure export MyApp/2.0-GCCcore-15.2.0 \
+    -o myapp-2.0.tar.zst \
+    --sign ~/.ssh/id_ed25519
+#+end_src
+
+This writes =myapp-2.0.tar.zst= and the detached OpenSSH =SSHSIG= signature =myapp-2.0.tar.zst.sig= under namespace =eb-local-closure-v1=.
+Pass =--format gz= or =--format tar= where =zstd= is not installed.
+Build logs are omitted by default; pass =--include-logs= to include them after automatic secret, token, URL credential, and PEM private-key redaction.
+
+2. Verify the archive on the destination host before touching any prefix:
+
+#+begin_src sh
+eb-local closure verify myapp-2.0.tar.zst \
+    --allowed-signers /etc/eb-local/allowed_signers
+#+end_src
+
+Verification runs in pure Zig (zero external =ssh-keygen= or =zstd= subprocesses needed on the receiver).
+If an =eb-stack= RFC 9162 Merkle ledger proof accompanies the archive (=myapp-2.0.tar.zst.ledger-proof.json= or =--ledger-proof FILE=), pass =--ledger-pubkey FILE= (or set =closure.ledger_pubkeys=) to verify the signed tree head and inclusion proof as well.
+
+3. Import into the destination prefix:
+
+#+begin_src sh
+eb-local --project /projects/dest/eessi closure import myapp-2.0.tar.zst \
+    --allowed-signers /etc/eb-local/allowed_signers
+#+end_src
+
+* Send only the delta when the receiver already has shared dependencies
+
+On the destination host, generate a deterministic inventory of installed modules:
+
+#+begin_src sh
+eb-local closure have -o dest-have.json
+#+end_src
+
+On the source host, pass =--have dest-have.json= to omit modules whose deterministic =tree_sha256= already matches:
+
+#+begin_src sh
+eb-local closure export MyApp/2.0-GCCcore-15.2.0 \
+    --have dest-have.json \
+    -o myapp-delta.tar.zst
+#+end_src
+
+During =import=, =eb-local= verifies every omitted prerequisite in =delta_required= against the destination prefix before committing anything.
+
+* Run an archive unmodified when the destination prefix is longer
+
+ELF binaries embed fixed-length =DT_RUNPATH= / =PT_INTERP= byte slots: binary relocation succeeds when the destination prefix is shorter than or equal to =source_prefix=, and refuses safely when it is longer.
+When the destination path is longer, either:
+
+- Run directly from the archive at its original =source_prefix= inside an unprivileged user and mount namespace:
+
+#+begin_src sh
+eb-local closure exec myapp-2.0.tar.zst -- my-tool --version
+#+end_src
+
+- Or export with =--include-sources= and rebuild into the longer prefix with =eb-local closure import --mode rebuild=.
+
+* Export licence-restricted software with a signed grant
+
+Packages listed in site-only =closure.restricted_packages= or whose archived easyconfig sets =license_file= / =manual_download= are refused by =export= unless a valid, non-expired grant signed by an allowed signer under namespace =eb-local-closure-grant-v1= is supplied with =--grant grant.json=.
+
+* See also
+
+- [[file:../reference/closure.org][Closure archive and CLI reference]]
+- [[file:../explanation/closures.org][How software closures work]]
+- [[file:share-modules.org][Share installed modules with a group]]

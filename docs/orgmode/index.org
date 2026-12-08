@@ -43,6 +43,7 @@ If you build interactively on one CPU type and need none of the guardrails below
 | Scratch disk safety | =eb= builds on shared scratch or RAM-backed =tmpfs= | Verifies filesystem before creating files; requires node-local disk |
 | Tracking multi-arch installs | Separate trees per =EESSI_SOFTWARE_SUBDIR= with no overview | =eb-local list= shows installed modules per CPU target |
 | Uninstalling read-only EB trees | Neither =eb= nor Lmod removes read-only installs or modules | =eb-local uninstall= removes tree and module file across targets |
+| Moving or sharing built stacks | Plain =tar=/=rsync= breaks =DT_RUNPATH=, =.dynstr=, and =.pyc= | =eb-local closure= exports, signs, verifies, relocates, promotes, or runs closures |
 | Running without Slurm or a site file | Hand-set =EESSI_*_INSTALL= variables | =eb-local eb -- ...= and =--workstation= work cleanly; =--explain= previews the script |
 
 Read [[file:explanation/vs-stock-eessi.org][Why eb-local over stock EESSI-extend and manual EasyBuild]] for the full comparison.
@@ -55,6 +56,7 @@ Read [[file:explanation/vs-stock-eessi.org][Why eb-local over stock EESSI-extend
 | Compile your own C/C++/Fortran/MPI code with RPATH | [[file:howto/compile.org][Compile your code against EESSI]] |
 | Install an EasyBuild recipe on a cluster or workstation | [[file:howto/install-software.org][Install software]], [[file:howto/eb-without-a-site-file.org][Without a site file]] |
 | Build for every node type, another CPU, GPU modules, or profiling | [[file:howto/build-for-every-node-type.org][Every node type]], [[file:howto/build-against-a-site-gpu-module.org][Site GPU module]] |
+| Share, promote, or transfer built stacks across prefixes and clusters | [[file:howto/share-modules.org][Share modules]], [[file:howto/transfer-closures.org][Transfer closures]] |
 | Diagnose failures, inspect targets, or uninstall cleanly | [[file:howto/find-what-is-wrong.org][Find what is wrong]], [[file:howto/clean-up.org][Clean up]] |
 | Look up CLI flags, config keys, refusal codes, or Zig APIs | [[file:reference/cli.org][CLI]], [[file:reference/refusals.org][Refusals]], [[file:reference/api.org][API]] |
 
