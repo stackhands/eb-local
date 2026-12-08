@@ -18,8 +18,8 @@ Copying =software/= and =modules/= with plain =tar= or =rsync= breaks in five pr
 | Situation | Recommended workflow |
 |-----------+----------------------|
 | Colleagues on the same cluster building together | Install directly into one setgid project tree with =--project DIR= |
-| Moving a verified personal build into a group tree | =eb-local closure promote MODULE --to /projects/team/eessi= |
-| Copying to another cluster or air-gapped site (shorter/equal prefix) | =closure export --sign= -> =closure verify= -> =closure import= |
+| Moving a verified personal build into a group tree | =eb-local closure promote MODULE --project /projects/team/eessi= |
+| Copying to another cluster or air-gapped site (shorter/equal prefix) | =closure export --sign= -> =closure verify= -> =closure import --expect sha256:ID= (or =--allowed-signers=) |
 | Updating a receiver that already has most dependencies | =closure have= on receiver -> =closure export --have= -> =closure import= |
 | Destination prefix is longer than =source_prefix= and binaries embed it | =closure exec ARCHIVE -- CMD= (userns bind mount) or =--include-sources= + =import --mode rebuild= |
 

@@ -9060,11 +9060,12 @@ fn runMain(init: std.process.Init) u8 {
                 for (args[i..]) |arg| rest.append(a, arg) catch oom();
                 break;
             }
-            if (std.mem.eql(u8, x, "--project")) {
+            const is_promote = rest.items.len > 0 and std.mem.eql(u8, rest.items[0], "promote");
+            if (!is_promote and std.mem.eql(u8, x, "--project")) {
                 g.project = value(args, &i, "--project");
                 continue;
-            } else if (joined(x, "--project")) |v| {
-                g.project = v;
+            } else if (!is_promote and joined(x, "--project") != null) {
+                g.project = joined(x, "--project");
                 continue;
             } else if (std.mem.eql(u8, x, "--profile")) {
                 g.profile = value(args, &i, "--profile");

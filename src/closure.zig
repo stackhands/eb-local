@@ -38,14 +38,19 @@ const usage_text =
     \\usage: eb-local closure <action> [options]
     \\
     \\Actions:
-    \\  plan    [MODULE...] [--target CPU] [--have FILE] [--include-sources] [--include-logs] [--json]
+    \\  plan    [MODULE...] [--target CPU] [--have FILE] [--include-sources|--no-sources]
+    \\          [--include-logs|--no-logs] [--json]
     \\  have    [--target CPU] [--output FILE] [--json]
     \\  export  [MODULE...] -o|--output PATH [--format zst|gz|tar] [--target CPU] [--have FILE]
-    \\          [--include-sources] [--include-logs] [--grant FILE] [--sign KEY] [--ledger-proof FILE] [--json]
-    \\  verify  ARCHIVE [--sig FILE] [--allowed-signers FILE] [--ledger-proof FILE] [--ledger-pubkey FILE] [--json]
-    \\  import  ARCHIVE [--mode auto|rewrite|rebuild] [--dest DIR] [--sig FILE] [--allowed-signers FILE]
-    \\          [--ledger-proof FILE] [--ledger-pubkey FILE] [--force] [--dry-run] [--no-elfcheck] [--json]
-    \\  promote [MODULE...] --to PROJECT_DIR [--mode auto|rewrite|rebuild] [--target CPU] [--force] [--dry-run] [--json]
+    \\          [--include-sources|--no-sources] [--include-logs|--no-logs]
+    \\          [--grant FILE] [--sign KEY] [--ledger-proof FILE] [--json]
+    \\  verify  [ARCHIVE|CLOSURE_ID] [--installed] [--expect sha256:ID] [--sig FILE]
+    \\          [--allowed-signers FILE] [--ledger-proof FILE] [--ledger-pubkey FILE] [--json]
+    \\  import  ARCHIVE [--expect sha256:ID] [--mode auto|rewrite|rebuild] [--dest DIR]
+    \\          [--sig FILE] [--allowed-signers FILE] [--ledger-proof FILE] [--ledger-pubkey FILE]
+    \\          [--force] [--dry-run] [--no-elfcheck] [--json]
+    \\  promote [MODULE...] --project|--to PROJECT_DIR [--mode auto|rewrite|rebuild] [--target CPU]
+    \\          [--force] [--dry-run] [--no-elfcheck] [--json]
     \\  list    [--json]
     \\  sign    ARCHIVE --key FILE [--sig FILE] [--namespace NS] [--json]
     \\  exec    ARCHIVE [--] COMMAND [ARG...]
@@ -84,6 +89,7 @@ pub const ManifestEntry = struct {
     size: u64,
     sha256: []const u8,
     linkname: []const u8 = "",
+    prefix_offsets: []const u64 = &.{},
 };
 
 /// Metadata and relocation inventory for one module in `closure-manifest.json`.
@@ -133,11 +139,14 @@ pub const Manifest = struct {
     include_sources: bool = false,
     include_logs: bool = false,
     used_eb_stack: bool = false,
+    easystack_path: ?[]const u8 = null,
     grant: ?ManifestGrant = null,
     trees: []const ManifestTree = &.{},
     modules: []const ManifestModule = &.{},
     delta_required: []const closure_plan.DeltaReq = &.{},
     eessi_base_refs: []const closure_plan.BaseRef = &.{},
+    external_deps: []const closure_plan.ExternalDep = &.{},
+    host_warnings: []const closure_plan.HostDep = &.{},
     sources: []const []const u8 = &.{},
     entries: []const ManifestEntry = &.{},
 };
@@ -155,6 +164,7 @@ pub const Receipt = struct {
     signer: ?[]const u8 = null,
     ledger_verified: bool = false,
     modules: []const []const u8 = &.{},
+    trees: []const ManifestTree = &.{},
 };
 
 // ------------------------------------------------------------ entry point
@@ -257,11 +267,10 @@ fn expandHome(a: Allocator, raw: []const u8, env: *const std.process.Environ.Map
 fn resolveConfiguredSecrets(rc: RunCtx) []const secrets.Resolved {
     if (rc.settings.secrets.items.len == 0) return &.{};
     var f: secrets.Failure = .{};
-    const nv: secrets.Nimvault = .{
+    return secrets.resolve(rc.a, rc.settings.secrets.items, rc.env, rc.envp, .{
         .program = rc.settings.nimvault_program.value,
         .vault = rc.settings.nimvault_vault.value,
-    };
-    return secrets.resolve(rc.a, rc.settings.secrets.items, rc.env, rc.envp, nv, &f) catch &.{};
+    }, &f) catch &.{};
 }
 
 fn loadAllowedSigners(rc: RunCtx, override_path: ?[]const u8) ![]closure_sig.AllowedSigner {
@@ -340,6 +349,36 @@ fn entryDigestHex(e: closure_tar.Entry) [64]u8 {
     };
 }
 
+/// Normalize `--expect [sha256:]<64-hex>` to lowercase 64-char hex, or null if malformed.
+fn parseExpectDigest(a: Allocator, raw: []const u8) !?[]const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len > 7 and std.ascii.eqlIgnoreCase(s[0..7], "sha256:")) {
+        s = s[7..];
+    }
+    if (s.len != 64) return null;
+    const out = try a.alloc(u8, 64);
+    for (s, 0..) |c, idx| {
+        if (!std.ascii.isHex(c)) return null;
+        out[idx] = std.ascii.toLower(c);
+    }
+    return out;
+}
+
+/// Find byte offsets where `source_prefix` appears inside `data` (capped at
+/// 256 offsets per file so huge data blobs stay bounded in the manifest).
+fn findPrefixOffsets(a: Allocator, data: []const u8, prefix: []const u8) ![]const u64 {
+    if (prefix.len == 0 or data.len < prefix.len) return &.{};
+    var offsets: std.ArrayList(u64) = .empty;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, data, pos, prefix)) |idx| {
+        try offsets.append(a, @intCast(idx));
+        if (offsets.items.len >= 256) break;
+        pos = idx + prefix.len;
+    }
+    if (offsets.items.len == 0) return &.{};
+    return offsets.toOwnedSlice(a);
+}
+
 // ------------------------------------------------------------ plan & have
 
 fn cmdPlan(rc: RunCtx, args: []const []const u8) u8 {
@@ -359,8 +398,12 @@ fn cmdPlan(rc: RunCtx, args: []const []const u8) u8 {
             have_path = v;
         } else if (std.mem.eql(u8, x, "--include-sources")) {
             include_sources = true;
+        } else if (std.mem.eql(u8, x, "--no-sources")) {
+            include_sources = false;
         } else if (std.mem.eql(u8, x, "--include-logs")) {
             include_logs = true;
+        } else if (std.mem.eql(u8, x, "--no-logs")) {
+            include_logs = false;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
         } else if (isOption(x, "--target") or isOption(x, "--have")) {
@@ -438,6 +481,8 @@ fn cmdPlan(rc: RunCtx, args: []const []const u8) u8 {
             modules: []const PlanModuleJson,
             delta_required: []const closure_plan.DeltaReq,
             eessi_base_refs: []const closure_plan.BaseRef,
+            external_deps: []const closure_plan.ExternalDep,
+            host_warnings: []const closure_plan.HostDep,
             missing: []const []const u8,
             restricted_blocked: []const []const u8,
             sources: []const []const u8,
@@ -450,6 +495,8 @@ fn cmdPlan(rc: RunCtx, args: []const []const u8) u8 {
             .modules = mods_json.items,
             .delta_required = plan.delta_required,
             .eessi_base_refs = plan.eessi_base_refs,
+            .external_deps = plan.external_deps,
+            .host_warnings = plan.host_warnings,
             .missing = plan.missing,
             .restricted_blocked = plan.restricted_blocked,
             .sources = if (include_sources) plan.source_files else &.{},
@@ -457,8 +504,8 @@ fn cmdPlan(rc: RunCtx, args: []const []const u8) u8 {
     } else {
         var out: std.ArrayList(u8) = .empty;
         out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "closure plan for {s}\n", .{plan.prefix}) catch return oom()) catch return oom();
-        out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  modules to bundle: {d} (delta skipped: {d}, base EESSI refs: {d}, missing: {d})\n", .{
-            plan.nodes.len, plan.delta_required.len, plan.eessi_base_refs.len, plan.missing.len,
+        out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  modules to bundle: {d} (delta skipped: {d}, base EESSI refs: {d}, external: {d}, host warnings: {d}, missing: {d})\n", .{
+            plan.nodes.len, plan.delta_required.len, plan.eessi_base_refs.len, plan.external_deps.len, plan.host_warnings.len, plan.missing.len,
         }) catch return oom()) catch return oom();
         for (plan.nodes) |n| {
             out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  + {s} [{s}/{s}] {d}B {d} files elf={d} bin_refs={s}{s}\n", .{
@@ -477,6 +524,12 @@ fn cmdPlan(rc: RunCtx, args: []const []const u8) u8 {
         }
         for (plan.eessi_base_refs) |b| {
             out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  ~ {s} [{s}/{s}] (base EESSI)\n", .{ b.module, b.eessi_version, b.target }) catch return oom()) catch return oom();
+        }
+        for (plan.external_deps) |ext| {
+            out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  @ {s} ({s}:{s}) (external: must exist at destination)\n", .{ ext.path, ext.module, ext.file }) catch return oom()) catch return oom();
+        }
+        for (plan.host_warnings) |hw| {
+            out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  ? warning: host library {s} needed by {s}:{s}\n", .{ hw.soname, hw.module, hw.file }) catch return oom()) catch return oom();
         }
         for (plan.missing) |m| {
             out.appendSlice(rc.a, std.fmt.allocPrint(rc.a, "  ! {s} (missing)\n", .{m}) catch return oom()) catch return oom();
@@ -764,6 +817,24 @@ fn performExport(
         }
     }
 
+    // Optional `eb-stack` generated easystack + input hashes for `--mode rebuild`.
+    var easystack_arc: ?[]const u8 = null;
+    if (plan.easystack_yaml) |es_bytes| {
+        const es_path = "closure-easystack.yaml";
+        if (!path_seen.contains(es_path)) {
+            try path_seen.put(es_path, {});
+            try entries.append(a, .{ .path = es_path, .kind = .file, .mode = 0o644, .data = es_bytes });
+            easystack_arc = es_path;
+        }
+    }
+    if (plan.input_hashes) |h_bytes| {
+        const h_path = "closure-input-hashes.txt";
+        if (!path_seen.contains(h_path)) {
+            try path_seen.put(h_path, {});
+            try entries.append(a, .{ .path = h_path, .kind = .file, .mode = 0o644, .data = h_bytes });
+        }
+    }
+
     // Deterministic sort of all payload entries before manifest hashing.
     std.mem.sort(closure_tar.Entry, entries.items, {}, struct {
         fn lt(_: void, x: closure_tar.Entry, y: closure_tar.Entry) bool {
@@ -774,6 +845,7 @@ fn performExport(
     var m_entries: std.ArrayList(ManifestEntry) = .empty;
     for (entries.items) |e| {
         const dhex = entryDigestHex(e);
+        const offsets = if (e.kind == .file) try findPrefixOffsets(a, e.data, rc.prefix) else &.{};
         try m_entries.append(a, .{
             .path = e.path,
             .kind = entryKindStr(e.kind),
@@ -781,6 +853,7 @@ fn performExport(
             .size = if (e.kind == .file) e.data.len else 0,
             .sha256 = try a.dupe(u8, &dhex),
             .linkname = e.link_target,
+            .prefix_offsets = offsets,
         });
     }
 
@@ -796,11 +869,14 @@ fn performExport(
         .include_sources = include_sources,
         .include_logs = include_logs,
         .used_eb_stack = plan.used_eb_stack,
+        .easystack_path = easystack_arc,
         .grant = manifest_grant,
         .trees = m_trees.items,
         .modules = m_modules.items,
         .delta_required = plan.delta_required,
         .eessi_base_refs = plan.eessi_base_refs,
+        .external_deps = plan.external_deps,
+        .host_warnings = plan.host_warnings,
         .sources = included_sources.items,
         .entries = m_entries.items,
     };
@@ -911,8 +987,12 @@ fn cmdExport(rc: RunCtx, args: []const []const u8) u8 {
             ledger_proof = v;
         } else if (std.mem.eql(u8, x, "--include-sources")) {
             include_sources = true;
+        } else if (std.mem.eql(u8, x, "--no-sources")) {
+            include_sources = false;
         } else if (std.mem.eql(u8, x, "--include-logs")) {
             include_logs = true;
+        } else if (std.mem.eql(u8, x, "--no-logs")) {
+            include_logs = false;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
         } else if (x.len > 0 and x[0] == '-') {
@@ -986,9 +1066,12 @@ const VerifiedArchive = struct {
     entries: []closure_tar.Entry,
     archive_sha256: []const u8,
     detected_format: []const u8,
+    expect_verified: bool = false,
     sig_verified: bool = false,
+    sig_trusted: bool = false,
     signer: ?[]const u8 = null,
     ledger_verified: bool = false,
+    ledger_trusted: bool = false,
     ledger_tree_size: ?u64 = null,
     ledger_root: ?[]const u8 = null,
 };
@@ -996,12 +1079,18 @@ const VerifiedArchive = struct {
 fn verifyArchiveFile(
     rc: RunCtx,
     archive_path: []const u8,
+    expect_raw: ?[]const u8,
     sig_override: ?[]const u8,
     allowed_override: ?[]const u8,
     ledger_proof_override: ?[]const u8,
     ledger_pubkey_override: ?[]const u8,
 ) !VerifiedArchive {
     const a = rc.a;
+    const expect_hex: ?[]const u8 = if (expect_raw) |er|
+        (try parseExpectDigest(a, er)) orelse return error.InvalidExpectDigest
+    else
+        null;
+
     const raw = try readFileAll(a, archive_path, 2 * 1024 * 1024 * 1024);
     const archive_sha_arr = sha256Hex(raw);
     const archive_sha = try a.dupe(u8, &archive_sha_arr);
@@ -1037,6 +1126,16 @@ fn verifyArchiveFile(
         return error.ClosureIdMismatch;
     }
 
+    // Verify optional --expect sha256:ID against either closure_id or archive_sha256.
+    var expect_verified = false;
+    if (expect_hex) |exp| {
+        if (std.mem.eql(u8, exp, manifest.closure_id) or std.mem.eql(u8, exp, archive_sha)) {
+            expect_verified = true;
+        } else {
+            return error.ExpectDigestMismatch;
+        }
+    }
+
     // Verify SSHSIG detached signature when provided or required by allowed_signers.
     const allowed = try loadAllowedSigners(rc, allowed_override);
     var sig_path = sig_override;
@@ -1048,6 +1147,7 @@ fn verifyArchiveFile(
     }
 
     var sig_verified = false;
+    var sig_trusted = false;
     var signer: ?[]const u8 = null;
     if (sig_path) |sp| {
         const armored = try readFileAll(a, sp, 1024 * 1024);
@@ -1055,6 +1155,7 @@ fn verifyArchiveFile(
             const matched = try closure_sig.verifyAllowed(a, armored, raw, closure_sig.default_namespace, allowed);
             signer = matched.principal;
             sig_verified = true;
+            sig_trusted = true;
         } else {
             _ = try closure_sig.verifySshSig(a, armored, raw, closure_sig.default_namespace);
             signer = "(self-verified key; no allowed_signers)";
@@ -1075,6 +1176,7 @@ fn verifyArchiveFile(
     }
 
     var ledger_verified = false;
+    var ledger_trusted = false;
     var ledger_tree_size: ?u64 = null;
     var ledger_root: ?[]const u8 = null;
     if (lp_path) |lpp| {
@@ -1092,6 +1194,7 @@ fn verifyArchiveFile(
                 } else |_| {}
             }
             if (matched_ledger == null) return error.InvalidLedgerProof;
+            ledger_trusted = true;
         } else {
             // Self-verify using the public key embedded in the signed head.
             const pkt = std.json.parseFromSlice(closure_ledger.ProofPacket, a, lp_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidLedgerProof;
@@ -1112,16 +1215,164 @@ fn verifyArchiveFile(
         .entries = entries,
         .archive_sha256 = archive_sha,
         .detected_format = @tagName(detected),
+        .expect_verified = expect_verified,
         .sig_verified = sig_verified,
+        .sig_trusted = sig_trusted,
         .signer = signer,
         .ledger_verified = ledger_verified,
+        .ledger_trusted = ledger_trusted,
         .ledger_tree_size = ledger_tree_size,
         .ledger_root = ledger_root,
     };
 }
 
+fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) u8 {
+    const a = rc.a;
+    const dir = std.fs.path.join(a, &.{ rc.prefix, ".eb-local", "closures" }) catch return oom();
+    var receipts: std.ArrayList(Receipt) = .empty;
+    if (fsx.openDir(fsx.cwd, dir, false)) |dfd| {
+        defer sys.close(dfd);
+        var it = fsx.DirIter.init(a, dfd) catch return oom();
+        while (it.next() catch null) |e| {
+            if (!std.mem.endsWith(u8, e.name, ".json")) continue;
+            const f = fsx.openRegular(dfd, e.name, false) catch continue;
+            defer sys.close(f.fd);
+            const raw = fsx.readAll(a, f.fd, 4 * 1024 * 1024) catch continue;
+            const parsed = std.json.parseFromSlice(Receipt, a, raw, .{ .ignore_unknown_fields = true }) catch continue;
+            const rec = parsed.value;
+            if (filter_id) |fid| {
+                const clean = if (fid.len > 7 and std.ascii.eqlIgnoreCase(fid[0..7], "sha256:")) fid[7..] else fid;
+                if (!std.mem.startsWith(u8, rec.closure_id, clean)) continue;
+            }
+            receipts.append(a, rec) catch return oom();
+        }
+    } else |_| {}
+
+    if (receipts.items.len == 0) {
+        const err_code = "NoMatchingReceipt";
+        if (json_flag) {
+            const FailDoc = struct {
+                schema_version: u32 = jsonout.schema_version,
+                kind: []const u8 = "closure-verify",
+                ok: bool = false,
+                archive: []const u8,
+                installed: bool = true,
+                error_code: []const u8,
+            };
+            jsonout.emit(a, FailDoc{ .archive = filter_id orelse rc.prefix, .error_code = err_code });
+        } else {
+            err("verify: no imported closure receipts matched under {s}", .{rc.prefix});
+        }
+        return status_failed;
+    }
+
+    const discovered = closure_plan.discoverTrees(a, rc.prefix) catch &.{};
+    var total_modules: usize = 0;
+    var total_elfs: usize = 0;
+    var first_id: []const u8 = receipts.items[0].closure_id;
+    var fail_code: ?[]const u8 = null;
+
+    for (receipts.items) |rec| {
+        first_id = rec.closure_id;
+        for (rec.modules) |mod_id| {
+            const slash = std.mem.indexOfScalar(u8, mod_id, '/') orelse continue;
+            const name = mod_id[0..slash];
+            const ver = mod_id[slash + 1 ..];
+            var found_sw: ?[]const u8 = null;
+            var found_mf = false;
+            if (rec.trees.len > 0) {
+                for (rec.trees) |t| {
+                    const sw = std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}", .{ rc.prefix, t.rel_root, name, ver }) catch return oom();
+                    const mf = std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ rc.prefix, t.rel_root, name, ver }) catch return oom();
+                    const sw_ok = if (fsx.statAt(fsx.cwd, sw, false)) |st| st.isDir() else |_| false;
+                    const mf_ok = if (fsx.statAt(fsx.cwd, mf, false)) |st| st.isReg() else |_| false;
+                    if (sw_ok and mf_ok) {
+                        found_sw = sw;
+                        found_mf = true;
+                        break;
+                    }
+                }
+            } else {
+                for (discovered) |t| {
+                    const sw = std.fmt.allocPrint(a, "{s}/software/{s}/{s}", .{ t.abs_root, name, ver }) catch return oom();
+                    const mf = std.fmt.allocPrint(a, "{s}/modules/all/{s}/{s}.lua", .{ t.abs_root, name, ver }) catch return oom();
+                    const sw_ok = if (fsx.statAt(fsx.cwd, sw, false)) |st| st.isDir() else |_| false;
+                    const mf_ok = if (fsx.statAt(fsx.cwd, mf, false)) |st| st.isReg() else |_| false;
+                    if (sw_ok and mf_ok) {
+                        found_sw = sw;
+                        found_mf = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_mf or found_sw == null) {
+                fail_code = "InstalledModuleMissing";
+                break;
+            }
+            const checked = auditStagedElfs(a, found_sw.?, rec.source_prefix, rec.dest_prefix) catch |e| {
+                fail_code = @errorName(e);
+                break;
+            };
+            total_elfs += checked;
+            total_modules += 1;
+        }
+        if (fail_code != null) break;
+    }
+
+    if (fail_code) |fc| {
+        if (json_flag) {
+            const FailDoc = struct {
+                schema_version: u32 = jsonout.schema_version,
+                kind: []const u8 = "closure-verify",
+                ok: bool = false,
+                archive: []const u8,
+                installed: bool = true,
+                closure_id: []const u8,
+                error_code: []const u8,
+            };
+            jsonout.emit(a, FailDoc{
+                .archive = filter_id orelse rc.prefix,
+                .closure_id = first_id,
+                .error_code = fc,
+            });
+        } else {
+            err("verify: FAILED for installed closure {s} ({s})", .{ first_id[0..@min(first_id.len, 16)], fc });
+        }
+        return status_failed;
+    }
+
+    if (json_flag) {
+        const OkInstalledDoc = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-verify",
+            ok: bool = true,
+            archive: []const u8,
+            installed: bool = true,
+            closure_id: []const u8,
+            module_count: usize,
+            installed_receipts: usize,
+            elfs_checked: usize,
+        };
+        jsonout.emit(a, OkInstalledDoc{
+            .archive = filter_id orelse rc.prefix,
+            .closure_id = first_id,
+            .module_count = total_modules,
+            .installed_receipts = receipts.items.len,
+            .elfs_checked = total_elfs,
+        });
+    } else {
+        const msg = std.fmt.allocPrint(a, "OK: verified {d} installed closure(s) in {s} (modules={d}, elfs_checked={d})\n", .{
+            receipts.items.len, rc.prefix, total_modules, total_elfs,
+        }) catch return oom();
+        _ = sys.writeAll(1, msg) catch {};
+    }
+    return status_ok;
+}
+
 fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
     var archive: ?[]const u8 = null;
+    var installed_flag = false;
+    var expect_raw: ?[]const u8 = null;
     var sig_path: ?[]const u8 = null;
     var allowed_path: ?[]const u8 = null;
     var ledger_proof: ?[]const u8 = null;
@@ -1131,7 +1382,9 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const x = args[i];
-        if (optionValue(args, &i, "--sig")) |v| {
+        if (optionValue(args, &i, "--expect")) |v| {
+            expect_raw = v;
+        } else if (optionValue(args, &i, "--sig")) |v| {
             sig_path = v;
         } else if (optionValue(args, &i, "--allowed-signers")) |v| {
             allowed_path = v;
@@ -1139,6 +1392,8 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             ledger_proof = v;
         } else if (optionValue(args, &i, "--ledger-pubkey")) |v| {
             ledger_pubkey = v;
+        } else if (std.mem.eql(u8, x, "--installed")) {
+            installed_flag = true;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
         } else if (x.len > 0 and x[0] == '-') {
@@ -1147,17 +1402,33 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
         } else if (archive == null) {
             archive = x;
         } else {
-            err("verify: expected one archive path", .{});
+            err("verify: expected at most one archive path or closure id", .{});
             return status_refused;
         }
     }
 
-    const arch = archive orelse {
-        err("verify: archive path is required", .{});
-        return status_refused;
-    };
+    if (installed_flag or archive == null) {
+        return verifyInstalledClosures(rc, archive, json_flag);
+    }
 
-    const res = verifyArchiveFile(rc, arch, sig_path, allowed_path, ledger_proof, ledger_pubkey) catch |e| {
+    const arch = archive.?;
+    // If the positional argument is not a file on disk and looks like a receipt ID, recheck installed closures.
+    const exists_on_disk = if (fsx.statAt(fsx.cwd, arch, true)) |_| true else |_| false;
+    if (!exists_on_disk and expect_raw == null and sig_path == null and ledger_proof == null) {
+        const clean = if (arch.len > 7 and std.ascii.eqlIgnoreCase(arch[0..7], "sha256:")) arch[7..] else arch;
+        var all_hex = clean.len >= 8 and clean.len <= 64;
+        for (clean) |c| {
+            if (!std.ascii.isHex(c)) {
+                all_hex = false;
+                break;
+            }
+        }
+        if (all_hex) {
+            return verifyInstalledClosures(rc, arch, json_flag);
+        }
+    }
+
+    const res = verifyArchiveFile(rc, arch, expect_raw, sig_path, allowed_path, ledger_proof, ledger_pubkey) catch |e| {
         if (json_flag) {
             const FailDoc = struct {
                 schema_version: u32 = jsonout.schema_version,
@@ -1185,6 +1456,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             source_prefix: []const u8,
             module_count: usize,
             entry_count: usize,
+            expect_verified: bool,
             sig_verified: bool,
             signer: ?[]const u8,
             ledger_verified: bool,
@@ -1199,6 +1471,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             .source_prefix = res.manifest.source_prefix,
             .module_count = res.manifest.modules.len,
             .entry_count = res.manifest.entries.len,
+            .expect_verified = res.expect_verified,
             .sig_verified = res.sig_verified,
             .signer = res.signer,
             .ledger_verified = res.ledger_verified,
@@ -1206,11 +1479,12 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             .ledger_root = res.ledger_root,
         });
     } else {
-        const msg = std.fmt.allocPrint(rc.a, "OK: {s} closure_id={s} modules={d} entries={d} sig={s} ledger={s}\n", .{
+        const msg = std.fmt.allocPrint(rc.a, "OK: {s} closure_id={s} modules={d} entries={d} expect={s} sig={s} ledger={s}\n", .{
             arch,
             res.manifest.closure_id[0..16],
             res.manifest.modules.len,
             res.manifest.entries.len,
+            if (res.expect_verified) "matched" else "none",
             if (res.sig_verified) (res.signer orelse "verified") else "unsigned",
             if (res.ledger_verified) "verified" else "none",
         }) catch return oom();
@@ -1347,6 +1621,7 @@ fn performImport(
     dest_prefix: []const u8,
     is_project_dest: bool,
     mode_req: config.ClosureMode,
+    expect_raw: ?[]const u8,
     sig_path: ?[]const u8,
     allowed_path: ?[]const u8,
     ledger_proof: ?[]const u8,
@@ -1356,10 +1631,29 @@ fn performImport(
     skip_elfcheck: bool,
 ) !ImportOutcome {
     const a = rc.a;
-    const verified = try verifyArchiveFile(rc, archive_path, sig_path, allowed_path, ledger_proof, ledger_pubkey);
+    const verified = try verifyArchiveFile(rc, archive_path, expect_raw, sig_path, allowed_path, ledger_proof, ledger_pubkey);
     const manifest = verified.manifest;
 
+    // #486 trust invariant: every import requires --expect sha256:ID, a signature
+    // verified against allowed_signers, or a ledger proof verified against ledger_pubkeys.
+    if (!verified.expect_verified and !verified.sig_trusted and !verified.ledger_trusted) {
+        err("import: refusing unverified archive; pass --expect sha256:{s} or configure --allowed-signers / --ledger-pubkey", .{manifest.closure_id});
+        return error.UnverifiedImport;
+    }
+
     try checkDeltaRequirements(a, dest_prefix, manifest.delta_required);
+
+    // Verify external RUNPATH/RPATH dependencies exist at the destination.
+    if (!force) {
+        for (manifest.external_deps) |ext| {
+            if (fsx.statAt(fsx.cwd, ext.path, true)) |_| {} else |_| {
+                err("import: required external path {s} (from {s}:{s}) does not exist at destination (pass --force to override)", .{
+                    ext.path, ext.module, ext.file,
+                });
+                return error.MissingExternalDep;
+            }
+        }
+    }
 
     // Determine effective relocation mode.
     const same_prefix = std.mem.eql(u8, manifest.source_prefix, dest_prefix);
@@ -1396,6 +1690,41 @@ fn performImport(
                 }
             },
         }
+    }
+
+    // Idempotency across relocated prefixes: if this exact closure_id already has a
+    // receipt at dest_prefix and all its modules are intact on disk, doing it twice is a no-op.
+    const existing_receipt_path = try std.fmt.allocPrint(a, "{s}/.eb-local/closures/{s}.json", .{ dest_prefix, manifest.closure_id });
+    if (!force) {
+        if (readFileAll(a, existing_receipt_path, 4 * 1024 * 1024)) |rec_raw| {
+            if (std.json.parseFromSlice(Receipt, a, rec_raw, .{ .ignore_unknown_fields = true })) |parsed_rec| {
+                if (std.mem.eql(u8, parsed_rec.value.closure_id, manifest.closure_id)) {
+                    var all_present = true;
+                    for (manifest.modules) |m| {
+                        const dst_sw = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}", .{ dest_prefix, m.rel_tree, m.name, m.version });
+                        const dst_mf = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ dest_prefix, m.rel_tree, m.name, m.version });
+                        const sw_ok = if (fsx.statAt(fsx.cwd, dst_sw, false)) |st| st.isDir() else |_| false;
+                        const mf_ok = if (fsx.statAt(fsx.cwd, dst_mf, false)) |st| st.isReg() else |_| false;
+                        if (!sw_ok or !mf_ok) {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    if (all_present) {
+                        var all_skipped: std.ArrayList([]const u8) = .empty;
+                        for (manifest.modules) |m| try all_skipped.append(a, m.id);
+                        return .{
+                            .closure_id = manifest.closure_id,
+                            .dest_prefix = dest_prefix,
+                            .mode_used = effective_mode,
+                            .imported = &.{},
+                            .skipped = try all_skipped.toOwnedSlice(a),
+                            .dry_run = dry_run,
+                        };
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
     }
 
     // Check collisions and idempotency before acquiring writes.
@@ -1469,44 +1798,72 @@ fn performImport(
     var elfs_checked: usize = 0;
 
     if (std.mem.eql(u8, effective_mode, "rebuild")) {
-        // Rebuild mode: invoke `eb` using archived .eb recipes and staged sources.
+        // Rebuild mode: invoke `eb` using embedded easystack (when present) or archived .eb recipes.
         const eb_exe = (try proc.which(a, "eb", rc.env.get("PATH") orelse "/usr/bin:/bin")) orelse {
             err("import --mode rebuild: `eb` is not on PATH", .{});
             return error.EbNotFound;
         };
         const staged_sources = try std.fs.path.join(a, &.{ stage_dir, "sources" });
-        for (to_import.items) |m| {
-            const eb_dir = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}/easybuild", .{ stage_dir, m.rel_tree, m.name, m.version });
-            const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch {
-                err("import --mode rebuild: no archived easybuild/*.eb for {s}", .{m.id});
-                return error.MissingEasyconfig;
-            };
-            defer sys.close(dfd);
-            var it = try fsx.DirIter.init(a, dfd);
-            var eb_file: ?[]const u8 = null;
-            while (try it.next()) |e| {
-                if (std.mem.endsWith(u8, e.name, ".eb")) {
-                    eb_file = try std.fs.path.join(a, &.{ eb_dir, e.name });
-                    break;
-                }
+        var used_easystack = false;
+        if (manifest.easystack_path) |es_rel| {
+            if (manifest.trees.len == 1) {
+                const staged_es = try std.fs.path.join(a, &.{ stage_dir, es_rel });
+                if (fsx.statAt(fsx.cwd, staged_es, false)) |_| {
+                    var argv: std.ArrayList([]const u8) = .empty;
+                    try argv.appendSlice(a, &.{
+                        eb_exe,
+                        try std.fmt.allocPrint(a, "--easystack={s}", .{staged_es}),
+                        try std.fmt.allocPrint(a, "--installpath={s}/{s}", .{ dest_prefix, manifest.trees[0].rel_root }),
+                        try std.fmt.allocPrint(a, "--sourcepath={s}", .{staged_sources}),
+                    });
+                    if (force) try argv.append(a, "--force");
+                    const r = try proc.run(a, eb_exe, argv.items, rc.envp, .{
+                        .stdout_limit = 4 * 1024 * 1024,
+                        .stderr_limit = 4 * 1024 * 1024,
+                        .timeout_ms = 3600_000,
+                    });
+                    if (r.term.code() != 0) {
+                        err("import --mode rebuild: eb --easystack failed (exit {d})", .{r.term.code()});
+                        return error.RebuildFailed;
+                    }
+                    used_easystack = true;
+                } else |_| {}
             }
-            const rec = eb_file orelse return error.MissingEasyconfig;
-            var argv: std.ArrayList([]const u8) = .empty;
-            try argv.appendSlice(a, &.{
-                eb_exe,
-                rec,
-                try std.fmt.allocPrint(a, "--installpath={s}/{s}", .{ dest_prefix, m.rel_tree }),
-                try std.fmt.allocPrint(a, "--sourcepath={s}", .{staged_sources}),
-            });
-            if (force) try argv.append(a, "--force");
-            const r = try proc.run(a, eb_exe, argv.items, rc.envp, .{
-                .stdout_limit = 4 * 1024 * 1024,
-                .stderr_limit = 4 * 1024 * 1024,
-                .timeout_ms = 3600_000,
-            });
-            if (r.term.code() != 0) {
-                err("import --mode rebuild: eb failed for {s} (exit {d})", .{ m.id, r.term.code() });
-                return error.RebuildFailed;
+        }
+        if (!used_easystack) {
+            for (to_import.items) |m| {
+                const eb_dir = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}/easybuild", .{ stage_dir, m.rel_tree, m.name, m.version });
+                const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch {
+                    err("import --mode rebuild: no archived easybuild/*.eb for {s}", .{m.id});
+                    return error.MissingEasyconfig;
+                };
+                defer sys.close(dfd);
+                var it = try fsx.DirIter.init(a, dfd);
+                var eb_file: ?[]const u8 = null;
+                while (try it.next()) |e| {
+                    if (std.mem.endsWith(u8, e.name, ".eb")) {
+                        eb_file = try std.fs.path.join(a, &.{ eb_dir, e.name });
+                        break;
+                    }
+                }
+                const rec = eb_file orelse return error.MissingEasyconfig;
+                var argv: std.ArrayList([]const u8) = .empty;
+                try argv.appendSlice(a, &.{
+                    eb_exe,
+                    rec,
+                    try std.fmt.allocPrint(a, "--installpath={s}/{s}", .{ dest_prefix, m.rel_tree }),
+                    try std.fmt.allocPrint(a, "--sourcepath={s}", .{staged_sources}),
+                });
+                if (force) try argv.append(a, "--force");
+                const r = try proc.run(a, eb_exe, argv.items, rc.envp, .{
+                    .stdout_limit = 4 * 1024 * 1024,
+                    .stderr_limit = 4 * 1024 * 1024,
+                    .timeout_ms = 3600_000,
+                });
+                if (r.term.code() != 0) {
+                    err("import --mode rebuild: eb failed for {s} (exit {d})", .{ m.id, r.term.code() });
+                    return error.RebuildFailed;
+                }
             }
         }
     } else {
@@ -1669,6 +2026,7 @@ fn performImport(
         .signer = verified.signer,
         .ledger_verified = verified.ledger_verified,
         .modules = imported_names.items,
+        .trees = manifest.trees,
     };
     const rec_bytes = try jsonout.renderLine(a, receipt);
     const rec_path = try std.fmt.allocPrint(a, "{s}/{s}.json", .{ closures_dir, manifest.closure_id });
@@ -1693,6 +2051,7 @@ fn cmdImport(rc: RunCtx, args: []const []const u8) u8 {
     var dest: []const u8 = rc.prefix;
     var dest_is_project = rc.is_project;
     var mode = rc.settings.closure_import_mode.value;
+    var expect_raw: ?[]const u8 = null;
     var sig_path: ?[]const u8 = null;
     var allowed_path: ?[]const u8 = null;
     var ledger_proof: ?[]const u8 = null;
@@ -1708,6 +2067,8 @@ fn cmdImport(rc: RunCtx, args: []const []const u8) u8 {
         if (optionValue(args, &i, "--dest")) |v| {
             dest = v;
             dest_is_project = false;
+        } else if (optionValue(args, &i, "--expect")) |v| {
+            expect_raw = v;
         } else if (optionValue(args, &i, "--mode")) |v| {
             mode = std.meta.stringToEnum(config.ClosureMode, v) orelse {
                 err("import: --mode must be auto, rewrite, or rebuild", .{});
@@ -1751,6 +2112,7 @@ fn cmdImport(rc: RunCtx, args: []const []const u8) u8 {
         dest,
         dest_is_project,
         mode,
+        expect_raw,
         sig_path,
         allowed_path,
         ledger_proof,
@@ -1759,7 +2121,7 @@ fn cmdImport(rc: RunCtx, args: []const []const u8) u8 {
         dry_run,
         no_elfcheck,
     ) catch |e| switch (e) {
-        error.PrefixTooLongForRewrite, error.TargetExists, error.DeltaMissing => return status_refused,
+        error.UnverifiedImport, error.InvalidExpectDigest, error.MissingExternalDep, error.PrefixTooLongForRewrite, error.TargetExists, error.DeltaMissing => return status_refused,
         else => {
             err("import: failed ({s})", .{@errorName(e)});
             return status_failed;
@@ -1823,7 +2185,7 @@ fn cmdPromote(rc: RunCtx, args: []const []const u8) u8 {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const x = args[i];
-        if (optionValue(args, &i, "--to")) |v| {
+        if (optionValue(args, &i, "--to") orelse optionValue(args, &i, "--project")) |v| {
             to_dir = v;
         } else if (optionValue(args, &i, "--target")) |v| {
             target = v;
@@ -1849,7 +2211,7 @@ fn cmdPromote(rc: RunCtx, args: []const []const u8) u8 {
     }
 
     const dst = to_dir orelse {
-        err("promote: --to PROJECT_DIR is required", .{});
+        err("promote: --project / --to PROJECT_DIR is required", .{});
         return status_refused;
     };
     const st = fsx.statAt(fsx.cwd, dst, true) catch {
@@ -1874,7 +2236,7 @@ fn cmdPromote(rc: RunCtx, args: []const []const u8) u8 {
     const tmp_tar = std.fs.path.join(rc.a, &.{ tmp_dir, "promote.tar" }) catch return oom();
 
     // Uncompressed local tar eliminates compression overhead during local promote.
-    _ = performExport(rc, modules.items, tmp_tar, .tar, target, null, false, false, null, null, null) catch |e| switch (e) {
+    const exp = performExport(rc, modules.items, tmp_tar, .tar, target, null, false, false, null, null, null) catch |e| switch (e) {
         error.MissingModules, error.EmptyClosure, error.RestrictedPackage => return status_refused,
         else => {
             err("promote: staging export failed ({s})", .{@errorName(e)});
@@ -1882,8 +2244,8 @@ fn cmdPromote(rc: RunCtx, args: []const []const u8) u8 {
         },
     };
 
-    const res = performImport(rc, tmp_tar, dst, true, mode, null, null, null, null, force, dry_run, no_elfcheck) catch |e| switch (e) {
-        error.PrefixTooLongForRewrite, error.TargetExists, error.DeltaMissing => return status_refused,
+    const res = performImport(rc, tmp_tar, dst, true, mode, exp.closure_id, null, null, null, null, force, dry_run, no_elfcheck) catch |e| switch (e) {
+        error.UnverifiedImport, error.InvalidExpectDigest, error.MissingExternalDep, error.PrefixTooLongForRewrite, error.TargetExists, error.DeltaMissing => return status_refused,
         else => {
             err("promote: import into {s} failed ({s})", .{ dst, @errorName(e) });
             return status_failed;
@@ -2067,6 +2429,7 @@ fn cmdSign(rc: RunCtx, args: []const []const u8) u8 {
 
 fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
     var archive: ?[]const u8 = null;
+    var expect_raw: ?[]const u8 = null;
     var sig_path: ?[]const u8 = null;
     var allowed_path: ?[]const u8 = null;
     var i: usize = 0;
@@ -2076,7 +2439,9 @@ fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
             i += 1;
             break;
         }
-        if (optionValue(args, &i, "--sig")) |v| {
+        if (optionValue(args, &i, "--expect")) |v| {
+            expect_raw = v;
+        } else if (optionValue(args, &i, "--sig")) |v| {
             sig_path = v;
         } else if (optionValue(args, &i, "--allowed-signers")) |v| {
             allowed_path = v;
@@ -2102,7 +2467,7 @@ fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
         return status_refused;
     }
 
-    const verified = verifyArchiveFile(rc, arch, sig_path, allowed_path, null, null) catch |e| {
+    const verified = verifyArchiveFile(rc, arch, expect_raw, sig_path, allowed_path, null, null) catch |e| {
         err("exec: archive verification failed ({s})", .{@errorName(e)});
         return status_failed;
     };
@@ -2132,4 +2497,25 @@ test "computeClosureId is deterministic and sensitive to entry changes" {
     const h3 = computeClosureId(&b);
     try std.testing.expectEqualStrings(&h1, &h2);
     try std.testing.expect(!std.mem.eql(u8, &h1, &h3));
+}
+
+test "parseExpectDigest normalizes sha256 prefix and rejects bad lengths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hex_upper = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899";
+    const hex_lower = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+    try std.testing.expectEqualStrings(hex_lower, (try parseExpectDigest(a, "sha256:" ++ hex_upper)).?);
+    try std.testing.expectEqualStrings(hex_lower, (try parseExpectDigest(a, hex_lower)).?);
+    try std.testing.expect((try parseExpectDigest(a, "sha256:short")) == null);
+    try std.testing.expect((try parseExpectDigest(a, "not-hex")) == null);
+}
+
+test "findPrefixOffsets locates non-overlapping prefix occurrences" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const offs = try findPrefixOffsets(arena.allocator(), "abc/home/u/eb/bin:/home/u/eb/lib", "/home/u/eb");
+    try std.testing.expectEqual(@as(usize, 2), offs.len);
+    try std.testing.expectEqual(@as(u64, 3), offs[0]);
+    try std.testing.expectEqual(@as(u64, 18), offs[1]);
 }

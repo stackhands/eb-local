@@ -9,6 +9,7 @@ const fsx = common.fsx;
 const proc = common.proc;
 const relocate = common.relocate;
 const config = @import("config.zig");
+const elfcheck = @import("elfcheck.zig");
 const secrets = @import("secrets.zig");
 const closure_sig = @import("closure_sig.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -74,6 +75,23 @@ pub const BaseRef = struct {
     path: []const u8,
 };
 
+/// External path referenced by an ELF `DT_RUNPATH`/`DT_RPATH` outside the
+/// closure prefix, `/cvmfs`, and standard host library paths; must exist at
+/// the destination prefix's host.
+pub const ExternalDep = struct {
+    module: []const u8,
+    file: []const u8,
+    path: []const u8,
+};
+
+/// Non-core host shared library (`DT_NEEDED`) not satisfied inside the closure
+/// or `/cvmfs`; surfaced as a portability warning during planning.
+pub const HostDep = struct {
+    module: []const u8,
+    file: []const u8,
+    soname: []const u8,
+};
+
 /// One installed module digest reported by `eb-local closure have`.
 pub const HaveEntry = struct {
     eessi_version: []const u8,
@@ -109,9 +127,13 @@ pub const Plan = struct {
     nodes: []const ModuleNode,
     delta_required: []const DeltaReq,
     eessi_base_refs: []const BaseRef,
+    external_deps: []const ExternalDep = &.{},
+    host_warnings: []const HostDep = &.{},
     missing: []const []const u8,
     restricted_blocked: []const []const u8,
     source_files: []const []const u8,
+    easystack_yaml: ?[]const u8 = null,
+    input_hashes: ?[]const u8 = null,
     has_modulerc: bool = false,
     used_eb_stack: bool = false,
 };
@@ -121,26 +143,40 @@ pub fn lessThanStr(_: void, lhs: []const u8, rhs: []const u8) bool {
     return std.mem.order(u8, lhs, rhs) == .lt;
 }
 
-/// Discover all EESSI CPU/accelerator target roots under `<prefix>/versions/`.
-/// A target root is any directory under `<prefix>/versions/<ver>/software/linux/...`
-/// that contains a `modules/all` or `software` directory.
+/// Discover all EESSI CPU/accelerator target roots under `<prefix>/versions/`
+/// and dev prefix trees under `<prefix>/dev/<ver>/<target>/`.
+/// A target root is any directory containing `modules/all` or `software`.
 pub fn discoverTrees(a: Allocator, prefix: []const u8) ![]TreeRef {
     var out: std.ArrayList(TreeRef) = .empty;
     errdefer out.deinit(a);
-    const versions_dir = try std.fs.path.join(a, &.{ prefix, "versions" });
-    const vfd = fsx.openDir(fsx.cwd, versions_dir, true) catch return out.toOwnedSlice(a);
-    defer sys.close(vfd);
 
-    var vit = try fsx.DirIter.init(a, vfd);
-    while (try vit.next()) |ve| {
-        const ver_abs = try std.fs.path.join(a, &.{ versions_dir, ve.name });
-        const vst = fsx.statAt(vfd, ve.name, false) catch continue;
-        if (!vst.isDir()) continue;
-        const linux_dir = try std.fs.path.join(a, &.{ ver_abs, "software", "linux" });
-        const lfd = fsx.openDir(fsx.cwd, linux_dir, false) catch continue;
-        defer sys.close(lfd);
-        try walkTargetRoots(a, prefix, ve.name, linux_dir, "", 0, &out);
-    }
+    const versions_dir = try std.fs.path.join(a, &.{ prefix, "versions" });
+    if (fsx.openDir(fsx.cwd, versions_dir, true)) |vfd| {
+        defer sys.close(vfd);
+        var vit = try fsx.DirIter.init(a, vfd);
+        while (try vit.next()) |ve| {
+            const ver_abs = try std.fs.path.join(a, &.{ versions_dir, ve.name });
+            const vst = fsx.statAt(vfd, ve.name, false) catch continue;
+            if (!vst.isDir()) continue;
+            const linux_dir = try std.fs.path.join(a, &.{ ver_abs, "software", "linux" });
+            const lfd = fsx.openDir(fsx.cwd, linux_dir, false) catch continue;
+            sys.close(lfd);
+            try walkTargetRoots(a, prefix, ve.name, linux_dir, "", "versions", true, 0, &out);
+        }
+    } else |_| {}
+
+    // Dev prefixes live under `<prefix>/dev/<ver>/<target>/` (with `modules/all` or `software`).
+    const dev_dir = try std.fs.path.join(a, &.{ prefix, "dev" });
+    if (fsx.openDir(fsx.cwd, dev_dir, true)) |dfd| {
+        defer sys.close(dfd);
+        var dit = try fsx.DirIter.init(a, dfd);
+        while (try dit.next()) |de| {
+            const ver_abs = try std.fs.path.join(a, &.{ dev_dir, de.name });
+            const dst = fsx.statAt(dfd, de.name, false) catch continue;
+            if (!dst.isDir()) continue;
+            try walkTargetRoots(a, prefix, de.name, ver_abs, "", "dev", false, 0, &out);
+        }
+    } else |_| {}
 
     std.mem.sort(TreeRef, out.items, {}, struct {
         fn lt(_: void, x: TreeRef, y: TreeRef) bool {
@@ -156,6 +192,8 @@ fn walkTargetRoots(
     eessi_ver: []const u8,
     abs_dir: []const u8,
     rel_target: []const u8,
+    root_kind: []const u8,
+    has_software_linux: bool,
     depth: usize,
     out: *std.ArrayList(TreeRef),
 ) !void {
@@ -181,7 +219,10 @@ fn walkTargetRoots(
     } else |_| {}
 
     if (rel_target.len > 0 and (has_modules_all or has_software)) {
-        const rel_root = try std.fmt.allocPrint(a, "versions/{s}/software/linux/{s}", .{ eessi_ver, rel_target });
+        const rel_root = if (has_software_linux)
+            try std.fmt.allocPrint(a, "{s}/{s}/software/linux/{s}", .{ root_kind, eessi_ver, rel_target })
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ root_kind, eessi_ver, rel_target });
         try out.append(a, .{
             .eessi_version = try a.dupe(u8, eessi_ver),
             .target = try a.dupe(u8, rel_target),
@@ -197,7 +238,7 @@ fn walkTargetRoots(
         if (!st.isDir()) continue;
         const child_abs = try std.fs.path.join(a, &.{ abs_dir, e.name });
         const child_rel = if (rel_target.len == 0) try a.dupe(u8, e.name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ rel_target, e.name });
-        try walkTargetRoots(a, prefix, eessi_ver, child_abs, child_rel, depth + 1, out);
+        try walkTargetRoots(a, prefix, eessi_ver, child_abs, child_rel, root_kind, has_software_linux, depth + 1, out);
     }
 }
 
@@ -412,6 +453,42 @@ pub fn hashModuleTree(
     return std.fmt.bytesToHex(digest, .lower);
 }
 
+/// Check whether an easyconfig body sets a non-empty Python list assignment
+/// like `sources = ['foo.tar.gz']` (ignores commented lines starting with `#`).
+pub fn hasNonEmptyListAssign(body: []const u8, key: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (!std.mem.startsWith(u8, line, key)) continue;
+        var rest = std.mem.trim(u8, line[key.len..], " \t");
+        if (rest.len == 0 or rest[0] != '=') continue;
+        rest = std.mem.trim(u8, rest[1..], " \t");
+        if (std.mem.startsWith(u8, rest, "[]") or std.mem.startsWith(u8, rest, "()") or std.mem.startsWith(u8, rest, "None")) {
+            return false;
+        }
+        return rest.len > 0;
+    }
+    return false;
+}
+
+/// Check whether `closure.restricted_sources` contains an explicit override
+/// (`!Name` or `allow:Name`, case-insensitive) for `mod_name` or `filename`.
+fn isRestrictedSourceOverridden(pats: []const []const u8, target: []const u8) bool {
+    for (pats) |pat| {
+        const inner = if (std.mem.startsWith(u8, pat, "!"))
+            pat[1..]
+        else if (std.mem.startsWith(u8, pat, "allow:"))
+            pat["allow:".len..]
+        else
+            continue;
+        if (inner.len > 0 and (std.ascii.eqlIgnoreCase(inner, target) or std.mem.indexOf(u8, target, inner) != null)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Check whether `mod_name` or its archived EasyBuild recipe indicates a
 /// licence-restricted package that requires a signed `--grant` to export.
 pub fn checkRestricted(a: Allocator, s: config.Settings, mod_name: []const u8, software_abs: []const u8) !?[]const u8 {
@@ -420,7 +497,10 @@ pub fn checkRestricted(a: Allocator, s: config.Settings, mod_name: []const u8, s
             return try std.fmt.allocPrint(a, "listed in closure.restricted_packages ({s})", .{rp});
         }
     }
-    // Scan `<software_abs>/easybuild/*.eb` for license_file / manual_download markers.
+    const overridden = isRestrictedSourceOverridden(s.closure_restricted_sources.value, mod_name);
+
+    // Scan `<software_abs>/easybuild/*.eb` for license_file / manual_download /
+    // download_instructions markers and site restricted_sources overrides.
     const eb_dir = try std.fs.path.join(a, &.{ software_abs, "easybuild" });
     const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch return null;
     defer sys.close(dfd);
@@ -436,13 +516,37 @@ pub fn checkRestricted(a: Allocator, s: config.Settings, mod_name: []const u8, s
         if (std.mem.indexOf(u8, body, "manual_download") != null) {
             return try std.fmt.allocPrint(a, "easyconfig {s} requires manual_download", .{e.name});
         }
+        if (!overridden and std.mem.indexOf(u8, body, "download_instructions") != null) {
+            return try std.fmt.allocPrint(a, "easyconfig {s} sets download_instructions", .{e.name});
+        }
         for (s.closure_restricted_sources.value) |pat| {
+            if (pat.len == 0 or pat[0] == '!' or std.mem.startsWith(u8, pat, "allow:")) continue;
             if (std.mem.indexOf(u8, body, pat) != null) {
                 return try std.fmt.allocPrint(a, "easyconfig {s} matches closure.restricted_sources ({s})", .{ e.name, pat });
             }
         }
     }
     return null;
+}
+
+/// True when the module's archived `.eb` recipe declares `sources` without
+/// `source_urls` or sets `download_instructions`, unless overridden by a site
+/// `closure.restricted_sources` allow rule (`!Name` / `allow:Name`).
+pub fn hasRestrictedSourceRecipe(a: Allocator, s: config.Settings, mod_name: []const u8, software_abs: []const u8) bool {
+    if (isRestrictedSourceOverridden(s.closure_restricted_sources.value, mod_name)) return false;
+    const eb_dir = std.fs.path.join(a, &.{ software_abs, "easybuild" }) catch return false;
+    const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch return false;
+    defer sys.close(dfd);
+    var it = fsx.DirIter.init(a, dfd) catch return false;
+    while (it.next() catch null) |e| {
+        if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
+        const f = fsx.openRegular(dfd, e.name, false) catch continue;
+        defer sys.close(f.fd);
+        const body = fsx.readAll(a, f.fd, 4 * 1024 * 1024) catch continue;
+        if (std.mem.indexOf(u8, body, "download_instructions") != null) return true;
+        if (hasNonEmptyListAssign(body, "sources") and !hasNonEmptyListAssign(body, "source_urls")) return true;
+    }
+    return false;
 }
 
 /// Verify a signed `--grant` JSON file against `allowed_signers` and check that
@@ -577,41 +681,428 @@ fn isTokenChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == '+' or c == '/' or c == '=';
 }
 
-/// Optional `eb-stack stack order --installed` probe. Returns ordered module
-/// IDs when `eb-stack` is on PATH and succeeds, or null to fall back cleanly
-/// to native Zig Lua/easyconfig dependency resolution.
+const EbStackOrderResult = struct {
+    order: [][]const u8,
+    easystack_yaml: ?[]const u8 = null,
+    input_hashes: ?[]const u8 = null,
+};
+
+/// Invoke `eb-stack stack order --easyconfigs ... --root ... --installed ...
+/// --out ... --hashes-out ... --easystack-out ...` over the archived `.eb`
+/// recipes in `tree`. Returns ordered local module IDs, easystack YAML, and
+/// input hashes when `eb-stack` succeeds, or null to fall back cleanly to
+/// native Zig three-graph dependency resolution.
 fn tryEbStackOrder(
     a: Allocator,
     tree: TreeRef,
+    installed: []const []const u8,
     requested: []const []const u8,
+    base_cvmfs: []const u8,
     path_env: []const u8,
     envp: proc.Envp,
-) ?[][]const u8 {
+) ?EbStackOrderResult {
     const exe = (proc.which(a, "eb-stack", path_env) catch return null) orelse return null;
+
+    const tmp_dir = fsx.mkdtemp(a, "/tmp", "eb-local-order-") catch return null;
+    defer fsx.deleteTree(a, fsx.cwd, tmp_dir) catch {};
+
+    const ec_dir = std.fs.path.join(a, &.{ tmp_dir, "easyconfigs" }) catch return null;
+    {
+        var zb: [sys.path_max:0]u8 = undefined;
+        const z = sys.z(&zb, ec_dir) catch return null;
+        _ = sys.call(linux.mkdirat, .{ linux.AT.FDCWD, z.ptr, @as(u32, 0o700) }) catch return null;
+    }
+
+    var eb_to_mod = std.StringHashMap([]const u8).init(a);
+    defer eb_to_mod.deinit();
+    var ec_count: usize = 0;
+
+    for (installed) |mod_id| {
+        const slash = std.mem.indexOfScalar(u8, mod_id, '/') orelse continue;
+        const name = mod_id[0..slash];
+        const ver = mod_id[slash + 1 ..];
+        const eb_dir = std.fmt.allocPrint(a, "{s}/software/{s}/{s}/easybuild", .{ tree.abs_root, name, ver }) catch continue;
+        const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch continue;
+        defer sys.close(dfd);
+        var it = fsx.DirIter.init(a, dfd) catch continue;
+        while (it.next() catch null) |e| {
+            if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
+            if (eb_to_mod.contains(e.name)) continue;
+            const src_eb = std.fs.path.join(a, &.{ eb_dir, e.name }) catch continue;
+            const dst_eb = std.fs.path.join(a, &.{ ec_dir, e.name }) catch continue;
+            var z1: [sys.path_max:0]u8 = undefined;
+            var z2: [sys.path_max:0]u8 = undefined;
+            const zs = sys.z(&z1, src_eb) catch continue;
+            const zd = sys.z(&z2, dst_eb) catch continue;
+            _ = sys.call(linux.symlinkat, .{ zs.ptr, linux.AT.FDCWD, zd.ptr }) catch continue;
+            eb_to_mod.put(a.dupe(u8, e.name) catch continue, mod_id) catch continue;
+            ec_count += 1;
+        }
+    }
+    if (ec_count == 0) return null;
+
+    const order_out = std.fs.path.join(a, &.{ tmp_dir, "order.txt" }) catch return null;
+    const hashes_out = std.fs.path.join(a, &.{ tmp_dir, "hashes.txt" }) catch return null;
+    const easystack_out = std.fs.path.join(a, &.{ tmp_dir, "easystack.yaml" }) catch return null;
+
     var argv: std.ArrayList([]const u8) = .empty;
-    argv.appendSlice(a, &.{ exe, "stack", "order", "--installed", tree.abs_root }) catch return null;
-    for (requested) |req| argv.append(a, req) catch return null;
+    argv.appendSlice(a, &.{
+        exe,
+        "stack",
+        "order",
+        "--easyconfigs",
+        ec_dir,
+        "--out",
+        order_out,
+        "--hashes-out",
+        hashes_out,
+        "--easystack-out",
+        easystack_out,
+    }) catch return null;
+
+    const base_mods = std.fmt.allocPrint(a, "{s}/{s}/modules/all", .{ base_cvmfs, tree.rel_root }) catch return null;
+    if (fsx.statAt(fsx.cwd, base_mods, true)) |st| {
+        if (st.isDir()) {
+            argv.appendSlice(a, &.{ "--installed", base_mods }) catch return null;
+        }
+    } else |_| {}
+
+    for (requested) |req| {
+        const root_arg = if (std.mem.indexOfScalar(u8, req, '/')) |sl| req[0..sl] else req;
+        argv.appendSlice(a, &.{ "--root", root_arg }) catch return null;
+    }
+
     const r = proc.run(a, exe, argv.items, envp, .{
         .stdout_limit = 4 * 1024 * 1024,
         .stderr_limit = 8192,
         .timeout_ms = 30_000,
     }) catch return null;
     if (r.term.code() != 0) return null;
+
+    const order_file = fsx.openRegular(fsx.cwd, order_out, false) catch return null;
+    defer sys.close(order_file.fd);
+    const order_text = fsx.readAll(a, order_file.fd, 4 * 1024 * 1024) catch return null;
+
     var out: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+    var lines = std.mem.splitScalar(u8, order_text, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
-        if (std.mem.indexOfScalar(u8, line, '/') != null and config.validModule(line)) {
+        const base = std.fs.path.basename(line);
+        if (eb_to_mod.get(base)) |mod_id| {
+            out.append(a, mod_id) catch return null;
+        } else if (std.mem.indexOfScalar(u8, line, '/') != null and config.validModule(line)) {
             out.append(a, a.dupe(u8, line) catch return null) catch return null;
         }
     }
     if (out.items.len == 0) return null;
-    return out.toOwnedSlice(a) catch null;
+
+    const es_yaml: ?[]const u8 = blk: {
+        const ef = fsx.openRegular(fsx.cwd, easystack_out, false) catch break :blk null;
+        defer sys.close(ef.fd);
+        break :blk fsx.readAll(a, ef.fd, 4 * 1024 * 1024) catch null;
+    };
+    const hashes_txt: ?[]const u8 = blk: {
+        const hf = fsx.openRegular(fsx.cwd, hashes_out, false) catch break :blk null;
+        defer sys.close(hf.fd);
+        break :blk fsx.readAll(a, hf.fd, 4 * 1024 * 1024) catch null;
+    };
+
+    return .{
+        .order = out.toOwnedSlice(a) catch return null,
+        .easystack_yaml = es_yaml,
+        .input_hashes = hashes_txt,
+    };
+}
+
+/// `(name, version)` dependency pair extracted from an EasyBuild `.eb` recipe.
+pub const EbDepTuple = struct { name: []const u8, version: []const u8 };
+
+/// Extract `toolchain` and `dependencies` `(name, version)` pairs from an
+/// archived EasyBuild `.eb` recipe (graph 2 of three-graph closure resolution).
+pub fn parseEasyconfigDeps(a: Allocator, eb_text: []const u8) ![]EbDepTuple {
+    var out: std.ArrayList(EbDepTuple) = .empty;
+    errdefer out.deinit(a);
+    var seen = std.StringHashMap(void).init(a);
+    defer seen.deinit();
+
+    // 1. Parse `toolchain = {'name': '...', 'version': '...'}` when not system.
+    if (findAssignValue(eb_text, "toolchain")) |tc_val| {
+        const tc_name = extractQuotedAfterKey(tc_val, "name");
+        const tc_ver = extractQuotedAfterKey(tc_val, "version");
+        if (tc_name != null and tc_ver != null and !std.mem.eql(u8, tc_name.?, "system") and !std.mem.eql(u8, tc_name.?, "dummy")) {
+            const key = try std.fmt.allocPrint(a, "{s}/{s}", .{ tc_name.?, tc_ver.? });
+            if (!seen.contains(key)) {
+                try seen.put(key, {});
+                try out.append(a, .{ .name = try a.dupe(u8, tc_name.?), .version = try a.dupe(u8, tc_ver.?) });
+            }
+        }
+    }
+
+    // 2. Parse `dependencies = [ ('Name', 'Ver', ...), ... ]` (may span multiple lines).
+    if (findBracketBlock(eb_text, "dependencies")) |block| {
+        var i: usize = 0;
+        while (i < block.len) : (i += 1) {
+            if (block[i] != '(') continue;
+            const close = std.mem.indexOfScalarPos(u8, block, i + 1, ')') orelse break;
+            const tup = block[i + 1 .. close];
+            var q1_end: usize = 0;
+            const n_opt = nextQuotedString(tup, 0, &q1_end);
+            var q2_end: usize = 0;
+            const v_opt = if (n_opt != null) nextQuotedString(tup, q1_end, &q2_end) else null;
+            if (n_opt != null and v_opt != null and n_opt.?.len > 0 and v_opt.?.len > 0) {
+                const key = try std.fmt.allocPrint(a, "{s}/{s}", .{ n_opt.?, v_opt.? });
+                if (!seen.contains(key)) {
+                    try seen.put(key, {});
+                    try out.append(a, .{ .name = try a.dupe(u8, n_opt.?), .version = try a.dupe(u8, v_opt.?) });
+                }
+            }
+            i = close;
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn findAssignValue(text: []const u8, key: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (!std.mem.startsWith(u8, line, key)) continue;
+        const rest = std.mem.trim(u8, line[key.len..], " \t");
+        if (rest.len == 0 or rest[0] != '=') continue;
+        return std.mem.trim(u8, rest[1..], " \t");
+    }
+    return null;
+}
+
+fn findBracketBlock(text: []const u8, key: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
+        const raw = text[pos..nl];
+        const trimmed = std.mem.trim(u8, raw, " \t\r");
+        if (trimmed.len > 0 and trimmed[0] != '#' and std.mem.startsWith(u8, trimmed, key)) {
+            const after = std.mem.trim(u8, trimmed[key.len..], " \t");
+            if (after.len > 0 and after[0] == '=') {
+                if (std.mem.indexOfScalarPos(u8, text, pos, '[')) |lb| {
+                    var depth: usize = 0;
+                    var j = lb;
+                    while (j < text.len) : (j += 1) {
+                        if (text[j] == '[') depth += 1 else if (text[j] == ']') {
+                            depth -= 1;
+                            if (depth == 0) return text[lb + 1 .. j];
+                        }
+                    }
+                }
+            }
+        }
+        if (nl == text.len) break;
+        pos = nl + 1;
+    }
+    return null;
+}
+
+fn extractQuotedAfterKey(slice: []const u8, key: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, slice, pos, key)) |idx| {
+        const after_key = idx + key.len;
+        if (std.mem.indexOfScalarPos(u8, slice, after_key, ':')) |colon| {
+            var end: usize = 0;
+            if (nextQuotedString(slice, colon + 1, &end)) |val| return val;
+        }
+        pos = after_key;
+    }
+    return null;
+}
+
+fn nextQuotedString(s: []const u8, start: usize, end_out: *usize) ?[]const u8 {
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '\'' or s[i] == '"') {
+            const q = s[i];
+            const s0 = i + 1;
+            const s1 = std.mem.indexOfScalarPos(u8, s, s0, q) orelse return null;
+            end_out.* = s1 + 1;
+            return s[s0..s1];
+        }
+    }
+    return null;
+}
+
+/// Extract `<Name>/<Version>` from a path of the form `.../software/<Name>/<Ver>[/...]`.
+pub fn extractModuleFromSoftwarePath(a: Allocator, path: []const u8, prefix: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, prefix)) return null;
+    const needle = "/software/";
+    var search_from: usize = prefix.len;
+    while (std.mem.indexOfPos(u8, path, search_from, needle)) |pos| {
+        const rest = path[pos + needle.len ..];
+        // Skip `/software/linux/...` directory segment; we want `<tree>/software/<Name>/<Ver>`.
+        if (std.mem.startsWith(u8, rest, "linux/")) {
+            search_from = pos + needle.len;
+            continue;
+        }
+        const s1 = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+        const name = rest[0..s1];
+        if (name.len == 0) return null;
+        const after = rest[s1 + 1 ..];
+        const s2 = std.mem.indexOfScalar(u8, after, '/') orelse after.len;
+        const ver = after[0..s2];
+        if (ver.len == 0) return null;
+        const mod_id = std.fmt.allocPrint(a, "{s}/{s}", .{ name, ver }) catch return null;
+        if (config.validModule(mod_id)) return mod_id;
+        return null;
+    }
+    return null;
+}
+
+/// Core POSIX/glibc/compiler-runtime SONAMEs always provided by Linux hosts or
+/// the EESSI compatibility layer, excluded from `host_warnings`.
+pub fn isCoreAbiSoname(soname: []const u8) bool {
+    const core_prefixes = [_][]const u8{
+        "libc.so",        "libm.so",        "libmvec.so",
+        "libpthread.so",  "libdl.so",       "librt.so",
+        "ld-linux",       "ld-musl",        "linux-vdso.so",
+        "libgcc_s.so",    "libstdc++.so",   "libresolv.so",
+        "libutil.so",     "libanl.so",      "libcrypt.so",
+        "libnsl.so",      "libatomic.so",   "libgomp.so",
+        "libquadmath.so", "libgfortran.so",
+    };
+    for (core_prefixes) |p| {
+        if (std.mem.startsWith(u8, soname, p)) return true;
+    }
+    return false;
+}
+
+const ElfGraphScan = struct {
+    local_deps: [][]const u8,
+    externals: []ExternalDep,
+    host_libs: []HostDep,
+};
+
+/// Graph 3: scan ELF binaries under `sw_abs` for `DT_RUNPATH`/`DT_RPATH` and
+/// `DT_NEEDED`, classifying edges as local closure members, `/cvmfs` base
+/// paths, external paths, or host shared-library warnings.
+fn scanModuleElfGraph(
+    a: Allocator,
+    prefix: []const u8,
+    base_cvmfs: []const u8,
+    mod_id: []const u8,
+    sw_abs: []const u8,
+    inst_set: *const std.StringHashMap(void),
+) !ElfGraphScan {
+    var local_deps: std.ArrayList([]const u8) = .empty;
+    var externals: std.ArrayList(ExternalDep) = .empty;
+    var host_libs: std.ArrayList(HostDep) = .empty;
+
+    var dep_seen = std.StringHashMap(void).init(a);
+    var ext_seen = std.StringHashMap(void).init(a);
+    var host_seen = std.StringHashMap(void).init(a);
+
+    var stack: std.ArrayList(struct { abs: []const u8, rel: []const u8 }) = .empty;
+    defer stack.deinit(a);
+    if (fsx.statAt(fsx.cwd, sw_abs, false)) |st| {
+        if (st.isDir()) try stack.append(a, .{ .abs = sw_abs, .rel = "" });
+    } else |_| {}
+
+    const own_lib = try std.fs.path.join(a, &.{ sw_abs, "lib" });
+    const own_lib64 = try std.fs.path.join(a, &.{ sw_abs, "lib64" });
+
+    while (stack.pop()) |dir| {
+        const dfd = fsx.openDir(fsx.cwd, dir.abs, false) catch continue;
+        defer sys.close(dfd);
+        var it = try fsx.DirIter.init(a, dfd);
+        while (try it.next()) |e| {
+            const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
+            const c_rel = if (dir.rel.len == 0) try a.dupe(u8, e.name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.rel, e.name });
+            const st = fsx.statAt(dfd, e.name, false) catch continue;
+            if (st.isDir()) {
+                try stack.append(a, .{ .abs = c_abs, .rel = c_rel });
+                continue;
+            }
+            if (!st.isReg() or st.size < 64) continue;
+            const rf = fsx.openRegular(dfd, e.name, false) catch continue;
+            defer sys.close(rf.fd);
+            var hdr: [4]u8 = undefined;
+            const n = sys.read(rf.fd, &hdr) catch continue;
+            if (n < 4 or !std.mem.eql(u8, &hdr, "\x7fELF")) continue;
+            _ = linux.lseek(rf.fd, 0, linux.SEEK.SET);
+            const elf = elfcheck.parse(a, rf.fd) catch continue;
+
+            var search_dirs: std.ArrayList([]const u8) = .empty;
+            try search_dirs.append(a, own_lib);
+            try search_dirs.append(a, own_lib64);
+
+            const origin = std.fs.path.dirname(c_abs) orelse sw_abs;
+            for ([_]?[]const u8{ elf.runpath, elf.rpath }) |rp_opt| {
+                const rp = rp_opt orelse continue;
+                const expanded = elfcheck.expandOrigin(a, rp, origin) catch rp;
+                var parts = std.mem.splitScalar(u8, expanded, ':');
+                while (parts.next()) |raw_p| {
+                    const p = std.mem.trim(u8, raw_p, " \t");
+                    if (p.len == 0) continue;
+                    try search_dirs.append(a, p);
+                    if (std.mem.startsWith(u8, p, prefix)) {
+                        if (extractModuleFromSoftwarePath(a, p, prefix)) |dep_mod| {
+                            if (!std.mem.eql(u8, dep_mod, mod_id) and inst_set.contains(dep_mod) and !dep_seen.contains(dep_mod)) {
+                                try dep_seen.put(dep_mod, {});
+                                try local_deps.append(a, dep_mod);
+                            }
+                        }
+                    } else if (std.mem.startsWith(u8, p, base_cvmfs) or std.mem.startsWith(u8, p, "/cvmfs/")) {
+                        // Satisfied by immutable base EESSI repository.
+                    } else if (elfcheck.isHostPath(p)) {
+                        // Standard host system path; DT_NEEDED flags non-core host libs below.
+                    } else if (p[0] == '/') {
+                        if (!ext_seen.contains(p)) {
+                            const p_dup = try a.dupe(u8, p);
+                            try ext_seen.put(p_dup, {});
+                            try externals.append(a, .{
+                                .module = mod_id,
+                                .file = c_rel,
+                                .path = p_dup,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Classify DT_NEEDED entries not satisfied by closure/EESSI/core ABI as host warnings.
+            for (elf.needed) |soname| {
+                if (isCoreAbiSoname(soname)) continue;
+                var found = false;
+                for (search_dirs.items) |sd| {
+                    const cand = std.fs.path.join(a, &.{ sd, soname }) catch continue;
+                    if (fsx.statAt(fsx.cwd, cand, true)) |_| {
+                        found = true;
+                        break;
+                    } else |_| {}
+                }
+                if (!found and !host_seen.contains(soname)) {
+                    const s_dup = try a.dupe(u8, soname);
+                    try host_seen.put(s_dup, {});
+                    try host_libs.append(a, .{
+                        .module = mod_id,
+                        .file = c_rel,
+                        .soname = s_dup,
+                    });
+                }
+            }
+        }
+    }
+
+    return .{
+        .local_deps = try local_deps.toOwnedSlice(a),
+        .externals = try externals.toOwnedSlice(a),
+        .host_libs = try host_libs.toOwnedSlice(a),
+    };
 }
 
 /// Resolve a full topological closure plan for `requested` modules (or all
-/// installed modules when `requested.len == 0`) inside `prefix`.
+/// installed modules when `requested.len == 0`) inside `prefix` across all
+/// three dependency graphs: Lua modulefiles, `easybuild/*.eb` records (via
+/// `eb-stack stack order --installed --hashes-out --easystack-out` when on
+/// PATH), and ELF `DT_RUNPATH`/`DT_RPATH`/`DT_NEEDED` headers.
 pub fn buildPlan(
     a: Allocator,
     s: config.Settings,
@@ -635,10 +1126,14 @@ pub fn buildPlan(
     var nodes: std.ArrayList(ModuleNode) = .empty;
     var delta_reqs: std.ArrayList(DeltaReq) = .empty;
     var base_refs: std.ArrayList(BaseRef) = .empty;
+    var external_deps: std.ArrayList(ExternalDep) = .empty;
+    var host_warnings: std.ArrayList(HostDep) = .empty;
     var missing: std.ArrayList([]const u8) = .empty;
     var restricted_blocked: std.ArrayList([]const u8) = .empty;
     var has_modulerc = false;
     var used_eb_stack = false;
+    var easystack_yaml: ?[]const u8 = null;
+    var input_hashes: ?[]const u8 = null;
 
     const base_cvmfs = eessi_base_root orelse "/cvmfs/software.eessi.io";
 
@@ -662,7 +1157,6 @@ pub fn buildPlan(
                 if (inst_set.contains(req)) {
                     try roots.append(a, req);
                 } else {
-                    // Allow matching by package name alone (e.g. "GSL" matches "GSL/2.8-...").
                     const prefix_slash = try std.fmt.allocPrint(a, "{s}/", .{req});
                     var matched_any = false;
                     for (installed) |m| {
@@ -678,16 +1172,18 @@ pub fn buildPlan(
             }
         }
 
-        // Optional `eb-stack` order hint (only when all returned items exist locally).
+        // Optional `eb-stack stack order --installed --hashes-out --easystack-out` probe.
         var ordered: std.ArrayList([]const u8) = .empty;
         var visited = std.StringHashMap(void).init(a);
         var base_seen = std.StringHashMap(void).init(a);
         var miss_seen = std.StringHashMap(void).init(a);
 
         if (roots.items.len > 0) {
-            if (tryEbStackOrder(a, tree, roots.items, path_env, envp)) |eb_ord| {
+            if (tryEbStackOrder(a, tree, installed, roots.items, base_cvmfs, path_env, envp)) |eb_res| {
                 used_eb_stack = true;
-                for (eb_ord) |m| {
+                if (easystack_yaml == null) easystack_yaml = eb_res.easystack_yaml;
+                if (input_hashes == null) input_hashes = eb_res.input_hashes;
+                for (eb_res.order) |m| {
                     if (inst_set.contains(m) and !visited.contains(m)) {
                         try visited.put(m, {});
                         try ordered.append(a, m);
@@ -696,20 +1192,27 @@ pub fn buildPlan(
             }
         }
 
-        // Native Zig DFS topological traversal (guarantees full closure even without eb-stack).
+        // Native Zig three-graph DFS (Lua modulefiles + easybuild/*.eb + ELF RUNPATH/NEEDED).
+        // Guarantees full transitive closure even without eb-stack or when Lua omits an ELF dep.
+        var dfs_done = std.StringHashMap(void).init(a);
         for (roots.items) |r| {
             try dfsVisit(
                 a,
+                prefix,
                 tree,
                 r,
                 base_cvmfs,
+                installed,
                 &inst_set,
+                &dfs_done,
                 &visited,
                 &ordered,
                 &base_seen,
                 &base_refs,
                 &miss_seen,
                 &missing,
+                &external_deps,
+                &host_warnings,
             );
         }
 
@@ -756,14 +1259,8 @@ pub fn buildPlan(
             else |_|
                 relocate.ScanReport{};
 
-            // Parse direct deps from Lua modulefile for manifest provenance.
-            var deps: [][]const u8 = &.{};
-            if (fsx.openRegular(fsx.cwd, mf_abs, false)) |mf| {
-                defer sys.close(mf.fd);
-                if (fsx.readAll(a, mf.fd, 4 * 1024 * 1024)) |txt| {
-                    deps = parseLuaModuleDeps(a, txt) catch &.{};
-                } else |_| {}
-            } else |_| {}
+            // Gather direct deps from Lua + easybuild/*.eb + ELF RUNPATH for manifest provenance.
+            const deps = try collectDirectModuleDeps(a, prefix, base_cvmfs, tree, mod_id, sw_abs, mf_abs, installed, &inst_set);
 
             const cat_links = try findCategoryLinks(a, tree, name, ver);
             const restricted_why = try checkRestricted(a, s, name, sw_abs);
@@ -797,12 +1294,12 @@ pub fn buildPlan(
         }
     }
 
-    // Collect matching source files under `<prefix>/sources/` when present.
+    // Collect matching unrestricted source files under `<prefix>/sources/` when present.
     var sources_list: std.ArrayList([]const u8) = .empty;
     const sources_dir = try std.fs.path.join(a, &.{ prefix, "sources" });
     if (fsx.statAt(fsx.cwd, sources_dir, false)) |st| {
         if (st.isDir()) {
-            try collectMatchingSources(a, sources_dir, nodes.items, s.closure_restricted_sources.value, &sources_list);
+            try collectMatchingSources(a, s, sources_dir, nodes.items, &sources_list);
         }
     } else |_| {}
     std.mem.sort([]const u8, sources_list.items, {}, lessThanStr);
@@ -814,28 +1311,138 @@ pub fn buildPlan(
         .nodes = try nodes.toOwnedSlice(a),
         .delta_required = try delta_reqs.toOwnedSlice(a),
         .eessi_base_refs = try base_refs.toOwnedSlice(a),
+        .external_deps = try external_deps.toOwnedSlice(a),
+        .host_warnings = try host_warnings.toOwnedSlice(a),
         .missing = try missing.toOwnedSlice(a),
         .restricted_blocked = try restricted_blocked.toOwnedSlice(a),
         .source_files = try sources_list.toOwnedSlice(a),
+        .easystack_yaml = easystack_yaml,
+        .input_hashes = input_hashes,
         .has_modulerc = has_modulerc,
         .used_eb_stack = used_eb_stack,
     };
 }
 
+/// Match an `(name, version)` tuple from an `.eb` recipe against installed local
+/// modules or base EESSI modules.
+fn resolveEbDepModule(
+    a: Allocator,
+    tree: TreeRef,
+    base_cvmfs: []const u8,
+    dep: EbDepTuple,
+    installed: []const []const u8,
+    inst_set: *const std.StringHashMap(void),
+) !?[]const u8 {
+    const exact = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep.name, dep.version });
+    if (inst_set.contains(exact)) return exact;
+    const prefix_dash = try std.fmt.allocPrint(a, "{s}/{s}-", .{ dep.name, dep.version });
+    for (installed) |cand| {
+        if (std.mem.startsWith(u8, cand, prefix_dash)) return cand;
+    }
+    // Check base EESSI module tree.
+    const base_exact = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ base_cvmfs, tree.rel_root, dep.name, dep.version });
+    if (fsx.statAt(fsx.cwd, base_exact, true)) |_| return exact else |_| {}
+    const base_dir = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}", .{ base_cvmfs, tree.rel_root, dep.name });
+    if (fsx.openDir(fsx.cwd, base_dir, true)) |dfd| {
+        defer sys.close(dfd);
+        const ver_dash = try std.fmt.allocPrint(a, "{s}-", .{dep.version});
+        var it = try fsx.DirIter.init(a, dfd);
+        while (try it.next()) |e| {
+            if (!std.mem.endsWith(u8, e.name, ".lua")) continue;
+            const v = e.name[0 .. e.name.len - ".lua".len];
+            if (std.mem.startsWith(u8, v, ver_dash)) {
+                return try std.fmt.allocPrint(a, "{s}/{s}", .{ dep.name, v });
+            }
+        }
+    } else |_| {}
+    return null;
+}
+
+/// Collect direct dependencies across all three graphs (Lua modulefile,
+/// `easybuild/*.eb`, and ELF `DT_RUNPATH`/`DT_RPATH`).
+fn collectDirectModuleDeps(
+    a: Allocator,
+    prefix: []const u8,
+    base_cvmfs: []const u8,
+    tree: TreeRef,
+    mod_id: []const u8,
+    sw_abs: []const u8,
+    mf_abs: []const u8,
+    installed: []const []const u8,
+    inst_set: *const std.StringHashMap(void),
+) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var seen = std.StringHashMap(void).init(a);
+
+    // Graph 1: Lua modulefile `depends_on` / `load` / `always_load`.
+    if (fsx.openRegular(fsx.cwd, mf_abs, false)) |mf| {
+        defer sys.close(mf.fd);
+        if (fsx.readAll(a, mf.fd, 4 * 1024 * 1024)) |txt| {
+            for (parseLuaModuleDeps(a, txt) catch &.{}) |d| {
+                if (!seen.contains(d)) {
+                    try seen.put(d, {});
+                    try out.append(a, d);
+                }
+            }
+        } else |_| {}
+    } else |_| {}
+
+    // Graph 2: archived `easybuild/*.eb` toolchain & dependencies.
+    const eb_dir = try std.fs.path.join(a, &.{ sw_abs, "easybuild" });
+    if (fsx.openDir(fsx.cwd, eb_dir, false)) |dfd| {
+        defer sys.close(dfd);
+        var it = try fsx.DirIter.init(a, dfd);
+        while (try it.next()) |e| {
+            if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
+            const f = fsx.openRegular(dfd, e.name, false) catch continue;
+            defer sys.close(f.fd);
+            const body = fsx.readAll(a, f.fd, 4 * 1024 * 1024) catch continue;
+            for (parseEasyconfigDeps(a, body) catch &.{}) |tup| {
+                if (try resolveEbDepModule(a, tree, base_cvmfs, tup, installed, inst_set)) |resolved| {
+                    if (!std.mem.eql(u8, resolved, mod_id) and !seen.contains(resolved)) {
+                        try seen.put(resolved, {});
+                        try out.append(a, resolved);
+                    }
+                }
+            }
+        }
+    } else |_| {}
+
+    // Graph 3: ELF DT_RUNPATH/DT_RPATH local module edges.
+    const elf_scan = scanModuleElfGraph(a, prefix, base_cvmfs, mod_id, sw_abs, inst_set) catch ElfGraphScan{
+        .local_deps = &.{},
+        .externals = &.{},
+        .host_libs = &.{},
+    };
+    for (elf_scan.local_deps) |d| {
+        if (!seen.contains(d)) {
+            try seen.put(d, {});
+            try out.append(a, d);
+        }
+    }
+
+    return out.toOwnedSlice(a);
+}
+
 fn dfsVisit(
     a: Allocator,
+    prefix: []const u8,
     tree: TreeRef,
     mod_id: []const u8,
     base_cvmfs: []const u8,
+    installed: []const []const u8,
     inst_set: *const std.StringHashMap(void),
+    dfs_done: *std.StringHashMap(void),
     visited: *std.StringHashMap(void),
     ordered: *std.ArrayList([]const u8),
     base_seen: *std.StringHashMap(void),
     base_refs: *std.ArrayList(BaseRef),
     miss_seen: *std.StringHashMap(void),
     missing: *std.ArrayList([]const u8),
+    external_deps: *std.ArrayList(ExternalDep),
+    host_warnings: *std.ArrayList(HostDep),
 ) !void {
-    if (visited.contains(mod_id)) return;
+    if (dfs_done.contains(mod_id)) return;
     if (!inst_set.contains(mod_id)) {
         // Check if satisfied by base EESSI installation.
         const slash = std.mem.indexOfScalar(u8, mod_id, '/') orelse return;
@@ -861,33 +1468,63 @@ fn dfsVisit(
         return;
     }
 
-    try visited.put(mod_id, {});
+    try dfs_done.put(mod_id, {});
     const slash = std.mem.indexOfScalar(u8, mod_id, '/') orelse return;
     const name = mod_id[0..slash];
     const ver = mod_id[slash + 1 ..];
+    const sw_abs = try std.fs.path.join(a, &.{ tree.abs_root, "software", name, ver });
     const mf_abs = try std.fmt.allocPrint(a, "{s}/modules/all/{s}/{s}.lua", .{ tree.abs_root, name, ver });
-    if (fsx.openRegular(fsx.cwd, mf_abs, false)) |mf| {
-        defer sys.close(mf.fd);
-        if (fsx.readAll(a, mf.fd, 4 * 1024 * 1024)) |txt| {
-            const deps = parseLuaModuleDeps(a, txt) catch &.{};
-            for (deps) |dep| {
-                try dfsVisit(a, tree, dep, base_cvmfs, inst_set, visited, ordered, base_seen, base_refs, miss_seen, missing);
-            }
-        } else |_| {}
-    } else |_| {}
-    try ordered.append(a, mod_id);
+
+    // Record ELF external paths and host library warnings while gathering edges.
+    const elf_scan = scanModuleElfGraph(a, prefix, base_cvmfs, mod_id, sw_abs, inst_set) catch ElfGraphScan{
+        .local_deps = &.{},
+        .externals = &.{},
+        .host_libs = &.{},
+    };
+    try external_deps.appendSlice(a, elf_scan.externals);
+    try host_warnings.appendSlice(a, elf_scan.host_libs);
+
+    const direct_deps = try collectDirectModuleDeps(a, prefix, base_cvmfs, tree, mod_id, sw_abs, mf_abs, installed, inst_set);
+    for (direct_deps) |dep| {
+        try dfsVisit(
+            a,
+            prefix,
+            tree,
+            dep,
+            base_cvmfs,
+            installed,
+            inst_set,
+            dfs_done,
+            visited,
+            ordered,
+            base_seen,
+            base_refs,
+            miss_seen,
+            missing,
+            external_deps,
+            host_warnings,
+        );
+    }
+    if (!visited.contains(mod_id)) {
+        try visited.put(mod_id, {});
+        try ordered.append(a, mod_id);
+    }
 }
 
 fn collectMatchingSources(
     a: Allocator,
+    s: config.Settings,
     sources_dir: []const u8,
     nodes: []const ModuleNode,
-    restricted_pats: []const []const u8,
     out: *std.ArrayList([]const u8),
 ) !void {
+    const restricted_pats = s.closure_restricted_sources.value;
     // EasyBuild stores sources under `sources/<first_letter>/<Name>/...`.
     for (nodes) |n| {
         if (n.name.len == 0) continue;
+        // Skip sources whose recipe declares no `source_urls` or sets `download_instructions`
+        // unless overridden by a site `!Name` / `allow:Name` entry in `closure.restricted_sources`.
+        if (hasRestrictedSourceRecipe(a, s, n.name, n.software_abs)) continue;
         const first = [_]u8{std.ascii.toLower(n.name[0])};
         const pkg_dir = try std.fs.path.join(a, &.{ sources_dir, &first, n.name });
         const dfd = fsx.openDir(fsx.cwd, pkg_dir, false) catch continue;
@@ -896,14 +1533,17 @@ fn collectMatchingSources(
         while (try it.next()) |e| {
             const st = fsx.statAt(dfd, e.name, false) catch continue;
             if (!st.isReg()) continue;
-            var blocked = false;
-            for (restricted_pats) |pat| {
-                if (std.mem.indexOf(u8, e.name, pat) != null) {
-                    blocked = true;
-                    break;
+            if (!isRestrictedSourceOverridden(restricted_pats, e.name)) {
+                var blocked = false;
+                for (restricted_pats) |pat| {
+                    if (pat.len == 0 or pat[0] == '!' or std.mem.startsWith(u8, pat, "allow:")) continue;
+                    if (std.mem.indexOf(u8, e.name, pat) != null) {
+                        blocked = true;
+                        break;
+                    }
                 }
+                if (blocked) continue;
             }
-            if (blocked) continue;
             const rel = try std.fmt.allocPrint(a, "sources/{s}/{s}/{s}", .{ &first, n.name, e.name });
             try out.append(a, rel);
         }
@@ -1010,4 +1650,56 @@ test "verifyGrant checks signature, expiry, and package coverage" {
     try std.testing.expectEqualStrings("alice@site.example", ok.grantee);
     try std.testing.expectError(error.GrantExpired, verifyGrant(a, json, allowed, &.{"ORCA"}, "2028-01-01T00:00:00Z"));
     try std.testing.expectError(error.GrantDoesNotCoverPackage, verifyGrant(a, json, allowed, &.{"VASP"}, "2026-12-08T12:00:00Z"));
+}
+
+test "parseEasyconfigDeps reads toolchain and multi-line dependencies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const eb =
+        \\easyblock = 'ConfigureMake'
+        \\name = 'App'
+        \\version = '2.0'
+        \\toolchain = {'name': 'GCCcore', 'version': '15.2.0'}
+        \\dependencies = [
+        \\    ('zlib', '1.3.1'),
+        \\    ('LibA', '1.0', '-extra'),
+        \\]
+    ;
+    const deps = try parseEasyconfigDeps(arena.allocator(), eb);
+    try std.testing.expectEqual(@as(usize, 3), deps.len);
+    try std.testing.expectEqualStrings("GCCcore", deps[0].name);
+    try std.testing.expectEqualStrings("15.2.0", deps[0].version);
+    try std.testing.expectEqualStrings("zlib", deps[1].name);
+    try std.testing.expectEqualStrings("1.3.1", deps[1].version);
+    try std.testing.expectEqualStrings("LibA", deps[2].name);
+    try std.testing.expectEqualStrings("1.0", deps[2].version);
+}
+
+test "hasNonEmptyListAssign detects missing source_urls" {
+    const restricted_eb =
+        \\name = 'VASP'
+        \\sources = ['vasp.6.4.2.tgz']
+        \\# source_urls = ['https://example.invalid']
+    ;
+    try std.testing.expect(hasNonEmptyListAssign(restricted_eb, "sources"));
+    try std.testing.expect(!hasNonEmptyListAssign(restricted_eb, "source_urls"));
+
+    const open_eb =
+        \\name = 'zlib'
+        \\sources = ['zlib-1.3.1.tar.gz']
+        \\source_urls = ['https://zlib.net']
+    ;
+    try std.testing.expect(hasNonEmptyListAssign(open_eb, "sources"));
+    try std.testing.expect(hasNonEmptyListAssign(open_eb, "source_urls"));
+}
+
+test "extractModuleFromSoftwarePath parses local software paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const pfx = "/home/u/eessi";
+    const path = "/home/u/eessi/versions/2026.06/software/linux/x86_64/amd/zen4/software/LibA/1.0-GCCcore-15.2.0/lib";
+    try std.testing.expectEqualStrings("LibA/1.0-GCCcore-15.2.0", extractModuleFromSoftwarePath(arena.allocator(), path, pfx).?);
+    try std.testing.expect(extractModuleFromSoftwarePath(arena.allocator(), "/opt/vendor/lib", pfx) == null);
+    try std.testing.expect(isCoreAbiSoname("libc.so.6"));
+    try std.testing.expect(!isCoreAbiSoname("libcuda.so.1"));
 }

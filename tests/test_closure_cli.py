@@ -244,13 +244,18 @@ class ClosureCliTests(unittest.TestCase):
             self.assertNotIn("secretpass", body)
             self.assertIn("redacted by eb-local", body)
 
-        # 4. Verify archive succeeds and tampering is caught.
-        ver = self.run_eb(["closure", "verify", str(arc1), "--json"])
+        # 4. Verify archive succeeds (including --expect) and tampering / mismatch is caught.
+        ver = self.run_eb(["closure", "verify", str(arc1), "--expect", f"sha256:{exp1_doc['closure_id']}", "--json"])
         self.assertEqual(ver.returncode, 0, ver.stderr)
         ver_doc = json.loads(ver.stdout.strip())
         validate_schema_basic(ver_doc, "closure-verify.schema.json")
         self.assertTrue(ver_doc["ok"])
+        self.assertTrue(ver_doc["expect_verified"])
         self.assertEqual(ver_doc["closure_id"], exp1_doc["closure_id"])
+
+        ver_mismatch = self.run_eb(["closure", "verify", str(arc1), "--expect", "sha256:" + "0" * 64, "--json"])
+        self.assertEqual(ver_mismatch.returncode, 1)
+        self.assertEqual(json.loads(ver_mismatch.stdout.strip())["error_code"], "ExpectDigestMismatch")
 
         tampered = self.root / "tampered.tar.gz"
         raw = bytearray(arc1.read_bytes())
@@ -260,10 +265,18 @@ class ClosureCliTests(unittest.TestCase):
         self.assertNotEqual(ver_bad.returncode, 0)
         self.assertFalse(json.loads(ver_bad.stdout.strip())["ok"])
 
-        # 5. Import into a SHORTER destination prefix -> rewrites text, drops __pycache__, relocates ELF!
+        # 5. Unverified import without --expect or allowed_signers MUST be refused (exit 2).
         short_dst = self.root / "dst"
         short_dst.mkdir()
-        imp = self.run_eb(["closure", "import", str(arc1), "--json"], prefix=short_dst)
+        unverified = self.run_eb(["closure", "import", str(arc1)], prefix=short_dst)
+        self.assertEqual(unverified.returncode, 2)
+        self.assertIn("--expect", unverified.stderr)
+
+        # Import with --expect sha256:ID into a SHORTER destination prefix -> rewrites text, drops __pycache__, relocates ELF!
+        imp = self.run_eb(
+            ["closure", "import", str(arc1), "--expect", f"sha256:{exp1_doc['closure_id']}", "--json"],
+            prefix=short_dst,
+        )
         self.assertEqual(imp.returncode, 0, imp.stderr)
         imp_doc = json.loads(imp.stdout.strip())
         validate_schema_basic(imp_doc, "closure-import.schema.json")
@@ -290,25 +303,73 @@ class ClosureCliTests(unittest.TestCase):
             self.assertEqual(run_elf.returncode, 0, run_elf.stderr)
             self.assertIn("hello-from-elf", run_elf.stdout)
 
-        # 6. Collision without --force is refused; --force swaps atomically.
-        imp_col = self.run_eb(["closure", "import", str(arc1)], prefix=short_dst)
-        self.assertEqual(imp_col.returncode, 2)
-        imp_force = self.run_eb(["closure", "import", str(arc1), "--force", "--json"], prefix=short_dst)
-        self.assertEqual(imp_force.returncode, 0, imp_force.stderr)
+        # 6a. Idempotency: importing the exact same relocated archive twice does nothing!
+        imp_again = self.run_eb(
+            ["closure", "import", str(arc1), "--expect", f"sha256:{exp1_doc['closure_id']}", "--json"],
+            prefix=short_dst,
+        )
+        self.assertEqual(imp_again.returncode, 0, imp_again.stderr)
+        again_doc = json.loads(imp_again.stdout.strip())
+        self.assertEqual(again_doc["imported"], [])
+        self.assertEqual(again_doc["skipped"], ["LibA/1.0-GCCcore-15.2.0", "App/2.0-GCCcore-15.2.0"])
 
-        # 7. Closure list reports receipt matching closure-list.schema.json.
+        # 6b. Collision with a DIFFERENT closure without --force is refused; --force swaps atomically!
+        (sw_app / "bin" / "extra-marker").write_text("v2\n")
+        arc_v2 = self.root / "app-v2.tar.gz"
+        exp_v2 = self.run_eb(
+            ["closure", "export", "App/2.0-GCCcore-15.2.0", "-o", str(arc_v2), "--json"],
+            extra_env={"EESSI_CVMFS_REPO": str(base_cvmfs)},
+        )
+        self.assertEqual(exp_v2.returncode, 0, exp_v2.stderr)
+        v2_id = json.loads(exp_v2.stdout.strip())["closure_id"]
+        self.assertNotEqual(v2_id, exp1_doc["closure_id"])
+
+        imp_col = self.run_eb(["closure", "import", str(arc_v2), "--expect", f"sha256:{v2_id}"], prefix=short_dst)
+        self.assertEqual(imp_col.returncode, 2)
+        imp_force = self.run_eb(
+            ["closure", "import", str(arc_v2), "--expect", f"sha256:{v2_id}", "--force", "--json"],
+            prefix=short_dst,
+        )
+        self.assertEqual(imp_force.returncode, 0, imp_force.stderr)
+        self.assertTrue((dst_tree / "software/App/2.0-GCCcore-15.2.0/bin/extra-marker").exists())
+
+        # 6c. `closure verify` rechecks an installed import and catches post-import tampering!
+        ver_inst = self.run_eb(["closure", "verify", "--installed", v2_id, "--json"], prefix=short_dst)
+        self.assertEqual(ver_inst.returncode, 0, ver_inst.stderr)
+        vinst_doc = json.loads(ver_inst.stdout.strip())
+        validate_schema_basic(vinst_doc, "closure-verify.schema.json")
+        self.assertTrue(vinst_doc["ok"])
+        self.assertTrue(vinst_doc["installed"])
+
+        ver_noarg = self.run_eb(["closure", "verify", "--json"], prefix=short_dst)
+        self.assertEqual(ver_noarg.returncode, 0, ver_noarg.stderr)
+        self.assertTrue(json.loads(ver_noarg.stdout.strip())["ok"])
+
+        # Remove a modulefile to verify installed check catches tampering!
+        mf_dst = dst_tree / "modules/all/App/2.0-GCCcore-15.2.0.lua"
+        mf_backup = mf_dst.read_text()
+        mf_dst.unlink()
+        ver_broken = self.run_eb(["closure", "verify", "--installed", v2_id, "--json"], prefix=short_dst)
+        self.assertEqual(ver_broken.returncode, 1)
+        self.assertFalse(json.loads(ver_broken.stdout.strip())["ok"])
+        mf_dst.write_text(mf_backup)
+
+        # 7. Closure list reports receipts matching closure-list.schema.json.
         lst = self.run_eb(["closure", "list", "--json"], prefix=short_dst)
         self.assertEqual(lst.returncode, 0, lst.stderr)
         lst_doc = json.loads(lst.stdout.strip())
         validate_schema_basic(lst_doc, "closure-list.schema.json")
-        self.assertEqual(len(lst_doc["closures"]), 1)
-        self.assertEqual(lst_doc["closures"][0]["closure_id"], exp1_doc["closure_id"])
+        self.assertGreaterEqual(len(lst_doc["closures"]), 1)
+        self.assertIn(v2_id, [c["closure_id"] for c in lst_doc["closures"]])
 
         # 8. Longer destination prefix with ELF binary prefix refs is refused in --mode rewrite!
         if has_elf:
             long_dst = self.root / ("x" * (len(self.src_prefix.name) + 40))
             long_dst.mkdir()
-            imp_long = self.run_eb(["closure", "import", str(arc1), "--mode", "rewrite"], prefix=long_dst)
+            imp_long = self.run_eb(
+                ["closure", "import", str(arc1), "--expect", f"sha256:{exp1_doc['closure_id']}", "--mode", "rewrite"],
+                prefix=long_dst,
+            )
             self.assertEqual(imp_long.returncode, 2)
             self.assertIn("longer than source prefix", imp_long.stderr)
 
@@ -343,14 +404,15 @@ class ClosureCliTests(unittest.TestCase):
         self.assertEqual(exp_doc["delta_skipped"], 1)
 
         # Importing delta into an EMPTY destination must fail because LibBase/1.0 prerequisite is missing!
+        delta_id = exp_doc["closure_id"]
         empty_dst = self.root / "empty_dst"
         empty_dst.mkdir()
-        fail_imp = self.run_eb(["closure", "import", str(delta_arc)], prefix=empty_dst)
+        fail_imp = self.run_eb(["closure", "import", str(delta_arc), "--expect", f"sha256:{delta_id}"], prefix=empty_dst)
         self.assertEqual(fail_imp.returncode, 2)
         self.assertIn("delta prerequisite", fail_imp.stderr)
 
         # Importing delta into dst_have_prefix (which satisfies LibBase/1.0) succeeds!
-        ok_imp = self.run_eb(["closure", "import", str(delta_arc), "--json"], prefix=dst_have_prefix)
+        ok_imp = self.run_eb(["closure", "import", str(delta_arc), "--expect", f"sha256:{delta_id}", "--json"], prefix=dst_have_prefix)
         self.assertEqual(ok_imp.returncode, 0, ok_imp.stderr)
         self.assertEqual(json.loads(ok_imp.stdout.strip())["imported"], ["TopApp/2.0"])
 
@@ -414,6 +476,13 @@ class ClosureCliTests(unittest.TestCase):
         self.assertTrue(vdoc["sig_verified"])
         self.assertEqual(vdoc["signer"], "admin@site.example")
 
+        # Signed import succeeds with allowed_signers even without --expect!
+        signed_dst = self.root / "dst_signed"
+        signed_dst.mkdir()
+        imp_signed = self.run_eb(["closure", "import", str(arc), "--json"], prefix=signed_dst, site_cfg=site_cfg)
+        self.assertEqual(imp_signed.returncode, 0, imp_signed.stderr)
+        self.assertEqual(json.loads(imp_signed.stdout.strip())["imported"], ["ORCA/6.0.1"])
+
     def test_promote_to_project_dir_and_refuse_world_writable(self):
         make_module(self.src_prefix, "ToolX", "3.1")
         proj = self.root / "proj"
@@ -427,6 +496,17 @@ class ClosureCliTests(unittest.TestCase):
         self.assertEqual(pdoc["imported"], ["ToolX/3.1"])
         self.assertTrue((proj / "versions" / EESSI_VER / "software" / "linux" / TARGET / "modules/all/ToolX/3.1.lua").exists())
 
+        # `--project DIR` alias works identically and is idempotent on re-promote!
+        proj2 = self.root / "proj2"
+        proj2.mkdir()
+        os.chmod(proj2, 0o2770)
+        pro2 = self.run_eb(["closure", "promote", "ToolX/3.1", "--project", str(proj2), "--json"])
+        self.assertEqual(pro2.returncode, 0, pro2.stderr)
+        self.assertEqual(json.loads(pro2.stdout.strip())["imported"], ["ToolX/3.1"])
+        pro2_again = self.run_eb(["closure", "promote", "ToolX/3.1", "--project", str(proj2), "--json"])
+        self.assertEqual(pro2_again.returncode, 0, pro2_again.stderr)
+        self.assertEqual(json.loads(pro2_again.stdout.strip())["imported"], [])
+
         # World-writable project directory must be refused.
         bad_proj = self.root / "bad_proj"
         bad_proj.mkdir()
@@ -434,6 +514,99 @@ class ClosureCliTests(unittest.TestCase):
         bad = self.run_eb(["closure", "promote", "ToolX/3.1", "--to", str(bad_proj)])
         self.assertEqual(bad.returncode, 2)
         self.assertIn("world-writable", bad.stderr)
+
+    def test_three_graph_resolution_restricted_sources_and_no_flags(self):
+        # 1. Graph 2 (easybuild/*.eb) dependency edge when Lua modulefile omits depends_on!
+        make_module(self.src_prefix, "EbDep", "1.0-GCCcore-15.2.0")
+        # 2. Graph 3 (ELF DT_RUNPATH) dependency edge when Lua + .eb both omit it!
+        make_module(self.src_prefix, "ElfDep", "1.0-GCCcore-15.2.0")
+        sw_top, _ = make_module(
+            self.src_prefix,
+            "TopThree",
+            "3.0-GCCcore-15.2.0",
+            deps=(),
+            eb_text=(
+                "easyblock = 'ConfigureMake'\n"
+                "name = 'TopThree'\n"
+                "version = '3.0'\n"
+                "dependencies = [('EbDep', '1.0')]\n"
+                "sources = ['topthree-3.0.tar.gz']\n"
+                "source_urls = ['https://example.invalid/topthree']\n"
+            ),
+        )
+        elf_dep_lib = (
+            self.src_prefix
+            / "versions"
+            / EESSI_VER
+            / "software"
+            / "linux"
+            / TARGET
+            / "software"
+            / "ElfDep"
+            / "1.0-GCCcore-15.2.0"
+            / "lib"
+        )
+        ext_dir = self.root / "ext_vendor_lib"
+        ext_dir.mkdir()
+        has_elf = build_tiny_elf(sw_top / "bin" / "top-bin", f"{elf_dep_lib}:{ext_dir}")
+
+        plan_r = self.run_eb(["closure", "plan", "TopThree/3.0-GCCcore-15.2.0", "--no-sources", "--no-logs", "--json"])
+        self.assertEqual(plan_r.returncode, 0, plan_r.stderr)
+        pdoc = json.loads(plan_r.stdout.strip())
+        validate_schema_basic(pdoc, "closure-plan.schema.json")
+        mod_ids = [m["id"] for m in pdoc["modules"]]
+        self.assertIn("EbDep/1.0-GCCcore-15.2.0", mod_ids)
+        self.assertIn("TopThree/3.0-GCCcore-15.2.0", mod_ids)
+        if has_elf:
+            self.assertIn("ElfDep/1.0-GCCcore-15.2.0", mod_ids)
+            self.assertEqual([e["path"] for e in pdoc["external_deps"]], [str(ext_dir)])
+
+        # 3. Export with --no-sources --no-logs succeeds and records prefix_offsets in manifest!
+        arc = self.root / "three.tar.gz"
+        exp = self.run_eb(["closure", "export", "TopThree/3.0-GCCcore-15.2.0", "-o", str(arc), "--no-sources", "--no-logs", "--json"])
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        exp_doc = json.loads(exp.stdout.strip())
+        with tarfile.open(arc, "r:gz") as tf:
+            manifest = json.loads(tf.extractfile("closure-manifest.json").read().decode())
+            validate_schema_basic(manifest, "closure-manifest.schema.json")
+            has_offsets = any(len(e.get("prefix_offsets", [])) > 0 for e in manifest["entries"])
+            self.assertTrue(has_offsets)
+
+        # 4. External path missing at destination refuses import unless --force!
+        if has_elf:
+            ext_dir.rmdir()
+            dst_ext = self.root / "dst_ext"
+            dst_ext.mkdir()
+            ref_ext = self.run_eb(
+                ["closure", "import", str(arc), "--expect", f"sha256:{exp_doc['closure_id']}"],
+                prefix=dst_ext,
+            )
+            self.assertEqual(ref_ext.returncode, 2)
+            self.assertIn("external path", ref_ext.stderr)
+
+        # 5. download_instructions triggers restricted gating, and missing source_urls skips source bundling!
+        make_module(
+            self.src_prefix,
+            "RestrictedDI",
+            "1.0",
+            eb_text="name = 'RestrictedDI'\nversion = '1.0'\ndownload_instructions = 'Fetch from vendor portal'\n",
+        )
+        ref_di = self.run_eb(["closure", "export", "RestrictedDI/1.0", "-o", str(self.root / "di.tar.gz")])
+        self.assertEqual(ref_di.returncode, 2)
+        self.assertIn("restricted package", ref_di.stderr)
+
+        make_module(
+            self.src_prefix,
+            "NoUrlSrc",
+            "1.0",
+            eb_text="name = 'NoUrlSrc'\nversion = '1.0'\nsources = ['secret.tar.gz']\n",
+        )
+        src_ball = self.src_prefix / "sources" / "n" / "NoUrlSrc" / "secret.tar.gz"
+        src_ball.parent.mkdir(parents=True, exist_ok=True)
+        src_ball.write_bytes(b"proprietary-source")
+        plan_src = self.run_eb(["closure", "plan", "NoUrlSrc/1.0", "--include-sources", "--json"])
+        self.assertEqual(plan_src.returncode, 0, plan_src.stderr)
+        self.assertEqual(json.loads(plan_src.stdout.strip())["sources"], [])
 
     def test_config_closure_keys_and_site_only_enforcement(self):
         # User file trying to set site-only closure.restricted_packages must fail.

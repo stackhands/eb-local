@@ -19,9 +19,10 @@ Dependencies already provided by =/cvmfs/software.eessi.io= are recorded in =ees
 When a build was tested in =$HOME/eessi= and is ready for the whole group:
 
 #+begin_src sh
-eb-local closure promote MyApp/2.0-GCCcore-15.2.0 --to /projects/team/eessi
+eb-local closure promote MyApp/2.0-GCCcore-15.2.0 --project /projects/team/eessi
 #+end_src
 
+(=--to DIR= is accepted as an alias for =--project DIR=.)
 =promote= acquires a group-aware =flock= lock on the project tree, relocates prefixes safely, verifies relocated ELF binaries with =elfcheck=, commits software trees before modulefiles with group-writable permissions, invalidates stale Lmod spider caches, and writes a receipt under =/projects/team/eessi/.eb-local/closures/=.
 Pass =--dry-run= to inspect the plan without writing anything, or =--force= to atomically swap an existing installation with =renameat2(RENAME_EXCHANGE)=.
 
@@ -49,12 +50,15 @@ eb-local closure verify myapp-2.0.tar.zst \
 Verification runs in pure Zig (zero external =ssh-keygen= or =zstd= subprocesses needed on the receiver).
 If an =eb-stack= RFC 9162 Merkle ledger proof accompanies the archive (=myapp-2.0.tar.zst.ledger-proof.json= or =--ledger-proof FILE=), pass =--ledger-pubkey FILE= (or set =closure.ledger_pubkeys=) to verify the signed tree head and inclusion proof as well.
 
-3. Import into the destination prefix:
+3. Import into the destination prefix (passing either =--expect sha256:ID= for unsigned archives or =--allowed-signers= / =--ledger-pubkey= for signed archives):
 
 #+begin_src sh
 eb-local --project /projects/dest/eessi closure import myapp-2.0.tar.zst \
     --allowed-signers /etc/eb-local/allowed_signers
 #+end_src
+
+Running =closure import= a second time for the same =closure_id= skips all already-installed modules cleanly.
+Run =eb-local --project /projects/dest/eessi closure verify --installed= at any time to recheck imported modules and ELF binaries against their receipts.
 
 * Send only the delta when the receiver already has shared dependencies
 
@@ -89,7 +93,8 @@ eb-local closure exec myapp-2.0.tar.zst -- my-tool --version
 
 * Export licence-restricted software with a signed grant
 
-Packages listed in site-only =closure.restricted_packages= or whose archived easyconfig sets =license_file= / =manual_download= are refused by =export= unless a valid, non-expired grant signed by an allowed signer under namespace =eb-local-closure-grant-v1= is supplied with =--grant grant.json=.
+Packages listed in site-only =closure.restricted_packages= or whose archived easyconfig sets =license_file=, =manual_download=, or =download_instructions= are refused by =export= unless a valid, non-expired grant signed by an allowed signer under namespace =eb-local-closure-grant-v1= is supplied with =--grant grant.json=.
+Sources whose easyconfig omits =source_urls= are omitted from =--include-sources= archives unless overridden in =closure.restricted_sources=.
 
 * See also
 
