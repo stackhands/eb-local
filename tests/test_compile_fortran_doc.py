@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Verify docs/howto/compile.md covers Fortran OpenMP and MPI compiler commands."""
+"""Verify docs/orgmode/howto/compile.org covers Fortran OpenMP and MPI compiler commands."""
 from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PAGE = ROOT / "docs" / "howto" / "compile.md"
+PAGE = ROOT / "docs" / "orgmode" / "howto" / "compile.org"
 
 
 class CompileFortranDocTests(unittest.TestCase):

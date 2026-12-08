@@ -8,6 +8,7 @@ const build_options = @import("build_options");
 const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
+const mount_table = @import("mountinfo.zig");
 const Allocator = std.mem.Allocator;
 
 /// Why a path was refused: in `message`, what was refused and why, as one
@@ -40,56 +41,27 @@ pub fn describeError(e: anyerror) []const u8 {
 }
 
 /// A line of `/proc/self/mountinfo`: where the file system is mounted, its
-/// type, and its mount options.
+/// type, and its mount options. The lines are split by `mount_table.entries`.
 pub const Mount = struct {
     target: []const u8,
     fstype: []const u8,
     options: []const u8,
 };
 
-/// mountinfo escapes space, tab, newline and backslash as \ooo.
-fn unescape(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
-    if (std.mem.indexOfScalar(u8, s, '\\') == null) return s;
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        if (s[i] == '\\' and i + 3 < s.len) {
-            const oct = s[i + 1 .. i + 4];
-            if (oct[0] >= '0' and oct[0] <= '3' and oct[1] >= '0' and oct[1] <= '7' and oct[2] >= '0' and oct[2] <= '7') {
-                const c: u8 = ((oct[0] - '0') << 6) | ((oct[1] - '0') << 3) | (oct[2] - '0');
-                try out.append(a, c);
-                i += 3;
-                continue;
-            }
-        }
-        try out.append(a, s[i]);
-    }
-    return out.items;
-}
-
 /// The mount `path` lies on: the last entry (a later mount covers an
 /// earlier one) whose target is `path` or a parent of it.
-pub fn mountOf(a: Allocator, mountinfo: []const u8, path: []const u8) Allocator.Error!?Mount {
+/// A line with no mount-options field is skipped.
+pub fn mountOf(a: Allocator, text: []const u8, path: []const u8) Allocator.Error!?Mount {
     var best: ?Mount = null;
-    var lines = std.mem.splitScalar(u8, mountinfo, '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        const sep = std.mem.indexOf(u8, line, " - ") orelse continue;
-        var head = std.mem.tokenizeScalar(u8, line[0..sep], ' ');
-        var fields: [6][]const u8 = undefined;
-        var n: usize = 0;
-        while (head.next()) |f| : (n += 1) {
-            if (n < fields.len) fields[n] = f;
-        }
-        if (n < 6) continue;
-        var tail = std.mem.tokenizeScalar(u8, line[sep + 3 ..], ' ');
-        const fstype = tail.next() orelse continue;
-        const target = try unescape(a, fields[4]);
+    const list = try mount_table.entries(a, text);
+    for (list) |e| {
+        const options = e.options orelse continue;
+        const target = e.target;
         const inside = std.mem.eql(u8, target, "/") or std.mem.eql(u8, path, target) or
             (std.mem.startsWith(u8, path, target) and path.len > target.len and path[target.len] == '/');
         if (!inside) continue;
         if (best) |b| if (target.len < b.target.len) continue;
-        best = .{ .target = target, .fstype = fstype, .options = fields[5] };
+        best = .{ .target = target, .fstype = e.fstype, .options = options };
     }
     return best;
 }
@@ -542,6 +514,83 @@ const StatFs = extern struct {
     spare: [4]i64,
 };
 
+/// Free bytes and inodes from one `statfs` result.
+/// Available blocks are a signed long. A used-up quota is negative, and
+/// those blocks count as no free bytes. An unsigned read would report
+/// those blocks as free space, and the build would start.
+fn capacityOf(stat: StatFs) Capacity {
+    const avail: i64 = @bitCast(stat.blocks_available);
+    const bytes: u64 = if (avail < 0) 0 else blk: {
+        const size: u64 = @intCast(if (stat.fragment_size > 0) stat.fragment_size else stat.block_size);
+        break :blk std.math.mul(u64, stat.blocks_available, size) catch std.math.maxInt(u64);
+    };
+    return .{
+        .bytes = bytes,
+        .inodes = stat.files_free,
+        .inodes_counted = stat.files != 0,
+    };
+}
+
+test "a negative available-block count is no free space" {
+    var stat = StatFs{
+        .fs_type = 0,
+        .block_size = 4096,
+        .blocks = 100,
+        .blocks_free = 10,
+        .blocks_available = 0,
+        .files = 8,
+        .files_free = 3,
+        .fsid = .{ 1, 2 },
+        .name_max = 255,
+        .fragment_size = 4096,
+        .flags = 0,
+        .spare = .{ 0, 0, 0, 0 },
+    };
+    stat.blocks_available = @bitCast(@as(i64, -1));
+    const full = capacityOf(stat);
+    try testing.expectEqual(@as(u64, 0), full.bytes);
+    try testing.expect(full.exhausted());
+    stat.blocks_available = @bitCast(@as(i64, -100));
+    const quota = capacityOf(stat);
+    try testing.expectEqual(@as(u64, 0), quota.bytes);
+    try testing.expect(quota.exhausted());
+    stat.blocks_available = 4;
+    const open = capacityOf(stat);
+    try testing.expectEqual(@as(u64, 4 * 4096), open.bytes);
+    try testing.expect(!open.exhausted());
+}
+
+test "a negative available-block count is no free bytes for every signed pattern" {
+    var stat = StatFs{
+        .fs_type = 0,
+        .block_size = 512,
+        .blocks = 1000,
+        .blocks_free = 40,
+        .blocks_available = 0,
+        .files = 10,
+        .files_free = 9,
+        .fsid = .{ 3, 4 },
+        .name_max = 255,
+        .fragment_size = 4096,
+        .flags = 0,
+        .spare = .{ 0, 0, 0, 0 },
+    };
+    const negative = [_]i64{ -2, -100, std.math.minInt(i64), @as(i64, @bitCast(@as(u64, 1) << 63)) };
+    for (negative) |count| {
+        stat.blocks_available = @bitCast(count);
+        const got = capacityOf(stat);
+        try testing.expectEqual(@as(u64, 0), got.bytes);
+        try testing.expect(got.exhausted());
+        try testing.expectEqual(@as(u64, 9), got.inodes);
+        try testing.expect(got.inodes_counted);
+    }
+    stat.blocks_available = 3;
+    stat.fragment_size = 0;
+    const by_block = capacityOf(stat);
+    try testing.expectEqual(@as(u64, 3 * 512), by_block.bytes);
+    try testing.expect(!by_block.exhausted());
+}
+
 /// Free bytes and inodes on the file system containing `path`.
 pub fn capacity(path: []const u8) sys.Error!Capacity {
     var path_buf: [sys.path_max:0]u8 = undefined;
@@ -549,12 +598,7 @@ pub fn capacity(path: []const u8) sys.Error!Capacity {
     var stat: StatFs = undefined;
     const rc = linux.syscall2(.statfs, @intFromPtr(zpath.ptr), @intFromPtr(&stat));
     _ = try sys.result(rc);
-    const size: u64 = @intCast(if (stat.fragment_size > 0) stat.fragment_size else stat.block_size);
-    return .{
-        .bytes = std.math.mul(u64, stat.blocks_available, size) catch std.math.maxInt(u64),
-        .inodes = stat.files_free,
-        .inodes_counted = stat.files != 0,
-    };
+    return capacityOf(stat);
 }
 
 /// Whether a mount option is present as one whole comma-separated word.
@@ -733,6 +777,52 @@ pub fn flockUnsupported(e: sys.Error) bool {
     return e == error.Unsupported or sys.last_errno == .NOLCK or sys.last_errno == .OPNOTSUPP or sys.last_errno == .NOSYS;
 }
 
+/// Record best-effort holder identity (`pid`, `host`, optional `slurm_job_id`)
+/// inside an already-locked file descriptor so contending jobs can report who
+/// holds the lock. Errors are ignored so lock acquisition never fails on it.
+pub fn writeLockHolder(fd: sys.fd_t, slurm_job_id: ?[]const u8) void {
+    var u: linux.utsname = undefined;
+    const host: []const u8 = if (linux.errno(linux.uname(&u)) == .SUCCESS)
+        std.mem.sliceTo(&u.nodename, 0)
+    else
+        "";
+    var buf: [256]u8 = undefined;
+    const line: []const u8 = blk: {
+        if (slurm_job_id) |jid| {
+            if (jid.len > 0) {
+                if (host.len > 0) {
+                    break :blk std.fmt.bufPrint(&buf, "pid={d} host={s} slurm_job_id={s}\n", .{ linux.getpid(), host, jid }) catch return;
+                }
+                break :blk std.fmt.bufPrint(&buf, "pid={d} slurm_job_id={s}\n", .{ linux.getpid(), jid }) catch return;
+            }
+        }
+        if (host.len > 0) {
+            break :blk std.fmt.bufPrint(&buf, "pid={d} host={s}\n", .{ linux.getpid(), host }) catch return;
+        }
+        break :blk std.fmt.bufPrint(&buf, "pid={d}\n", .{linux.getpid()}) catch return;
+    };
+    _ = linux.ftruncate(fd, 0);
+    _ = linux.pwrite(fd, line.ptr, line.len, 0);
+}
+
+/// Read the single-line printable ASCII holder identity stored in a lock file.
+/// Returns an empty slice if unreadable, empty, or containing control bytes.
+pub fn readLockHolder(fd: sys.fd_t, buf: []u8) []const u8 {
+    if (buf.len == 0) return "";
+    const cap = @min(buf.len, 160);
+    const rc = linux.pread(fd, buf.ptr, cap, 0);
+    if (linux.errno(rc) != .SUCCESS) return "";
+    const n: usize = @intCast(rc);
+    if (n == 0) return "";
+    const first_line = std.mem.sliceTo(buf[0..n], '\n');
+    const trimmed = std.mem.trim(u8, first_line, " \t\r");
+    if (trimmed.len == 0) return "";
+    for (trimmed) |ch| {
+        if (ch < 0x20 or ch >= 0x7f) return "";
+    }
+    return trimmed;
+}
+
 /// Open `lock_path` without following symlinks and hold an exclusive lock
 /// via `common.state.lockExclusive` with a bounded timeout. When `notify` is
 /// true and another process holds the lock, prints one waiting line on
@@ -795,6 +885,7 @@ pub fn acquireBoundedLockCancel(
         return .canceled;
     };
     if (common.state.lockExclusive(fd, 0)) |_| {
+        writeLockHolder(fd, null);
         return .{ .held = fd };
     } else |err| switch (err) {
         error.TimedOut => {
@@ -802,15 +893,36 @@ pub fn acquireBoundedLockCancel(
                 sys.close(fd);
                 return .canceled;
             };
-            if (notify) common.cli.err("eb-local: waiting for lock {s}; another eb-local run holds it\n", .{lock_path});
+            var holder_buf: [160]u8 = undefined;
+            if (notify) {
+                const holder = readLockHolder(fd, &holder_buf);
+                if (holder.len > 0) {
+                    common.cli.err("eb-local: waiting for lock {s}; another eb-local run holds it ({s})\n", .{ lock_path, holder });
+                } else {
+                    common.cli.err("eb-local: waiting for lock {s}; another eb-local run holds it\n", .{lock_path});
+                }
+            }
             common.state.lockExclusiveCancel(fd, timeout_ms, cancel) catch |wait_err| switch (wait_err) {
                 error.Canceled => {
                     sys.close(fd);
                     return .canceled;
                 },
                 error.TimedOut => {
+                    const holder = readLockHolder(fd, &holder_buf);
                     sys.close(fd);
-                    err_msg.* = std.fmt.allocPrint(a, "timed out after {d} ms waiting for lock {s}", .{ timeout_ms, lock_path }) catch "timed out waiting for lock";
+                    if (holder.len > 0) {
+                        err_msg.* = std.fmt.allocPrint(
+                            a,
+                            "timed out after {d} ms waiting for lock {s} (held by {s}); set EB_LOCAL_LOCK_TIMEOUT_MS to wait longer",
+                            .{ timeout_ms, lock_path, holder },
+                        ) catch "timed out waiting for lock";
+                    } else {
+                        err_msg.* = std.fmt.allocPrint(
+                            a,
+                            "timed out after {d} ms waiting for lock {s}; set EB_LOCAL_LOCK_TIMEOUT_MS to wait longer",
+                            .{ timeout_ms, lock_path },
+                        ) catch "timed out waiting for lock";
+                    }
                     return .failed;
                 },
                 else => |se| {
@@ -825,6 +937,7 @@ pub fn acquireBoundedLockCancel(
                     return .failed;
                 },
             };
+            writeLockHolder(fd, null);
             return .{ .held = fd };
         },
         else => |se| {
@@ -1077,6 +1190,21 @@ test "acquireBoundedLock uses state.lockExclusive with bounded timeout" {
     var msg2: []const u8 = "";
     try testing.expectEqual(LockResult.failed, acquireBoundedLock(a, lock_path, 5, false, &msg2));
     try testing.expect(std.mem.indexOf(u8, msg2, "timed out after 5 ms") != null);
+    try testing.expect(std.mem.indexOf(u8, msg2, "held by pid=") != null);
+    try testing.expect(std.mem.indexOf(u8, msg2, "EB_LOCAL_LOCK_TIMEOUT_MS") != null);
+
+    // Updating holder metadata with a Slurm job id surfaces it in timeout errors.
+    writeLockHolder(holder.?, "123456");
+    var msg3: []const u8 = "";
+    try testing.expectEqual(LockResult.failed, acquireBoundedLock(a, lock_path, 5, false, &msg3));
+    try testing.expect(std.mem.indexOf(u8, msg3, "slurm_job_id=123456") != null);
+
+    // Control bytes in a lock file are rejected by readLockHolder.
+    const bad_bytes = "pid=1 \x1b[31mevil\n";
+    _ = linux.ftruncate(holder.?, 0);
+    _ = linux.pwrite(holder.?, bad_bytes.ptr, bad_bytes.len, 0);
+    var holder_buf: [160]u8 = undefined;
+    try testing.expectEqualStrings("", readLockHolder(holder.?, &holder_buf));
 
     try releaseLock(&holder);
     var again: ?sys.fd_t = switch (acquireBoundedLock(a, lock_path, 50, false, &msg2)) {

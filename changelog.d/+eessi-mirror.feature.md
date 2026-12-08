@@ -1,0 +1,1 @@
+`eb-local mirror` uses part of EESSI on a host without CernVM-FS: `plan` lists the paths that named modules need for each CPU target, `sync` copies them, and `exec` runs a command with the copy read-only at `/cvmfs/software.eessi.io` in an unprivileged user and mount namespace.

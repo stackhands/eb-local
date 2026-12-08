@@ -103,3 +103,25 @@ It refuses the trees a build writes below the prefix when they lead there or out
 
 - =PREFIX/versions leads to PATH, under TREE=, and the same for =PREFIX/.eb-local= :: Replace the symbolic link with a directory, or set another prefix as above.
 - =PREFIX/.eb-local/sources leads to PATH, not to a directory inside the install prefix PREFIX=, and the same for =logs= :: Sources and logs stay in the durable prefix, beside the installs: replace the symbolic link with a directory, or set another prefix as above. =eb-local clean= refuses it too.
+
+* A static link
+
+=dev --static= refuses a build environment that is not the GCC one.
+The message names the module and the family, and the command exits 2.
+
+=dev --static=musl= refuses Rust.
+EESSI Rust has no musl standard library.
+The same mode refuses a library module when the mode comes from configuration or from =EB_LOCAL_DEV_STATIC=.
+Passing =--static=musl= on the command warns and continues, because the library was built for glibc.
+
+The lines return 2 when they find no =gcc= outside the run-path wrappers, or when =gcc -print-file-name=libc.a= returns the bare name.
+That second case is a compatibility layer with no static libc.
+=musl= does not ask for =libc.a=. It refuses when zig is not on =PATH= and =dev.zig= is empty.
+
+* EESSI mounted outside /cvmfs
+
+=env=, =dev= and =eb= exit 2 when the repository is a mountrepo mount and the compatibility =bash= names an interpreter that is not a file.
+Programs in that mount need their interpreter under =/cvmfs=.
+The message names the mount and the interpreter, and it points at =cvmfsexec=.
+Binding the mount onto =/cvmfs/<repository>= is the other way through.
+=doctor --cvmfs= warns for the same mount and does not refuse.

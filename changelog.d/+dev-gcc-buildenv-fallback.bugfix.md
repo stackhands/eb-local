@@ -1,0 +1,1 @@
+On a stack without the GCC toolchain's build environment module, such as a partial copy, `eb-local dev` falls back to its own RPATH wrappers, with the warning it gives for other compiler families, instead of leaving the compilers unwrapped.

@@ -6,7 +6,11 @@ exclude = """(?x)(
     ^\\.zig-cache/|
     ^zig-out/|
     ^zig-pkg/|
+    ^\\.pixi/|
+    ^pixi\\.lock$|
+    ^docs/build/|
     ^docs/_build/|
+    ^docs/source/.*\\.rst$|
     ^.*\\.svg$
 )"""
 

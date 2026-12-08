@@ -6,6 +6,7 @@
 const std = @import("std");
 const toml = @import("toml.zig");
 const storage = @import("storage.zig");
+const staticlink = @import("staticlink.zig");
 const Allocator = std.mem.Allocator;
 
 /// What `clean` and `uninstall` do with what they remove: `rtrash` moves it
@@ -97,6 +98,11 @@ pub const Settings = struct {
         .{ .value = "" },
     },
     dev_modules: Setting([]const []const u8) = .{ .value = &.{} },
+    /// `dev --static`. `off` keeps the usual compilers. `exec`, `pie` and
+    /// `musl` link a static program.
+    dev_static: Setting(staticlink.Mode) = .{ .value = .off },
+    /// The zig program `dev --static=musl` runs. Empty uses zig on PATH.
+    dev_zig: Setting([]const u8) = .{ .value = "" },
     allocation_hint: Setting([]const u8) = .{ .value = "" },
     /// NAME/VERSION toolchains the EESSI hooks accept besides foss and lfoss.
     site_toolchains: Setting([]const []const u8) = .{ .value = &.{} },
@@ -197,6 +203,8 @@ pub const Overrides = struct {
     prefix: ?[]const u8 = null,
     project: ?[]const u8 = null,
     buildenv: ?[]const u8 = null,
+    /// `dev --static` and `dev --static=MODE`. Null leaves `dev.static`.
+    static_mode: ?[]const u8 = null,
 };
 
 /// Why the configuration was refused, filled in when `error.Invalid` is
@@ -499,6 +507,14 @@ const Loader = struct {
                         const mods = try l.stringList(src, f, "dev.modules");
                         for (mods) |m| if (!validModule(m)) return l.fail("{s}:{d}: dev.modules: '{s}' is not a module name", .{ src.path, f.line, m });
                         l.s.dev_modules = .{ .value = mods, .from = ff };
+                    } else if (std.mem.eql(u8, f.key, "static")) {
+                        const v = try l.string(src, f, "dev.static");
+                        const mode = staticlink.parseMode(v) orelse return l.fail("{s}:{d}: dev.static is off, exec, pie or musl", .{ src.path, f.line });
+                        l.s.dev_static = .{ .value = mode, .from = ff };
+                    } else if (std.mem.eql(u8, f.key, "zig")) {
+                        const v = try l.string(src, f, "dev.zig");
+                        if (v.len > 0 and !validAbsolute(v)) return l.fail("{s}:{d}: dev.zig must be an absolute path", .{ src.path, f.line });
+                        l.s.dev_zig = .{ .value = v, .from = ff };
                     } else return l.fail("{s}:{d}: unknown key dev.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "build")) {
@@ -805,6 +821,14 @@ pub fn load(
         }
         s.dev_modules = .{ .value = out.items, .from = "environment EB_LOCAL_DEV_MODULES" };
     }
+    if (env.get("EB_LOCAL_DEV_STATIC")) |v| if (v.len > 0) {
+        const mode = staticlink.parseMode(v) orelse return l.fail("EB_LOCAL_DEV_STATIC is off, exec, pie or musl", .{});
+        s.dev_static = .{ .value = mode, .from = "environment EB_LOCAL_DEV_STATIC" };
+    };
+    if (env.get("EB_LOCAL_DEV_ZIG")) |v| if (v.len > 0) {
+        if (!validAbsolute(v)) return l.fail("EB_LOCAL_DEV_ZIG must be an absolute path", .{});
+        s.dev_zig = .{ .value = v, .from = "environment EB_LOCAL_DEV_ZIG" };
+    };
     if (env.get("EB_LOCAL_BUILD_ALLOCATION_HINT")) |v| {
         s.allocation_hint = .{ .value = v, .from = "environment EB_LOCAL_BUILD_ALLOCATION_HINT" };
     }
@@ -878,6 +902,16 @@ pub fn load(
         if (n > 8) return l.fail("EB_LOCAL_DOCTOR_CVMFS_PARALLEL is an integer from 0 to 8", .{});
         s.cvmfs_parallel = .{ .value = n, .from = "environment EB_LOCAL_DOCTOR_CVMFS_PARALLEL" };
     };
+    // A present empty value clears an [eessi] setting. `config --env` exports
+    // that empty value so a profile's clear survives where the files are
+    // still read and no profile is selected. Unset leaves the file value.
+    // A non-empty value does too: env and dev print the file value over it.
+    for (s.eessi.items) |*item| {
+        const v = env.get(item.name) orelse continue;
+        if (v.len != 0) continue;
+        item.value = v;
+        item.from = try std.fmt.allocPrint(a, "environment {s}", .{item.name});
+    }
     if (s.build_secrets.value) |names| for (names) |name| {
         for (s.secrets.items) |sec| {
             if (std.mem.eql(u8, sec.name, name)) break;
@@ -890,6 +924,10 @@ pub fn load(
     if (cli.buildenv) |v| {
         if (!validModule(v)) return l.fail("--buildenv: '{s}' is not a module name", .{v});
         s.dev_buildenv = .{ .value = v, .from = "option --buildenv" };
+    }
+    if (cli.static_mode) |v| {
+        const mode = staticlink.parseMode(v) orelse return l.fail("--static takes exec, pie or musl", .{});
+        s.dev_static = .{ .value = mode, .from = "option --static" };
     }
     return s;
 }
@@ -1344,6 +1382,35 @@ test "[eessi] settings layer like secrets and refuse the ones eb-local owns" {
     try r.one(&t, "[eessi]\nEESSI_ = \"x\"\n", "install and target");
     try r.one(&t, "[eessi]\nEESSI_X = 1\n", "must be a string");
     try r.one(&t, "[eessi]\nEESSI_X = \"a\\nb\"\n", "one line");
+}
+
+test "a present empty [eessi] variable clears the file and an unset one does not" {
+    var t = Fixture.init();
+    defer t.deinit();
+    const sources = [_]Source{
+        .{ .path = "site.toml", .text = "[eessi]\nEESSI_OVERRIDE_TOOLCHAIN_CHECK = \"1\"\n", .layer = .site },
+        .{ .path = "user.toml", .text = "[profile.cleared.eessi]\nEESSI_OVERRIDE_TOOLCHAIN_CHECK = \"\"\n[profile.keep.eessi]\nEESSI_OVERRIDE_TOOLCHAIN_CHECK = \"9\"\n", .layer = .user },
+    };
+    // `config --env` selects no profile and exports the clear as an empty variable.
+    try t.env.put("EB_LOCAL_PROFILE", "");
+    const kept = try t.load(&sources, .{});
+    try std.testing.expect(kept.profile == null);
+    try std.testing.expectEqualStrings("1", kept.eessi.items[0].value);
+    try std.testing.expectEqualStrings("site site.toml:2", kept.eessi.items[0].from);
+
+    try t.env.put("EESSI_OVERRIDE_TOOLCHAIN_CHECK", "from-env");
+    const nonempty = try t.load(&sources, .{});
+    try std.testing.expectEqualStrings("1", nonempty.eessi.items[0].value);
+    try std.testing.expectEqualStrings("site site.toml:2", nonempty.eessi.items[0].from);
+
+    try t.env.put("EESSI_OVERRIDE_TOOLCHAIN_CHECK", "");
+    const cleared = try t.load(&sources, .{});
+    try std.testing.expectEqualStrings("", cleared.eessi.items[0].value);
+    try std.testing.expectEqualStrings("environment EESSI_OVERRIDE_TOOLCHAIN_CHECK", cleared.eessi.items[0].from);
+
+    const over_profile = try t.load(&sources, .{ .profile = "keep" });
+    try std.testing.expectEqualStrings("", over_profile.eessi.items[0].value);
+    try std.testing.expectEqualStrings("environment EESSI_OVERRIDE_TOOLCHAIN_CHECK", over_profile.eessi.items[0].from);
 }
 
 test "clear_foreign_prefixes is off unless set, and approved prefixes are site-only" {

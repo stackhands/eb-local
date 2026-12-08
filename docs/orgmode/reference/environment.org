@@ -21,6 +21,8 @@ An empty variable is ignored, unless the table says what it does.
 | =EB_LOCAL_DEV_BUILDENV_FOR_INTEL=     | =dev.buildenv_for.intel=; =none= empties it                              |
 | =EB_LOCAL_DEV_BUILDENV_FOR_NVHPC=     | =dev.buildenv_for.nvhpc=; =none= empties it                              |
 | =EB_LOCAL_DEV_MODULES=                | =dev.modules=, with blanks between the names; empty, it empties it       |
+| =EB_LOCAL_DEV_STATIC=                 | =dev.static=: =off=, =exec=, =pie= or =musl=                              |
+| =EB_LOCAL_DEV_ZIG=                    | =dev.zig=, an absolute path; empty, it is ignored                         |
 | =EB_LOCAL_BUILD_ALLOCATION_HINT=      | =build.allocation_hint=; empty, it empties it                            |
 | =EB_LOCAL_BUILD_SECRETS=              | =build.secrets=, with blanks between the names; empty, a build gets none |
 | =EB_LOCAL_BUILD_CLEAR_FOREIGN_PREFIXES= | =build.clear_foreign_prefixes=; =true= or =1= sets it, =false= or =0= clears it |
@@ -59,6 +61,7 @@ The site settings, =storage.*=, =build.site_toolchains= and =build.node_types=, 
 | =SLURM_JOB_ID=                                                                            | The job a build runs in, whose node-local mount it uses; without it, a build and =clean --workspaces= stop.                                  |
 | =EESSI_USER_INSTALL=, =EESSI_PROJECT_INSTALL=, =EESSI_SITE_INSTALL=, =EESSI_CVMFS_INSTALL= | Choose where =eb-local eb= installs. With none set, =eb= exports the user or project variable selected by configuration, as =env= does. A build clears them, and warns about one left in the shell that is not the one it sets. |
 | =EESSI_CVMFS_REPO=, =EESSI_VERSION=                                                       | Name the EESSI repository (default =/cvmfs/software.eessi.io=) and version (default =2026.06=) for =eb=, =doctor= and =list=. For =env= and =dev= they name only the Lmod init file a shell without =module= sources and the file =--strict= checks; the stack those lines load is =stack.module=. |
+| =EB_LOCAL_MIRROR=                                                                         | The copy that =mirror exec= and =mirror missing= use when =--mirror= is not given: a group that shares one copy sets it once, in a login script or a module. |
 | =EESSI_SOFTWARE_PATH=, =EESSI_SITE_SOFTWARE_PATH=                                         | Checked by =eb-local eb= to confirm that EESSI-extend selected an install path inside the requested tree.                                     |
 | =EESSI_SOFTWARE_SUBDIR=, =EESSI_ACCELERATOR_TARGET=, =EESSI_EPREFIX=                      | Used by =check=, =check --dev=, =list=, =rpath-wrappers= and =doctor= to identify the loaded CPU target, accelerator and compatibility layer. |
 | =LMOD_PKG=, =LMOD_CMD=, =MODULESHOME=, =MODULEPATH=                                       | Checked by =doctor= and the emitted shell snippets to locate Lmod initialization and verify loaded module trees.                              |
@@ -99,7 +102,13 @@ The lines =eb-local dev= prints do the same, load the modules and a build enviro
 | =GOPATH= and =GOMODCACHE= | A matching Go workspace and module cache under =<EB_LOCAL_DEV_PREFIX>/go=, unless supplied by the caller       |
 | =EB_LOCAL_DEV_GO_PREFIX=  | Internal marker for Go paths that =dev= generated, restored by =leave=                                       |
 | =CMAKE_ARGS=              | =-DCMAKE_SKIP_RPATH=ON= before existing arguments, unless a skip-rpath value is already present                 |
-| =EB_LOCAL_MESON_INSTALL_RPATH= | The =LIBRARY_PATH= directories for a Meson target's =install_rpath=                                    |
+| =EB_LOCAL_MESON_INSTALL_RPATH= | The =LIBRARY_PATH= directories for a Meson target's =install_rpath=. =dev --static= empties it. |
+| =EB_LOCAL_DEV_STATIC=     | =exec=, =pie= or =musl= while =dev --static= is in force. =cargo= then links with the real compiler and =+crt-static=, except for =musl=. |
+| =CC=, =CXX=, =FC=, =F77=, =F90= | The real compilers, ahead of the run-path wrappers, when =dev --static= is =exec= or =pie=. =musl= sets =CC= and =CXX= to zig. |
+| =LDFLAGS=, =CFLAGS=, =CXXFLAGS=, =FFLAGS=, =FCFLAGS= | =exec= adds =-static= to =LDFLAGS= only. =pie= adds =-fPIE= to =CFLAGS=, =CXXFLAGS=, =FFLAGS= and =FCFLAGS=, and =-fPIE= with =-static-pie= to =LDFLAGS=. =musl= puts =-static= on =CC= and =CXX= and on the shim, not on these variables. |
+| =PKG_CONFIG=              | =pkg-config --static=, or the value already set with =--static= appended. |
+| =LD_RUN_PATH=             | Unset while =dev --static= is in force, so =gcc= does not copy it into a run path. =leave= restores the recorded value, or unsets it when it was unset. A promoted =v1=, =v2= or =v3= record stores the live value, so =leave= restores or unsets it the same way. |
+| =PATH=                    | The static-link shim first, after the compilers above are recorded. The shim drops run-path flags on a link. |
 | =SSL_CERT_FILE=, =CARGO_HTTP_CAINFO= | The host's CA bundle, when the host has none at =/etc/ssl/certs/ca-certificates.crt= and the variable is not set |
 
 EESSI's =cargo= and =curl= look for the CA bundle at =/etc/ssl/certs/ca-certificates.crt=. A host that keeps it at =/etc/pki/tls/certs/ca-bundle.crt=, =/etc/ssl/ca-bundle.pem= or =/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem= would leave them without one, so =dev= names the first of those that is readable.

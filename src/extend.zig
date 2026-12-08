@@ -161,7 +161,8 @@ const script_before =
     \\unset EB_LOCAL_EESSI_EXTEND || true
     \\umask_bits=$1
     \\mode=$2
-    \\shift 2
+    \\extend_module=$3
+    \\shift 3
     \\repo=${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}
     \\while [[ $repo == */ ]]; do repo=${repo%/}; done
     \\ver=${EESSI_VERSION:-2026.06}
@@ -246,7 +247,11 @@ const script_after =
     \\  fi
     \\  unset EBLOCAL_EB_SITE_TOOLCHAINS
     \\fi
-    \\module load EESSI-extend
+    \\# Load the configured EESSI-extend by its full name, with Lmod's
+    \\# default matching: a site that sets LMOD_EXACT_MATCH=yes refuses a
+    \\# bare name, and EESSI-extend loads EasyBuild by one.
+    \\export LMOD_EXACT_MATCH=no
+    \\module load "$extend_module"
     \\# An install variable a load hook sets acts only on the next load, so
     \\# this install is not moved by it; a shell that keeps it is.
     \\for v in "${installs[@]}"; do
@@ -276,6 +281,18 @@ const script_after =
     \\  echo "  The install variable did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. ${see}" >&2
     \\  exit 2
     \\fi
+    \\# An eb from an isolated install (uv tool, pipx) stands beside the only
+    \\# python that imports easybuild, and its launcher searches PATH instead.
+    \\if [ -z "${EB_PYTHON:-}" ]; then
+    \\  eb_launcher=$(command -v eb 2>/dev/null) || eb_launcher=
+    \\  if [ -n "$eb_launcher" ]; then
+    \\    eb_launcher=$(readlink -f "$eb_launcher" 2>/dev/null) || eb_launcher=
+    \\    eb_beside=${eb_launcher%/*}/python
+    \\    if [ -n "$eb_launcher" ] && [ -x "$eb_beside" ] && "$eb_beside" -c 'import easybuild.main' 2>/dev/null; then
+    \\      export EB_PYTHON=$eb_beside
+    \\    fi
+    \\  fi
+    \\fi
     \\trap - INT
     \\exec eb "$@"
 ;
@@ -294,13 +311,14 @@ pub const script = script_before ++ cargo_linker ++ script_after;
 
 /// The argument vector that runs eb through EESSI-extend for `sel`: a bash
 /// with no profile and no rc file running the launcher script, with the
-/// umask and the mode as its first arguments and `eb_args` after them. The
-/// caller owns the slice, not the strings in it.
-pub fn commandLine(a: Allocator, sel: Selection, eb_args: []const []const u8) Allocator.Error![]const []const u8 {
+/// umask, the mode and the EESSI-extend module to load as its first
+/// arguments and `eb_args` after them. The caller owns the slice, not the
+/// strings in it.
+pub fn commandLine(a: Allocator, sel: Selection, extend_module: []const u8, eb_args: []const []const u8) Allocator.Error![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     errdefer argv.deinit(a);
     try argv.appendSlice(a, &.{
-        "/bin/bash", "--noprofile", "--norc", "-c", script, "eb-local", sel.umask, @tagName(sel.mode),
+        "/bin/bash", "--noprofile", "--norc", "-c", script, "eb-local", sel.umask, @tagName(sel.mode), extend_module,
     });
     try argv.appendSlice(a, eb_args);
     return try argv.toOwnedSlice(a);
@@ -375,16 +393,19 @@ test "the launcher switch is only a non-empty value other than zero" {
     try testing.expect(engaged(&env));
 }
 
-test "eb arguments follow the mode and the umask" {
+test "eb arguments follow the mode, the umask and the module" {
     const sel: Selection = .{ .mode = .site, .umask = "022" };
-    const argv = try commandLine(testing.allocator, sel, &.{ "--robot", "zlib.eb" });
+    const argv = try commandLine(testing.allocator, sel, test_extend, &.{ "--robot", "zlib.eb" });
     defer testing.allocator.free(argv);
     try testing.expectEqualStrings("/bin/bash", argv[0]);
     try testing.expectEqualStrings("022", argv[6]);
     try testing.expectEqualStrings("site", argv[7]);
-    try testing.expectEqualStrings("--robot", argv[8]);
-    try testing.expectEqualStrings("zlib.eb", argv[9]);
+    try testing.expectEqualStrings(test_extend, argv[8]);
+    try testing.expectEqualStrings("--robot", argv[9]);
+    try testing.expectEqualStrings("zlib.eb", argv[10]);
 }
+
+const test_extend = "EESSI-extend/2026.06-easybuild";
 
 const Run = struct {
     arena: std.heap.ArenaAllocator,
@@ -444,6 +465,7 @@ const Run = struct {
             \\  export EESSI_SITE_SOFTWARE_PATH="$EESSI_CVMFS_REPO/host_injections/2026.06/software/linux/x86_64/amd/zen4"
             \\module() {
             \\  if [ "$1" = load ]; then
+            \\    export FAKE_LOADED="$2"
             \\    export EASYBUILD_HOOKS=/eessi/init/easybuild/eb_hooks.py
             \\    export EASYBUILD_RPATH=1
             \\    export EASYBUILD_UMASK=from-the-module
@@ -479,7 +501,7 @@ const Run = struct {
             },
         };
         apply(&self.env);
-        const argv = try commandLine(a, sel, eb_args);
+        const argv = try commandLine(a, sel, test_extend, eb_args);
         const envp = try envBlock(a, &self.env);
         return proc.run(a, argv[0], argv, envp, .{
             .stdout_limit = 1 << 20,
@@ -569,6 +591,43 @@ test "without a version it loads the current EESSI" {
     const path = envVar(out.stdout, "PATH").?;
     try testing.expect(std.mem.startsWith(u8, path, compat));
     try testing.expectEqualStrings("0077", firstLine(out.stdout));
+}
+
+test "an eb beside a python that imports easybuild runs with that python" {
+    var r = try Run.init();
+    defer r.deinit();
+    try r.fake("2026.06", null);
+    try r.write("bin/python", "#!/bin/sh\nexit 0\n", 0o755);
+    const out = try r.launch(&.{});
+    try ok(out);
+    const beside = try std.fs.path.join(r.arena.allocator(), &.{ r.root, "bin", "python" });
+    try testing.expectEqualStrings(beside, envVar(out.stdout, "EB_PYTHON").?);
+}
+
+test "a python beside eb that lacks easybuild or a set EB_PYTHON is left alone" {
+    var r = try Run.init();
+    defer r.deinit();
+    try r.fake("2026.06", null);
+    try r.write("bin/python", "#!/bin/sh\nexit 1\n", 0o755);
+    const out = try r.launch(&.{});
+    try ok(out);
+    try testing.expect(envVar(out.stdout, "EB_PYTHON") == null);
+    try r.write("bin/python", "#!/bin/sh\nexit 0\n", 0o755);
+    try put(&r.env, "EB_PYTHON", "/opt/chosen/python");
+    const kept_out = try r.launch(&.{});
+    try ok(kept_out);
+    try testing.expectEqualStrings("/opt/chosen/python", envVar(kept_out.stdout, "EB_PYTHON").?);
+}
+
+test "the configured EESSI-extend loads by its full name under a site's exact matching" {
+    var r = try Run.init();
+    defer r.deinit();
+    try r.fake("2026.06", null);
+    try put(&r.env, "LMOD_EXACT_MATCH", "yes");
+    const out = try r.launch(&.{});
+    try ok(out);
+    try testing.expectEqualStrings(test_extend, envVar(out.stdout, "FAKE_LOADED").?);
+    try testing.expectEqualStrings("no", envVar(out.stdout, "LMOD_EXACT_MATCH").?);
 }
 
 test "the compat layer comes from the init" {

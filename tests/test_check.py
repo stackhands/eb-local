@@ -145,7 +145,7 @@ class Check(unittest.TestCase):
         text.write_text("hello\n")
         run = self.check(text)
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
-        self.assertIn("is not a 64-bit little-endian ELF file", run.stderr)
+        self.assertIn("is not an ELF file", run.stderr)
 
     def test_a_truncated_program_exits_2(self):
         lib = self.tree("x86_64/amd/zen4")

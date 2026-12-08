@@ -1,0 +1,18 @@
+const std = @import("std");
+
+const harness = @import("harness.zig");
+
+test "command line harness builds a fixture" {
+    var fx = try harness.Fixture.init();
+    defer fx.deinit();
+    try std.testing.expect(fx.root.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, fx.prefix, "owned prefix") != null);
+}
+
+test {
+    _ = @import("list_doctor.zig");
+    _ = @import("list_modes.zig");
+    _ = @import("list_accel.zig");
+    _ = @import("overlay.zig");
+    _ = @import("lmod_cache.zig");
+}

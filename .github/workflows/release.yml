@@ -27,8 +27,13 @@ jobs:
           version: 0.17.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - run: zig build unit --summary all
+      - name: Generate tr_TR.UTF-8 for the command-line suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends locales
+          sudo locale-gen tr_TR.UTF-8
       - run: zig build -Dtest-ops=true test --summary all
       - name: build
         run: |
@@ -39,6 +44,7 @@ jobs:
             echo "versions: tag ${GITHUB_REF_NAME}, build.zig.zon ${zon}"; exit 1
           fi
           ! grep -aq EB_LOCAL_TEST_MOUNTINFO out/bin/eb-local
+          ! grep -aq EB_LOCAL_TEST_UID_MAP out/bin/eb-local
           ! grep -aq EB_LOCAL_TEST_INSTALL_VARS out/bin/eb-local
           ! grep -aq EB_LOCAL_TEST_PRELUDE out/bin/eb-local
           ! grep -aq EB_LOCAL_TEST_CVMFS_ERRNO out/bin/eb-local
@@ -51,6 +57,7 @@ jobs:
           ! grep -aq EB_LOCAL_TEST_FSYNC_AFTER out/bin/eb-local
           ! grep -aq EB_LOCAL_TEST_FSYNC_COUNT out/bin/eb-local
           ! grep -aq EB_LOCAL_TEST_RECORD_OPEN_ERRNO out/bin/eb-local
+          ! grep -aq EB_LOCAL_TEST_MOUNT_SETATTR out/bin/eb-local
           got=$(out/bin/eb-local --version)
           case "${got}" in "${want}"*) ;; *) echo "version '${got}' does not match tag ${GITHUB_REF_NAME}"; exit 1 ;; esac
           mkdir dist
@@ -89,6 +96,9 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
       # One CycloneDX SBOM per binary, from build.zig.zon and the toolchain.
       - name: SBOMs
         id: sbom

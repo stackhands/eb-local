@@ -2,17 +2,23 @@ name: shellcheck
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   shellcheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
       - run: zig build -Dtest-ops=true
       - run: shellcheck eb-local
-      - run: sudo apt-get update && sudo apt-get install -y zsh
+      - run: sudo apt-get update && sudo apt-get install -y zsh locales && sudo locale-gen tr_TR.UTF-8
       - run: python3 -m unittest discover -s tests -v
       # A site's own names and paths belong in the site's own repository;
       # release notes may name what a release removed. Each name keeps one

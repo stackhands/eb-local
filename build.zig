@@ -59,7 +59,10 @@ pub fn build(b: *std.Build) void {
     b.step("docs", "Generate the Zig autodoc site").dependOn(&docs.step);
 
     const unit = b.addTest(.{ .root_module = mod });
-    b.step("unit", "Run the unit tests").dependOn(&b.addRunArtifact(unit).step);
+    const run_unit = b.addRunArtifact(unit);
+    // Tests that compile with `zig cc` use this Zig, not whichever is on PATH.
+    run_unit.setEnvironmentVariable("EB_LOCAL_TEST_ZIG", b.graph.zig_exe);
+    b.step("unit", "Run the unit tests").dependOn(&run_unit.step);
 
     // The 1.x command-line suite needs the test artifact. With -Dtest-ops it
     // runs against this binary; without, against a debug build of its own
@@ -91,7 +94,55 @@ pub fn build(b: *std.Build) void {
     suite.setCwd(b.path("."));
     suite.stdio = .inherit;
 
+    // Command-line tests written in Zig. They run the same test-ops binary
+    // the Python suite runs, and zig build test runs them too.
+    const double_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/double.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const double_exe = b.addExecutable(.{ .name = "eb-double", .root_module = double_mod });
+    const eb_stack_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/eb_stack_double.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const eb_stack_exe = b.addExecutable(.{ .name = "eb-stack-double", .root_module = eb_stack_mod });
+    const cli_options = b.addOptions();
+    cli_options.addOptionPath("suite_exe", suite_exe.getEmittedBin());
+    cli_options.addOptionPath("eb_double", double_exe.getEmittedBin());
+    cli_options.addOptionPath("eb_stack_double", eb_stack_exe.getEmittedBin());
+    cli_options.addOptionPathDirectory("repo_root", b.path("."));
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/main.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "build_options", .module = cli_options.createModule() },
+        },
+    });
+    const cli_tests = b.addTest(.{ .root_module = cli_mod });
+    const cli_run = b.addRunArtifact(cli_tests);
+    cli_run.has_side_effects = true;
+    cli_run.step.dependOn(&suite_exe.step);
+    cli_run.step.dependOn(&double_exe.step);
+    cli_run.step.dependOn(&eb_stack_exe.step);
+    cli_run.setCwd(b.path("."));
+
+    const cli_step = b.step("cli", "Run the command-line tests written in Zig");
+    cli_step.dependOn(&cli_run.step);
+
     const test_step = b.step("test", "Run the unit tests and the command-line suite against the binary");
-    test_step.dependOn(&b.addRunArtifact(unit).step);
+    test_step.dependOn(&run_unit.step);
     test_step.dependOn(&suite.step);
+    test_step.dependOn(cli_step);
+
+    const lmod_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/lmod_double.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const lmod_exe = b.addExecutable(.{ .name = "lmod-double", .root_module = lmod_mod });
+    cli_options.addOptionPath("lmod_double", lmod_exe.getEmittedBin());
+    cli_run.step.dependOn(&lmod_exe.step);
 }

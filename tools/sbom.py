@@ -116,7 +116,14 @@ def dependencies(text):
         if not gm:
             raise SystemExit(f"dependency {name}: cannot name {url} as a package URL")
         repo, tag, commit = gm.groups()
-        ref = tag or commit
+        # A vN tag is the package version. A branch name moves, so the
+        # commit after '#' is the pin the package URL names.
+        if tag and re.fullmatch(r'v\d.*', tag):
+            ref = tag
+        elif re.fullmatch(r'[0-9a-f]{40}', commit):
+            ref = commit
+        else:
+            ref = tag or commit
         version = ref[1:] if re.fullmatch(r'v\d.*', ref) else ref
         deps.append({
             "type": "library",

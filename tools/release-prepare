@@ -54,7 +54,7 @@ for page in "${pages[@]}"; do
         "${page}"
 done
 # The version-line test names the version it expects.
-sed -i "s/\^eb-local ${old_re//\\/\\\\}/^eb-local ${new//./\\\\.}/" tests/test_overlay_cli.py
+sed -i "s/\"eb-local ${old_re} (/\"eb-local ${new} (/" tests/cli/overlay.zig
 
 emacs --batch -l docs/export.el > /dev/null 2>&1
 

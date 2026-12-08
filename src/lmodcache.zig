@@ -161,7 +161,7 @@ pub fn olderThan(cache: std.Io.Timestamp) std.Io.Timestamp {
     return cache.subDuration(.{ .nanoseconds = std.time.ns_per_s });
 }
 
-fn olderTimespec(cache_mtime: linux.timespec) linux.timespec {
+fn olderTimespec(cache_mtime: fsx.Timestamp) fsx.Timestamp {
     return .{ .sec = cache_mtime.sec - 1, .nsec = cache_mtime.nsec };
 }
 
@@ -177,18 +177,18 @@ fn writeAt(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
 /// Write the previous bytes and times of a timestamp updated in place
 /// back through `fd`, sync it and close it. `fd` is closed once whatever
 /// fails, and the first failure is returned.
-fn restoreInPlace(fd: sys.fd_t, prior: []const u8, times: *const [2]linux.timespec) sys.Error!void {
+fn restoreInPlace(fd: sys.fd_t, prior: []const u8, times: *const [2]fsx.Timestamp) sys.Error!void {
     {
         errdefer sys.close(fd);
         _ = try sys.call(linux.ftruncate, .{ fd, @as(linux.off_t, 0) });
         try writeAt(fd, prior);
-        _ = try sys.call(linux.utimensat, .{ fd, @as(?[*:0]const u8, null), times, @as(u32, 0) });
+        try fsx.utimensAt(fd, null, times);
         try storage.fsyncWritten(fd);
     }
     try storage.closeWritten(fd);
 }
 
-fn undoInPlace(keep: sys.fd_t, prior: []const u8, times: *const [2]linux.timespec, stamp_path: []const u8) void {
+fn undoInPlace(keep: sys.fd_t, prior: []const u8, times: *const [2]fsx.Timestamp, stamp_path: []const u8) void {
     restoreInPlace(keep, prior, times) catch |err| fail("cannot restore {s}: {s}", .{ stamp_path, sys.describe(err) });
 }
 
@@ -202,7 +202,7 @@ fn updateTimestampInPlace(
     base: []const u8,
     stamp_path: []const u8,
     st: fsx.Stat,
-    times: *const [2]linux.timespec,
+    times: *const [2]fsx.Timestamp,
 ) bool {
     const fd = sys.openat(parent_fd, base, .{ .ACCMODE = .RDWR, .NOFOLLOW = true }, 0) catch |err| {
         const detail = if (err == error.SymLink) "symlink is not followed" else @errorName(err);
@@ -234,7 +234,7 @@ fn updateTimestampInPlace(
         return false;
     };
     defer a.free(prior);
-    const old_times = [2]linux.timespec{ st.atime, st.mtime };
+    const old_times = [2]fsx.Timestamp{ st.atime, st.mtime };
     // The restore goes through a duplicate taken before the first change,
     // so it reaches the inode that was changed even when `base` has been
     // renamed or replaced by then.
@@ -255,7 +255,7 @@ fn updateTimestampInPlace(
             return false;
         };
     }
-    _ = sys.call(linux.utimensat, .{ fd, @as(?[*:0]const u8, null), times, @as(u32, 0) }) catch |err| {
+    fsx.utimensAt(fd, null, times) catch |err| {
         const detail = @errorName(err);
         sys.close(fd);
         fail("cannot set the time of {s}: {s}", .{ stamp_path, detail });
@@ -281,7 +281,7 @@ fn updateTimestampInPlace(
     return true;
 }
 
-fn writeTimestamp(a: std.mem.Allocator, stamp_path: []const u8, cache_mtime: linux.timespec) bool {
+fn writeTimestamp(a: std.mem.Allocator, stamp_path: []const u8, cache_mtime: fsx.Timestamp) bool {
     const existing: ?fsx.Stat = fsx.statAt(fsx.cwd, stamp_path, false) catch |err| switch (err) {
         error.NotFound => null,
         error.SymLink => {
@@ -312,7 +312,7 @@ fn writeTimestamp(a: std.mem.Allocator, stamp_path: []const u8, cache_mtime: lin
     defer sys.close(parent_fd);
 
     const older = olderTimespec(cache_mtime);
-    const times: [2]linux.timespec = .{ older, older };
+    const times: [2]fsx.Timestamp = .{ older, older };
     const mode: u32 = if (existing) |st| st.perm() else 0o644;
 
     var rnd: [6]u8 = undefined;
@@ -337,12 +337,12 @@ fn writeTimestamp(a: std.mem.Allocator, stamp_path: []const u8, cache_mtime: lin
         .NOFOLLOW = true,
     }, mode)) |tmp_fd| {
         if (existing != null) sys.fchmod(tmp_fd, mode) catch {};
-        if (sys.call(linux.utimensat, .{ tmp_fd, @as(?[*:0]const u8, null), &times, @as(u32, 0) })) |_| {} else |err| {
+        fsx.utimensAt(tmp_fd, null, &times) catch |err| {
             sys.close(tmp_fd);
             sys.unlinkat(parent_fd, tmp_name, 0) catch {};
             fail("cannot set the time of {s}: {s}", .{ stamp_path, @errorName(err) });
             return false;
-        }
+        };
         sys.fsync(tmp_fd) catch |err| {
             sys.close(tmp_fd);
             sys.unlinkat(parent_fd, tmp_name, 0) catch {};
@@ -600,7 +600,7 @@ const DirHold = struct {
                 },
                 error.TimedOut => {
                     sys.close(fd);
-                    fail("timed out after {d} ms waiting for lock on {s}", .{ timeout_ms, dir_path });
+                    fail("timed out after {d} ms waiting for lock on {s}; set EB_LOCAL_LOCK_TIMEOUT_MS to wait longer", .{ timeout_ms, dir_path });
                     return error.TimedOut;
                 },
                 else => |se| {
@@ -975,6 +975,16 @@ fn validMarker(marker: []const u8) bool {
     return true;
 }
 
+/// Lmod prints a modulerc alias as `name(@target)` with no spaces.
+fn terseAliasName(token: []const u8) ?[]const u8 {
+    const at = std.mem.indexOf(u8, token, "(@") orelse return null;
+    if (at == 0 or token[token.len - 1] != ')') return null;
+    const alias = token[0..at];
+    const target = token[at + 2 .. token.len - 1];
+    if (!config.validModule(alias) or !config.validModule(target)) return null;
+    return alias;
+}
+
 /// Module names from `module --terse avail`, sorted and deduplicated.
 fn normalizeInventory(a: std.mem.Allocator, text: []const u8) InventoryError![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
@@ -986,7 +996,8 @@ fn normalizeInventory(a: std.mem.Allocator, text: []const u8) InventoryError![]c
         if (std.mem.eql(u8, line, "No module(s) or extension(s) found!")) continue;
         if (line.len > 1 and line[line.len - 1] == '/' and config.validModule(line[0 .. line.len - 1])) continue;
         var fields = std.mem.tokenizeAny(u8, line, " \t");
-        const name = fields.next() orelse continue;
+        const token = fields.next() orelse continue;
+        const name = terseAliasName(token) orelse token;
         if (!config.validModule(name)) return error.InvalidInventory;
         var saw_alias = false;
         while (fields.next()) |marker| {
@@ -1513,7 +1524,7 @@ test "a failed close of an in-place timestamp restores the inode it changed" {
         test_after_inplace_close = null;
         test_quiet = false;
     }
-    const times = [2]linux.timespec{ .{ .sec = 1_800_000_000, .nsec = 0 }, .{ .sec = 1_800_000_000, .nsec = 0 } };
+    const times = [2]fsx.Timestamp{ .{ .sec = 1_800_000_000, .nsec = 0 }, .{ .sec = 1_800_000_000, .nsec = 0 } };
     try std.testing.expect(!updateTimestampInPlace(a, dir, "stamp", "stamp", st, &times));
 
     try std.testing.expectEqualStrings("kept\n", try fsx.readAll(a, held, 64));
@@ -1565,7 +1576,7 @@ test "the restore duplicate of an in-place timestamp takes no closed standard st
         _ = linux.dup3(s, @intCast(fd), 0);
     };
     for (0..3) |fd| sys.close(@intCast(fd));
-    const times = [2]linux.timespec{ .{ .sec = 1_800_000_000, .nsec = 0 }, .{ .sec = 1_800_000_000, .nsec = 0 } };
+    const times = [2]fsx.Timestamp{ .{ .sec = 1_800_000_000, .nsec = 0 }, .{ .sec = 1_800_000_000, .nsec = 0 } };
     const updated = updateTimestampInPlace(a, dir, "stamp", "stamp", st, &times);
     for (saved, 0..) |s, fd| _ = try sys.call(linux.dup3, .{ s, @as(sys.fd_t, @intCast(fd)), @as(u32, 0) });
 
@@ -1590,7 +1601,7 @@ test "an in-place timestamp that grew after its stat is left alone" {
 
     test_quiet = true;
     defer test_quiet = false;
-    const times = [2]linux.timespec{ .{ .sec = 1_800_000_000, .nsec = 0 }, .{ .sec = 1_800_000_000, .nsec = 0 } };
+    const times = [2]fsx.Timestamp{ .{ .sec = 1_800_000_000, .nsec = 0 }, .{ .sec = 1_800_000_000, .nsec = 0 } };
     try std.testing.expect(!updateTimestampInPlace(a, dir, "stamp", "stamp", st, &times));
     const fd = try sys.openat(dir, "stamp", .{}, 0);
     defer sys.close(fd);
@@ -1620,13 +1631,81 @@ test "an in-place timestamp replaced after its stat is left alone" {
 
     test_quiet = true;
     defer test_quiet = false;
-    const times = [2]linux.timespec{ .{ .sec = 1_800_000_000, .nsec = 0 }, .{ .sec = 1_800_000_000, .nsec = 0 } };
+    const times = [2]fsx.Timestamp{ .{ .sec = 1_800_000_000, .nsec = 0 }, .{ .sec = 1_800_000_000, .nsec = 0 } };
     try std.testing.expect(!updateTimestampInPlace(a, dir, "stamp", "stamp", st, &times));
     const fd = try sys.openat(dir, "stamp", .{}, 0);
     defer sys.close(fd);
     try std.testing.expectEqualStrings("other\n", try fsx.readAll(a, fd, 64));
     try std.testing.expect((try fsx.fstat(fd)).mtime.sec != 1_800_000_000);
     try std.testing.expectEqualStrings("first\n", try fsx.readAll(a, held, 64));
+}
+
+test "an in-place timestamp round-trips atime and mtime nanoseconds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-inplace-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const dir = try fsx.openDir(fsx.cwd, root, true);
+    defer sys.close(dir);
+
+    const made = try sys.openat(dir, "stamp", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(made, "kept\n");
+    sys.close(made);
+
+    const original = [2]fsx.Timestamp{
+        .{ .sec = 1_700_000_000, .nsec = 111_111_111 },
+        .{ .sec = 1_700_000_050, .nsec = 222_222_222 },
+    };
+    try fsx.utimensAt(dir, "stamp", &original);
+    const st = try fsx.statAt(dir, "stamp", false);
+    try std.testing.expectEqual(original[0].sec, st.atime.sec);
+    try std.testing.expectEqual(original[0].nsec, st.atime.nsec);
+    try std.testing.expectEqual(original[1].sec, st.mtime.sec);
+    try std.testing.expectEqual(original[1].nsec, st.mtime.nsec);
+
+    storage.test_close_errno = null;
+    storage.test_close_count = null;
+    storage.test_close_after = 0;
+    const written = [2]fsx.Timestamp{
+        .{ .sec = 1_800_000_000, .nsec = 333_333_333 },
+        .{ .sec = 1_800_000_070, .nsec = 444_444_444 },
+    };
+    try std.testing.expect(updateTimestampInPlace(a, dir, "stamp", "stamp", st, &written));
+    const after = try fsx.statAt(dir, "stamp", false);
+    try std.testing.expectEqual(written[0].sec, after.atime.sec);
+    try std.testing.expectEqual(written[0].nsec, after.atime.nsec);
+    try std.testing.expectEqual(written[1].sec, after.mtime.sec);
+    try std.testing.expectEqual(written[1].nsec, after.mtime.nsec);
+
+    const stamp = try std.fs.path.join(a, &.{ root, "timestamp" });
+    try std.testing.expect(writeTimestamp(a, stamp, written[1]));
+    const stamp_st = try fsx.statAt(fsx.cwd, stamp, false);
+    try std.testing.expectEqual(written[1].sec - 1, stamp_st.atime.sec);
+    try std.testing.expectEqual(written[1].nsec, stamp_st.atime.nsec);
+    try std.testing.expectEqual(written[1].sec - 1, stamp_st.mtime.sec);
+    try std.testing.expectEqual(written[1].nsec, stamp_st.mtime.nsec);
+
+    storage.test_close_errno = .IO;
+    storage.test_close_count = 1;
+    storage.test_close_after = 0;
+    test_quiet = true;
+    defer {
+        storage.test_close_errno = null;
+        storage.test_close_count = null;
+        storage.test_close_after = 0;
+        test_quiet = false;
+    }
+    const later = [2]fsx.Timestamp{
+        .{ .sec = 1_900_000_000, .nsec = 555_555_555 },
+        .{ .sec = 1_900_000_080, .nsec = 666_666_666 },
+    };
+    try std.testing.expect(!updateTimestampInPlace(a, dir, "stamp", "stamp", after, &later));
+    const restored = try fsx.statAt(dir, "stamp", false);
+    try std.testing.expectEqual(written[0].sec, restored.atime.sec);
+    try std.testing.expectEqual(written[0].nsec, restored.atime.nsec);
+    try std.testing.expectEqual(written[1].sec, restored.mtime.sec);
+    try std.testing.expectEqual(written[1].nsec, restored.mtime.nsec);
 }
 
 test "a colon-separated module path drops empty segments" {
@@ -1731,6 +1810,22 @@ test "normalizeInventory skips directory headers and accepts loaded and alias li
     try std.testing.expectEqualStrings("pigz/2.8", items[3]);
     try std.testing.expectError(error.InvalidInventory, normalizeInventory(a, "Lmod has detected the following error:\n"));
     try std.testing.expectError(error.InvalidInventory, normalizeInventory(a, "GSL/default ->\n"));
+}
+
+test "normalizeInventory accepts Lmod terse modulerc alias lines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = try normalizeInventory(
+        a,
+        "/modules:\nGSL/\nGSL/2.8\nGSL/default(@GSL/2.8)\na13(@a/13.2.345)\n",
+    );
+    try std.testing.expectEqual(@as(usize, 3), items.len);
+    try std.testing.expectEqualStrings("GSL/2.8", items[0]);
+    try std.testing.expectEqualStrings("GSL/default", items[1]);
+    try std.testing.expectEqualStrings("a13", items[2]);
+    try std.testing.expectError(error.InvalidInventory, normalizeInventory(a, "GSL/default(@\n"));
+    try std.testing.expectError(error.InvalidInventory, normalizeInventory(a, "(@GSL/2.8)\n"));
 }
 
 test "makeVerifyDir creates a private verification directory under cache_dir" {

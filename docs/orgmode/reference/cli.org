@@ -14,11 +14,11 @@ eb-local [OPTION]... --cpu-target TARGET [--mask auto|cpuid|kvm|tcg] [--mask-all
 eb-local eb [--] [eb options]
 eb-local --explain eb [--] [eb options]
 eb-local [OPTION]... env [--strict] [--json]
-eb-local [OPTION]... dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--envrc] [--lock | --locked] [MODULE...]
+eb-local [OPTION]... dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
 eb-local [OPTION]... leave
 eb-local rpath-wrappers [--for FAMILY | --unwrapped]
-eb-local check [--recursive] [--quiet] [--json] FILE...
-eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--recursive] [--quiet] [--json]
+eb-local check [--static] [--recursive] [--quiet] [--json] FILE...
+eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--recursive] [--quiet] [--json]
 eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--objdump PATH]
 eb-local [OPTION]... submit [--on NAME,...] [--print] <easyconfig> [eb options]
 eb-local [OPTION]... list [--json | --missing] [NAME[/VERSION]...]
@@ -37,6 +37,10 @@ eb-local site [list | show NAME | install NAME | check FILE] [--set KEY=VALUE]..
 eb-local overlay materialize --overlay FILE --base PATH [--out-dir DIR] [--dry-run | --check]
 eb-local overlay bump [--eb-stack PATH] [--] [eb-stack package bump options...]
 eb-local overlay plan [--eb-stack PATH] [--] [eb-stack package plan options...]
+eb-local mirror plan --target CPU... [--module NAME...] [--output FILE]
+eb-local mirror sync --plan FILE DEST
+eb-local mirror missing --plan FILE [--mirror DIR] [--output FILE]
+eb-local mirror exec [--mirror DIR] [--] COMMAND...
 eb-local help | -h | --help | --version
 #+end_example
 
@@ -78,12 +82,14 @@ directory you own.
   eb-local env [--strict] [--json]       lines that make your installed modules visible;
                                        --strict exits when the EESSI init file is missing
                                        (also when EB_LOCAL_ENV_STRICT=1)
-  eb-local dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--envrc] [--lock | --locked] [MODULE...]
+  eb-local dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
                                        the same, plus MODULEs and a build environment,
                                        so gcc, make, cmake and meson just work;
                                        --strict exits when the EESSI init file is missing
                                        (also when EB_LOCAL_ENV_STRICT=1);
                                        --buildenv names the build environment to load;
+                                       --static links with the real compilers. MODE is
+                                       exec, pie or musl; a bare flag is exec;
                                        --json prints the change as JSON, for env too;
                                        --envrc writes that line to .envrc for direnv;
                                        --pure purges loaded modules and LD_* first;
@@ -99,11 +105,12 @@ directory you own.
                                        --unwrapped: only clang, clang++, flang,
                                        flang-new and ld.lld, where no wrapper comes
                                        first; dev adds them after a build environment
-  eb-local check [--recursive] [--quiet] [--json] FILE...
+  eb-local check [--static] [--recursive] [--quiet] [--json] FILE...
                                        whether a program or library built here runs here:
                                        its architecture, loader, run paths and libraries;
+                                       --static fails a loader, a needed library or a run path;
                                        --recursive audits resolved DT_NEEDED libraries too
-  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--recursive] [--quiet] [--json]
+  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--recursive] [--quiet] [--json]
                                        the same for every ELF file in those installations,
                                        the dev tree, or DIR; a file that is not ELF is skipped.
                                        --quiet prints a file only when it has a problem
@@ -131,7 +138,7 @@ directory you own.
                                        --json prints one line of JSON with schema_version 1.
                                        --strict exits 1 on warn lines as well as FAIL.
                                        --workspace probes PATH without starting a build.
-                                       --cvmfs checks the CernVM-FS client.
+                                       --cvmfs checks the CernVM-FS client and how it is mounted.
                                        --cvmfs-parallel N (1 to 8) reads repository
                                        metadata from N tasks inside an allocation.
                                        --mpi reports libfabric and UCX, and inside an
@@ -198,6 +205,18 @@ directory you own.
   eb-local overlay bump [--eb-stack PATH] [--] [eb-stack package bump options...]
   eb-local overlay plan [--eb-stack PATH] [--] [eb-stack package plan options...]
                                        run eb-stack package bump or plan by subprocess only
+  eb-local mirror plan --target CPU... [--module NAME...] [--output FILE]
+                                       where EESSI is mounted, list the paths that the
+                                       named modules need for each CPU target
+  eb-local mirror sync --plan FILE DEST
+                                       copy them with rsync, or as a tar stream to - (stdout)
+  eb-local mirror missing --plan FILE [--mirror DIR] [--output FILE]
+                                       list the paths of a plan that a copy lacks, a plan
+                                       that tops the copy up without rewriting it
+  eb-local mirror exec [--mirror DIR] [--] COMMAND...
+                                       run COMMAND with the copy read-only at the EESSI path,
+                                       in a user namespace, on a host without CernVM-FS;
+                                       EB_LOCAL_MIRROR names the copy without --mirror
   eb-local help | --version
 
 Every configured command, including eb, takes --profile NAME, --project DIR
@@ -365,7 +384,7 @@ Each installed directory gets =easybuild/eb-local-build-mode.json=, with =cpu_ta
 
 =--explain= shows the route and the variables it sets, =EB_LOCAL_CPU_TARGET= and =EESSI_SOFTWARE_SUBDIR_OVERRIDE=.
 The =sbatch= lines of =submit=, and the replay hints, carry =--cpu-target=, =--mask=, =--mask-allow-archspec-mismatch= and =--no-audit=.
-=eb-local doctor --cpu-target TARGET= reports whether CPUID faulting works here, whether =/dev/kvm= and the QEMU binaries exist, and which route =auto= would take.
+=eb-local doctor --cpu-target TARGET= reports whether CPUID faulting works here, whether =/dev/kvm= and the Quick Emulator (QEMU) binaries exist, and which route =auto= would take.
 
 ** eb
 
@@ -434,12 +453,23 @@ Only variables are in the change. Shell functions and aliases, such as Lmod's =m
 
 Print the lines =env= prints, then the lines that load the modules =dev.modules= names and those named on the line, then a build environment, and that set =EB_LOCAL_DEV_PREFIX= to =<prefix>/dev/<EESSI version>/<CPU target>=, with the GPU target appended when EESSI found one.
 When =rpath-wrappers= fails, the lines return its status before setting =EB_LOCAL_DEV_PREFIX=. Evaluating them in an interactive shell does not close that shell.
+Static mode records the real compilers and puts a shim first on =PATH=.
+The shim drops run-path flags on a link. A compile is left unchanged, except =musl=, which rewrites it through zig.
+It also replaces =gfortran= and =ld=. The compiler runs =ld= from =PATH=, and in static mode the shim comes first, which is why =ld= is replaced: the build environment's wrapper would write the run path. A direct =gfortran= link is the same shim. The GCC build environment does not wrap =f77= or =f95=.
+A bare =--static= is =exec= and adds =-static=.
+=pie= adds =-fPIE= and =-static-pie=.
+=musl= sets =CC= and =CXX= to zig with a musl target.
+The lines refuse a build environment that is not the GCC one.
+=musl= refuses Rust, because EESSI has no musl standard library for it.
+A library module is refused when =musl= comes from configuration, and warned about when the flag is on the command.
+The lines also set =PKG_CONFIG= to query static libraries, and they comment the Meson flags =--default-library=static --prefer-static=.
 
 | Option              | Meaning                                                                                    |
 |---------------------+--------------------------------------------------------------------------------------------|
 | =--strict=          | Check that the EESSI init file exists in the emitted lines and exit 2 if absent (also when =EB_LOCAL_ENV_STRICT=1=). As for =env=, the =exit= ends the shell that evaluates the lines. |
 | =--json=            | Print the change the lines make to the environment as one line of JSON, as =env --json= does, with =kind= =dev=. |
 | =--buildenv MODULE= | Load MODULE as the build environment whatever the compilers, as =dev.buildenv= does. |
+| =--static[=MODE]=   | Link with the real compilers. =MODE= is =exec=, =pie= or =musl=. A bare flag is =exec=. =exec= adds =-static=. =pie= adds =-fPIE= and =-static-pie=. =musl= uses zig for C and C++. |
 | =--envrc=           | Write the line that evaluates this =dev= to =.envrc= in the working directory, for direnv, and print nothing on stdout. |
 | =--replace=         | Record the state before the first replacement, and unload only modules recorded by the previous replacement before loading this dev. |
 
@@ -469,9 +499,18 @@ With =LD_LIBRARY_PATH= set in the shell, =dev= warns on stderr.
 
 Print shell lines that restore the state recorded by the first =dev --replace= in =EB_LOCAL_DEV_SAVED=.
 Run them with =eval "$(eb-local leave)"=.
-The current =eb-local-dev-v2= state stores =CMAKE_ARGS= and =EB_LOCAL_MESON_INSTALL_RPATH= as well as =PATH=, the dev marker variables and loader variables.
+The current record is =eb-local-dev-v4=.
+It stores every variable =dev= sets: the =eb-local-dev-v3= set, the compilers and flags, =EB_LOCAL_DEV_STATIC=, =EB_LOCAL_DEV_ZIG=, =LINKER=, =LD_RUN_PATH=, the install variables, and the Cargo linker variables, including the host =CARGO_TARGET_*= names.
+=dev --static= unsets =LD_RUN_PATH=. =leave= restores the recorded value, or unsets it when it was unset.
 The lines unload modules absent from the recorded prior list, reload that list in order, restore those variables, then unset =EB_LOCAL_DEV_SAVED=.
-An =eb-local-dev-v1= state remains accepted and restores its older variable set.
+=eb-local-dev-v3=, =eb-local-dev-v2= and =eb-local-dev-v1= remain accepted.
+=leave= restores what a record stored.
+A =leave= of a =v1=, =v2= or =v3= record leaves =CC=, =CFLAGS= and the other v4-only names untouched.
+A direct =leave= of a =v1= or =v2= record unsets the =v3= names that record did not store.
+A promoted record records the live value of every name the dev script assigns or unsets that the older record did not store.
+That is the install variables, =CMAKE_ARGS=, =EB_LOCAL_MESON_INSTALL_RPATH=, the language paths, the Cargo variables, and every name =dev --static= assigns, including =CC=, =CFLAGS=, =LDFLAGS=, =LD_RUN_PATH= and =EB_LOCAL_DEV_STATIC=.
+=leave= restores a set value and unsets one that was unset.
+A name the script never touches is =k=, and =leave= neither exports nor unsets that name.
 A missing, malformed or unsupported record is refused.
 
 ** rpath-wrappers
@@ -501,7 +540,7 @@ Run COMMAND, in the working directory, as the caller's user and group, with the 
 Before COMMAND starts, the guest checks that the CPU vendor, EESSI archdetect, archspec and =gcc -march=native= (=gcc -mcpu=native= on aarch64) all name TARGET, and that =/dev/fd= exists, and COMMAND does not run when one does not.
 =--mode kvm= is for a target of the host's architecture and boots the host kernel under QEMU with KVM, a named CPU model and =enforce=; it never uses the host CPU.
 =--mode tcg= is for a target of the other architecture and runs COMMAND in qemu user mode with =QEMU_CPU= set, on the EESSI compatibility layer of that architecture.
-[[file:../howto/build-under-qemu.org][Build under a virtual CPU with QEMU]] describes both and what each needs.
+[[file:../howto/build-under-qemu.org][Build under a virtual CPU with the Quick Emulator (QEMU)]] describes both and what each needs.
 
 | Option                      | Meaning                                                                                                                         |
 |-----------------------------+---------------------------------------------------------------------------------------------------------------------------------|
@@ -520,9 +559,61 @@ Exit status:
 | Status | Meaning                                                                                                                                            |
 |--------+----------------------------------------------------------------------------------------------------------------------------------------------------|
 | 0 to 255 | COMMAND's own status, or 128 and the signal number when a signal ended it.                                                                       |
-| 2      | Refused before anything started: wrong options, an unknown target, a target the mode cannot present, or a missing tool, with the reason on stderr.  |
+| 2      | Refused before anything started: wrong options, an unknown target, a target the mode cannot present, a missing tool, or a share path, with the reason on stderr. |
 | 125    | The VM or the emulation failed and COMMAND reported no status; the console log of a failed =kvm= run is kept and its path printed.                |
 | 126    | The guest refused: its CPU view does not name TARGET. COMMAND did not run, and stderr says which check failed.                                      |
+
+A share path is refused with status 2 before QEMU starts.
+A relative path and an absolute path are checked the same way for =--share= and for =--share-ro=.
+The raw path is refused when it contains a newline or a null byte (NUL), before the root check and before =..= can remove that byte.
+=--share= and =--share-ro= print the same sentence for that refusal, =a share path contains a newline or a null byte (NUL)=, and the path is not in it.
+A raw path that contains a newline or a null byte (NUL) and would normalise to =/= is the newline or null byte (NUL) refusal.
+When the raw path has neither byte, the path is refused when the normalised path is =/= or =//=, or when a stat of that normalised path has the same device and inode as =/=.
+That includes a symbolic link to =/=, a chain of such links, =/proc/self/root= and a bind mount of =/=.
+A directory on another file system stays shareable when its device differs, even when its inode number equals the inode of =/=.
+=$dir/link/..= is the normalised directory =$dir=. That =..= does not follow =link=.
+=isDir= skips a path whose stat fails. =isDir= skips a missing component, a path through a regular file, a directory that cannot be searched, and a symbolic-link loop. The other shares stay, and the run does not exit 2 with an empty stderr.
+=--share=, =--share-ro= and each directory named by =HOME=, =TMPDIR= and the other writable variables are checked the same way.
+=openWritableShare= opens a writable user share with =O_PATH= and =O_DIRECTORY=, following a final symbolic link, and compares =fstat= of that descriptor with =/=.
+Mode =0733= is search and write for the caller. Mode =0111= is search for every class. Mode =0751= is read, write and search for the owner, and search for other. =O_PATH= and =O_DIRECTORY= open all three.
+=openShareDir= opens the host root, the job directory, each CVMFS repository =isDir= accepts, and each =--share-ro= the same way.
+Each of those shares gets a =dir_fd= and a pin =/ebvm-pin/<tag>=. The parent of the pin is =/ebvm-pin=, outside the exported directory. The host tmpfs mount is the job directory's =pin= directory.
+=spawnPinned= starts every =virtiofsd=.
+=writeIdMap= writes the user id map =<uid> <uid> 1= and the group id map =<gid> <gid> 1=, so =virtiofsd= runs as the caller's uid.
+The ids file sets the guest's =EBVM_UID= and =EBVM_GID= to the caller's ids, and the guest init passes them to =setpriv=.
+Before =execve=, the child reads =PT_INTERP= of =virtiofsd=.
+The child bind-mounts, from =/old=, the first missing component of the executable and of that interpreter.
+An existing directory stays in place, so the pin stays visible.
+Before QEMU starts, =fstat= of the job descriptor is compared with the job directory path.
+A different device or inode prints =the job directory changed= and the run exits 2. The path is not in that sentence.
+Before =virtiofsd= is executed, its child enters an unprivileged user namespace and mount namespace.
+It mounts a private tmpfs, opens a directory descriptor on that tmpfs, and recreates every component of the pin path as a directory on it.
+The share is bind-mounted there with =MS_BIND= and =MS_REC=, so a mount nested in the share stays visible.
+The bind is kept only when its device and inode match the descriptor.
+When that tree contains the host tmpfs mount, the child detaches the nested tmpfs with =MNT_DETACH= before =pivot_root=.
+For the job directory the relative path is =pin=. For the host root the relative path is the job directory's =pin= directory.
+A read-only share calls =bindReadonly= on the pin. =bindReadonly= marks the pin and every mount under it read-only.
+=bindReadonly= calls =mount_setattr= with =AT_FDCWD=, the pin path, =AT_RECURSIVE= and =MOUNT_ATTR_RDONLY=.
+=bindReadonly= remounts each of those mounts from =/proc/self/mountinfo= with =MS_BIND|MS_REMOUNT|MS_RDONLY= when =mount_setattr= returns =ENOSYS=, and =bindReadonly= keeps =nosuid=, =nodev= and =noexec= from that mount's options.
+=bindReadonly= fails the pin when =mount_setattr= or a remount fails.
+The tmpfs root stays writable. A write through the pin or through any mount under it returns =EROFS=. The guest mount option stays =ro=.
+=virtiofsdArgv= leaves =--readonly= out of the =virtiofsd= command.
+The child then calls =pivot_root= on that tmpfs, using the directory descriptor opened at mount time.
+The previous root stays at =/old=.
+=--shared-dir= is the pin path, and every component of it is a directory on the tmpfs, so replacing the job directory with a symbolic link does not change the directory =virtiofsd= opens.
+=--socket-path= is =/old= plus the host socket path.
+=virtiofsd= creates that socket before it canonicalises =--shared-dir=.
+It does not receive the descriptor.
+The descriptor stays =CLOEXEC= in the parent, so QEMU does not inherit it.
+=virtiofsd='s =--fd= option is the listening socket.
+The guest mount name is the normalised path.
+The read-only share of =/= is still the path =/=.
+A mounts field that contains a newline or a null byte (NUL) prints =a mounts field contains a newline or a null byte (NUL)= and the run exits 2.
+When the namespace, the bind or the pivot cannot be made, the run prints =a share needs a private mount namespace= and exits 2.
+The path is not in that sentence.
+Out of memory prints =out of memory= and exits 125.
+When =virtiofsd= does not create the socket, the sentence names the socket and the share.
+A failure to write a job file names that path.
 
 A COMMAND that itself exits 2, 125 or 126 cannot be told from the helper's own statuses by the number alone; the helper's statuses come with a line on stderr that starts with =eb-local: vm-run:=.
 
@@ -558,7 +649,12 @@ The three are alternatives to naming files, and to each other.
 =--quiet= prints a file only when it has a problem, and still ends with the summary line.
 With no ELF file in the tree, and without =--quiet=, =check= says =eb-local check: no ELF files= and then =eb-local check: no problems=.
 
+=--static= checks that a file has no program interpreter, no =DT_NEEDED= entry and no =DT_RPATH= or =DT_RUNPATH=.
+A static position-independent executable may keep the dynamic tags a relocation needs.
+A symbol such as =getaddrinfo=, and a =/cvmfs= string, is a warning.
+A file with no symbol table says the symbol check was not possible, and the check looks for =nsswitch.conf=, =gconv-modules= and =locale-archive= instead.
 =--json= prints one line of JSON with =schema_version= 1, =kind= =check=, =problem_count=, =unreadable=, =elf_count=, and a =files= array of =path=, =machine= and =problems=.
+With =--static=, each file also has =static= and =warnings=.
 The shape is in [[file:json/check.schema.json][check.schema.json]].
 
 It exits 0 when there are no problems, 1 when there are, and 2 when a named file cannot be read or is not ELF, or when a file in a tree cannot be read.
@@ -622,9 +718,11 @@ It exits 1 when =sbatch= refuses a job, and 2 when the site file has no =build.n
 
 Print each module installed in the prefix, or the project directory, with a column for each CPU target it has a tree for, =x= where the module is built for that target and =-= where it is not.
 With EESSI loaded, the column of this node's target is marked =*=, and the modules it lacks are named.
+A directory under =accel/= is its own column.
+The loaded software subdirectory plus =EESSI_ACCELERATOR_TARGET= is this node's target, and trailing slashes are ignored.
 A =NAME= keeps the modules of that name, and a =NAME/VERSION= that module.
 
-=--missing= prints only the sorted =NAME/VERSION= lines missing on the loaded CPU target, or nothing when every matching module is built there, and exits 2 when EESSI is not loaded.
+=--missing= prints only the sorted =NAME/VERSION= lines missing on the loaded target, or nothing when every matching module is built there, and exits 2 when EESSI is not loaded.
 =--missing= and =--json= cannot be used together.
 =--json= prints one line of JSON with =schema_version= 1, =kind= =list=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =built= boolean per target, =missing_on_node=, and nullable =node_target= and =hint=.
 The shape is in [[file:json/list.schema.json][list.schema.json]].
@@ -644,6 +742,9 @@ A build keeps that entry unless =build.clear_foreign_prefixes= is set.
 It reports the path =/etc/localtime= resolves to, warns when that file is its own bind mount, and warns about a host library directory a container runtime injected, including =/.singularity.d/libs= and a directory named by =APPTAINER_CONTAINLIBS= or =SINGULARITY_CONTAINLIBS=.
 With =--cvmfs=, it also checks the CernVM-FS repository named by =EESSI_CVMFS_REPO=, or =/cvmfs/software.eessi.io=.
 It reports whether that mount is present, a stale FUSE mount, or returning an input/output error.
+It names the mount kind: =system= under =/cvmfs=, a cvmfsexec namespace, =mountrepo= outside =/cvmfs=, or =absent=.
+A namespace needs a =cvmfs2= mount at =/cvmfs/<repository>=, a user namespace, and the variables cvmfsexec sets.
+A mountrepo mount whose compatibility interpreter is missing is a warning. =env=, =dev= and =eb= refuse that mount.
 It reports the HTTP proxy in force: =CVMFS_HTTP_PROXY= in the environment wins over =/etc/cvmfs/default.conf=, =default.local=, =domain.d= and =config.d=, and a value taken from the environment is named as one a host can inject.
 =DIRECT= is direct mode.
 When =cvmfs_config= is on =PATH=, it runs =cvmfs_config probe= and =cvmfs_config chksetup=; a stale mount skips the probe.
@@ -670,7 +771,7 @@ It changes nothing, and exits 1 when a line says =FAIL=.
 | =--json= | Print one JSON document instead of human-readable lines. |
 | =--strict= | Exit 1 whenever a =warn= line appears as well as =FAIL=, setting =failed= to =true= in =--json=. |
 | =--workspace PATH= | Probe the existing absolute directory PATH and report its storage and cache isolation. |
-| =--cvmfs= | Check the CernVM-FS client. Off unless this flag, or =--cvmfs-parallel=, is given. |
+| =--cvmfs= | Check the CernVM-FS client and how the repository is mounted. Off unless this flag, or =--cvmfs-parallel=, is given. |
 | =--cvmfs-parallel N= | Also read repository metadata from N tasks, 1 to 8, inside an allocation. Implies =--cvmfs=. |
 | =--mpi= | Report libfabric, UCX and Slurm binding, and run a two-rank hello per site-approved transport inside an allocation. Off unless this flag is given. |
 | =--profiling= | Report =kernel.perf_event_paranoid= and =kernel.yama.ptrace_scope=, and where =perf=, =valgrind= and =gdb= are on =PATH=. Off unless this flag is given. |
@@ -744,6 +845,33 @@ Keep site recipe changes in a digest-pinned overlay file instead of copying an u
 
 The overlay format is documented in [[file:recipe-overlay.org][Recipe overlay file]].
 These commands do not read the site file.
+
+** mirror
+
+Use part of EESSI on a host that has no CernVM-FS mount.
+=plan= runs where EESSI is mounted, =sync= copies what it lists, =missing= finds what a copy still lacks, and =exec= runs a command on the other host with the copy at the repository path.
+=EESSI_CVMFS_REPO= and =EESSI_VERSION= choose the repository and version, by default =/cvmfs/software.eessi.io= and 2026.06.
+=EB_LOCAL_MIRROR= names the copy for =missing= and =exec= when =--mirror= is not given.
+These commands do not read the site file.
+
+| Subcommand | Meaning |
+|------------|---------|
+| =plan= | For each =--target= CPU, such as =x86_64/intel/icelake=, load =EESSI/<version>= and then each =--module= with the repository's own Lmod, and list the paths they need, relative to the repository root: the =host_injections= link, the =defaults= tree through which the compatibility layer reaches the host's =/etc/resolv.conf= and =/etc/passwd=, the =init= tree of the version, the compatibility layer of the target's architecture without the subtrees only Gentoo's package tools read (=var/db/repos=, =var/cache=, =usr/share/doc=, =usr/share/gtk-doc=, =usr/share/info=, =usr/share/man=), Portage's root-only =*.portage_lockfile= files, the target's Lmod configuration without its spider cache, =EESSI-extend=, the module files Lmod loaded with the =.modulerc.lua=, =.modulerc=, =.version= and =default= files beside them, and every =EBROOT*= directory. =--output FILE= writes the list there instead of standard output. The target's architecture must be the host's, since its Lmod runs from the compatibility layer. |
+| =sync= | Copy the paths that =--plan FILE= lists into =DEST= with =rsync -aHr --numeric-ids --files-from=FILE=, or write them to standard output as a tar stream when =DEST= is =-=. A plan line that is absolute or has a =.=, =..= or empty component is refused before anything is copied. A few files of the compatibility layer, such as =etc/ssl/private=, only root can read: rsync copies everything else and exits 23, the tar stream warns and exits 0. |
+| =missing= | Print each path that =--plan FILE= lists and the copy =--mirror DIR= does not hold, in plan order, and on stderr how many of the plan's paths are absent. A path counts as held when it exists in the copy; a link counts as itself, as =sync= copies it. =--output FILE= writes the list there instead of standard output. Feed that list to =sync= to top up a copy that other jobs are reading: =sync= then copies only new paths and rewrites none they have open. Exits 1 when a path is absent and 0 when the copy holds them all. |
+| =exec= | Run =COMMAND= with the directory =--mirror DIR=, or =EB_LOCAL_MIRROR=, mounted read-only at the repository path, mounts inside that directory included, under the caller's own uid, in a user and mount namespace of its own. The root it sees holds the host's top-level entries, so the working directory, home, =/tmp=, =/proc= and Slurm's environment are as outside. The command is its own process group; when =exec= has the controlling terminal, that group is the foreground for the command and =exec= takes the terminal back afterwards, so Ctrl-C reaches the command. The exit status is the command's, or 128 plus the signal that ended it; 127 when =COMMAND= is not on =PATH=. It refuses with status 2 when the repository is already mounted on the host, that is when its version's =init= directory exists there; an empty mount point at that path is covered. |
+
+A malformed =--target=, one the version does not have, or one of another architecture than the host's, is refused with status 2.
+Status 125 means Lmod failed to load a module, a namespace step failed (the message names it, such as =unshare=), the working directory could not be entered, or the plan could not be written.
+
+=TERM= and =HUP= delivered to =exec= are forwarded to the command's process group, which is what a batch system sends at a time limit.
+A signal that arrives while the mount is being prepared is not dropped: =exec= exits 128 plus that signal, without running the command, and removes the staging directory.
+After the command itself has exited, =exec= ends any process still in the group and reaps it before unmounting, so a program the command started in the background does not keep running after the copy is gone.
+The exit status stays the command's.
+If the working directory cannot be entered, the message is =exec: cannot enter DIR: ...= and the status is 125.
+The staging directory is a writable tmpfs, and the command is not run from there.
+
+See [[file:../howto/use-eessi-without-cvmfs.org][Use EESSI on a host without CernVM-FS]].
 
 ** clean
 
@@ -849,9 +977,11 @@ A value with a quote, a backslash or a control character is refused.
 | Status  | Meaning                                                                                                                                         |
 |---------+-------------------------------------------------------------------------------------------------------------------------------------------------|
 | 0       | Done, or nothing to do.                                                                                                                         |
-| 1       | =check= found a problem; =doctor= printed a =FAIL=; =config --check= could not read a secret or use the project directory; =lmod-cache --verify= failed or =lmod-cache --prefix= found no target; =modulerc --check= would update the file; =overlay materialize --check= would update the outputs; =clean= or =uninstall= had something to remove and no way to, or =clean= failed to remove some items or build workspaces; =audit-isa= found an instruction beyond the target; =rpath-wrappers= found nothing to wrap; =submit=: =sbatch= refused a job. |
+| 1       | =check= found a problem; =doctor= printed a =FAIL=; =config --check= could not read a secret or use the project directory; =lmod-cache --verify= failed or =lmod-cache --prefix= found no target; =modulerc --check= would update the file; =overlay materialize --check= would update the outputs; =clean= or =uninstall= had something to remove and no way to, or =clean= failed to remove some items or build workspaces; =audit-isa= found an instruction beyond the target; =rpath-wrappers= found nothing to wrap; =mirror missing= found a path of the plan absent from the copy; =submit=: =sbatch= refused a job. |
 | 2       | Refused, with the reason on stderr after =eb-local:=, or the command line was wrong; a build outside a Slurm job; =check= could not read a file; =audit-isa= found no disassembler for the architecture or =objdump= failed. |
 | 3       | =eb= or =--explain eb=: more than one install variable is set.                                                                                  |
+| 125     | =mirror=: Lmod failed to load a module, a namespace step failed, the working directory could not be entered, or the plan or the list of missing paths could not be written. |
+| 127     | =mirror exec=: the command is not on =PATH=.                                                                                                    |
 | N       | A build or =eb=: =eb= exited N.                                                                                                                 |
 
 Commands that take =--json= use the same exit codes as their text output.

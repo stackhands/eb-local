@@ -94,8 +94,8 @@ class ExtendCli(unittest.TestCase):
         run = self.run_tool(["--explain", "eb", "--", "my recipe.eb", "--robot"], EESSI_USER_INSTALL=str(mine))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn(f"# EESSI_USER_INSTALL={mine} selects a user install; the process umask is 077.", run.stdout)
-        self.assertIn("\nset -- 077 user 'my recipe.eb' --robot\n", run.stdout)
-        self.assertIn("\nmodule load EESSI-extend\n", run.stdout)
+        self.assertIn("\nset -- 077 user EESSI-extend/2026.06-easybuild 'my recipe.eb' --robot\n", run.stdout)
+        self.assertIn("\nexport LMOD_EXACT_MATCH=no\nmodule load \"$extend_module\"\n", run.stdout)
         self.assertEqual(run.stdout.rstrip().splitlines()[-1], 'exec eb "$@"')
         self.assertFalse(mine.exists())
         self.assertFalse((self.root / "eb-ran").exists())
@@ -124,7 +124,7 @@ class ExtendCli(unittest.TestCase):
         self.assertFalse((self.root / "eb-ran").exists())
         explained = self.run_tool(["--explain", "eb", "--", "--help"])
         self.assertEqual(explained.returncode, 0, explained.stderr)
-        self.assertIn("\nset -- 077 user --help\n", explained.stdout)
+        self.assertIn("\nset -- 077 user EESSI-extend/2026.06-easybuild --help\n", explained.stdout)
         args = ["--help", "-h", "--config", "x", "--profile", "y", "--project", "z", "--explain"]
         run = self.run_tool(["eb", "--"] + args)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -245,6 +245,15 @@ class ExtendCli(unittest.TestCase):
         self.assertIn("--variant perf", submitted.stdout)
         self.assertIn("exec ", submitted.stdout)
         self.assertFalse((self.root / "eb-ran").exists())
+
+    def test_doctor_warns_when_lmod_exact_match_is_enabled(self):
+        warned = self.run_tool(["doctor"], LMOD_EXACT_MATCH="yes")
+        self.assertIn("warn LMOD_EXACT_MATCH=yes is set", warned.stdout)
+        self.assertIn("EESSI-extend", warned.stdout)
+        self.assertIn("export LMOD_EXACT_MATCH=no", warned.stdout)
+
+        quiet = self.run_tool(["doctor"], LMOD_EXACT_MATCH="no")
+        self.assertNotIn("LMOD_EXACT_MATCH=", quiet.stdout)
 
     def test_eb_accepts_trailing_slash_in_install_variable(self):
         mine = self.root / "mine"

@@ -74,6 +74,28 @@ A virtual environment from =Python/3.14.2-GCCcore-15.2.0= compiles an extension 
 
 =tests/site/lang-dev-tasks.sh= runs each of these, then runs the built program with no modules loaded.
 
+* What a static link removes
+
+A static link does not record a loader or a run path, so the program does not search EESSI at run time.
+=dev --static= therefore skips the run-path wrappers and names the real compilers.
+A shim drops =-rpath= and =--enable-new-dtags=. It keeps =--disable-new-dtags=. A static position-independent executable would otherwise keep the run path.
+The lines also unset =LD_RUN_PATH=. Without an =-rpath=, =gcc= would record that variable as =DT_RUNPATH=. =leave= puts the shell's value back, and unsets the variable when the shell had not set it. A =v1=, =v2= or =v3= record promoted by =dev --replace= stores that live value, so the same restore holds for it.
+The shim also replaces =ld=.
+The compiler runs =ld= from =PATH=, and the build environment's =ld= wrapper is what writes the run path.
+=check --static= fails a file that still has a loader, a needed library, =DT_RPATH= or =DT_RUNPATH=.
+
+glibc is under the GNU Lesser General Public License.
+A program linked to it statically has to stay relinkable with a later glibc.
+The EESSI compatibility layer provides the static archives for that.
+
+A static glibc still opens the Name Service Switch, locales, iconv converters and, through =dlopen=, shared objects.
+Those files live under the compatibility prefix.
+Outside the mount the calls fail, and =check --static= warns when it sees the symbols or the baked path names.
+The build environment compiles for the CPU it detected.
+Putting =EESSI_SOFTWARE_SUBDIR_OVERRIDE= in the environment before the =eval= does not change that.
+The flag =-march=native= is already in the build environment's =CFLAGS=.
+Set ~CFLAGS=-O2~ before the build when the program has to run on another CPU.
+
 * One build per CPU target
 
 EESSI chooses the binaries for the CPU it finds when it loads.
