@@ -34,7 +34,8 @@
           "archive_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "signer": { "type": ["string", "null"] },
           "ledger_verified": { "type": "boolean" },
-          "modules": { "type": "array", "items": { "type": "string" } }
+          "modules": { "type": "array", "items": { "type": "string" } },
+          "trees": { "type": "array" }
         }
       }
     }
