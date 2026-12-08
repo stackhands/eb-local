@@ -522,9 +522,9 @@ pub fn scrubLogBytes(a: Allocator, raw: []const u8, configured_secrets: []const 
 
         // 2. Well-known API token prefixes
         const prefixes = [_][]const u8{
-            "ghp_",   "gho_",   "ghu_",   "ghs_",   "ghr_", "github_pat_",
-            "glpat-", "xoxb-",  "xoxp-",  "xoxa-",  "xoxr-", "xoxs-",
-            "AKIA",   "ASIA",   "sk-ant-", "sk-proj-",
+            "ghp_",   "gho_",  "ghu_",    "ghs_",     "ghr_",  "github_pat_",
+            "glpat-", "xoxb-", "xoxp-",   "xoxa-",    "xoxr-", "xoxs-",
+            "AKIA",   "ASIA",  "sk-ant-", "sk-proj-",
         };
         var matched_tok = false;
         for (prefixes) |pfx| {
