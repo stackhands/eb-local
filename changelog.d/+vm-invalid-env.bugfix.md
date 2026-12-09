@@ -1,1 +1,0 @@
-`__vm-run` prints `invalid environment entry 'NAME'` and exits 125 when an environment entry cannot be passed on. The line names the key. The value is not in it. Out of memory while starting QEMU or the emulation prints `out of memory` and exits 125.
