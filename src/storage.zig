@@ -698,6 +698,22 @@ pub const CancelLockResult = union(enum) {
     failed,
 };
 
+/// `flock` lock mode: shared for target-scoped prefix coordination, exclusive
+/// for prefix-wide operations and per-target serialization.
+pub const LockMode = enum {
+    exclusive,
+    shared,
+};
+
+/// Build lock scope selected by `EB_LOCAL_LOCK_SCOPE`: `target` (default)
+/// serializes builds per EESSI target under `.eb-local/locks/` while holding
+/// a shared lock on `.eb-local/.lock`; `prefix` forces a single exclusive lock
+/// on `.eb-local/.lock`.
+pub const LockScope = enum {
+    target,
+    prefix,
+};
+
 const lock_signals = [_]linux.SIG{ .INT, .TERM, .HUP, .QUIT };
 var lock_canceled = std.atomic.Value(bool).init(false);
 var lock_signal = std.atomic.Value(u32).init(0);
@@ -766,6 +782,114 @@ pub fn lockTimeoutMs(env: ?*const std.process.Environ.Map, err_msg: *[]const u8)
         return null;
     }
     return ms;
+}
+
+/// Resolve the lock scope from `EB_LOCAL_LOCK_SCOPE` (`target` or `prefix`).
+/// Empty or unset defaults to `.target`.
+pub fn lockScope(env: ?*const std.process.Environ.Map, err_msg: *[]const u8) ?LockScope {
+    const map = env orelse return .target;
+    const raw = map.get("EB_LOCAL_LOCK_SCOPE") orelse return .target;
+    if (raw.len == 0 or std.mem.eql(u8, raw, "target")) return .target;
+    if (std.mem.eql(u8, raw, "prefix")) return .prefix;
+    err_msg.* = "EB_LOCAL_LOCK_SCOPE must be 'target' or 'prefix'";
+    return null;
+}
+
+fn validTargetPath(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, "/");
+    if (trimmed.len == 0) return null;
+    var it = std.mem.splitScalar(u8, trimmed, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) return null;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return null;
+        for (seg) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '_' and ch != '-')
+                return null;
+        }
+    }
+    return trimmed;
+}
+
+/// Encode `(cpu_subdir, accel_target)` as an injective, path-safe lock
+/// filename under `<prefix>/.eb-local/locks/`. Returns `null` when the CPU
+/// target is unknown or malformed (or when a non-empty accelerator target is
+/// malformed), so the caller falls back to the exclusive prefix lock.
+pub fn targetLockKey(a: Allocator, cpu_subdir: ?[]const u8, accel_target: ?[]const u8) ?[]const u8 {
+    const cpu = validTargetPath(cpu_subdir orelse return null) orelse return null;
+    const accel: ?[]const u8 = if (accel_target) |raw| blk: {
+        const trimmed = std.mem.trim(u8, raw, "/");
+        if (trimmed.len == 0) break :blk null;
+        break :blk validTargetPath(trimmed) orelse return null;
+    } else null;
+
+    const extra: usize = if (accel) |ac| 1 + ac.len else 0;
+    const total = cpu.len + extra + ".lock".len;
+    if (total > 240) return null;
+
+    const out = a.alloc(u8, total) catch return null;
+    var pos: usize = 0;
+    for (cpu) |ch| {
+        out[pos] = if (ch == '/') '+' else ch;
+        pos += 1;
+    }
+    if (accel) |ac| {
+        out[pos] = '@';
+        pos += 1;
+        for (ac) |ch| {
+            out[pos] = if (ch == '/') '+' else ch;
+            pos += 1;
+        }
+    }
+    @memcpy(out[pos..][0..".lock".len], ".lock");
+    return out;
+}
+
+/// Clear holder metadata written to an exclusively held lock descriptor before
+/// releasing it so a later shared holder does not expose a stale PID.
+pub fn clearLockHolder(fd: sys.fd_t) void {
+    _ = linux.ftruncate(fd, 0);
+}
+
+fn lockNowMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+fn flockSharedCancel(fd: sys.fd_t, timeout_ms: ?u64, cancel: ?*const std.atomic.Value(bool)) common.state.LockCancelError!void {
+    const deadline: ?i64 = if (timeout_ms) |ms| lockNowMs() + @as(i64, @intCast(ms)) else null;
+    if (deadline == null and cancel == null) {
+        _ = try sys.call(linux.flock, .{ fd, @as(i32, std.posix.LOCK.SH) });
+        return;
+    }
+    while (true) {
+        if (cancel) |c| if (c.load(.seq_cst)) return error.Canceled;
+        const rc = linux.flock(fd, std.posix.LOCK.SH | std.posix.LOCK.NB);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .AGAIN => {},
+            else => {
+                _ = sys.result(rc) catch |e| return e;
+                return error.Unexpected;
+            },
+        }
+        var sleep_ms: i64 = 20;
+        if (deadline) |dl| {
+            const left = dl - lockNowMs();
+            if (left <= 0) return error.TimedOut;
+            sleep_ms = @min(left, 20);
+        }
+        var ts: linux.timespec = .{ .sec = 0, .nsec = @intCast(sleep_ms * std.time.ns_per_ms) };
+        _ = linux.nanosleep(&ts, null);
+    }
+}
+
+fn flockModeCancel(fd: sys.fd_t, mode: LockMode, timeout_ms: ?u64, cancel: ?*const std.atomic.Value(bool)) common.state.LockCancelError!void {
+    return switch (mode) {
+        .exclusive => common.state.lockExclusiveCancel(fd, timeout_ms, cancel),
+        .shared => flockSharedCancel(fd, timeout_ms, cancel),
+    };
 }
 
 /// Set in `main` from `EB_LOCAL_TEST_FLOCK_ERRNO`, only in the test artifact,
@@ -848,6 +972,21 @@ pub fn acquireBoundedLockCancel(
     cancel: ?*const std.atomic.Value(bool),
     err_msg: *[]const u8,
 ) CancelLockResult {
+    return acquireBoundedLockModeCancel(a, lock_path, .exclusive, timeout_ms, notify, cancel, err_msg);
+}
+
+/// Like `acquireBoundedLockCancel`, acquiring either an exclusive (`LOCK_EX`)
+/// or shared (`LOCK_SH`) `flock` lock. Holder metadata is written only for
+/// exclusive acquisitions so shared holders never race on file truncation.
+pub fn acquireBoundedLockModeCancel(
+    a: Allocator,
+    lock_path: []const u8,
+    mode: LockMode,
+    timeout_ms: u32,
+    notify: bool,
+    cancel: ?*const std.atomic.Value(bool),
+    err_msg: *[]const u8,
+) CancelLockResult {
     if (cancel) |c| if (c.load(.seq_cst)) return .canceled;
     const raw_fd = sys.openat(fsx.cwd, lock_path, .{
         .ACCMODE = .RDWR,
@@ -884,8 +1023,8 @@ pub fn acquireBoundedLockCancel(
         sys.close(fd);
         return .canceled;
     };
-    if (common.state.lockExclusive(fd, 0)) |_| {
-        writeLockHolder(fd, null);
+    if (flockModeCancel(fd, mode, 0, null)) |_| {
+        if (mode == .exclusive) writeLockHolder(fd, null);
         return .{ .held = fd };
     } else |err| switch (err) {
         error.TimedOut => {
@@ -902,7 +1041,7 @@ pub fn acquireBoundedLockCancel(
                     common.cli.err("eb-local: waiting for lock {s}; another eb-local run holds it\n", .{lock_path});
                 }
             }
-            common.state.lockExclusiveCancel(fd, timeout_ms, cancel) catch |wait_err| switch (wait_err) {
+            flockModeCancel(fd, mode, timeout_ms, cancel) catch |wait_err| switch (wait_err) {
                 error.Canceled => {
                     sys.close(fd);
                     return .canceled;
@@ -937,9 +1076,10 @@ pub fn acquireBoundedLockCancel(
                     return .failed;
                 },
             };
-            writeLockHolder(fd, null);
+            if (mode == .exclusive) writeLockHolder(fd, null);
             return .{ .held = fd };
         },
+        error.Canceled => unreachable,
         else => |se| {
             if (flockUnsupported(se)) {
                 if (notify) common.cli.err("eb-local: warning: cannot lock {s} ({s}); continuing unlocked\n", .{ lock_path, sys.describe(se) });
@@ -1244,6 +1384,75 @@ test "acquireBoundedLock uses state.lockExclusive with bounded timeout" {
     defer releaseLock(&held_for_cancel) catch unreachable;
     var cancel = std.atomic.Value(bool).init(true);
     try testing.expectEqual(CancelLockResult.canceled, acquireBoundedLockCancel(a, lock_path, 5000, false, &cancel, &msg2));
+}
+
+test "shared and exclusive bounded locks coordinate and targetLockKey encodes targets safely" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/shared-lock-{d}", .{ cwd, linux.getpid() });
+    try common.atomic.makedirs(root);
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+
+    const lock_path = try std.fs.path.join(a, &.{ root, ".lock" });
+    var msg: []const u8 = "";
+
+    // Two shared locks coexist, while an exclusive lock waits and times out.
+    var sh1: ?sys.fd_t = switch (acquireBoundedLockModeCancel(a, lock_path, .shared, 50, false, null, &msg)) {
+        .held => |fd| fd,
+        else => return error.TestUnexpectedResult,
+    };
+    defer releaseLock(&sh1) catch unreachable;
+    var sh2: ?sys.fd_t = switch (acquireBoundedLockModeCancel(a, lock_path, .shared, 50, false, null, &msg)) {
+        .held => |fd| fd,
+        else => return error.TestUnexpectedResult,
+    };
+    defer releaseLock(&sh2) catch unreachable;
+
+    var ex_msg: []const u8 = "";
+    try testing.expectEqual(CancelLockResult.failed, acquireBoundedLockModeCancel(a, lock_path, .exclusive, 10, false, null, &ex_msg));
+    try testing.expect(std.mem.indexOf(u8, ex_msg, "timed out after 10 ms") != null);
+
+    try releaseLock(&sh1);
+    try releaseLock(&sh2);
+
+    // An exclusive lock blocks a shared lock until released.
+    var ex: ?sys.fd_t = switch (acquireBoundedLockModeCancel(a, lock_path, .exclusive, 50, false, null, &msg)) {
+        .held => |fd| fd,
+        else => return error.TestUnexpectedResult,
+    };
+    var sh_msg: []const u8 = "";
+    try testing.expectEqual(CancelLockResult.failed, acquireBoundedLockModeCancel(a, lock_path, .shared, 10, false, null, &sh_msg));
+    try testing.expect(std.mem.indexOf(u8, sh_msg, "held by pid=") != null);
+    clearLockHolder(ex.?);
+    try releaseLock(&ex);
+
+    var sh3: ?sys.fd_t = switch (acquireBoundedLockModeCancel(a, lock_path, .shared, 50, false, null, &msg)) {
+        .held => |fd| fd,
+        else => return error.TestUnexpectedResult,
+    };
+    try releaseLock(&sh3);
+
+    // Target lock key encoding and sanitization.
+    try testing.expectEqualStrings("x86_64+amd+zen4.lock", targetLockKey(a, "x86_64/amd/zen4/", null).?);
+    try testing.expectEqualStrings("x86_64+amd+zen2@nvidia+cc80.lock", targetLockKey(a, "x86_64/amd/zen2", "nvidia/cc80").?);
+    try testing.expectEqualStrings("x86_64+intel+sapphirerapids@nvidia+cc90.lock", targetLockKey(a, "x86_64/intel/sapphirerapids", "/nvidia/cc90/").?);
+    try testing.expect(targetLockKey(a, null, null) == null);
+    try testing.expect(targetLockKey(a, "", null) == null);
+    try testing.expect(targetLockKey(a, "../escape", null) == null);
+    try testing.expect(targetLockKey(a, "x86_64/amd/zen4", "../bad") == null);
+    try testing.expect(targetLockKey(a, "x86_64//zen4", null) == null);
+
+    var scope_env = std.process.Environ.Map.init(a);
+    try testing.expectEqual(LockScope.target, lockScope(&scope_env, &msg).?);
+    try scope_env.put("EB_LOCAL_LOCK_SCOPE", "prefix");
+    try testing.expectEqual(LockScope.prefix, lockScope(&scope_env, &msg).?);
+    try scope_env.put("EB_LOCAL_LOCK_SCOPE", "target");
+    try testing.expectEqual(LockScope.target, lockScope(&scope_env, &msg).?);
+    try scope_env.put("EB_LOCAL_LOCK_SCOPE", "invalid");
+    try testing.expect(lockScope(&scope_env, &msg) == null);
 }
 
 test "lock descriptors stay above closed stdio slots" {
