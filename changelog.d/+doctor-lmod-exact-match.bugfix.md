@@ -1,1 +1,0 @@
-`eb-local doctor` now warns when `LMOD_EXACT_MATCH` is enabled (`yes`, `1`, `true`, `on`), noting that bare `module load EESSI-extend` fails in manual shells while `eb-local` itself exports `LMOD_EXACT_MATCH=no`.
