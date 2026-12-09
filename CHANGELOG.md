@@ -6,7 +6,7 @@
 
 ### Fixes
 
-- Install host test dependencies (`virtiofsd`, `locales`, `zsh`, `gawk`) and disable AppArmor unprivileged user-namespace restriction before running unit tests in the release workflow so `ubuntu-24.04-arm` release builds pass `vm` user-namespace tests. ([#release-userns](https://github.com/stackhands/eb-local/pull/release-userns))
+- Install host test dependencies (`virtiofsd`, `locales`, `zsh`, `gawk`) and disable AppArmor unprivileged user-namespace restriction before running unit tests in the release workflow so `ubuntu-24.04-arm` release builds pass `vm` user-namespace tests. ([#493](https://github.com/stackhands/eb-local/pull/493))
 
 
 ## 3.7.0 (2026-12-08)
