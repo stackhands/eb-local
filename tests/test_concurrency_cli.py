@@ -377,6 +377,132 @@ export -f eb
         r_b2 = subprocess.run(argv_b2, env=env_b2, cwd=self.root, capture_output=True, text=True, timeout=5)
         self.assertEqual(r_b2.returncode, 0, r_b2.stdout + r_b2.stderr)
 
+    def test_disjoint_target_builds_run_concurrently_while_same_target_serializes(self):
+        gate_zen4 = self.root / "gate-zen4"
+        gate_a100 = self.root / "gate-a100"
+        gate_zen4_b = self.root / "gate-zen4-b"
+        d_zen4 = self._gated_doubles("zen4", gate_zen4)
+        d_a100 = self._gated_doubles("a100", gate_a100)
+        d_zen4_b = self._gated_doubles("zen4b", gate_zen4_b)
+
+        env_zen4 = dict(self.env, BASH_ENV=str(d_zen4), EESSI_SOFTWARE_SUBDIR="x86_64/amd/zen4")
+        env_a100 = dict(
+            self.env,
+            BASH_ENV=str(d_a100),
+            EESSI_SOFTWARE_SUBDIR="x86_64/amd/zen2",
+            EESSI_ACCELERATOR_TARGET="nvidia/cc80",
+        )
+        env_zen4_b = dict(self.env, BASH_ENV=str(d_zen4_b), EESSI_SOFTWARE_SUBDIR="x86_64/amd/zen4")
+
+        argv_z4, env_z4 = binary.command(self.script, ["recipe1.eb"], env_zen4)
+        argv_a1, env_a1 = binary.command(self.script, ["recipe2.eb"], env_a100)
+        argv_z4b, env_z4b = binary.command(self.script, ["recipe3.eb"], env_zen4_b)
+
+        with subprocess.Popen(argv_z4, env=env_z4, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p_z4:
+            try:
+                self.assertTrue(_wait_for(self.root / "started-zen4"), "zen4 build did not enter eb")
+                with subprocess.Popen(argv_a1, env=env_a1, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p_a1:
+                    try:
+                        self.assertTrue(
+                            _wait_for(self.root / "started-a100", timeout=5.0),
+                            "disjoint target (zen2 + nvidia/cc80) blocked on zen4 build",
+                        )
+                        gate_zen4_b.write_text("go\n")
+                        with subprocess.Popen(argv_z4b, env=env_z4b, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p_z4b:
+                            try:
+                                target_lock = self.prefix / ".eb-local" / "locks" / "x86_64+amd+zen4.lock"
+                                self.assertTrue(_wait_for_lock(p_z4b.pid, target_lock), "same-target build did not reach target lock")
+                                self.assertFalse((self.root / "started-zen4b").exists(), "same-target build ran concurrently")
+                                gate_a100.write_text("go\n")
+                                out_a1, err_a1 = p_a1.communicate(timeout=10)
+                                gate_zen4.write_text("go\n")
+                                out_z4, err_z4 = p_z4.communicate(timeout=10)
+                                out_z4b, err_z4b = p_z4b.communicate(timeout=10)
+                            finally:
+                                if p_z4b.poll() is None:
+                                    p_z4b.kill()
+                                    p_z4b.wait()
+                    finally:
+                        if p_a1.poll() is None:
+                            p_a1.kill()
+                            p_a1.wait()
+            finally:
+                if p_z4.poll() is None:
+                    p_z4.kill()
+                    p_z4.wait()
+
+        self.assertEqual(p_z4.returncode, 0, out_z4 + err_z4)
+        self.assertEqual(p_a1.returncode, 0, out_a1 + err_a1)
+        self.assertEqual(p_z4b.returncode, 0, out_z4b + err_z4b)
+        self.assertNotIn("waiting for lock", err_a1)
+        self.assertIn("waiting for lock", err_z4b)
+        self.assertIn("x86_64+amd+zen4.lock", err_z4b)
+
+    def test_clean_sources_waits_for_target_scoped_build_and_prefix_scope_serializes_disjoint_targets(self):
+        gate = self.root / "gate-target-clean"
+        d_hold = self._gated_doubles("tclean", gate)
+        env_z4 = dict(self.env, BASH_ENV=str(d_hold), EESSI_SOFTWARE_SUBDIR="x86_64/amd/zen4")
+        argv_b, env_b = binary.command(self.script, ["recipe1.eb"], env_z4)
+
+        src = self.prefix / ".eb-local" / "sources" / "keep.tar.gz"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("tarball\n")
+        argv_c, env_c = binary.command(
+            self.script,
+            ["clean", "--sources", "--no-logs", "--delete"],
+            dict(self.env, SLURM_JOB_ID=""),
+        )
+
+        with subprocess.Popen(argv_b, env=env_b, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as pb:
+            try:
+                self.assertTrue(_wait_for(self.root / "started-tclean"))
+                # Explicit EB_LOCAL_LOCK_SCOPE=prefix waits on .eb-local/.lock even for a disjoint target.
+                argv_pref, env_pref = binary.command(
+                    self.script,
+                    ["recipe2.eb"],
+                    dict(
+                        self.env,
+                        EESSI_SOFTWARE_SUBDIR="x86_64/intel/sapphirerapids",
+                        EESSI_ACCELERATOR_TARGET="nvidia/cc90",
+                        EB_LOCAL_LOCK_SCOPE="prefix",
+                        EB_LOCAL_LOCK_TIMEOUT_MS="150",
+                    ),
+                )
+                r_pref = subprocess.run(argv_pref, env=env_pref, cwd=self.root, capture_output=True, text=True, timeout=5)
+                self.assertEqual(r_pref.returncode, 2, r_pref.stdout + r_pref.stderr)
+                self.assertIn(str(self.prefix / ".eb-local" / ".lock"), r_pref.stderr)
+
+                with subprocess.Popen(argv_c, env=env_c, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as pc:
+                    try:
+                        lock = self.prefix / ".eb-local" / ".lock"
+                        self.assertTrue(_wait_for_lock(pc.pid, lock), "clean --sources did not wait on shared prefix lock")
+                        self.assertIsNone(pc.poll(), "clean --sources ran concurrently with target-scoped build")
+                        self.assertTrue(src.exists())
+                        gate.write_text("go\n")
+                        out_b, err_b = pb.communicate(timeout=10)
+                        out_c, err_c = pc.communicate(timeout=10)
+                    finally:
+                        if pc.poll() is None:
+                            pc.kill()
+                            pc.wait()
+            finally:
+                if pb.poll() is None:
+                    pb.kill()
+                    pb.wait()
+
+        self.assertEqual(pb.returncode, 0, out_b + err_b)
+        self.assertEqual(pc.returncode, 0, out_c + err_c)
+        self.assertFalse(src.exists())
+
+        argv_bad, env_bad = binary.command(
+            self.script,
+            ["recipe.eb"],
+            dict(self.env, EB_LOCAL_LOCK_SCOPE="bogus"),
+        )
+        r_bad = subprocess.run(argv_bad, env=env_bad, cwd=self.root, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+        self.assertIn("EB_LOCAL_LOCK_SCOPE", r_bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
