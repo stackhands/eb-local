@@ -31,7 +31,7 @@ gcc -O2 -fopenmp prog.c -lfftw3 -o prog
 ./prog                      # runs in a new shell or a job, with no modules loaded
 ```
 
-[Compile your code against EESSI](docs/howto/compile.md) has the steps for each node type, other compilers and the checks; [Run paths, and one build per CPU target](docs/explanation/run-paths.md) says why the program needs no `LD_LIBRARY_PATH`.
+[Compile your code against EESSI](docs/orgmode/howto/compile.org) has the steps for each node type, other compilers and the checks; [Run paths, and one build per CPU target](docs/orgmode/explanation/run-paths.org) says why the program needs no `LD_LIBRARY_PATH`.
 
 ## Install software with EasyBuild
 
@@ -42,7 +42,7 @@ eb-local pigz-2.8-GCCcore-15.2.0.eb --robot   # on a workstation, or inside a Sl
 On a cluster, run it inside an allocation on the node type that will run the software, such as `salloc -p <partition> -n 16 -t 02:00:00` on nodes with a node-local disk.
 On a workstation, a laptop or a CI runner with the EESSI mount, it needs no site file and no Slurm: with no `sbatch` on `PATH` and no `SLURM_*` variable set, the build works under `$TMPDIR` when that is a local disk, else under `$XDG_CACHE_HOME` or `~/.cache`. `--workstation` asks for the same where Slurm is installed.
 
-[Install software on top of EESSI with EasyBuild](docs/howto/install-software.md) has the steps, a build for a group, and what each failure means; [Load EESSI and the software you installed](docs/howto/load-eessi.md) loads the modules in a new shell or job.
+[Install software on top of EESSI with EasyBuild](docs/orgmode/howto/install-software.org) has the steps, a build for a group, and what each failure means; [Load EESSI and the software you installed](docs/orgmode/howto/load-eessi.org) loads the modules in a new shell or job.
 
 ## EESSI-extend, without a Slurm job
 
@@ -51,29 +51,29 @@ eb-local eb -- pigz-2.8-GCCcore-15.2.0.eb --robot   # configured prefix, no Slur
 ```
 
 `eb-local eb` sources the EESSI init, loads `EESSI-extend`, and runs `eb` without a Slurm job: inside `eessi_container.sh`, on a laptop with the CernVM File System (CVMFS) mount, or anywhere else the EESSI init can be sourced. It uses the configured prefix or project unless an install variable is already exported.
-[Run EasyBuild through EESSI-extend without a site file](docs/howto/eb-without-a-site-file.md) has the steps, and [Where EESSI-extend installs](docs/explanation/install-variables.md) says where each install variable sends an install and what eb-local checks.
-`eb-local --explain RECIPE` prints the script a build runs, and `eb-local --explain eb -- ARGS` the one `eb-local eb` runs; [The eb-local command](docs/reference/cli.md) says what each holds.
+[Run EasyBuild through EESSI-extend without a site file](docs/orgmode/howto/eb-without-a-site-file.org) has the steps, and [Where EESSI-extend installs](docs/orgmode/explanation/install-variables.org) says where each install variable sends an install and what eb-local checks.
+`eb-local --explain RECIPE` prints the script a build runs, and `eb-local --explain eb -- ARGS` the one `eb-local eb` runs; [The eb-local command](docs/orgmode/reference/cli.org) says what each holds.
 
 ## Where things go
 
 Installs go into `$HOME/eessi`, EESSI-extend's own default, the `prefix` setting or `--project DIR`; a build works in a new workspace on a local disk, its allocation's node-local mount or the workstation's own, and keeps source archives and logs in `<install-prefix>/.eb-local`.
-[Where a build puts things, and why](docs/explanation/where-things-go.md) says why, and [Refusals](docs/reference/refusals.md) lists what a build refuses before it makes anything.
+[Where a build puts things, and why](docs/orgmode/explanation/where-things-go.org) says why, and [Refusals](docs/orgmode/reference/refusals.org) lists what a build refuses before it makes anything.
 
 ## A site's defaults
 
 A site sets EasyBuild paths for every user with an Lmod hook that runs as `EESSI-extend` loads, and another default prefix with a login script and `prefix` in the site file.
-[Set a site's EasyBuild defaults and default prefix](docs/howto/set-site-defaults.md) has the steps, and [Where EESSI-extend installs](docs/explanation/install-variables.md) says why a hook can set neither an install path nor the prefix.
+[Set a site's EasyBuild defaults and default prefix](docs/orgmode/howto/set-site-defaults.org) has the steps, and [Where EESSI-extend installs](docs/orgmode/explanation/install-variables.org) says why a hook can set neither an install path nor the prefix.
 
 ## Build for every node type
 
 A module is built for the CPU target of the node that built it; where the site file lists the node types in `[build.node_types]`, `eb-local --explain` prints an `sbatch` line for each that runs the same build there.
-[Build for every node type](docs/howto/build-for-every-node-type.md) has the steps, and `eb-local submit`, deprecated until 4.0.0.
+[Build for every node type](docs/orgmode/howto/build-for-every-node-type.org) has the steps, and `eb-local submit`, deprecated until 4.0.0.
 
 ## What you have, and what is wrong
 
 Each CPU target has its own tree, so a module built on one node type is not there on another.
 `eb-local list` shows the modules you installed, with a column per CPU target, and `eb-local doctor` checks, one line each, what would stop a build, `eb-local eb` or a module load.
-[Find what is wrong with a build or a module](docs/howto/find-what-is-wrong.md) has the steps, and [The eb-local command](docs/reference/cli.md) lists what `doctor` checks.
+[Find what is wrong with a build or a module](docs/orgmode/howto/find-what-is-wrong.org) has the steps, and [The eb-local command](docs/orgmode/reference/cli.org) lists what `doctor` checks.
 
 ## Clean up
 
@@ -87,42 +87,42 @@ eb-local restore pigz/2.8-GCCcore-15.2.0        # back from the trash, read-only
 ```
 
 Without `rtrash` on `PATH`, `clean` and `uninstall` refuse and remove nothing unless you pass `--delete`, which deletes for good.
-[Clean up after builds, and remove what you installed](docs/howto/clean-up.md) has the steps, and [The eb-local command](docs/reference/cli.md) the options.
+[Clean up after builds, and remove what you installed](docs/orgmode/howto/clean-up.org) has the steps, and [The eb-local command](docs/orgmode/reference/cli.org) the options.
 
 ## Other commands
 
 - `eb-local check FILE...` prints a binary's loader, `RPATH` or `RUNPATH`, and where each library it needs resolves, ignoring `LD_LIBRARY_PATH`.
 - `eb-local audit-isa PATH --target TARGET` disassembles the ELF files under PATH and reports every instruction that needs a CPU feature the EESSI target lacks, per file with counts.
 - `eb-local rpath-wrappers` writes RPATH wrappers for the compilers and linkers on `PATH` and prints the lines that put them first.
-- `eb-local lmod-cache` writes Lmod's spider cache and a timestamp one second older, so new modules show in `module avail`: [Refresh the Lmod spider cache](docs/howto/refresh-the-module-cache.md).
-- `eb-local modulerc` writes the defaults, aliases and hidden versions you name to a module tree's `.modulerc.lua`: [Set module defaults and aliases](docs/howto/set-module-defaults-and-aliases.md).
-- `eb-local overlay` applies a digest-pinned overlay of site changes to an upstream easyconfig: [Overlay a recipe](docs/howto/overlay-a-recipe.md).
-- `eb-local closure` exports, signs (`SSHSIG`), verifies (including `eb-stack` RFC 9162 Merkle ledger proofs), relocates, promotes, or runs self-contained software closures across prefixes and clusters: [Transfer and promote software closures](docs/howto/transfer-closures.md).
-- `eb-local site` lists, shows, installs and checks site-file templates: [Write the site file for a cluster](docs/howto/write-a-site-file.md).
-- `eb-local doctor --cvmfs` also checks the CernVM-FS client, and `--mpi` reports libfabric and UCX and, inside an allocation, runs a small MPI test; [The eb-local command](docs/reference/cli.md) has both.
+- `eb-local lmod-cache` writes Lmod's spider cache and a timestamp one second older, so new modules show in `module avail`: [Refresh the Lmod spider cache](docs/orgmode/howto/refresh-the-module-cache.org).
+- `eb-local modulerc` writes the defaults, aliases and hidden versions you name to a module tree's `.modulerc.lua`: [Set module defaults and aliases](docs/orgmode/howto/set-module-defaults-and-aliases.org).
+- `eb-local overlay` applies a digest-pinned overlay of site changes to an upstream easyconfig: [Overlay a recipe](docs/orgmode/howto/overlay-a-recipe.org).
+- `eb-local closure` exports, signs (`SSHSIG`), verifies (including `eb-stack` RFC 9162 Merkle ledger proofs), relocates, promotes, or runs self-contained software closures across prefixes and clusters: [Transfer and promote software closures](docs/orgmode/howto/transfer-closures.org).
+- `eb-local site` lists, shows, installs and checks site-file templates: [Write the site file for a cluster](docs/orgmode/howto/write-a-site-file.org).
+- `eb-local doctor --cvmfs` also checks the CernVM-FS client, and `--mpi` reports libfabric and UCX and, inside an allocation, runs a small MPI test; [The eb-local command](docs/orgmode/reference/cli.org) has both.
 
 ## Configuration
 
 Settings come from, lowest first: built-in defaults, the site file, a site profile, your file, your profile, `EB_LOCAL_*` variables, options.
 `eb-local config` prints every setting and where it came from, and `eb-local profiles` the profiles; `eb-local config --env` prints the settings as variables for a job script, a container or CI.
-[The configuration files](docs/reference/configuration.md) lists the files, the profiles and every setting, [The environment variables](docs/reference/environment.md) the variables, and [Write the site file for a cluster](docs/howto/write-a-site-file.md) has the steps for a site file.
+[The configuration files](docs/orgmode/reference/configuration.org) lists the files, the profiles and every setting, [The environment variables](docs/orgmode/reference/environment.org) the variables, and [Write the site file for a cluster](docs/orgmode/howto/write-a-site-file.org) has the steps for a site file.
 
 ## Secrets
 
-A build that needs a credential, such as a licence server or a token for a private source mirror, names in `[secrets]` where its value comes from, `env:VARIABLE` or `file:PATH` (the third, deprecated prefix that [the configuration reference](docs/reference/configuration.md) names is removed in 4.0.0), and never the value.
+A build that needs a credential, such as a licence server or a token for a private source mirror, names in `[secrets]` where its value comes from, `env:VARIABLE` or `file:PATH` (the third, deprecated prefix that [the configuration reference](docs/orgmode/reference/configuration.org) names is removed in 4.0.0), and never the value.
 A build gets every secret unless `build.secrets` names the ones it gets, and the logs written during it are cleaned of each value it gets.
-[Give a secret only to the builds that need it](docs/howto/scope-secrets.md) has the steps, and [What happens to a secret](docs/explanation/secrets.md) says when a value is read, where it goes and what is cleaned.
+[Give a secret only to the builds that need it](docs/orgmode/howto/scope-secrets.org) has the steps, and [What happens to a secret](docs/orgmode/explanation/secrets.org) says when a value is read, where it goes and what is cleaned.
 
 ## Install
 
 On a cluster whose site installs eb-local, load its module.
-Otherwise, download the static binary for your architecture from a [release](https://github.com/stackhands/eb-local/releases), or build it from source with Zig 0.17.1: [Install eb-local](docs/howto/install.md) has the steps and the checks.
+Otherwise, download the static binary for your architecture from a [release](https://github.com/stackhands/eb-local/releases), or build it from source with Zig 0.17.1: [Install eb-local](docs/orgmode/howto/install.org) has the steps and the checks.
 In a source checkout, `./eb-local` is a small shell shim that resolves its real directory, tries `zig-out/bin/eb-local` there, then searches each `PATH` directory for another `eb-local`.
 The shim has no command behavior of its own.
 
 ## Contributing
 
-[Contributing](docs/contributing.md) has the tests, the news fragment each change adds, the site acceptance scripts in `tests/site/`, and how to build these pages.
+[Contributing](docs/orgmode/contributing.org) has the tests, the news fragment each change adds, the site acceptance scripts in `tests/site/`, and how to build these pages.
 
 ## License
 

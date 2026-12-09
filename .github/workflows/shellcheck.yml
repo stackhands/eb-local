@@ -25,4 +25,4 @@ jobs:
       # letter in brackets, so the pattern does not match its own text.
       - name: no site names
         run: |
-          ! git grep -nIiE 'snelli[u]s|sne[l]-|sur[f]\.nl|sur[f]sara|/gp[f]s/|/project[s]/0|r[g]\.terra|scratch-shar[e]d|scratch-nod[e]|eblocalinstal[l]|chatgp[t]\.com|claud[e]\.ai|perplexit[y]\.ai' -- . ':!CHANGELOG.md' ':!changelog.d/'
+          ! git grep -nIiE 'snelli[u]s|sne[l]-|sur[f]\.nl|sur[f]sara|/gp[f]s/|/project[s]/0|r[g]\.terra|scratch-shar[e]d|scratch-nod[e]|eblocalinstal[l]|chatgp[t]\.com|claud[e]\.ai|perplexit[y]\.ai' -- . ':!CHANGELOG.md'

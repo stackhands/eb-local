@@ -377,17 +377,10 @@ class ClosureCliTests(unittest.TestCase):
         make_module(self.src_prefix, "LibBase", "1.0")
         make_module(self.src_prefix, "TopApp", "2.0", deps=("LibBase/1.0",))
 
-        # Populate destination with LibBase/1.0 via same-prefix export/import first.
-        dst = self.root / "dst_delta"
-        dst.mkdir()
-        # Generate `have` from src_prefix containing only a subset? Better: copy LibBase to dst_delta first at same prefix, OR export LibBase to dst with same tree hash!
-        # Since tree_sha256 hashes contents of software/ + modulefile, copy LibBase verbatim to dst first.
-        dst_have_prefix = self.root / "dst_have_same"
-        shutil.copytree(self.src_prefix, dst_have_prefix)
-        # Remove TopApp from dst_have_prefix so dst only has LibBase.
-        t = dst_have_prefix / "versions" / EESSI_VER / "software" / "linux" / TARGET
-        shutil.rmtree(t / "software" / "TopApp")
-        (t / "modules" / "all" / "TopApp" / "2.0.lua").unlink()
+        # Populate destination at a DIFFERENT prefix with LibBase/1.0 — cross-prefix
+        # normalized tree_sha256 must match src_prefix's LibBase/1.0 so delta export skips it.
+        dst_have_prefix = self.root / "dst_have_other"
+        make_module(dst_have_prefix, "LibBase", "1.0")
 
         have_file = self.root / "have.json"
         hv = self.run_eb(["closure", "have", "-o", str(have_file), "--json"], prefix=dst_have_prefix)
@@ -657,12 +650,18 @@ class ClosureCliTests(unittest.TestCase):
             self.skipTest("unprivileged user namespaces unavailable on this kernel")
         make_module(self.src_prefix, "ExecMod", "1.0")
         arc = self.root / "execmod.tar.gz"
-        exp = self.run_eb(["closure", "export", "ExecMod/1.0", "-o", str(arc)])
+        exp = self.run_eb(["closure", "export", "ExecMod/1.0", "-o", str(arc), "--json"])
         self.assertEqual(exp.returncode, 0, exp.stderr)
+        cid = json.loads(exp.stdout.strip())["closure_id"]
         # Remove the original source prefix so only the namespace bind mount provides it!
         shutil.rmtree(self.src_prefix)
         probe_file = f"{self.src_prefix}/versions/{EESSI_VER}/software/linux/{TARGET}/modules/all/ExecMod/1.0.lua"
-        run = self.run_eb(["closure", "exec", str(arc), "--", "/bin/sh", "-c", f"test -f '{probe_file}' && echo mounted-ok"])
+        # #486 trust invariant: unverified closure exec must be refused.
+        refused = self.run_eb(["closure", "exec", str(arc), "--", "/bin/sh", "-c", "true"])
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("refusing unverified archive", refused.stderr)
+        # Verified closure exec with --expect sha256:<closure_id> succeeds.
+        run = self.run_eb(["closure", "exec", "--expect", f"sha256:{cid}", str(arc), "--", "/bin/sh", "-c", f"test -f '{probe_file}' && echo mounted-ok"])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("mounted-ok", run.stdout)
 

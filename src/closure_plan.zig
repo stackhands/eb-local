@@ -65,6 +65,7 @@ pub const DeltaReq = struct {
     target: []const u8,
     module: []const u8,
     tree_sha256: []const u8,
+    rel_tree: []const u8 = "",
 };
 
 /// Dependency satisfied by the base EESSI repository rather than bundled into the closure.
@@ -306,58 +307,144 @@ pub fn findCategoryLinks(a: Allocator, tree: TreeRef, mod_name: []const u8, mod_
     return out.toOwnedSlice(a);
 }
 
+/// Strip single-line Lua `-- ...` comments outside string literals so
+/// `depends_on(...)` / `load(...)` calls spanning multiple lines are parsed cleanly.
+fn stripLuaComments(a: Allocator, src: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    var quote: u8 = 0;
+    while (i < src.len) {
+        const c = src[i];
+        if (quote != 0) {
+            try out.append(a, c);
+            if (c == '\\' and i + 1 < src.len) {
+                i += 1;
+                try out.append(a, src[i]);
+            } else if (c == quote) {
+                quote = 0;
+            }
+            i += 1;
+        } else if (c == '"' or c == '\'') {
+            quote = c;
+            try out.append(a, c);
+            i += 1;
+        } else if (c == '-' and i + 1 < src.len and src[i + 1] == '-') {
+            while (i < src.len and src[i] != '\n') : (i += 1) {}
+        } else {
+            try out.append(a, c);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
 /// Extract referenced `NAME/VERSION` module dependencies from a Lua modulefile
-/// (`depends_on("...")`, `load("...")`, `isloaded("...")`).
+/// (`depends_on("...")`, `load("...")`, `always_load("...")`), including multi-line calls.
 pub fn parseLuaModuleDeps(a: Allocator, lua_text: []const u8) ![][]const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(a);
     var seen = std.StringHashMap(void).init(a);
     defer seen.deinit();
 
+    const cleaned = try stripLuaComments(a, lua_text);
+    defer a.free(cleaned);
+
     const keywords = [_][]const u8{ "depends_on(", "load(", "always_load(" };
-    var lines = std.mem.splitScalar(u8, lua_text, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0 or std.mem.startsWith(u8, line, "--")) continue;
+    var search_from: usize = 0;
+    while (search_from < cleaned.len) {
+        var best_pos: ?usize = null;
+        var best_len: usize = 0;
         for (keywords) |kw| {
-            var search_from: usize = 0;
-            while (std.mem.indexOfPos(u8, line, search_from, kw)) |pos| {
-                const start = pos + kw.len;
-                const close = std.mem.indexOfScalarPos(u8, line, start, ')') orelse break;
-                const inside = line[start..close];
-                // Parse all quoted strings inside depends_on("A/1", "B/2")
-                var i: usize = 0;
-                while (i < inside.len) : (i += 1) {
-                    if (inside[i] == '"' or inside[i] == '\'') {
-                        const q = inside[i];
-                        const s0 = i + 1;
-                        const s1 = std.mem.indexOfScalarPos(u8, inside, s0, q) orelse break;
-                        const tok = inside[s0..s1];
-                        if (std.mem.indexOfScalar(u8, tok, '/') != null and config.validModule(tok)) {
-                            if (!seen.contains(tok)) {
-                                const dup = try a.dupe(u8, tok);
-                                try seen.put(dup, {});
-                                try out.append(a, dup);
-                            }
-                        }
-                        i = s1;
+            var from = search_from;
+            while (std.mem.indexOfPos(u8, cleaned, from, kw)) |pos| {
+                // Ensure keyword is not part of a longer identifier (e.g. `isloaded(` or `my_load(`).
+                if (pos > 0) {
+                    const prev = cleaned[pos - 1];
+                    if (std.ascii.isAlphanumeric(prev) or prev == '_') {
+                        from = pos + kw.len;
+                        continue;
                     }
                 }
-                search_from = close + 1;
+                if (best_pos == null or pos < best_pos.?) {
+                    best_pos = pos;
+                    best_len = kw.len;
+                }
+                break;
             }
         }
+        const pos = best_pos orelse break;
+        const start = pos + best_len;
+        var j = start;
+        var q_scan: u8 = 0;
+        var close: ?usize = null;
+        while (j < cleaned.len) : (j += 1) {
+            const ch = cleaned[j];
+            if (q_scan != 0) {
+                if (ch == '\\' and j + 1 < cleaned.len) {
+                    j += 1;
+                } else if (ch == q_scan) {
+                    q_scan = 0;
+                }
+            } else if (ch == '"' or ch == '\'') {
+                q_scan = ch;
+            } else if (ch == ')') {
+                close = j;
+                break;
+            }
+        }
+        const end_paren = close orelse break;
+        const inside = cleaned[start..end_paren];
+        // Parse all quoted strings inside depends_on("A/1", "B/2")
+        var i: usize = 0;
+        while (i < inside.len) : (i += 1) {
+            if (inside[i] == '"' or inside[i] == '\'') {
+                const q = inside[i];
+                const s0 = i + 1;
+                const s1 = std.mem.indexOfScalarPos(u8, inside, s0, q) orelse break;
+                const tok = inside[s0..s1];
+                if (std.mem.indexOfScalar(u8, tok, '/') != null and config.validModule(tok)) {
+                    if (!seen.contains(tok)) {
+                        const dup = try a.dupe(u8, tok);
+                        try seen.put(dup, {});
+                        try out.append(a, dup);
+                    }
+                }
+                i = s1;
+            }
+        }
+        search_from = end_paren + 1;
     }
     return out.toOwnedSlice(a);
 }
 
+fn updateHashNormalized(h: *Sha256, data: []const u8, source_prefix: ?[]const u8) void {
+    const pfx = source_prefix orelse {
+        h.update(data);
+        return;
+    };
+    if (pfx.len == 0) {
+        h.update(data);
+        return;
+    }
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, data, pos, pfx)) |idx| {
+        h.update(data[pos..idx]);
+        h.update("<PREFIX>");
+        pos = idx + pfx.len;
+    }
+    h.update(data[pos..]);
+}
+
 /// Compute a deterministic SHA-256 over a module's software tree and modulefile.
-/// Normalized against `source_prefix` so the same module installed at two
-/// different prefixes yields a consistent structural hash, while any content or
-/// permission change alters the digest.
-pub fn hashModuleTree(
+/// When `source_prefix` is non-null, occurrences of `source_prefix` in modulefiles,
+/// symlink targets, and text files are normalized to `<PREFIX>` so identical
+/// modules installed at two different prefixes yield the same structural hash.
+pub fn hashModuleTreeNormalized(
     a: Allocator,
     software_abs: []const u8,
     modulefile_abs: []const u8,
+    source_prefix: ?[]const u8,
     total_bytes: *u64,
     total_files: *usize,
 ) ![64]u8 {
@@ -370,11 +457,14 @@ pub fn hashModuleTree(
         defer sys.close(mf.fd);
         const bytes = try fsx.readAll(a, mf.fd, 16 * 1024 * 1024);
         h.update("MOD:");
-        h.update(bytes);
+        updateHashNormalized(&h, bytes, source_prefix);
         h.update("\x00");
         total_bytes.* += bytes.len;
         total_files.* += 1;
-    } else |_| {}
+    } else |e| switch (e) {
+        error.NotFound => {},
+        else => return e,
+    }
 
     // Walk software_abs deterministically (sorted relative paths).
     const Item = struct { rel: []const u8, abs: []const u8, kind: u8, mode: u32 };
@@ -385,16 +475,19 @@ pub fn hashModuleTree(
     defer stack.deinit(a);
     if (fsx.statAt(fsx.cwd, software_abs, false)) |st| {
         if (st.isDir()) try stack.append(a, .{ .abs = software_abs, .rel = "" });
-    } else |_| {}
+    } else |e| switch (e) {
+        error.NotFound => {},
+        else => return e,
+    }
 
     while (stack.pop()) |dir| {
-        const dfd = fsx.openDir(fsx.cwd, dir.abs, false) catch continue;
+        const dfd = try fsx.openDir(fsx.cwd, dir.abs, false);
         defer sys.close(dfd);
         var it = try fsx.DirIter.init(a, dfd);
         while (try it.next()) |e| {
             const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
             const c_rel = if (dir.rel.len == 0) try a.dupe(u8, e.name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.rel, e.name });
-            const st = fsx.statAt(dfd, e.name, false) catch continue;
+            const st = try fsx.statAt(dfd, e.name, false);
             if (st.isDir()) {
                 try items.append(a, .{ .rel = c_rel, .abs = c_abs, .kind = 'D', .mode = st.perm() & 0o777 });
                 try stack.append(a, .{ .abs = c_abs, .rel = c_rel });
@@ -425,23 +518,56 @@ pub fn hashModuleTree(
         switch (it.kind) {
             'F' => {
                 total_files.* += 1;
-                const f = fsx.openRegular(fsx.cwd, it.abs, false) catch continue;
+                const f = try fsx.openRegular(fsx.cwd, it.abs, false);
                 defer sys.close(f.fd);
                 total_bytes.* += f.stat.size;
-                while (true) {
-                    const n = sys.read(f.fd, &chunk) catch break;
-                    if (n == 0) break;
-                    h.update(chunk[0..n]);
+                // Normalize occurrences of source_prefix (works for both text and
+                // binary files like .pyc / ELF with literal prefix paths).
+                if (source_prefix) |pfx| {
+                    if (pfx.len > 0 and pfx.len < chunk.len) {
+                        var carry: usize = 0;
+                        while (true) {
+                            const n = try sys.read(f.fd, chunk[carry..]);
+                            if (n == 0) {
+                                if (carry > 0) h.update(chunk[0..carry]);
+                                break;
+                            }
+                            const total = carry + n;
+                            const data = chunk[0..total];
+                            var pos: usize = 0;
+                            while (std.mem.indexOfPos(u8, data, pos, pfx)) |idx| {
+                                h.update(data[pos..idx]);
+                                h.update("<PREFIX>");
+                                pos = idx + pfx.len;
+                            }
+                            const rem = total - pos;
+                            const keep = @min(rem, pfx.len - 1);
+                            const flush_end = total - keep;
+                            if (flush_end > pos) h.update(data[pos..flush_end]);
+                            if (keep > 0) std.mem.copyForwards(u8, chunk[0..keep], data[flush_end..total]);
+                            carry = keep;
+                        }
+                    } else {
+                        while (true) {
+                            const n = try sys.read(f.fd, &chunk);
+                            if (n == 0) break;
+                            h.update(chunk[0..n]);
+                        }
+                    }
+                } else {
+                    while (true) {
+                        const n = try sys.read(f.fd, &chunk);
+                        if (n == 0) break;
+                        h.update(chunk[0..n]);
+                    }
                 }
                 h.update("\x00");
             },
             'L' => {
                 total_files.* += 1;
-                if (sys.z(&zb, it.abs)) |z| {
-                    if (sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &lbuf, lbuf.len })) |n| {
-                        h.update(lbuf[0..n]);
-                    } else |_| {}
-                } else |_| {}
+                const z = try sys.z(&zb, it.abs);
+                const n = try sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &lbuf, lbuf.len });
+                updateHashNormalized(&h, lbuf[0..n], source_prefix);
                 h.update("\x00");
             },
             else => {},
@@ -451,6 +577,18 @@ pub fn hashModuleTree(
     var digest: [32]u8 = undefined;
     h.final(&digest);
     return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Compute a deterministic SHA-256 over a module's software tree and modulefile
+/// without prefix normalization.
+pub fn hashModuleTree(
+    a: Allocator,
+    software_abs: []const u8,
+    modulefile_abs: []const u8,
+    total_bytes: *u64,
+    total_files: *usize,
+) ![64]u8 {
+    return hashModuleTreeNormalized(a, software_abs, modulefile_abs, null, total_bytes, total_files);
 }
 
 /// Check whether an easyconfig body sets a non-empty Python list assignment
@@ -551,6 +689,22 @@ pub fn hasRestrictedSourceRecipe(a: Allocator, s: config.Settings, mod_name: []c
 
 /// Verify a signed `--grant` JSON file against `allowed_signers` and check that
 /// it covers all `restricted_packages` and has not expired.
+fn isValidRfc3339Utc(s: []const u8) bool {
+    if (s.len != 20) return false;
+    if (s[4] != '-' or s[7] != '-' or s[10] != 'T' or s[13] != ':' or s[16] != ':' or s[19] != 'Z') return false;
+    const digit_pos = [_]usize{ 0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18 };
+    for (digit_pos) |idx| {
+        if (!std.ascii.isDigit(s[idx])) return false;
+    }
+    const month = std.fmt.parseInt(u8, s[5..7], 10) catch return false;
+    const day = std.fmt.parseInt(u8, s[8..10], 10) catch return false;
+    const hour = std.fmt.parseInt(u8, s[11..13], 10) catch return false;
+    const min = std.fmt.parseInt(u8, s[14..16], 10) catch return false;
+    const sec = std.fmt.parseInt(u8, s[17..19], 10) catch return false;
+    return month >= 1 and month <= 12 and day >= 1 and day <= 31 and hour <= 23 and min <= 59 and sec <= 60;
+}
+
+/// Verify a signed closure grant JSON document against allowed signers, required packages, and current UTC time.
 pub fn verifyGrant(
     a: Allocator,
     grant_json: []const u8,
@@ -560,7 +714,7 @@ pub fn verifyGrant(
 ) !GrantDoc {
     const parsed = std.json.parseFromSlice(GrantDoc, a, grant_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidGrant;
     const g = parsed.value;
-    if (!std.mem.eql(u8, g.kind, "closure-grant") or g.grantee.len == 0 or g.expires_at.len == 0) {
+    if (!std.mem.eql(u8, g.kind, "closure-grant") or g.grantee.len == 0 or !isValidRfc3339Utc(g.expires_at)) {
         return error.InvalidGrant;
     }
     // RFC 3339 UTC lexicographical comparison (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -615,8 +769,18 @@ pub fn scrubLogBytes(a: Allocator, raw: []const u8, configured_secrets: []const 
         if (std.mem.startsWith(u8, cur[i..], "-----BEGIN ")) {
             const line_end = std.mem.indexOfScalarPos(u8, cur, i, '\n') orelse cur.len;
             if (std.mem.indexOf(u8, cur[i..line_end], "PRIVATE KEY-----") != null) {
-                if (std.mem.indexOfPos(u8, cur, line_end, "PRIVATE KEY-----")) |end_key| {
-                    const after_end = std.mem.indexOfScalarPos(u8, cur, end_key, '\n') orelse cur.len;
+                var scan = line_end;
+                var end_after: ?usize = null;
+                while (std.mem.indexOfPos(u8, cur, scan, "-----END ")) |end_marker| {
+                    const end_nl = std.mem.indexOfScalarPos(u8, cur, end_marker, '\n') orelse cur.len;
+                    if (std.mem.indexOf(u8, cur[end_marker..end_nl], "PRIVATE KEY-----") != null) {
+                        end_after = end_nl;
+                        break;
+                    }
+                    scan = end_nl;
+                    if (scan >= cur.len) break;
+                }
+                if (end_after) |after_end| {
                     try out.appendSlice(a, "<private-key redacted by eb-local>");
                     i = after_end;
                     continue;
@@ -888,8 +1052,22 @@ fn findBracketBlock(text: []const u8, key: []const u8) ?[]const u8 {
                 if (std.mem.indexOfScalarPos(u8, text, pos, '[')) |lb| {
                     var depth: usize = 0;
                     var j = lb;
+                    var q_lit: u8 = 0;
                     while (j < text.len) : (j += 1) {
-                        if (text[j] == '[') depth += 1 else if (text[j] == ']') {
+                        const ch = text[j];
+                        if (q_lit != 0) {
+                            if (ch == '\\' and j + 1 < text.len) {
+                                j += 1;
+                            } else if (ch == q_lit) {
+                                q_lit = 0;
+                            }
+                        } else if (ch == '\'' or ch == '"') {
+                            q_lit = ch;
+                        } else if (ch == '#') {
+                            while (j < text.len and text[j] != '\n') : (j += 1) {}
+                        } else if (ch == '[') {
+                            depth += 1;
+                        } else if (ch == ']') {
                             depth -= 1;
                             if (depth == 0) return text[lb + 1 .. j];
                         }
@@ -1137,6 +1315,9 @@ pub fn buildPlan(
 
     const base_cvmfs = eessi_base_root orelse "/cvmfs/software.eessi.io";
 
+    var requested_matched = try a.alloc(bool, requested.len);
+    @memset(requested_matched, false);
+
     for (trees.items) |tree| {
         // Check `.modulerc.lua` presence in `<tree>/modules/all`.
         const mrc = try std.fs.path.join(a, &.{ tree.abs_root, "modules", "all", ".modulerc.lua" });
@@ -1153,20 +1334,17 @@ pub fn buildPlan(
         if (requested.len == 0) {
             try roots.appendSlice(a, installed);
         } else {
-            for (requested) |req| {
+            for (requested, 0..) |req, req_idx| {
                 if (inst_set.contains(req)) {
                     try roots.append(a, req);
+                    requested_matched[req_idx] = true;
                 } else {
                     const prefix_slash = try std.fmt.allocPrint(a, "{s}/", .{req});
-                    var matched_any = false;
                     for (installed) |m| {
                         if (std.mem.startsWith(u8, m, prefix_slash)) {
                             try roots.append(a, m);
-                            matched_any = true;
+                            requested_matched[req_idx] = true;
                         }
-                    }
-                    if (!matched_any) {
-                        try missing.append(a, req);
                     }
                 }
             }
@@ -1225,7 +1403,7 @@ pub fn buildPlan(
 
             var total_bytes: u64 = 0;
             var total_files: usize = 0;
-            const digest = try hashModuleTree(a, sw_abs, mf_abs, &total_bytes, &total_files);
+            const digest = try hashModuleTreeNormalized(a, sw_abs, mf_abs, prefix, &total_bytes, &total_files);
             const digest_slice = try a.dupe(u8, &digest);
 
             // Delta check: if destination already has this exact `(eessi_ver, target, module, tree_sha256)`, omit from payload!
@@ -1247,6 +1425,7 @@ pub fn buildPlan(
                         .target = tree.target,
                         .module = mod_id,
                         .tree_sha256 = digest_slice,
+                        .rel_tree = tree.rel_root,
                     });
                     continue;
                 }
@@ -1291,6 +1470,13 @@ pub fn buildPlan(
                 .restricted_reason = restricted_why,
                 .deps = deps,
             });
+        }
+    }
+
+    // Collect requested modules that matched on zero discovered trees.
+    for (requested, 0..) |req, req_idx| {
+        if (!requested_matched[req_idx]) {
+            try missing.append(a, req);
         }
     }
 
@@ -1567,7 +1753,7 @@ pub fn buildHaveDoc(a: Allocator, prefix: []const u8, target_filter: ?[]const u8
             const mf_abs = try std.fmt.allocPrint(a, "{s}/modules/all/{s}/{s}.lua", .{ t.abs_root, name, ver });
             var tb: u64 = 0;
             var tf_cnt: usize = 0;
-            const dig = try hashModuleTree(a, sw_abs, mf_abs, &tb, &tf_cnt);
+            const dig = try hashModuleTreeNormalized(a, sw_abs, mf_abs, prefix, &tb, &tf_cnt);
             try entries.append(a, .{
                 .eessi_version = t.eessi_version,
                 .target = t.target,
@@ -1650,6 +1836,31 @@ test "verifyGrant checks signature, expiry, and package coverage" {
     try std.testing.expectEqualStrings("alice@site.example", ok.grantee);
     try std.testing.expectError(error.GrantExpired, verifyGrant(a, json, allowed, &.{"ORCA"}, "2028-01-01T00:00:00Z"));
     try std.testing.expectError(error.GrantDoesNotCoverPackage, verifyGrant(a, json, allowed, &.{"VASP"}, "2026-12-08T12:00:00Z"));
+
+    // Malformed expires_at (non-RFC3339 UTC) is rejected
+    const bad_grant = GrantDoc{
+        .grantee = "alice@site.example",
+        .packages = &.{"ORCA"},
+        .expires_at = "9999-forever",
+        .issuer = "admin@site.example",
+        .signature = sig,
+    };
+    var bad_out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(bad_grant, .{}, &bad_out.writer);
+    try std.testing.expectError(error.InvalidGrant, verifyGrant(a, try bad_out.toOwnedSlice(), allowed, &.{"ORCA"}, "2026-12-08T12:00:00Z"));
+
+    // Truncated PEM header followed by a second PEM private key must still redact the second key
+    const two_pems =
+        \\-----BEGIN RSA PRIVATE KEY-----
+        \\truncated-first-key-body
+        \\-----BEGIN OPENSSH PRIVATE KEY-----
+        \\second-secret-key-body
+        \\-----END OPENSSH PRIVATE KEY-----
+        \\after
+    ;
+    const scrubbed = try scrubLogBytes(a, two_pems, &.{});
+    try std.testing.expect(std.mem.indexOf(u8, scrubbed, "second-secret-key-body") == null);
+    try std.testing.expect(std.mem.indexOf(u8, scrubbed, "after") != null);
 }
 
 test "parseEasyconfigDeps reads toolchain and multi-line dependencies" {
