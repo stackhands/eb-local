@@ -704,6 +704,7 @@ fn isValidRfc3339Utc(s: []const u8) bool {
     return month >= 1 and month <= 12 and day >= 1 and day <= 31 and hour <= 23 and min <= 59 and sec <= 60;
 }
 
+/// Verify a signed closure grant JSON document against allowed signers, required packages, and current UTC time.
 pub fn verifyGrant(
     a: Allocator,
     grant_json: []const u8,
