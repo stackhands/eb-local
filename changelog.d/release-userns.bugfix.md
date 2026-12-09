@@ -1,0 +1,1 @@
+Install host test dependencies (`virtiofsd`, `locales`, `zsh`, `gawk`) and disable AppArmor unprivileged user-namespace restriction before running unit tests in the release workflow so `ubuntu-24.04-arm` release builds pass `vm` user-namespace tests.
