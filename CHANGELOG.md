@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.8.0 (2026-12-09)
+
+### Features
+
+- Scope EasyBuild build locks by resolved EESSI CPU/GPU target (`EB_LOCAL_LOCK_SCOPE=target`, default) using a shared prefix lock on `.eb-local/.lock` and exclusive per-target locks under `.eb-local/locks/`, allowing disjoint targets to build concurrently while prefix-wide operations (`clean`, `uninstall`, `restore`) and `EB_LOCAL_LOCK_SCOPE=prefix` serialize safely. ([#495](https://github.com/stackhands/eb-local/pull/495))
+
+
 ## 3.7.1 (2026-12-08)
 
 ### Fixes
