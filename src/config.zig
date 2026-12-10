@@ -15,6 +15,11 @@ const Allocator = std.mem.Allocator;
 /// else `none`.
 pub const Trash = enum { auto, rtrash, none };
 
+/// What `env`, `dev` and `doctor` do when the selected prefix has modules that
+/// shadow a lower layer: `ignore` says nothing, `warn` reports them, `fail`
+/// also stops `env` and `dev`.
+pub const Shadows = enum { ignore, warn, fail };
+
 /// Where managed builds put their workspace. `auto` uses a Slurm
 /// allocation when one is configured, and a workstation otherwise.
 pub const StorageMode = enum { auto, local };
@@ -136,6 +141,8 @@ pub const Settings = struct {
     /// before 3.2.0, which is read until 4.0.0.
     node_types_old_key: ?[]const u8 = null,
     trash: Setting(Trash) = .{ .value = .auto },
+    /// `[env] shadows`: how a module that hides a lower layer's copy is reported.
+    env_shadows: Setting(Shadows) = .{ .value = .warn },
     logs_older_than_days: Setting(u32) = .{ .value = 30 },
     storage_mode: Setting(StorageMode) = .{ .value = .auto },
     node_local_root: Setting([]const u8) = .{ .value = "" },
@@ -646,6 +653,16 @@ const Loader = struct {
                         l.s.logs_older_than_days = .{ .value = @intCast(v), .from = ff };
                     } else return l.fail("{s}:{d}: unknown key clean.{s}", .{ src.path, f.line, f.key });
                 }
+            } else if (std.mem.eql(u8, k, "env")) {
+                const sub = try l.table(src, e, "env");
+                for (sub.entries.items) |*f| {
+                    const ff = try l.where(src, f.line, profile);
+                    if (std.mem.eql(u8, f.key, "shadows")) {
+                        const v = try l.string(src, f, "env.shadows");
+                        const sh = std.meta.stringToEnum(Shadows, v) orelse return l.fail("{s}:{d}: env.shadows is ignore, warn or fail", .{ src.path, f.line });
+                        l.s.env_shadows = .{ .value = sh, .from = ff };
+                    } else return l.fail("{s}:{d}: unknown key env.{s}", .{ src.path, f.line, f.key });
+                }
             } else if (std.mem.eql(u8, k, "nimvault")) {
                 const sub = try l.table(src, e, "nimvault");
                 for (sub.entries.items) |*f| {
@@ -922,6 +939,10 @@ pub fn load(
             s.trash = .{ .value = t, .from = "environment " ++ name };
         };
     }
+    if (env.get("EB_LOCAL_ENV_SHADOWS")) |v| if (v.len > 0) {
+        const sh = std.meta.stringToEnum(Shadows, v) orelse return l.fail("EB_LOCAL_ENV_SHADOWS is ignore, warn or fail", .{});
+        s.env_shadows = .{ .value = sh, .from = "environment EB_LOCAL_ENV_SHADOWS" };
+    };
     if (env.get("EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS")) |v| if (v.len > 0) {
         const n = std.fmt.parseInt(u32, v, 10) catch return l.fail("EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS must be a number of days", .{});
         if (n > 99999) return l.fail("EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS is out of range", .{});
@@ -1613,6 +1634,30 @@ test "doctor.cvmfs_parallel is 0 unless set, and stays between 0 and 8" {
     try t.refuse(&.{.{ .path = "user.toml", .text = "[doctor]\ncvmfs_parallel = 9\n", .layer = .user }}, "0 to 8");
     try t.env.put("EB_LOCAL_DOCTOR_CVMFS_PARALLEL", "many");
     try t.refuse(&none, "0 to 8");
+}
+
+test "env.shadows is warn unless set, and is ignore, warn or fail" {
+    var t = Fixture.init();
+    defer t.deinit();
+    const none = [_]Source{};
+    const bare = try t.load(&none, .{});
+    try std.testing.expectEqual(Shadows.warn, bare.env_shadows.value);
+
+    var s = try t.load(&.{.{ .path = "user.toml", .text = "[env]\nshadows = \"fail\"\n", .layer = .user }}, .{});
+    try std.testing.expectEqual(Shadows.fail, s.env_shadows.value);
+    try std.testing.expectEqualStrings("user user.toml:2", s.env_shadows.from);
+    s = try t.load(&.{.{ .path = "site.toml", .text = "[env]\nshadows = \"ignore\"\n", .layer = .site }}, .{});
+    try std.testing.expectEqual(Shadows.ignore, s.env_shadows.value);
+
+    try t.env.put("EB_LOCAL_ENV_SHADOWS", "fail");
+    s = try t.load(&none, .{});
+    try std.testing.expectEqual(Shadows.fail, s.env_shadows.value);
+    try std.testing.expectEqualStrings("environment EB_LOCAL_ENV_SHADOWS", s.env_shadows.from);
+
+    try t.refuse(&.{.{ .path = "user.toml", .text = "[env]\nshadows = \"loud\"\n", .layer = .user }}, "ignore, warn or fail");
+    try t.refuse(&.{.{ .path = "user.toml", .text = "[env]\nmode = \"x\"\n", .layer = .user }}, "unknown key env.mode");
+    try t.env.put("EB_LOCAL_ENV_SHADOWS", "loud");
+    try t.refuse(&none, "ignore, warn or fail");
 }
 
 test "doctor.mpi_transports is a site list of ofi and ucx" {
