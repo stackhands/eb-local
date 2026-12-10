@@ -7182,7 +7182,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
 fn shadowGate(c: Ctx, s: config.Settings, g: Global, p: Place, command: []const u8) bool {
     if (s.env_shadows.value == .ignore) return true;
     const st = providerStackFor(c, p, &.{}, null);
-    const found = providers.shadows(c.a, st, st.sources[0].path, null);
+    const found = providers.shadows(c.a, st, p.prefix, null);
     if (found.len == 0) return true;
     var newer: usize = 0;
     for (found) |f| if (f.lower_newer) {
@@ -7203,7 +7203,7 @@ fn doctorShadows(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), 
     const a = c.a;
     const st = providerStackFor(c, p, &.{}, null);
     var failed = false;
-    for (providers.shadows(a, st, st.sources[0].path, null)) |f| {
+    for (providers.shadows(a, st, p.prefix, null)) |f| {
         const level: []const u8 = if (s.env_shadows.value == .fail) "FAIL" else "warn";
         if (f.lower_newer) {
             note(a, out, lines, level, "{s} [{s}] in {s} shadows the {s} copy, which is newer ({s} against {s}); remove yours or rebuild it. eb-local providers {s}", .{
