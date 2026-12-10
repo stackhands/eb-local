@@ -1,1 +1,0 @@
-A build writes `easybuild/eb-local-bindings.json` in each tree it installs: the providers the tree points at, by kind and count, in a deterministic order. A failure to write it is a warning and the build still succeeds.

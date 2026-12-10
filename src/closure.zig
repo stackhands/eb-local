@@ -12,6 +12,7 @@ const atomic = common.atomic;
 const state = common.state;
 const relocate = common.relocate;
 const swap = common.swap;
+const dirseal = common.dirseal;
 const config = @import("config.zig");
 const secrets = @import("secrets.zig");
 const elfcheck = @import("elfcheck.zig");
@@ -2058,10 +2059,13 @@ fn performImport(
                 .drop_stale_pycache = true,
                 .allow_equal_len_slash_pad = true,
             }, &why) catch relocate.ScanReport{};
+            // The staging tree is private until it is moved into place below,
+            // so it is flushed once, not file by file.
             relocate.relocateTree(a, stage_dir, manifest.source_prefix, dest_prefix, .{
                 .mode = .elf_safe,
                 .drop_stale_pycache = true,
                 .allow_equal_len_slash_pad = true,
+                .flush = .deferred,
             }, &why) catch |e| {
                 err("import: relocation failed ({s}): {s}", .{ @errorName(e), why });
                 return error.RelocationFailed;
@@ -2125,14 +2129,7 @@ fn performImport(
                     }
                     const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
                     const bk = try std.fmt.allocPrint(a, "{s}.staged.{d}.{s}", .{ dst_sw, linux.getpid(), rand_hex });
-                    var zsrc: [sys.path_max:0]u8 = undefined;
-                    var zbk: [sys.path_max:0]u8 = undefined;
-                    _ = try sys.call(linux.renameat, .{
-                        linux.AT.FDCWD,
-                        (try sys.z(&zsrc, src_sw)).ptr,
-                        linux.AT.FDCWD,
-                        (try sys.z(&zbk, bk)).ptr,
-                    });
+                    try moveDirectory(a, src_sw, bk);
                     var swap_why: swap.Why = .{};
                     _ = swap.swapDirectories(a, dst_sw, bk, true, true, .{}, "closure", &swap_why) catch |se| {
                         err("import: atomic directory swap failed for {s}: {s}", .{ dst_sw, swap_why.msg });
@@ -2141,14 +2138,7 @@ fn performImport(
                     };
                     try committed_sw.append(a, .{ .dst = dst_sw, .backup = bk });
                 } else {
-                    var zsrc: [sys.path_max:0]u8 = undefined;
-                    var zdst: [sys.path_max:0]u8 = undefined;
-                    _ = try sys.call(linux.renameat, .{
-                        linux.AT.FDCWD,
-                        (try sys.z(&zsrc, src_sw)).ptr,
-                        linux.AT.FDCWD,
-                        (try sys.z(&zdst, dst_sw)).ptr,
-                    });
+                    try moveDirectory(a, src_sw, dst_sw);
                     try committed_sw.append(a, .{ .dst = dst_sw, .backup = null });
                 }
             } else |_| {}
@@ -2710,6 +2700,78 @@ fn cmdExec(rc: RunCtx, name: []const u8, args: []const []const u8) u8 {
     };
 
     return mirror.execBindMounted(rc.a, rc.env, rc.envp, rc.cwd, verified.manifest.source_prefix, extract_dir, command);
+}
+
+/// Rename the directory `src` to `dst` in another parent. Linux asks for
+/// write permission on a directory whose `..` entry changes, and EasyBuild
+/// leaves an installation read-only, so a read-only `src` is made
+/// owner-writable for the rename (its mode and access lists journaled
+/// beside it) and sealed again through the same descriptor afterwards.
+fn moveDirectory(a: Allocator, src: []const u8, dst: []const u8) !void {
+    const fd = try dirseal.openDirLong(src, false);
+    defer sys.close(fd);
+    const parent_path = std.fs.path.dirname(src) orelse "/";
+    const parent = try dirseal.openDirLong(parent_path, false);
+    defer sys.close(parent);
+    var why: []const u8 = "";
+    var ticket = dirseal.arm(a, fd, parent, std.fs.path.basename(src), src, &why) catch |e| {
+        err("import: cannot open {s} for the move: {s}", .{ src, why });
+        return e;
+    };
+    var zsrc: [sys.path_max:0]u8 = undefined;
+    var zdst: [sys.path_max:0]u8 = undefined;
+    _ = sys.call(linux.renameat, .{
+        linux.AT.FDCWD,
+        (try sys.z(&zsrc, src)).ptr,
+        linux.AT.FDCWD,
+        (try sys.z(&zdst, dst)).ptr,
+    }) catch |e| {
+        if (ticket) |*t| dirseal.commit(a, fd, parent, t, src, &why) catch {};
+        return e;
+    };
+    // The descriptor follows the directory; the journal stays in the old
+    // parent, so the seal is committed against that parent and path.
+    if (ticket) |*t| dirseal.commit(a, fd, parent, t, src, &why) catch |e| {
+        err("import: cannot seal {s} again after the move: {s}", .{ dst, why });
+        return e;
+    };
+}
+
+test "moveDirectory moves a read-only directory to another parent and keeps its mode" {
+    if (linux.geteuid() == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/eb-local-move-{d}", .{ cwd, linux.getpid() });
+    const src = try std.fmt.allocPrint(a, "{s}/stage/eOn/1.0", .{root});
+    const dst_parent = try std.fmt.allocPrint(a, "{s}/dest/eOn", .{root});
+    const dst = try std.fmt.allocPrint(a, "{s}/1.0", .{dst_parent});
+    var zb: [sys.path_max:0]u8 = undefined;
+    defer {
+        if (sys.z(&zb, dst)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        if (sys.z(&zb, src)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(src);
+    try atomic.makedirs(dst_parent);
+    {
+        const f = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/bin", .{src}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o755);
+        sys.close(f);
+    }
+    _ = try sys.result(linux.fchmodat(fsx.cwd, (try sys.z(&zb, src)).ptr, 0o555));
+
+    // The plain rename is what promote did, and Linux refuses it.
+    var z1: [sys.path_max:0]u8 = undefined;
+    try std.testing.expectEqual(linux.E.ACCES, linux.errno(linux.renameat(linux.AT.FDCWD, (try sys.z(&z1, src)).ptr, linux.AT.FDCWD, (try sys.z(&zb, dst)).ptr)));
+
+    try moveDirectory(a, src, dst);
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, dst, false)).perm());
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/bin", .{dst}), false);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, src, false));
+    const journal = try std.fmt.allocPrint(a, "{s}/stage/eOn/.1.0.ebsr-seal", .{root});
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, journal, false));
 }
 
 test "computeClosureId is deterministic and sensitive to entry changes" {
