@@ -1,1 +1,0 @@
-`closure import` and `closure promote` no longer fail on GPFS while resealing read-only install directories (`[Errno 1] Operation not permitted`): the directory mode is restored before its access lists, so GPFS does not store the mode-derived NFSv4 ACL.

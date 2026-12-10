@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.8.3 (2026-12-10)
+
+### Fixes
+
+- `closure import` and `closure promote` no longer fail on GPFS while resealing read-only install directories (`[Errno 1] Operation not permitted`): the directory mode is restored before its access lists, so GPFS does not store the mode-derived NFSv4 ACL.
+
+
 ## 3.8.2 (2026-12-10)
 
 ### Fixes
