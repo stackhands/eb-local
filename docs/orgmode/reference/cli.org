@@ -300,8 +300,9 @@ Between =v3.6.0= and =v3.7.0= the command line adds the =closure= and =mirror= s
 ** A build
 
 Build =<easyconfig>= with EasyBuild through EESSI-extend, for the CPU target of this node, and install it into the prefix, or into the project directory with =--project=.
-A build runs only inside a Slurm job, in a workspace of its own in the job's node-local mount, =<storage.node_local_root>/<storage.node_local_mount>=.
-Outside a job it builds nothing: it names the allocation the site suggests, and an =sbatch= line for each node type in =build.node_types=, and exits 2.
+On a Slurm site a build runs only inside a Slurm job, in a workspace of its own in the job's node-local mount, =<storage.node_local_root>/<storage.node_local_mount>=.
+On a machine with Slurm, outside a job it builds nothing: it names the allocation the site suggests, and an =sbatch= line for each node type in =build.node_types=, and exits 2.
+On a machine with no =sbatch= and no Slurm variables, or with =--workstation=, or with =storage.mode = "local"=, the build runs where it is, in private local storage.
 Its first line names the command that prints what it runs:
 
 #+begin_example
@@ -986,7 +987,7 @@ One that is not in the trash for the prefix is exit 2, and so is a path in the t
 
 ** site
 
-Print or write a site file from a template: =slurm=, built in, or a template file of the site's own, named with a slash.
+Print or write a site file from a template: =slurm= or =workstation=, built in, or a template file of the site's own, named with a slash.
 
 | Word or option     | Meaning                                                                                                     |
 |--------------------+-------------------------------------------------------------------------------------------------------------|

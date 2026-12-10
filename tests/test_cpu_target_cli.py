@@ -129,6 +129,11 @@ class CpuTargetCli(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stdout)
                 self.assertIn("go with --cpu-target TARGET", r.stderr)
 
+    def test_the_word_build_is_not_passed_to_easybuild(self):
+        r = self.run_cli("build", "x.eb")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("build is not a command", r.stderr)
+
     def test_doctor_names_what_it_checks(self):
         r = self.run_cli("doctor", "--cpu-target", "zen4")
         self.assertIn("host: ", r.stdout)

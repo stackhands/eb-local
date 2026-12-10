@@ -1164,6 +1164,9 @@ fn cmdExport(rc: RunCtx, args: []const []const u8) u8 {
             include_logs = false;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
+        } else if (isOption(x, "--output") or isOption(x, "-o") or isOption(x, "--format") or isOption(x, "--target") or isOption(x, "--have") or isOption(x, "--grant") or isOption(x, "--sign") or isOption(x, "--ledger-proof")) {
+            err("export: {s} needs a value", .{x});
+            return status_refused;
         } else if (isHelp(x)) {
             return printActionUsage("export");
         } else if (x.len > 0 and x[0] == '-') {

@@ -9052,10 +9052,11 @@ fn runMain(init: std.process.Init) u8 {
             return if (emit(comptime cli.versionLine(tool, version, build_options.commit))) 0 else 1;
         }
         if (std.meta.stringToEnum(Command, first)) |cmd| {
-            if (cmd != .build) {
-                command = cmd;
-                args = args[1..];
-            }
+            // A build has no word of its own: the easyconfig is the command.
+            // The word would reach EasyBuild as an easyconfig name.
+            if (cmd == .build) die("build is not a command: give the easyconfig, as in eb-local RECIPE.eb", .{});
+            command = cmd;
+            args = args[1..];
         } else if (std.mem.eql(u8, first, "--env")) {
             command = .env;
             args = args[1..];
