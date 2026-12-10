@@ -9268,7 +9268,7 @@ fn runMain(init: std.process.Init) u8 {
                     g.env_strict = true;
                 } else if (std.mem.eql(u8, x, "--json")) {
                     g.json_out = true;
-                } else die("env takes only --project, --profile, --config, --strict and --json; got '{s}'", .{x});
+                } else die("env takes only --project, --profile, --config and --strict; got '{s}'", .{x});
             },
             .leave => die("leave takes no arguments; got '{s}'", .{x}),
             .profiles => {
