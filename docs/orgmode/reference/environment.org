@@ -116,7 +116,7 @@ The lines =eb-local dev= prints do the same, load the modules and a build enviro
 | =PATH=                    | The static-link shim first, after the compilers above are recorded. The shim drops run-path flags on a link. |
 | =SSL_CERT_FILE=, =CARGO_HTTP_CAINFO= | The host's CA bundle, when the host has none at =/etc/ssl/certs/ca-certificates.crt= and the variable is not set |
 
-EESSI's =cargo= and =curl= look for the CA bundle at =/etc/ssl/certs/ca-certificates.crt=. A host that keeps it at =/etc/pki/tls/certs/ca-bundle.crt=, =/etc/ssl/ca-bundle.pem= or =/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem= would leave them without one, so =dev= names the first of those that is readable.
+EESSI's =cargo= and =curl= look for the CA bundle at =/etc/ssl/certs/ca-certificates.crt=. A host that keeps it at =/etc/pki/tls/certs/ca-bundle.crt=, =/etc/ssl/ca-bundle.pem= or =/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem= would leave them without one, so =dev=, every build and =eb-local eb= name the first of those that is readable.
 
 * Set for a build
 
@@ -139,6 +139,7 @@ It sets these, where =W= is the workspace the build makes in its job's node-loca
 | =LMOD_EXACT_MATCH=                           | =no=                          |
 
 It also sets the install variable, each =[eessi]= variable and the site toolchains as =env= does, and loads the EESSI and EESSI-extend modules; after each load it sets the variables above again, whatever the module set.
+Before =eb= runs it sets =SSL_CERT_FILE= and =CARGO_HTTP_CAINFO= to the host's CA bundle as =dev= does, when the host has none at =/etc/ssl/certs/ca-certificates.crt= and the variable is not set, so =cargo= and =curl= from EESSI reach HTTPS servers from inside a build, such as a Meson subproject that fetches crates.
 The secrets reach =eb='s environment only.
 =eb-local --explain= prints the script and this environment for one build, without running it.
 

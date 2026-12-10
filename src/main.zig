@@ -2498,23 +2498,9 @@ const drop_rpath_wrappers =
     \\
 ;
 
-/// Name the host's CA bundle for the tools that take it from a variable.
-/// EESSI's cargo and curl look for the bundle where their own distribution
-/// keeps it. A host that keeps it elsewhere has no file there, and they
-/// refuse every HTTPS request. A variable the shell already set is kept.
-const host_ca_bundle =
-    \\if [ ! -r /etc/ssl/certs/ca-certificates.crt ]; then
-    \\    for _eb_local_ca in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; do
-    \\        if [ -r "$_eb_local_ca" ]; then
-    \\            [ -n "${SSL_CERT_FILE-}" ] || export SSL_CERT_FILE="$_eb_local_ca"
-    \\            [ -n "${CARGO_HTTP_CAINFO-}" ] || export CARGO_HTTP_CAINFO="$_eb_local_ca"
-    \\            break
-    \\        fi
-    \\    done
-    \\    unset _eb_local_ca
-    \\fi
-    \\
-;
+/// Name the host's CA bundle for the tools that take it from a variable:
+/// `extend.host_ca_bundle`, the lines `eb` and every build also run.
+const host_ca_bundle = extend.host_ca_bundle;
 
 /// Build-system settings that preserve run paths supplied by compiler
 /// wrappers when a project is installed.
@@ -5635,9 +5621,12 @@ const variant_debug =
     \\versionsuffix = (locals().get('versionsuffix') or '') + '-debug'
 ;
 
-/// `build_script_head`, the `unset` lines for `names`, then `build_script_tail`.
+/// `build_script_head`, the `unset` lines for `names`, the host CA bundle
+/// lines, then `build_script_tail`. Cargo and curl from EESSI run inside eb
+/// (a Meson subproject that fetches crates, a source download), so a build
+/// names the host's bundle as `dev` does.
 fn buildScript(a: Allocator, names: []const []const u8) []const u8 {
-    return std.mem.concat(a, u8, &.{ build_script_head, installUnsetLines(a, names), build_script_tail }) catch oom();
+    return std.mem.concat(a, u8, &.{ build_script_head, installUnsetLines(a, names), host_ca_bundle, build_script_tail }) catch oom();
 }
 
 /// What bash would run before the script could unset it: bash runs BASH_ENV
@@ -9685,6 +9674,16 @@ test {
     _ = closure_plan;
     _ = closure;
     _ = isa_audit;
+}
+
+test "a build script names the host CA bundle once, before eb runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const script = buildScript(arena.allocator(), &install_vars);
+    const at = std.mem.indexOf(u8, script, host_ca_bundle) orelse return error.Missing;
+    try std.testing.expect(std.mem.indexOfPos(u8, script, at + host_ca_bundle.len, host_ca_bundle) == null);
+    try std.testing.expect(at < std.mem.indexOf(u8, script, "eb --copy-ec").?);
+    try std.testing.expect(at < std.mem.indexOf(u8, script, "exec eb \"$@\"").?);
 }
 
 test "a build script selects no MPI transport" {
