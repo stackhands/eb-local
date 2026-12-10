@@ -7098,6 +7098,9 @@ const ProviderJson = struct {
     present: bool,
     consumers: usize,
     forwarder: ?ForwarderJson,
+    /// On the base copy of a module `forwarders.names` lists: `listed` with no
+    /// forwarder in the layers shown, `forwarded` with one. Null elsewhere.
+    forward_policy: ?[]const u8,
 };
 const ProvEntryJson = struct { module: []const u8, target: []const u8, providers: []const ProviderJson };
 const ProvReport = struct {
@@ -7131,8 +7134,14 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
     for (entries) |e| {
         var rows: std.ArrayList(ProviderJson) = .empty;
         out.print(a, "{s}  [{s}]\n", .{ e.module, if (e.target.len == 0) "site tree" else e.target }) catch oom();
+        const in_list = config.forwardEntryFor(s.forwarders_names.value, e.module) != null;
+        var has_forwarder = false;
+        for (e.providers) |pr| if (pr.forwarder != null) {
+            has_forwarder = true;
+        };
         for (e.providers, 0..) |pr, i| {
             const n = providers.consumersOf(a, installed, pr, i == 0, null, fwds).len;
+            const policy: ?[]const u8 = if (in_list and pr.layer == .base) (if (has_forwarder) "forwarded" else "listed") else null;
             rows.append(a, .{
                 .layer = @tagName(pr.layer),
                 .active = i == 0,
@@ -7143,9 +7152,11 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
                 .present = pr.present,
                 .consumers = n,
                 .forwarder = forwarderJson(pr.forwarder),
+                .forward_policy = policy,
             }) catch oom();
             out.print(a, "  {s} {s: <7} {s}  {d: >4} consumer(s)  {s}", .{ if (i == 0) "*" else " ", @tagName(pr.layer), providers.formatTime(a, pr.mtime), n, pr.root }) catch oom();
             if (pr.forwarder) |f| out.print(a, "  forwarder -> {s} ({s})", .{ f.resolved, providers.targetKindLabel(f.target_kind) }) catch oom();
+            if (policy) |pol| if (std.mem.eql(u8, pol, "listed")) out.appendSlice(a, "  [listed, not forwarded]") catch oom();
             out.append(a, '\n') catch oom();
         }
         json_entries.append(a, .{ .module = e.module, .target = e.target, .providers = rows.items }) catch oom();
