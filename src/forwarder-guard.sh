@@ -120,3 +120,4 @@ if [ -n "$eb_local_linked" ] || [ -n "$eb_local_policy" ]; then
 fi
 unset -f eb_local_fwd_covers
 unset eb_local_linked eb_local_dir eb_local_plan_only eb_local_arg eb_local_plan eb_local_re eb_local_line eb_local_install eb_local_policy eb_local_target eb_local_base eb_local_trees eb_local_more eb_local_missing eb_local_count eb_local_module eb_local_name eb_local_entry eb_local_have
+unset EB_LOCAL_FWDCHECK_NAMES EB_LOCAL_FWDCHECK_MISSING EB_LOCAL_FWDCHECK_REPO EB_LOCAL_FWDCHECK_TREES
