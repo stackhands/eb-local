@@ -340,6 +340,17 @@ pub fn cpuidProblem(a: Allocator, target: []const u8, profile: ?Profile, host: H
     return null;
 }
 
+/// Why the kvm route cannot present `target` on `host`, or null when it can.
+/// A KVM guest runs its instructions on the host CPU, so a CPU model with an
+/// instruction set the host lacks does not start. A target with no profile
+/// is not judged here; QEMU judges it when the guest starts.
+pub fn kvmProblem(a: Allocator, target: []const u8, profile: ?Profile, host: Host) ?[]const u8 {
+    const p = profile orelse return null;
+    for (p.needs) |flag| if (!hostHasFlag(host.flags, flag))
+        return fmt(a, "this CPU lacks {s}, which {s} has; a KVM guest runs on this CPU and cannot add it, so build on a machine that has it", .{ flag, target });
+    return null;
+}
+
 /// The route for `target`. The target the host already is needs no mask.
 pub fn choose(a: Allocator, mode: Mode, target: []const u8, profile: ?Profile, host: Host) Choice {
     if (host.subdir) |h| if (std.mem.eql(u8, h, target)) return .{ .route = .native };
@@ -354,6 +365,7 @@ pub fn choose(a: Allocator, mode: Mode, target: []const u8, profile: ?Profile, h
             if (arch != host.arch) return .{ .refuse = fmt(a, "kvm runs a CPU of this machine's architecture ({s}); {s} is {s}; use --mask tcg", .{ @tagName(host.arch), target, @tagName(arch) }) };
             if (!host.vm_helper) return .{ .refuse = helper_missing };
             if (!host.kvm) return .{ .refuse = "/dev/kvm is not usable by this user" };
+            if (kvmProblem(a, target, profile, host)) |why| return .{ .refuse = why };
             return .{ .route = .kvm };
         },
         .tcg => {
@@ -366,7 +378,10 @@ pub fn choose(a: Allocator, mode: Mode, target: []const u8, profile: ?Profile, h
                 return .{ .route = .tcg };
             }
             const why = cpuidProblem(a, target, profile, host) orelse return .{ .route = .cpuid };
-            if (host.kvm and host.vm_helper) return .{ .route = .kvm };
+            if (host.kvm and host.vm_helper) {
+                if (kvmProblem(a, target, profile, host)) |lacks| return .{ .refuse = fmt(a, "cannot present {s} here: {s}", .{ target, lacks }) };
+                return .{ .route = .kvm };
+            }
             return .{ .refuse = fmt(a, "cannot present {s} here: {s}; kvm is {s}. --mask tcg emulates it, slowly", .{
                 target,
                 why,
@@ -865,6 +880,26 @@ test "auto falls back to kvm without faulting, and refuses without kvm" {
     const c = choose(a, .auto, "x86_64/amd/zen4", p, h);
     try testing.expect(std.mem.indexOf(u8, c.refuse, "CPUID faulting") != null);
     try testing.expect(std.mem.indexOf(u8, c.refuse, "--mask tcg") != null);
+}
+
+test "the kvm route refuses a target whose instructions the host lacks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ps = testProfiles(a);
+    const p = findProfile(ps, "x86_64/amd/zen4");
+    // A Zen 2 host has /dev/kvm and the helper, and no AVX-512.
+    const zen2 = testHost(.{ .arch = .x86_64, .vendor = "AuthenticAMD", .flags = "avx2 fma", .subdir = "x86_64/amd/zen2", .faulting = false, .kvm = true, .vm_helper = true });
+    const auto = choose(a, .auto, "x86_64/amd/zen4", p, zen2);
+    try testing.expect(std.mem.indexOf(u8, auto.refuse, "avx512f") != null);
+    try testing.expect(std.mem.indexOf(u8, auto.refuse, "KVM guest") != null);
+    const kvm = choose(a, .kvm, "x86_64/amd/zen4", p, zen2);
+    try testing.expect(std.mem.indexOf(u8, kvm.refuse, "avx512f") != null);
+    // The older target still goes through: a Zen 4 host builds zen2 under KVM.
+    const zen4 = testHost(.{ .arch = .x86_64, .vendor = "AuthenticAMD", .flags = "avx2 fma avx512f avx512_bf16", .subdir = "x86_64/amd/zen4", .faulting = false, .kvm = true, .vm_helper = true });
+    try testing.expectEqual(Route.kvm, choose(a, .auto, "x86_64/amd/zen2", findProfile(ps, "x86_64/amd/zen2"), zen4).route);
+    // A target without a profile is left to QEMU.
+    try testing.expectEqual(Route.kvm, choose(a, .kvm, "x86_64/amd/zen4", null, zen2).route);
 }
 
 test "another architecture is the tcg route" {

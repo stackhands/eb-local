@@ -5968,7 +5968,12 @@ fn reportCpuTarget(c: Ctx, text: []const u8, out: *std.ArrayList(u8), json_lines
     for ([_][]const u8{ "qemu-system-x86_64", "qemu-system-aarch64" }) |name| {
         if (proc.which(a, name, path_env) catch null) |exe| {
             note(a, out, json_lines, "ok  ", "{s}: {s}", .{ name, exe });
-        } else note(a, out, json_lines, "info", "{s} is not on PATH; the tcg route for that architecture is out", .{name});
+        } else note(a, out, json_lines, "info", "{s} is not on PATH; the kvm route on a host of that architecture needs it, there or in EB_LOCAL_QEMU_DIR", .{name});
+    }
+    for ([_][]const u8{ "x86_64", "aarch64" }) |arch_name| {
+        if (vm.userEmulator(a, c.env, arch_name)) |exe| {
+            note(a, out, json_lines, "ok  ", "qemu-{s} (user mode): {s}", .{ arch_name, exe });
+        } else note(a, out, json_lines, "info", "no qemu-{s} or qemu-{s}-static; the tcg route to that architecture is out", .{ arch_name, arch_name });
     }
     for ([_][]const u8{ "cc", "unshare", "mount" }) |name| {
         if (proc.which(a, name, path_env) catch null) |exe| {
@@ -5989,7 +5994,19 @@ fn reportCpuTarget(c: Ctx, text: []const u8, out: *std.ArrayList(u8), json_lines
         note(a, out, json_lines, "ok  ", "a mask profile exists for {s}", .{subdir});
     } else note(a, out, json_lines, "info", "no mask profile exists for {s}; only the virtual machine routes can present it", .{subdir});
     switch (cpumask.choose(a, .auto, subdir, profile, host)) {
-        .route => |r| note(a, out, json_lines, "ok  ", "--mask auto builds {s} by the {s} route", .{ subdir, @tagName(r) }),
+        .route => |r| {
+            // The kvm route starts the QEMU system emulator of the host's
+            // architecture; without it `__vm-run` refuses with status 2.
+            const qemu_name = if (host.arch == .x86_64) "qemu-system-x86_64" else "qemu-system-aarch64";
+            const qemu_dir = c.env.get("EB_LOCAL_QEMU_DIR") orelse "";
+            const qemu_missing = qemu_dir.len == 0 and (proc.which(a, qemu_name, path_env) catch null) == null;
+            const target_arch = if (std.mem.startsWith(u8, subdir, "aarch64/")) "aarch64" else "x86_64";
+            if (r == .tcg and vm.userEmulator(a, c.env, target_arch) == null) {
+                note(a, out, json_lines, "warn", "--mask auto takes the tcg route for {s}, and neither qemu-{s} nor qemu-{s}-static is on PATH or in EB_LOCAL_QEMU_DIR: a build refuses until one is", .{ subdir, target_arch, target_arch });
+            } else if (r == .kvm and qemu_missing) {
+                note(a, out, json_lines, "warn", "--mask auto takes the kvm route for {s}, and {s} is not on PATH: a build refuses until it is, or until EB_LOCAL_QEMU_DIR names its directory", .{ subdir, qemu_name });
+            } else note(a, out, json_lines, "ok  ", "--mask auto builds {s} by the {s} route", .{ subdir, @tagName(r) });
+        },
         .refuse => |m| note(a, out, json_lines, "warn", "{s} cannot be built here: {s}", .{ subdir, m }),
     }
 }

@@ -2044,12 +2044,22 @@ fn qemuRefusedModel(raw: u32) bool {
     return linux.W.IFEXITED(raw) and linux.W.EXITSTATUS(raw) != 0;
 }
 
+/// The QEMU user-mode emulator for `arch`, which the tcg route runs the
+/// target's programs under: `qemu-ARCH`, or `qemu-ARCH-static`, the name the
+/// statically linked build carries on Arch Linux, Debian and Fedora.
+pub fn userEmulator(a: Allocator, env: *const std.process.Environ.Map, arch: []const u8) ?[]const u8 {
+    const dirs = [_][]const u8{ "/usr/bin", "/usr/local/bin" };
+    const plain = std.fmt.allocPrint(a, "qemu-{s}", .{arch}) catch return null;
+    if (locate(a, env, plain, &dirs)) |p| return p;
+    const static = std.fmt.allocPrint(a, "qemu-{s}-static", .{arch}) catch return null;
+    return locate(a, env, static, &dirs);
+}
+
 fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, req: Request, t: *const Target, cpu: []const u8) u8 {
     if (invalidEnvStatus(env, &.{})) |code| return code;
     const arch = @tagName(t.arch);
-    const qemu_name = oomTake([]u8, std.fmt.allocPrint(a, "qemu-{s}", .{arch})) orelse return status_failed;
-    const qemu = locate(a, env, qemu_name, &.{ "/usr/bin", "/usr/local/bin" }) orelse {
-        err("{s} not found: put it on PATH or set EB_LOCAL_QEMU_DIR to its directory", .{qemu_name});
+    const qemu = userEmulator(a, env, arch) orelse {
+        err("qemu-{s} (or qemu-{s}-static) not found: put it on PATH or set EB_LOCAL_QEMU_DIR to its directory", .{ arch, arch });
         return status_refused;
     };
     const version = eessiVersion(env);

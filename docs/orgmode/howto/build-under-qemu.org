@@ -18,7 +18,7 @@ For =--mode kvm=, a target of the host's architecture:
 
 For =--mode tcg=, a target of the other architecture:
 
-- =qemu-aarch64= (or =qemu-x86_64= on an aarch64 host), found as above.
+- =qemu-aarch64= (or =qemu-x86_64= on an aarch64 host), found as above. The statically linked build, which Arch Linux, Debian and Fedora name =qemu-aarch64-static=, is accepted under that name.
 - A kernel that lets you create user and mount namespaces, 6.7 or later, unless the host already has a =qemu-aarch64= entry in =binfmt_misc=. Without the entry, the helper registers the emulator in a namespace of its own, which needs no root.
 - The EESSI compatibility layer of the target's architecture under =/cvmfs/software.eessi.io=.
 

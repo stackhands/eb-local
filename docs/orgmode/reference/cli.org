@@ -359,10 +359,11 @@ TARGET is an EESSI software subdirectory such as =x86_64/amd/zen4=, =x86_64/inte
 |----------+-------+---------|
 | =auto=   | =cpuid= when this host can present TARGET that way, else =kvm= for the same architecture, else =tcg=; the host's own target needs no mask | |
 | =cpuid=  | CPUID faulting (x86_64) or a masked =getauxval= (aarch64), and a =/proc/cpuinfo= of the target bound in a user and mount namespace | x86_64 targets with a profile, on a host that traps CPUID (Intel since Linux 4.12, AMD since 6.17); aarch64 targets with a profile on an aarch64 host |
-| =kvm=    | =eb-local __vm-run --mode kvm=, a virtual machine with the target's CPU model | the host's architecture |
+| =kvm=    | =eb-local __vm-run --mode kvm=, a virtual machine with the target's CPU model | targets of the host's architecture whose instructions the host has |
 | =tcg=    | =eb-local __vm-run --mode tcg=, an emulated CPU | any architecture, slowly |
 
 The =kvm= and =tcg= routes refuse, naming =__vm-run=, in an eb-local that does not have the helper.
+A KVM guest runs its instructions on the host CPU, so the =kvm= route, chosen by name or by =auto=, refuses a target with a profile that needs a CPU flag the host lacks: a Zen 2 host has no AVX-512 and refuses =x86_64/amd/zen4=, naming =avx512f=. It builds older targets on newer hosts, not the reverse.
 
 The profiles for the =cpuid= route are in =share/eb-local/mask/profiles.conf=, which =tools/mask/gen_profiles.py= writes from =tools/mask/targets.toml= and the CPUID rule files in =tools/mask/rules=.
 They cover =x86_64/amd/zen2=, =zen3=, =zen4=, =x86_64/intel/skylake_avx512=, =cascadelake=, =icelake=, =sapphirerapids=, =aarch64/neoverse_n1= and =aarch64/generic=.
@@ -392,6 +393,7 @@ Each installed directory gets =easybuild/eb-local-build-mode.json=, with =cpu_ta
 =--explain= shows the route and the variables it sets, =EB_LOCAL_CPU_TARGET= and =EESSI_SOFTWARE_SUBDIR_OVERRIDE=.
 The =sbatch= lines of =submit=, and the replay hints, carry =--cpu-target=, =--mask=, =--mask-allow-archspec-mismatch= and =--no-audit=.
 =eb-local doctor --cpu-target TARGET= reports whether CPUID faulting works here, whether =/dev/kvm= and the Quick Emulator (QEMU) binaries exist, and which route =auto= would take.
+When =auto= would take the =kvm= route and =qemu-system-x86_64= (=qemu-system-aarch64= on an Arm host) is neither on =PATH= nor in =EB_LOCAL_QEMU_DIR=, the last line is a =warn= that names the missing program, because =__vm-run= refuses without it.
 
 ** eb
 
