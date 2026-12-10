@@ -1,0 +1,1 @@
+The eb-local and eb-stack explanation said eb-local starts no eb-stack command. It names the two places it does: closure planning runs `eb-stack stack order` when available, and `overlay bump`/`overlay plan` run `eb-stack package`.
