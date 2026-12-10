@@ -393,6 +393,7 @@ Each installed directory gets =easybuild/eb-local-build-mode.json=, with =cpu_ta
 =--explain= shows the route and the variables it sets, =EB_LOCAL_CPU_TARGET= and =EESSI_SOFTWARE_SUBDIR_OVERRIDE=.
 The =sbatch= lines of =submit=, and the replay hints, carry =--cpu-target=, =--mask=, =--mask-allow-archspec-mismatch= and =--no-audit=.
 =eb-local doctor --cpu-target TARGET= reports whether CPUID faulting works here, whether =/dev/kvm= and the Quick Emulator (QEMU) binaries exist, and which route =auto= would take.
+When =auto= would take the =kvm= route and =qemu-system-x86_64= (=qemu-system-aarch64= on an Arm host) is neither on =PATH= nor in =EB_LOCAL_QEMU_DIR=, the last line is a =warn= that names the missing program, because =__vm-run= refuses without it.
 
 ** eb
 
