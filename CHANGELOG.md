@@ -2,6 +2,14 @@
 
 <!-- towncrier release notes start -->
 
+## 3.8.2 (2026-12-10)
+
+### Fixes
+
+- The `tcg` route finds the user-mode emulator under its statically linked name, `qemu-ARCH-static`, as well as `qemu-ARCH`. `doctor --cpu-target` lists the user-mode emulators and warns when the route it picks is `tcg` and none is installed; it judged that route by `qemu-system-ARCH`, which the route does not use.
+- `--cpu-target` no longer picks the `kvm` route for a target whose instructions the host lacks. `doctor --cpu-target x86_64/amd/zen4` on a Zen 2 host said `--mask auto builds x86_64/amd/zen4 by the kvm route`, and the build would have stopped only when QEMU refused the CPU model; `auto` and `--mask kvm` now refuse first and name the missing flag. `doctor --cpu-target` also warns when the route it picks is `kvm` and the QEMU system emulator is not installed, where it printed `ok` and `Nothing above stops a build`; its line for a missing `qemu-system-*` names the `kvm` route, which is the one that needs it.
+
+
 ## 3.8.1 (2026-12-10)
 
 ### Fixes
