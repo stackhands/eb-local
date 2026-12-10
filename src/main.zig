@@ -6210,6 +6210,14 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
         out.appendSlice(a, "# A value EESSI-extend or the caller sets is kept and extended, never replaced.\n") catch oom();
         out.print(a, "export EB_LOCAL_RPATH_FILTER_ADD={s}\n", .{q(a, fwd_filter.add)}) catch oom();
     }
+    if (forwardPolicy(c, s, p)) |fp| {
+        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is {s} [{s}]: before eb runs, the script plans the build with eb -D\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, fp.missing, s.forwarders_missing.from }) catch oom();
+        out.appendSlice(a, "# and takes each module the plan marks x that the base provides for this CPU target, that a listed entry covers and that has no forwarder\n") catch oom();
+        out.appendSlice(a, "# in this prefix or below it. With fail the build stops with status 2; with warn it prints the list on stderr and goes on.\n") catch oom();
+        for (fp.pairs()) |kv| out.print(a, "export {s}={s}\n", .{ kv[0], q(a, kv[1]) }) catch oom();
+    } else if (s.forwarders_names.value.len > 0) {
+        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is ignore [{s}]: no plan is made for it.\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, s.forwarders_missing.from }) catch oom();
+    }
     if (mask_plan) |m| {
         out.print(a, "# --cpu-target {s}: the {s} route", .{ m.subdir, @tagName(m.route) }) catch oom();
         switch (m.route) {
@@ -6300,6 +6308,47 @@ fn forwarderFilter(c: Ctx, p: Place, cpu_target: ?[]const u8) ForwardFilter {
 /// EESSI-extend has loaded.
 fn filterValue(c: Ctx, f: ForwardFilter) []const u8 {
     return providers.rpathFilterValue(c.a, c.env.get("EASYBUILD_RPATH_FILTER"), f.add);
+}
+
+/// What the build script's forwarded-names check reads: the policy of
+/// `[forwarders]`, the base repository, and the target trees of the selected
+/// layer and the layers under it, colon separated. Null when the policy has
+/// no names or `missing` is `ignore`: the script then runs no plan for it.
+const ForwardPolicy = struct {
+    names: []const u8,
+    missing: []const u8,
+    repo: []const u8,
+    trees: []const u8,
+
+    fn pairs(self: ForwardPolicy) [4][2][]const u8 {
+        return .{
+            .{ "EB_LOCAL_FWDCHECK_NAMES", self.names },
+            .{ "EB_LOCAL_FWDCHECK_MISSING", self.missing },
+            .{ "EB_LOCAL_FWDCHECK_REPO", self.repo },
+            .{ "EB_LOCAL_FWDCHECK_TREES", self.trees },
+        };
+    }
+};
+
+const forward_policy_vars = [_][]const u8{ "EB_LOCAL_FWDCHECK_NAMES", "EB_LOCAL_FWDCHECK_MISSING", "EB_LOCAL_FWDCHECK_REPO", "EB_LOCAL_FWDCHECK_TREES" };
+
+fn forwardPolicy(c: Ctx, s: config.Settings, p: Place) ?ForwardPolicy {
+    if (s.forwarders_names.value.len == 0 or s.forwarders_missing.value == .ignore) return null;
+    const st = providerStackFor(c, p, &.{}, null);
+    const selected: providers.Layer = if (p.project) .project else .user;
+    var trees: std.ArrayList(u8) = .empty;
+    for (providers.trees(c.a, st, null)) |t| {
+        if (providers.layerRank(t.source.layer) < providers.layerRank(selected)) continue;
+        if (std.mem.indexOfScalar(u8, t.abs_root, ':') != null) continue;
+        if (trees.items.len > 0) trees.append(c.a, ':') catch oom();
+        trees.appendSlice(c.a, t.abs_root) catch oom();
+    }
+    return .{
+        .names = std.mem.join(c.a, " ", s.forwarders_names.value) catch oom(),
+        .missing = @tagName(s.forwarders_missing.value),
+        .repo = st.repo,
+        .trees = trees.items,
+    };
 }
 
 fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 {
@@ -6550,6 +6599,7 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
     _ = env.swapRemove("EB_LOCAL_SITE_TOOLCHAINS");
     _ = env.swapRemove("EB_LOCAL_VARIANT");
     _ = env.swapRemove("EB_LOCAL_VARIANT_BLOCK");
+    for (forward_policy_vars) |name| _ = env.swapRemove(name);
     for ([_][]const u8{ "EB_LOCAL_RPATH_FILTER_ADD", "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS" }) |name| _ = env.swapRemove(name);
     for (shell_startup) |name| _ = env.swapRemove(name);
     for (s.secrets.items) |sec| if (config.withheldSource(s, sec)) |name| {
@@ -6585,6 +6635,7 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         for (args) |x| if (std.mem.startsWith(u8, x, "--rpath-filter"))
             warn("{s} on the command line replaces the EASYBUILD_RPATH_FILTER above; consumers built now can record the base path of a forwarded module", .{x});
     }
+    if (forwardPolicy(c, s, p)) |fp| for (fp.pairs()) |kv| env.put(kv[0], kv[1]) catch oom();
     var wrap: []const []const u8 = &.{};
     if (mask_plan) |m| {
         switch (maskMaterialize(c, m, std.fs.path.join(a, &.{ work, "mask" }) catch oom())) {
@@ -10340,6 +10391,11 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
         env.put("EB_LOCAL_RPATH_FILTER_ADD", fwd_filter.add) catch oom();
         exports.append(c.a, .{ "EB_LOCAL_RPATH_FILTER_ADD", fwd_filter.add }) catch oom();
     }
+    for (forward_policy_vars) |name| _ = env.swapRemove(name);
+    if (forwardPolicy(c, s, place(c, s))) |fp| for (fp.pairs()) |kv| {
+        env.put(kv[0], kv[1]) catch oom();
+        exports.append(c.a, kv) catch oom();
+    };
 
     if (env.get("EASYBUILD_SOURCEPATH") == null) {
         const install_root = env.get("EESSI_USER_INSTALL") orelse env.get("EESSI_PROJECT_INSTALL");
