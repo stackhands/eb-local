@@ -15,9 +15,9 @@ unset EB_LOCAL_RPATH_FILTER_ADD
 # EasyBuild prepares an install directory by cleaning it through the path, so
 # one that is a symbolic link would have the tree behind it emptied. When the
 # install path holds a link, eb's own plan names what the run would install,
-# and a plan that names a linked directory stops the run. With --rebuild or
-# --force the plan marks a name it rebuilds as installed, so every name in it
-# counts. A plan-only run installs nothing and passes.
+# and a plan that names a linked directory stops the run. The plan marks a
+# name it installs with a blank, R (--rebuild) or F (--force), and a name it
+# leaves alone with x. A plan-only run installs nothing and passes.
 eb_local_linked=
 for eb_local_dir in "$installpath"/software/*/*; do
     if [ -L "$eb_local_dir" ]; then
@@ -26,11 +26,9 @@ for eb_local_dir in "$installpath"/software/*/*; do
     fi
 done
 if [ -n "$eb_local_linked" ]; then
-    eb_local_force=
     eb_local_plan_only=
     for eb_local_arg in "$@"; do
         case $eb_local_arg in
-            --rebuild | --force | -f) eb_local_force=1 ;;
             -D | --dry-run | --dry-run-short | -x | --extended-dry-run | -h | --help | --version) eb_local_plan_only=1 ;;
         esac
     done
@@ -39,7 +37,7 @@ if [ -n "$eb_local_linked" ]; then
         eb_local_re='^ \* \[(.)\] .*\(module: ([^)]*)\)'
         while IFS= read -r eb_local_line; do
             [[ $eb_local_line =~ $eb_local_re ]] || continue
-            if [ "${BASH_REMATCH[1]}" = " " ] || [ -n "$eb_local_force" ]; then
+            if [ "${BASH_REMATCH[1]}" != x ]; then
                 eb_local_install=$installpath/software/${BASH_REMATCH[2]}
                 if [ -L "$eb_local_install" ]; then
                     echo "eb-local: $eb_local_install is a symbolic link, and this run would install into it. EasyBuild cleans an install directory through the path, which empties the tree behind the link. A forwarded name is rebuilt with the staged-rebuild tool; nothing was built." >&2
@@ -49,4 +47,4 @@ if [ -n "$eb_local_linked" ]; then
         done <<< "$eb_local_plan"
     fi
 fi
-unset eb_local_linked eb_local_dir eb_local_force eb_local_plan_only eb_local_arg eb_local_plan eb_local_re eb_local_line eb_local_install
+unset eb_local_linked eb_local_dir eb_local_plan_only eb_local_arg eb_local_plan eb_local_re eb_local_line eb_local_install

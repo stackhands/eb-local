@@ -252,6 +252,8 @@ class Doctor(ForwarderFixture):
 
 PLAN_UNBUILT = " * [ ] /ec/zlib-1.3.1.eb (module: zlib/1.3.1)\n"
 PLAN_BUILT = " * [x] /ec/zlib-1.3.1.eb (module: zlib/1.3.1)\n"
+PLAN_REBUILT = " * [R] /ec/zlib-1.3.1.eb (module: zlib/1.3.1)\n"
+PLAN_FORCED = " * [F] /ec/zlib-1.3.1.eb (module: zlib/1.3.1)\n"
 
 EB_DOUBLE = r'''
 import json, os, sys
@@ -407,13 +409,13 @@ class LinkedInstallGuard(Build):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.ran()["argv"], ["recipe.eb"])
 
-    def test_rebuild_counts_every_name_the_plan_lists(self):
+    def test_rebuild_refuses_the_name_the_plan_marks_rebuilt(self):
         self.forwarded()
-        self.refused(self.build(["recipe.eb", "--rebuild"], plan=PLAN_BUILT))
+        self.refused(self.build(["recipe.eb", "--rebuild"], plan=PLAN_REBUILT))
 
-    def test_force_counts_every_name_the_plan_lists(self):
+    def test_force_refuses_the_name_the_plan_marks_forced(self):
         self.forwarded()
-        self.refused(self.build(["--force", "recipe.eb"], plan=PLAN_BUILT))
+        self.refused(self.build(["--force", "recipe.eb"], plan=PLAN_FORCED))
 
     def test_a_plan_only_run_passes(self):
         self.forwarded()
