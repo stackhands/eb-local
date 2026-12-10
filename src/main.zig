@@ -7047,6 +7047,7 @@ const ConsumerJson = struct {
     label: []const u8,
     kinds: []const providers.KindCount,
     source: []const u8,
+    record_stale: bool,
 };
 const ConsProviderJson = struct {
     root: []const u8,
@@ -7140,7 +7141,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
             }
             var kinds: std.ArrayList(u8) = .empty;
             for (cn.kinds, 0..) |k, i| kinds.print(a, "{s}{s} {d}", .{ if (i == 0) "" else ", ", k.kind, k.count }) catch oom();
-            out.print(a, "    {s: <7} {s}  {s}  {s}\n", .{ @tagName(cn.layer), cn.module, kinds.items, cn.root }) catch oom();
+            out.print(a, "    {s: <7} {s}  {s}  {s}  via: {s}{s}\n", .{ @tagName(cn.layer), cn.module, kinds.items, cn.root, @tagName(cn.via), if (cn.record_stale) " (record stale)" else "" }) catch oom();
             cj.append(a, .{
                 .module = cn.module,
                 .root = cn.root,
@@ -7150,6 +7151,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
                 .label = providers.groupLabel(cn.group),
                 .kinds = cn.kinds,
                 .source = @tagName(cn.via),
+                .record_stale = cn.record_stale,
             }) catch oom();
         }
         json_rows.append(a, .{

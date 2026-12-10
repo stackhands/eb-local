@@ -80,7 +80,8 @@
                 "group",
                 "label",
                 "kinds",
-                "source"
+                "source",
+                "record_stale"
               ],
               "properties": {
                 "module": {
@@ -137,6 +138,9 @@
                     "cache",
                     "scan"
                   ]
+                },
+                "record_stale": {
+                  "type": "boolean"
                 }
               }
             }

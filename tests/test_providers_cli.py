@@ -9,6 +9,7 @@ EESSI_CVMFS_REPO.
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -106,23 +107,28 @@ class Fixture(unittest.TestCase):
 
 
 class Consumers(Fixture):
-    def test_a_tree_with_a_record_is_read_from_it(self):
+    def test_a_record_without_a_matching_key_is_not_trusted(self):
         zlib = self.provider("zlib", "1.3.1")
-        app = install(self.user, "app", "1.0")
+        bz2 = self.provider("bzip2", "1.0.8")
+        app = install(self.user, "app", "1.0", elfs={"lib/liba.so": elf(rpath=f"{bz2}/lib")})
         record = {
             "schema_version": 1,
             "module": "app/1.0",
             "target": TARGET,
             "identity": "path+module-file-mtime",
+            "key": "0" * 64,
             "binds": [{"module": "zlib/1.3.1", "root": str(zlib), "layer": "base", "provider_mtime": None,
                        "kinds": [{"kind": "rpath", "count": 2}]}],
         }
         (app / "easybuild" / "eb-local-bindings.json").write_text(json.dumps(record))
         doc = self.consumers("zlib/1.3.1")
         validate(doc, load_schema("consumers.schema.json"))
-        self.assertEqual(self.rows(doc), [("path", "app/1.0", {"rpath": 2}, "file")])
-        # a record is trusted: no scan cache is made for the tree
-        self.assertFalse((self.user / ".eb-local" / "bindings").exists())
+        self.assertEqual(self.rows(doc), [])
+        found = self.consumers("bzip2/1.0.8")
+        self.assertEqual(self.rows(found), [("path", "app/1.0", {"rpath": 1}, "cache")])
+        self.assertTrue(found["providers"][0]["consumers"][0]["record_stale"])
+        run = self.run_tool("consumers", "bzip2/1.0.8")
+        self.assertIn("via: cache (record stale)", run.stdout)
 
     def test_a_tree_without_a_record_is_scanned_once_and_then_cached(self):
         zlib = self.provider("zlib", "1.3.1")
@@ -447,12 +453,40 @@ class BuildRecord(StorageFixture):
         names = [(b["module"], b["kinds"][0]["kind"]) for b in doc["binds"] if b["root"] is None]
         self.assertEqual(names, [("zlib/1.3.1", "module")])
         # a consumers query now reads the record
-        run = subprocess.run([binary.ZIG, "consumers", "zlib/1.3.1", "--json"], capture_output=True, text=True, cwd=self.root,
-                             env={"PATH": "/usr/bin:/bin", "HOME": str(self.root), "EB_LOCAL_CONFIG": str(self.config),
-                                  "EB_LOCAL_PREFIX": str(self.root / "one"), "EESSI_CVMFS_REPO": str(repo)})
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.root), "EB_LOCAL_CONFIG": str(self.config),
+               "EB_LOCAL_PREFIX": str(self.root / "one"), "EESSI_CVMFS_REPO": str(repo)}
+        run = subprocess.run([binary.ZIG, "consumers", "zlib/1.3.1", "--json"], capture_output=True, text=True, cwd=self.root, env=env)
         self.assertEqual(run.returncode, 0, run.stderr)
-        sources = {c["source"] for p in json.loads(run.stdout)["providers"] for c in p["consumers"]}
-        self.assertEqual(sources, {"file"})
+        sources = {(c["source"], c["record_stale"]) for p in json.loads(run.stdout)["providers"] for c in p["consumers"]}
+        self.assertEqual(sources, {("file", False)})
+
+        # what happens to an unchanged tree keeps the record: a chmod and a copy that keeps times
+        app = tree(self.root / "one") / "software" / "app" / "1.0"
+        os.chmod(app / "lib" / "libapp.so", 0o555)
+        os.chmod(app / "lib", 0o555)
+        self.addCleanup(os.chmod, app / "lib", 0o755)
+        self.assertEqual(self.sources(env, "zlib/1.3.1"), {("file", False)})
+        copy = self.root / "copy"
+        shutil.copytree(self.root / "one", copy, symlinks=True)
+        self.assertEqual(self.sources(dict(env, EB_LOCAL_PREFIX=str(copy)), "zlib/1.3.1"), {("file", False)})
+
+        # a run path rewritten in place makes the record stale, and the scan finds the new binding
+        other = self.root / "cvmfs" / "software.eessi.io" / "versions" / "2026.06" / "software" / "linux" / TARGET / "software" / "bzip2" / "1.0.8"
+        (other / "lib").mkdir(parents=True)
+        lib = app / "lib" / "libapp.so"
+        os.chmod(app / "lib", 0o755)
+        lib.unlink()
+        lib.write_bytes(elf(rpath=f"{other}/lib"))
+        os.utime(lib, (NOW + 5, NOW + 5))
+        self.assertEqual(self.sources(env, "zlib/1.3.1"), set())
+        self.assertEqual(self.sources(env, "bzip2/1.0.8"), {("cache", True)})
+        shown = subprocess.run([binary.ZIG, "consumers", "bzip2/1.0.8"], capture_output=True, text=True, cwd=self.root, env=env)
+        self.assertIn("via: cache (record stale)", shown.stdout)
+
+    def sources(self, env, module):
+        run = subprocess.run([binary.ZIG, "consumers", module, "--json"], capture_output=True, text=True, cwd=self.root, env=env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return {(c["source"], c["record_stale"]) for p in json.loads(run.stdout)["providers"] for c in p["consumers"]}
 
 
 MAKER = r'''

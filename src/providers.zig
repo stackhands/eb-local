@@ -94,6 +94,8 @@ pub const Record = struct {
     module: []const u8,
     target: []const u8,
     identity: []const u8 = identity_basis,
+    /// Content-change key of the tree when the record was written; see `fingerprint`.
+    key: []const u8 = "",
     binds: []const Bind,
 };
 
@@ -446,8 +448,8 @@ fn finish(a: Allocator, paths: std.ArrayList(Bind), names: std.ArrayList(Bind)) 
 }
 
 /// The text of a bindings record, one deterministic document.
-pub fn recordJson(a: Allocator, module: []const u8, target: []const u8, binds: []const Bind) []const u8 {
-    return render(a, Record{ .module = module, .target = target, .binds = binds });
+pub fn recordJson(a: Allocator, module: []const u8, target: []const u8, key: []const u8, binds: []const Bind) []const u8 {
+    return render(a, Record{ .module = module, .target = target, .key = key, .binds = binds });
 }
 
 fn render(a: Allocator, value: anytype) []const u8 {
@@ -464,7 +466,8 @@ pub fn writeRecord(a: Allocator, st: Stack, tree: []const u8, module: []const u8
     const eb_dir = std.fs.path.join(a, &.{ tree, "software", module, "easybuild" }) catch return false;
     const dstat = fsx.statAt(fsx.cwd, eb_dir, false) catch return false;
     if (!dstat.isDir()) return false;
-    const text = recordJson(a, module, target, scanTree(a, st, tree, module));
+    const key = fingerprint(a, tree, module, .record);
+    const text = recordJson(a, module, target, &key, scanTree(a, st, tree, module));
     if (text.len == 0) return false;
     const path = std.fs.path.join(a, &.{ eb_dir, bindings_file }) catch return false;
     setMode(eb_dir, dstat.perm() | 0o200);
@@ -484,6 +487,15 @@ fn setMode(path: []const u8, mode: u32) void {
 /// Where a tree's bindings came from.
 pub const Via = enum { file, cache, scan };
 
+/// Which fields of a file go into a tree fingerprint.
+pub const KeyKind = enum {
+    /// Relative path, size, modification time and link target: what survives a
+    /// copy that keeps times, a chmod, an ACL change and sealing.
+    record,
+    /// The record fields plus change time and mode: any inode change.
+    scan,
+};
+
 /// One installed tree and what it points at.
 pub const Installed = struct {
     module: []const u8,
@@ -492,27 +504,46 @@ pub const Installed = struct {
     target: []const u8,
     binds: []const Bind,
     via: Via,
+    /// The tree has a record whose key no longer matches the tree.
+    record_stale: bool = false,
 };
 
-fn mix(fold: *[32]u8, rel: []const u8, s: fsx.Stat) void {
+fn mix(fold: *[32]u8, rel: []const u8, s: fsx.Stat, kind: KeyKind, link: []const u8) void {
     var h = Sha256.init(.{});
     h.update(rel);
     h.update("\x00");
-    const nums = [_]i64{ @intCast(s.size), s.mtime.sec, s.mtime.nsec, s.ctime.sec, s.ctime.nsec, @as(i64, s.mode) };
+    h.update(link);
+    h.update("\x00");
+    const symlink = link.len > 0;
+    const nums = [_]i64{ @intCast(s.size), if (symlink) 0 else s.mtime.sec, if (symlink) 0 else s.mtime.nsec };
     h.update(std.mem.sliceAsBytes(&nums));
+    if (kind == .scan) {
+        const more = [_]i64{ s.ctime.sec, s.ctime.nsec, @as(i64, s.mode) };
+        h.update(std.mem.sliceAsBytes(&more));
+    }
     var d: [32]u8 = undefined;
     h.final(&d);
     for (fold, d) |*f, b| f.* ^= b;
 }
 
-/// The scan cache key of a tree: a SHA-256 of an order-independent fold over
-/// the size, modification time, change time and mode of every file and
-/// symbolic link below `<tree>/software/NAME/VERSION` other than its
+fn linkText(buf: []u8, dfd: sys.fd_t, name: []const u8, s: fsx.Stat) []const u8 {
+    if (s.mode & fsx.S.IFMT != fsx.S.IFLNK) return "";
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zp = sys.z(&zb, name) catch return "?";
+    const n: isize = @bitCast(linux.readlinkat(dfd, zp.ptr, buf.ptr, buf.len));
+    if (n < 0) return "?";
+    return buf[0..@intCast(n)];
+}
+
+/// The key of a tree: a SHA-256 of an order-independent fold over
+/// the size and modification time of every file, and the target of every
+/// symbolic link, below `<tree>/software/NAME/VERSION` other than its
 /// `easybuild/` directory, of the `.eb` files in that directory, and of the
-/// module file. It reads no file content: a change to any file, an added or
-/// removed file, or a changed link target changes a time, so the tree is
-/// scanned again.
-pub fn fingerprint(a: Allocator, tree: []const u8, module: []const u8) [64]u8 {
+/// module file. With `.scan` the change time and mode of each file go in as
+/// well. It reads no file content and costs one `lstat` for each file: a
+/// change to a file, an added or removed file, or a changed link target
+/// changes the key.
+pub fn fingerprint(a: Allocator, tree: []const u8, module: []const u8, kind: KeyKind) [64]u8 {
     var fold = std.mem.zeroes([32]u8);
     var count: u64 = 0;
     const self_root = std.fs.path.join(a, &.{ tree, "software", module }) catch return std.mem.zeroes([64]u8);
@@ -526,7 +557,7 @@ pub fn fingerprint(a: Allocator, tree: []const u8, module: []const u8) [64]u8 {
             const top = std.mem.eql(u8, dir, self_root);
             const s1 = fsx.statAt(dfd, e.name, false) catch continue;
             if (top and std.mem.eql(u8, e.name, "easybuild")) {
-                efingerprint(a, dir, &fold, &count);
+                efingerprint(a, dir, &fold, &count, kind);
                 continue;
             }
             const abs = std.fs.path.join(a, &.{ dir, e.name }) catch continue;
@@ -534,13 +565,14 @@ pub fn fingerprint(a: Allocator, tree: []const u8, module: []const u8) [64]u8 {
                 stack.append(a, abs) catch {};
                 continue;
             }
-            mix(&fold, abs[self_root.len..], s1);
+            var lb: [sys.path_max]u8 = undefined;
+            mix(&fold, abs[self_root.len..], s1, kind, linkText(&lb, dfd, e.name, s1));
             count += 1;
         }
     }
     if (std.fmt.allocPrint(a, "{s}/modules/all/{s}.lua", .{ tree, module })) |mf| {
         if (fsx.statAt(fsx.cwd, mf, true)) |ms| {
-            mix(&fold, "MODULE", ms);
+            mix(&fold, "MODULE", ms, kind, "");
             count += 1;
         } else |_| {}
     } else |_| {}
@@ -552,7 +584,7 @@ pub fn fingerprint(a: Allocator, tree: []const u8, module: []const u8) [64]u8 {
     return std.fmt.bytesToHex(d, .lower);
 }
 
-fn efingerprint(a: Allocator, self_root_dir: []const u8, fold: *[32]u8, count: *u64) void {
+fn efingerprint(a: Allocator, self_root_dir: []const u8, fold: *[32]u8, count: *u64, kind: KeyKind) void {
     const eb = std.fs.path.join(a, &.{ self_root_dir, "easybuild" }) catch return;
     const dfd = fsx.openDir(fsx.cwd, eb, false) catch return;
     defer sys.close(dfd);
@@ -562,7 +594,7 @@ fn efingerprint(a: Allocator, self_root_dir: []const u8, fold: *[32]u8, count: *
         const s1 = fsx.statAt(dfd, e.name, false) catch continue;
         var rel: [sys.path_max]u8 = undefined;
         const name = std.fmt.bufPrint(&rel, "easybuild/{s}", .{e.name}) catch continue;
-        mix(fold, name, s1);
+        mix(fold, name, s1, kind, "");
         count.* += 1;
     }
 }
@@ -585,20 +617,25 @@ pub fn loadBinds(
     module: []const u8,
     cache_dir: []const u8,
     unwritable: *std.ArrayList([]const u8),
-) struct { binds: []const Bind, via: Via } {
+) struct { binds: []const Bind, via: Via, record_stale: bool = false } {
     const root = std.fs.path.join(a, &.{ tree, "software", module }) catch return .{ .binds = &.{}, .via = .scan };
     const rec_path = std.fs.path.join(a, &.{ root, "easybuild", bindings_file }) catch "";
+    var stale = false;
     if (readSmall(a, rec_path)) |text| {
         if (std.json.parseFromSlice(Record, a, text, .{ .ignore_unknown_fields = true })) |p| {
-            if (p.value.schema_version == schema_version) return .{ .binds = p.value.binds, .via = .file };
+            if (p.value.schema_version == schema_version) {
+                const rk = fingerprint(a, tree, module, .record);
+                if (std.mem.eql(u8, p.value.key, &rk)) return .{ .binds = p.value.binds, .via = .file };
+                stale = true;
+            }
         } else |_| {}
     }
-    const key = fingerprint(a, tree, module);
+    const key = fingerprint(a, tree, module, .scan);
     const cpath = cachePath(a, cache_dir, root);
     if (cpath.len > 0) if (readSmall(a, cpath)) |text| {
         if (std.json.parseFromSlice(CacheDoc, a, text, .{ .ignore_unknown_fields = true })) |p| {
             if (p.value.schema_version == schema_version and std.mem.eql(u8, p.value.key, &key) and std.mem.eql(u8, p.value.root, root))
-                return .{ .binds = p.value.binds, .via = .cache };
+                return .{ .binds = p.value.binds, .via = .cache, .record_stale = stale };
         } else |_| {}
     };
     const binds = scanTree(a, st, tree, module);
@@ -610,10 +647,10 @@ pub fn loadBinds(
         } else |_| {}
     }
     if (!ok) {
-        for (unwritable.items) |d| if (std.mem.eql(u8, d, cache_dir)) return .{ .binds = binds, .via = .scan };
+        for (unwritable.items) |d| if (std.mem.eql(u8, d, cache_dir)) return .{ .binds = binds, .via = .scan, .record_stale = stale };
         unwritable.append(a, cache_dir) catch {};
     }
-    return .{ .binds = binds, .via = .scan };
+    return .{ .binds = binds, .via = .scan, .record_stale = stale };
 }
 
 fn targetMatches(target: []const u8, wanted: ?[]const u8) bool {
@@ -665,7 +702,7 @@ pub fn loadInstalled(a: Allocator, st: Stack, target: ?[]const u8, unwritable: *
                 if (!s0.isDir()) continue;
             } else |_| continue;
             const got = loadBinds(a, st, t.abs_root, m, cache_dir, unwritable);
-            out.append(a, .{ .module = m, .root = root, .layer = t.source.layer, .target = t.target, .binds = got.binds, .via = got.via }) catch {};
+            out.append(a, .{ .module = m, .root = root, .layer = t.source.layer, .target = t.target, .binds = got.binds, .via = got.via, .record_stale = got.record_stale }) catch {};
         }
     }
     return out.items;
@@ -861,6 +898,7 @@ pub const Consumer = struct {
     target: []const u8,
     kinds: []const KindCount,
     via: Via,
+    record_stale: bool = false,
     group: Group,
 };
 
@@ -892,7 +930,7 @@ pub fn matchConsumer(inst: Installed, p: Provider, active: bool) ?Consumer {
     for (std.enums.values(Kind)) |k| {
         if (counts[@backingInt(k)] > 0 and pathKind(k)) group = .path;
     }
-    return .{ .module = inst.module, .root = inst.root, .layer = inst.layer, .target = inst.target, .kinds = &.{}, .via = inst.via, .group = group };
+    return .{ .module = inst.module, .root = inst.root, .layer = inst.layer, .target = inst.target, .kinds = &.{}, .via = inst.via, .record_stale = inst.record_stale, .group = group };
 }
 
 /// `matchConsumer` with the kinds filled in from `a`.

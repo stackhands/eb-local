@@ -792,7 +792,7 @@ Print the installed trees that bind to =NAME/VERSION=, for each provider of it, 
 
 The kinds are those of the [[file:bindings.org][bindings record]]. A tree has one count per kind.
 A name binding counts for the active provider of the consumer's CPU target only.
-Prefixes are read as for =providers=; trees without a record are scanned and cached.
+Prefixes are read as for =providers=; trees without a record, or whose record is stale, are scanned and cached. Each line ends with =via:= and where the bindings came from, with =(record stale)= when a record no longer matches the tree.
 When =NAME/VERSION= has several providers and =--provider= is absent, each is reported in turn.
 A provider that bindings still name, and whose tree is gone, is reported as such.
 
@@ -802,7 +802,7 @@ A provider that bindings still name, and whose tree is gone, is reported as such
 | =--provider DIR=  | Report only this provider: its =.../software/NAME/VERSION= directory.                          |
 | =--kind KIND=     | Only consumers with a binding of that kind: =rpath=, =needed=, =interp=, =module=, =declared=, =shebang= or =text=. |
 | =--prefix DIR=    | Read another prefix, after the selected one. It repeats.                                        |
-| =--json=          | One line of JSON with =schema_version= 1 and =kind= =consumers=: for each provider its =root=, =layer=, =target=, =active=, =present=, =mtime=, =identity= and the =consumers=, each with =group=, =label=, =kinds= and =source= (=file=, =cache= or =scan=); see [[file:json/consumers.schema.json][consumers.schema.json]]. |
+| =--json=          | One line of JSON with =schema_version= 1 and =kind= =consumers=: for each provider its =root=, =layer=, =target=, =active=, =present=, =mtime=, =identity= and the =consumers=, each with =group=, =label=, =kinds=, =source= (=file=, =cache= or =scan=) and =record_stale=; see [[file:json/consumers.schema.json][consumers.schema.json]]. |
 
 Exit status is 0 with consumers or without. A usage error exits 2.
 
