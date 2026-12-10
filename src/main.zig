@@ -3389,6 +3389,9 @@ fn cmdConfig(c: Ctx, s: config.Settings, check: bool, json: bool) u8 {
     row(&settings, a, json, "doctor.mpi_transports", if (transports.len == 0) "(none)" else transports, s.mpi_transports.from);
     row(&settings, a, json, "clean.trash", @tagName(s.trash.value), s.trash.from);
     row(&settings, a, json, "env.shadows", @tagName(s.env_shadows.value), s.env_shadows.from);
+    const forwarded = std.mem.join(a, " ", s.forwarders_names.value) catch oom();
+    row(&settings, a, json, "forwarders.names", if (forwarded.len == 0) "(none)" else forwarded, s.forwarders_names.from);
+    row(&settings, a, json, "forwarders.missing", @tagName(s.forwarders_missing.value), s.forwarders_missing.from);
     row(&settings, a, json, "clean.logs_older_than_days", str(a, "{d}", .{s.logs_older_than_days.value}), s.logs_older_than_days.from);
     row(&settings, a, json, "nimvault.program", if (s.nimvault_program.value.len == 0) "(nimvault on PATH)" else s.nimvault_program.value, s.nimvault_program.from);
     row(&settings, a, json, "nimvault.vault", if (s.nimvault_vault.value.len == 0) "(nimvault finds it)" else s.nimvault_vault.value, s.nimvault_vault.from);
@@ -3497,6 +3500,8 @@ fn cmdConfigEnv(c: Ctx, s: config.Settings) u8 {
     line(a, &out, "EB_LOCAL_BUILD_ALLOCATION_HINT", s.allocation_hint.value);
     line(a, &out, "EB_LOCAL_CLEAN_TRASH", @tagName(s.trash.value));
     line(a, &out, "EB_LOCAL_ENV_SHADOWS", @tagName(s.env_shadows.value));
+    line(a, &out, "EB_LOCAL_FORWARDERS_NAMES", std.mem.join(a, " ", s.forwarders_names.value) catch oom());
+    line(a, &out, "EB_LOCAL_FORWARDERS_MISSING", @tagName(s.forwarders_missing.value));
     line(a, &out, "EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS", str(a, "{d}", .{s.logs_older_than_days.value}));
     line(a, &out, "EB_LOCAL_NIMVAULT_PROGRAM", s.nimvault_program.value);
     line(a, &out, "EB_LOCAL_NIMVAULT_VAULT", s.nimvault_vault.value);
@@ -3588,6 +3593,10 @@ fn cmdConfigGet(c: Ctx, s: config.Settings, key: []const u8) u8 {
         return scalar(@tagName(s.trash.value));
     } else if (std.mem.eql(u8, key, "env.shadows")) {
         return scalar(@tagName(s.env_shadows.value));
+    } else if (std.mem.eql(u8, key, "forwarders.names")) {
+        return list(s.forwarders_names.value);
+    } else if (std.mem.eql(u8, key, "forwarders.missing")) {
+        return scalar(@tagName(s.forwarders_missing.value));
     } else if (std.mem.eql(u8, key, "clean.logs_older_than_days")) {
         return scalar(str(a, "{d}", .{s.logs_older_than_days.value}));
     } else if (std.mem.eql(u8, key, "nimvault.program")) {
