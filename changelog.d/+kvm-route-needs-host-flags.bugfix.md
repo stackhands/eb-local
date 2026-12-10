@@ -1,0 +1,1 @@
+`--cpu-target` no longer picks the `kvm` route for a target whose instructions the host lacks. `doctor --cpu-target x86_64/amd/zen4` on a Zen 2 host said `--mask auto builds x86_64/amd/zen4 by the kvm route`, and the build would have stopped only when QEMU refused the CPU model; `auto` and `--mask kvm` now refuse first and name the missing flag.
