@@ -63,7 +63,7 @@ const Allocator = std.mem.Allocator;
 
 const tool = "eb-local";
 /// The version `eb-local --version` prints, and the release it is.
-pub const version = "3.6.0";
+pub const version = "3.8.0";
 
 const usage_text =
     \\eb-local: install and build software on top of EESSI 2026.06, into a
@@ -2498,23 +2498,9 @@ const drop_rpath_wrappers =
     \\
 ;
 
-/// Name the host's CA bundle for the tools that take it from a variable.
-/// EESSI's cargo and curl look for the bundle where their own distribution
-/// keeps it. A host that keeps it elsewhere has no file there, and they
-/// refuse every HTTPS request. A variable the shell already set is kept.
-const host_ca_bundle =
-    \\if [ ! -r /etc/ssl/certs/ca-certificates.crt ]; then
-    \\    for _eb_local_ca in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; do
-    \\        if [ -r "$_eb_local_ca" ]; then
-    \\            [ -n "${SSL_CERT_FILE-}" ] || export SSL_CERT_FILE="$_eb_local_ca"
-    \\            [ -n "${CARGO_HTTP_CAINFO-}" ] || export CARGO_HTTP_CAINFO="$_eb_local_ca"
-    \\            break
-    \\        fi
-    \\    done
-    \\    unset _eb_local_ca
-    \\fi
-    \\
-;
+/// Name the host's CA bundle for the tools that take it from a variable:
+/// `extend.host_ca_bundle`, the lines `eb` and every build also run.
+const host_ca_bundle = extend.host_ca_bundle;
 
 /// Build-system settings that preserve run paths supplied by compiler
 /// wrappers when a project is installed.
@@ -5290,7 +5276,10 @@ fn cmdClean(c: Ctx, s: config.Settings, g: Global, o: CleanOpts, json: bool) u8 
     // `.eb-local/.lock`, and check that the lock did not wait through a change
     // to what it listed.
     var prefix_lock: ?sys.fd_t = null;
-    defer storage.releaseLockAfterError(&prefix_lock);
+    defer {
+        if (prefix_lock) |fd| storage.clearLockHolder(fd);
+        storage.releaseLockAfterError(&prefix_lock);
+    }
     if (o.logs or o.sources) {
         const eb_local_dir = std.fs.path.join(a, &.{ p.prefix, ".eb-local" }) catch oom();
         if (fsx.statAt(fsx.cwd, eb_local_dir, false)) |st| {
@@ -5357,6 +5346,7 @@ fn cmdClean(c: Ctx, s: config.Settings, g: Global, o: CleanOpts, json: bool) u8 
         }
     }
     const code: u8 = if (removed_ws < spaces.len or removed_items < targets.len) 1 else 0;
+    if (prefix_lock) |fd| storage.clearLockHolder(fd);
     return endLock(code, &prefix_lock, prefixLockPath(c, p.prefix));
 }
 
@@ -5631,9 +5621,12 @@ const variant_debug =
     \\versionsuffix = (locals().get('versionsuffix') or '') + '-debug'
 ;
 
-/// `build_script_head`, the `unset` lines for `names`, then `build_script_tail`.
+/// `build_script_head`, the `unset` lines for `names`, the host CA bundle
+/// lines, then `build_script_tail`. Cargo and curl from EESSI run inside eb
+/// (a Meson subproject that fetches crates, a source download), so a build
+/// names the host's bundle as `dev` does.
 fn buildScript(a: Allocator, names: []const []const u8) []const u8 {
-    return std.mem.concat(a, u8, &.{ build_script_head, installUnsetLines(a, names), build_script_tail }) catch oom();
+    return std.mem.concat(a, u8, &.{ build_script_head, installUnsetLines(a, names), host_ca_bundle, build_script_tail }) catch oom();
 }
 
 /// What bash would run before the script could unset it: bash runs BASH_ENV
@@ -6347,12 +6340,25 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         if (ownInstallVar(c, s, p, v, val) == null)
             warn("{s}={s} is set in this shell; this build clears it, but EESSI-extend or eb run by hand would use it", .{ v, q(a, val) });
     };
-    var prefix_lock: ?sys.fd_t = blk: {
+    var prefix_lock: ?sys.fd_t = null;
+    var prefix_lock_exclusive: bool = true;
+    var target_lock: ?sys.fd_t = null;
+    var target_lock_path: []const u8 = "";
+    {
         var lock_err: []const u8 = "";
         const timeout_ms = storage.lockTimeoutMs(c.env, &lock_err) orelse {
             if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
             die("{s}", .{lock_err});
         };
+        const lock_scope = storage.lockScope(c.env, &lock_err) orelse {
+            if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
+            die("{s}", .{lock_err});
+        };
+        const cpu_target: ?[]const u8 = if (mask_plan) |m| m.subdir else nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR"));
+        const accel_target: ?[]const u8 = nonEmpty(c.env.get("EESSI_ACCELERATOR_TARGET"));
+        const target_key: ?[]const u8 = if (lock_scope == .target) storage.targetLockKey(a, cpu_target, accel_target) else null;
+        prefix_lock_exclusive = target_key == null;
+
         const dir = std.fs.path.join(a, &.{ p.prefix, ".eb-local" }) catch oom();
         common.atomic.makedirs(dir) catch |e| {
             if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
@@ -6374,7 +6380,36 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
             _ = linux.sigprocmask(linux.SIG.SETMASK, &prev_mask, null);
             break :blk_lc lc;
         };
-        const acquired = storage.acquireBoundedLockCancel(a, lock_path, timeout_ms, true, lock_cancel.flag(), &lock_err);
+        const lock_start_ms = monotonicMs();
+        const prefix_mode: storage.LockMode = if (prefix_lock_exclusive) .exclusive else .shared;
+        const acquired = storage.acquireBoundedLockModeCancel(a, lock_path, prefix_mode, timeout_ms, true, lock_cancel.flag(), &lock_err);
+        var target_acquired: storage.CancelLockResult = .unlocked;
+        if (acquired == .held) {
+            prefix_lock = acquired.held;
+            if (prefix_lock_exclusive) {
+                if (nonEmpty(c.env.get("SLURM_JOB_ID"))) |job| storage.writeLockHolder(acquired.held, job);
+            } else if (target_key) |key| {
+                const locks_dir = std.fs.path.join(a, &.{ dir, "locks" }) catch oom();
+                if (common.atomic.makedirs(locks_dir)) |_| {
+                    target_lock_path = std.fs.path.join(a, &.{ locks_dir, key }) catch oom();
+                    const elapsed_ms = monotonicMs() - lock_start_ms;
+                    const rem_ms: u32 = if (elapsed_ms <= 0)
+                        timeout_ms
+                    else if (elapsed_ms >= timeout_ms)
+                        0
+                    else
+                        timeout_ms - @as(u32, @intCast(elapsed_ms));
+                    target_acquired = storage.acquireBoundedLockModeCancel(a, target_lock_path, .exclusive, rem_ms, true, lock_cancel.flag(), &lock_err);
+                    if (target_acquired == .held) {
+                        target_lock = target_acquired.held;
+                        if (nonEmpty(c.env.get("SLURM_JOB_ID"))) |job| storage.writeLockHolder(target_acquired.held, job);
+                    }
+                } else |e| {
+                    lock_err = str(a, "cannot create {s} ({s})", .{ locks_dir, sys.describe(e) });
+                    target_acquired = .failed;
+                }
+            }
+        }
         var post_block = linux.sigemptyset();
         for (passed_on) |sig| linux.sigaddset(&post_block, sig);
         var post_mask: linux.sigset_t = undefined;
@@ -6383,25 +6418,27 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         lock_cancel.release();
         if (canceled_sig) |sig| _ = first_signal.cmpxchgStrong(0, @backingInt(sig), .seq_cst, .seq_cst);
         _ = linux.sigprocmask(linux.SIG.SETMASK, &post_mask, null);
-        break :blk switch (acquired) {
-            .held => |fd| blk_fd: {
-                if (nonEmpty(c.env.get("SLURM_JOB_ID"))) |job| storage.writeLockHolder(fd, job);
-                break :blk_fd fd;
-            },
-            .unlocked => null,
-            .canceled => {
-                const sig = canceled_sig orelse guard.received() orelse .TERM;
-                if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
-                guard.release();
-                return stop(.{ .signal = sig });
-            },
-            .failed => {
-                if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
-                die("{s}", .{lock_err});
-            },
-        };
-    };
-    defer storage.releaseLockAfterError(&prefix_lock);
+        if (acquired == .canceled or target_acquired == .canceled) {
+            storage.releaseLockAfterError(&target_lock);
+            storage.releaseLockAfterError(&prefix_lock);
+            const sig = canceled_sig orelse guard.received() orelse .TERM;
+            if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
+            guard.release();
+            return stop(.{ .signal = sig });
+        }
+        if (acquired == .failed or target_acquired == .failed) {
+            storage.releaseLockAfterError(&target_lock);
+            storage.releaseLockAfterError(&prefix_lock);
+            if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
+            die("{s}", .{lock_err});
+        }
+    }
+    defer {
+        if (target_lock) |fd| storage.clearLockHolder(fd);
+        storage.releaseLockAfterError(&target_lock);
+        if (prefix_lock_exclusive) if (prefix_lock) |fd| storage.clearLockHolder(fd);
+        storage.releaseLockAfterError(&prefix_lock);
+    }
     if (localStorage(s, c, g)) if (recordWorkspaceRoot(c, p.prefix, job_root)) |why| {
         if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
         die("{s}", .{why});
@@ -6538,7 +6575,11 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         .signal => 1,
         .unreaped => 1,
     };
-    const final = endLock(endLock(code, &ws_lock, ws_lock_path), &prefix_lock, prefixLockPath(c, p.prefix));
+    if (target_lock) |fd| storage.clearLockHolder(fd);
+    if (prefix_lock_exclusive) if (prefix_lock) |fd| storage.clearLockHolder(fd);
+    const after_ws = endLock(code, &ws_lock, ws_lock_path);
+    const after_target = endLock(after_ws, &target_lock, target_lock_path);
+    const final = endLock(after_target, &prefix_lock, prefixLockPath(c, p.prefix));
     restoreMask(&mask);
     const late: Run = if (guard.received()) |sig| .{ .signal = sig } else ended;
     guard.release();
@@ -8655,7 +8696,10 @@ fn cmdUninstall(c: Ctx, s: config.Settings, modules: []const []const u8, o: Unin
     // makes `.eb-local/.lock`, and check under it that what it listed is
     // still installed and still safe to remove.
     var prefix_lock: ?sys.fd_t = acquirePrefixLock(c, p.prefix);
-    defer storage.releaseLockAfterError(&prefix_lock);
+    defer {
+        if (prefix_lock) |fd| storage.clearLockHolder(fd);
+        storage.releaseLockAfterError(&prefix_lock);
+    }
     const again = uninstallPlan(c, p, versions, modules, o) orelse return 2;
     if (!foundUnchanged(found, again)) {
         warn("what uninstall listed changed while it waited for the prefix lock; nothing was removed. Run it again.", .{});
@@ -8695,6 +8739,7 @@ fn cmdUninstall(c: Ctx, s: config.Settings, modules: []const []const u8, o: Unin
     } else {
         say("eb-local: deleted {d} installation(s) and {d} module file(s)", .{ found.installs.items.len, found.modules.items.len });
     }
+    if (prefix_lock) |fd| storage.clearLockHolder(fd);
     return endLock(0, &prefix_lock, prefixLockPath(c, p.prefix));
 }
 
@@ -8832,7 +8877,10 @@ fn cmdRestore(c: Ctx, s: config.Settings, modules: []const []const u8, dry_run: 
     // `.eb-local/.lock`, and check under it that the trash still holds what it
     // listed and that nothing is in the way.
     var prefix_lock: ?sys.fd_t = acquirePrefixLock(c, p.prefix);
-    defer storage.releaseLockAfterError(&prefix_lock);
+    defer {
+        if (prefix_lock) |fd| storage.clearLockHolder(fd);
+        storage.releaseLockAfterError(&prefix_lock);
+    }
     if (!restoringHolds(found, restorePlan(c, p, versions, rtrash, modules))) {
         warn("what restore listed changed while it waited for the prefix lock; nothing was restored. Run it again.", .{});
         return 1;
@@ -8851,6 +8899,7 @@ fn cmdRestore(c: Ctx, s: config.Settings, modules: []const []const u8, dry_run: 
         if (kind == 0 and literalPath(c, e.original)) makeReadOnly(c, e.original, 0);
     };
     say("eb-local: restored {d} installation(s), read-only again, and {d} module file(s)", .{ found[0].items.len, found[1].items.len + found[2].items.len });
+    if (prefix_lock) |fd| storage.clearLockHolder(fd);
     return endLock(0, &prefix_lock, prefixLockPath(c, p.prefix));
 }
 
@@ -9625,6 +9674,16 @@ test {
     _ = closure_plan;
     _ = closure;
     _ = isa_audit;
+}
+
+test "a build script names the host CA bundle once, before eb runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const script = buildScript(arena.allocator(), &install_vars);
+    const at = std.mem.indexOf(u8, script, host_ca_bundle) orelse return error.Missing;
+    try std.testing.expect(std.mem.indexOfPos(u8, script, at + host_ca_bundle.len, host_ca_bundle) == null);
+    try std.testing.expect(at < std.mem.indexOf(u8, script, "eb --copy-ec").?);
+    try std.testing.expect(at < std.mem.indexOf(u8, script, "exec eb \"$@\"").?);
 }
 
 test "a build script selects no MPI transport" {

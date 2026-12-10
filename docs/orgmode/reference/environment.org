@@ -55,6 +55,7 @@ The site settings, =storage.*=, =build.site_toolchains= and =build.node_types=, 
 | =EB_LOCAL_VM_KERNEL=, =EB_LOCAL_VM_DIR=, =EB_LOCAL_VM_KEEP=                               | =__vm-run= under =kvm=: the kernel image to boot, with virtiofs and virtio-pci built in, where the running kernel's image is not readable; the directory for the job, on the root file system; =1= keeps the job directory. |
 | =EB_LOCAL_VM_CVMFS_REPOS=, =EB_LOCAL_VM_GCC=                                              | =__vm-run=: the CernVM-FS repositories to mount in the guest, default =software.eessi.io=; the compiler the CPU check asks, in place of the =GCCcore= module's. |
 | =EB_LOCAL_LOCK_TIMEOUT_MS=                                                                | Positive integer milliseconds to wait for a busy =flock= lock before exiting non-zero; default =300000=.                                      |
+| =EB_LOCAL_LOCK_SCOPE=                                                                     | Build lock scope: =target= (default, shared =.eb-local/.lock= plus exclusive per-target lock under =.eb-local/locks/= when the target is known) or =prefix= (single exclusive =.eb-local/.lock=). |
 | =EB_LOCAL_EESSI_EXTEND=                                                                   | Set, not empty and not =0=, it sends every argument to =eb=, as after =eb-local eb --=. An eb-stack EESSI target runs eb-local this way.      |
 | =EB_LOCAL_ENV_STRICT=                                                                     | Set, not empty and not =0= or =false=, =env= and =dev= prepend the same CVMFS check as =--strict= before their load lines.                       |
 | =EB_LOCAL_DEV_SAVED=                                                                      | The versioned state written by =dev --replace= and read by the next =dev --replace= or =leave=; malformed state is refused.                    |
@@ -115,7 +116,7 @@ The lines =eb-local dev= prints do the same, load the modules and a build enviro
 | =PATH=                    | The static-link shim first, after the compilers above are recorded. The shim drops run-path flags on a link. |
 | =SSL_CERT_FILE=, =CARGO_HTTP_CAINFO= | The host's CA bundle, when the host has none at =/etc/ssl/certs/ca-certificates.crt= and the variable is not set |
 
-EESSI's =cargo= and =curl= look for the CA bundle at =/etc/ssl/certs/ca-certificates.crt=. A host that keeps it at =/etc/pki/tls/certs/ca-bundle.crt=, =/etc/ssl/ca-bundle.pem= or =/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem= would leave them without one, so =dev= names the first of those that is readable.
+EESSI's =cargo= and =curl= look for the CA bundle at =/etc/ssl/certs/ca-certificates.crt=. A host that keeps it at =/etc/pki/tls/certs/ca-bundle.crt=, =/etc/ssl/ca-bundle.pem= or =/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem= would leave them without one, so =dev=, every build and =eb-local eb= name the first of those that is readable.
 
 * Set for a build
 
@@ -138,6 +139,7 @@ It sets these, where =W= is the workspace the build makes in its job's node-loca
 | =LMOD_EXACT_MATCH=                           | =no=                          |
 
 It also sets the install variable, each =[eessi]= variable and the site toolchains as =env= does, and loads the EESSI and EESSI-extend modules; after each load it sets the variables above again, whatever the module set.
+Before =eb= runs it sets =SSL_CERT_FILE= and =CARGO_HTTP_CAINFO= to the host's CA bundle as =dev= does, when the host has none at =/etc/ssl/certs/ca-certificates.crt= and the variable is not set, so =cargo= and =curl= from EESSI reach HTTPS servers from inside a build, such as a Meson subproject that fetches crates.
 The secrets reach =eb='s environment only.
 =eb-local --explain= prints the script and this environment for one build, without running it.
 

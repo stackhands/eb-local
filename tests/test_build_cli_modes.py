@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Black-box CLI behavior tests for default recipe build refusals, `--explain`, `help`, and `--version`."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -91,6 +92,38 @@ class BuildCliModes(unittest.TestCase):
         self.assertIn("exec eb", got.stdout)
         self.assertFalse(self.prefix.exists())
 
+
+    def test_builds_and_eb_name_the_host_ca_bundle_before_eb_runs(self):
+        # EESSI's cargo and curl look for /etc/ssl/certs/ca-certificates.crt;
+        # a Red Hat-family host keeps its bundle at /etc/pki/tls/certs/ca-bundle.crt.
+        first = "if [ ! -r /etc/ssl/certs/ca-certificates.crt ]; then"
+        for args in (["--explain", "zlib.eb", "--robot"], ["--explain", "eb", "zlib.eb"]):
+            with self.subTest(args=args):
+                got = self.run_cli(args)
+                self.assertEqual(got.returncode, 0, got.stderr)
+                self.assertEqual(got.stdout.count(first), 1)
+                start = got.stdout.index(first)
+                block = got.stdout[start:got.stdout.index("\nfi\n", start) + 4]
+                self.assertLess(start, got.stdout.index('exec eb "$@"'))
+
+                def after(present, **given):
+                    # The block with its host paths under a scratch root.
+                    with tempfile.TemporaryDirectory() as root:
+                        for rel in present:
+                            path = Path(root) / rel
+                            path.parent.mkdir(parents=True)
+                            path.write_text("")
+                        script = block.replace("/etc/", root + "/etc/")
+                        script += 'printf "%s|%s" "${SSL_CERT_FILE-}" "${CARGO_HTTP_CAINFO-}"\n'
+                        env = {"PATH": os.environ["PATH"], **given}
+                        run = subprocess.run(["bash", "-euc", script], env=env, capture_output=True, text=True)
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        return run.stdout.replace(root, "")
+
+                rhel = "etc/pki/tls/certs/ca-bundle.crt"
+                self.assertEqual(after([rhel]), f"/{rhel}|/{rhel}")
+                self.assertEqual(after([rhel], SSL_CERT_FILE="/mine.pem"), f"/mine.pem|/{rhel}")
+                self.assertEqual(after([rhel, "etc/ssl/certs/ca-certificates.crt"]), "|")
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,1 +1,0 @@
-Comments above `default_repo` and `default_version` in `src/mirror.zig` name the path `repository()` uses when `EESSI_CVMFS_REPO` is unset or empty and the version `run()` uses when `EESSI_VERSION` is unset or empty.

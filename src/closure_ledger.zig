@@ -228,8 +228,25 @@ pub fn verifyProofPacketJson(
     }
 
     if (expected_digest_hex) |digest| {
-        // Record line is canonical JSON; verify the closure object carries the digest.
-        if (std.mem.indexOf(u8, pkt.record_line, digest) == null) {
+        const ClosureFields = struct {
+            closure_id: ?[]const u8 = null,
+            archive_sha256: ?[]const u8 = null,
+            manifest_sha256: ?[]const u8 = null,
+        };
+        const RecordFields = struct {
+            action: ?[]const u8 = null,
+            closure: ?ClosureFields = null,
+        };
+        const rec_parsed = std.json.parseFromSlice(RecordFields, a, pkt.record_line, .{ .ignore_unknown_fields = true }) catch return error.BindingMismatch;
+        const rec = rec_parsed.value;
+        if (rec.action == null or !std.mem.eql(u8, rec.action.?, "closure")) {
+            return error.BindingMismatch;
+        }
+        const cl = rec.closure orelse return error.BindingMismatch;
+        const matched = (cl.closure_id != null and std.mem.eql(u8, cl.closure_id.?, digest)) or
+            (cl.archive_sha256 != null and std.mem.eql(u8, cl.archive_sha256.?, digest)) or
+            (cl.manifest_sha256 != null and std.mem.eql(u8, cl.manifest_sha256.?, digest));
+        if (!matched) {
             return error.BindingMismatch;
         }
     }
@@ -318,6 +335,30 @@ test "RFC 9162 inclusion proofs and eb-stack-ledger-v1 Ed25519 heads verify acro
         },
     }, .{}, &bad_out.writer);
     try std.testing.expectError(error.BindingMismatch, verifyProofPacketJson(a, try bad_out.toOwnedSlice(), kp.public_key.bytes, "cafebabe"));
+
+    // Non-closure record carrying the digest string must be rejected by structured JSON binding check.
+    const non_closure_rec = "{\"action\":\"install\",\"index\":0,\"module\":\"deadbeef\"}";
+    var leaves_nc = [_][32]u8{leafHash(non_closure_rec)};
+    const root_nc = merkleRoot(&leaves_nc);
+    const root_nc_hex = std.fmt.bytesToHex(root_nc, .lower);
+    const mat_nc = try std.fmt.allocPrint(a, "{s}\t1\t{s}\t{s}", .{ domain, root_nc_hex, ts });
+    const sig_nc = try kp.sign(mat_nc, null);
+    const sig_nc_hex = std.fmt.bytesToHex(sig_nc.toBytes(), .lower);
+    var nc_out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(ProofPacket{
+        .record_line = non_closure_rec,
+        .index = 0,
+        .proof = &.{},
+        .head = .{
+            .domain = domain,
+            .size = 1,
+            .root = &root_nc_hex,
+            .ts = ts,
+            .public_key = &pk_hex,
+            .signature = &sig_nc_hex,
+        },
+    }, .{}, &nc_out.writer);
+    try std.testing.expectError(error.BindingMismatch, verifyProofPacketJson(a, try nc_out.toOwnedSlice(), kp.public_key.bytes, "deadbeef"));
 
     // Public key parsing supports hex, SPKI PEM, and OpenSSH ssh-ed25519
     try std.testing.expectEqualSlices(u8, &kp.public_key.bytes, &(try parsePublicKey(a, &pk_hex)));

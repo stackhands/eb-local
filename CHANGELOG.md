@@ -2,6 +2,131 @@
 
 <!-- towncrier release notes start -->
 
+## 3.8.0 (2026-12-09)
+
+### Features
+
+- Scope EasyBuild build locks by resolved EESSI CPU/GPU target (`EB_LOCAL_LOCK_SCOPE=target`, default) using a shared prefix lock on `.eb-local/.lock` and exclusive per-target locks under `.eb-local/locks/`, allowing disjoint targets to build concurrently while prefix-wide operations (`clean`, `uninstall`, `restore`) and `EB_LOCAL_LOCK_SCOPE=prefix` serialize safely. ([#495](https://github.com/stackhands/eb-local/pull/495))
+
+
+## 3.7.1 (2026-12-08)
+
+### Fixes
+
+- Install host test dependencies (`virtiofsd`, `locales`, `zsh`, `gawk`) and disable AppArmor unprivileged user-namespace restriction before running unit tests in the release workflow so `ubuntu-24.04-arm` release builds pass `vm` user-namespace tests. ([#493](https://github.com/stackhands/eb-local/pull/493))
+
+
+## 3.7.0 (2026-12-08)
+
+### Features
+
+- Add `eb-local closure` (`plan`, `have`, `export`, `verify`, `import`, `promote`, `list`, `sign`, `exec`, `view`) for resolving, signing, verifying, relocating, and promoting self-contained EasyBuild software closures across clusters and prefixes, plus a sharing-via-`--project` how-to guide. ([#486](https://github.com/stackhands/eb-local/pull/486))
+- Static linking is available from dev. A `check --static` run fails a loader, a needed library, or a run path. A `doctor --cvmfs` run names a cvmfsexec namespace and a mountrepo mount.
+- `eb-local mirror missing --plan FILE [--mirror DIR] [--output FILE]` lists the paths of a plan that a copy lacks, in plan order, and exits 1 while any is absent. Synced, that list tops up a copy that jobs are reading without rewriting what they have open. `EB_LOCAL_MIRROR` names the copy for `missing` and `exec` when `--mirror` is not given, so a group that shares one copy names it once. `plan` leaves out Portage's root-only `*.portage_lockfile` files. The how-to on EESSI without CernVM-FS shows compiling with `eb-local dev` under `exec`, sharing one copy and adding modules to a copy in use.
+- `eb-local mirror` uses part of EESSI on a host without CernVM-FS: `plan` lists the paths that named modules need for each CPU target, `sync` copies them, and `exec` runs a command with the copy read-only at `/cvmfs/software.eessi.io` in an unprivileged user and mount namespace.
+
+### Fixes
+
+- A comment could hold a bare carriage return, the delete character, or another C0 control except tab, line feed and the null byte.
+  The comment still ended at the next line feed.
+  The reader dropped a key in that span and the file still loaded.
+  `parse` already refused a null byte before it read the comment.
+  `skipComment` rejects those control bytes and reports the line.
+- A failed `kvm` run prints the last 2000 bytes of `console.log` from `eb-local __vm-run`.
+  A log longer than one mebibyte used to print none of that tail.
+  The read now starts at the end of the file.
+- A profile can clear a site `EESSI_*` variable by setting it to empty.
+  Exporting it with `config --env` selects no profile.
+  The next load now keeps the clear and no longer restores the site value.
+- An output path with `..` made `overlay materialize` create directories the files never used.
+  A failed write removed only the first missing path and left the real output directory behind.
+  The command now normalizes that path before it creates any directory.
+- Hardened `eb-local closure` verification, tar extraction, planning, and `lmod-cache` traversal:
+
+  - Fail closed when `closure.allowed_signers` cannot be loaded during signed grant verification instead of falling back to self-signed key checks.
+  - Enforce the closure trust invariant (`--expect`, `--allowed-signers`, or `--ledger-pubkey`) and accept `--ledger-proof` / `--ledger-pubkey` in `closure exec`.
+  - Reject PAX header length overflows, negative/overflowing GNU base-256 sizes, and absolute symlinks outside `software/` trees in `closure_tar`; apply deferred directory permissions strictly deepest-first and add a `parseTar` fuzz test.
+  - Verify manifest mode parity in `closure verify`, enforce structured JSON `action == "closure"` digest binding in `closure_ledger`, and enforce OpenSSH `namespaces="..."` options in `closure_sig`.
+  - Normalize `source_prefix` in `hashModuleTreeNormalized`, record `rel_tree` in `DeltaReq`, validate RFC 3339 UTC `expires_at` in `verifyGrant`, match `-----END ... PRIVATE KEY-----` in `scrubLogBytes`, handle multi-line Lua deps and strings/comments in `.eb` dependency lists, and track multi-tree requested matches across all trees.
+  - Use `isDirEntry` in `lmodcache.softwareRoots` for filesystems returning `DT_UNKNOWN`, use `geteuid()` in `secrets.fromFile`, preserve read-only file bits in `ensureGroupPerms`, read relocated category symlinks from the staged tree on import, and repair `README.md` doc links and `release.yml` test-seam checks.
+- Lmod prints a modulerc alias from `module --terse avail` as `name(@target)`.
+  The cache check treated that token as a module name and refused the inventory.
+  It now keeps the alias name.
+- On a stack without the GCC toolchain's build environment module, such as a partial copy, `eb-local dev` falls back to its own RPATH wrappers, with the warning it gives for other compiler families, instead of leaving the compilers unwrapped.
+- Overlapping secrets are now redacted whole. A shorter secret that starts first no longer leaves part of the overlap in the log.
+- The Message Passing Interface hello defines `_GNU_SOURCE` before its headers.
+  The define declares `sched_getcpu`, so the hello compiles.
+- The RPATH wrappers leave stub directories, such as `stubs/lib64` of a CUDA toolkit, off the run path. With the stub `libcuda.so` on it, an OpenMP offload program built by LLVM under `eb-local dev` found no device (`CUDA error code 34`).
+  Run paths the command passes itself (`-Wl,-rpath,LIST`, `-Wl,-rpath=LIST`, the `-Wl,-rpath -Wl,LIST` pair, and `-rpath` to a linker) lose their stub entries too, which covers the `targets/x86_64-linux/lib/stubs` directory CMake's CUDA package records when it links the stub `libcuda.so` by full path.
+- The file-path arm recorded the parent directory of an existing file matching `/?*/lib*.so` or `/?*/lib*.so.[0-9]*`.
+  An existing `/opt/lib64/plugin.so` matched, and the wrapper recorded `/opt/lib64`.
+  When `/opt/lib64` is the earliest DT_RPATH entry, the loader searches it first and can open an older library from it.
+  An absolute linked file now adds its parent directory only when its name matches `lib*.so` or `lib*.so.[0-9]*`.
+  `-L`, `--library-path=`, and `LIBRARY_PATH` still record directories, and `libfoo.a` adds nothing.
+- The list command omitted modules that sit under an accelerator tree.
+  It stopped at the CPU directory, so a module built for `accel/nvidia/cc90` never appeared.
+  The same command now includes that tree, and `EESSI_ACCELERATOR_TARGET` selects its column.
+- The musl CPU checks keep an objdump or readelf result only when that tool reads the object.
+  When the tool cannot read the object, the test names the tool error and those checks stop.
+  An x86_64 objdump still rejects movss, and it rejects cmov on i386 and i586.
+  The shim test skips when its `unshare -r -m` probe fails.
+  Synthetic objects for `check --static` carry this node's ELF machine.
+- `__vm-run` prints `invalid environment entry 'NAME'` and exits 125 when an environment entry cannot be passed on. The line names the key. The value is not in it. Out of memory while starting QEMU or the emulation prints `out of memory` and exits 125.
+- `eb-local build` and `eb-local eb` now run an EasyBuild installed in its own environment (`uv tool install`, `pipx`). Its `eb` launcher looks for a Python on `PATH` and stops with `No compatible python command found` when none of them has EasyBuild, although the right one stands beside the launcher. `eb-local` sets `EB_PYTHON` to that interpreter when `EB_PYTHON` is unset and the interpreter imports `easybuild`.
+- `eb-local dev` exits 2 when `--lock` and `--locked` are both set. Both flags used to select the locked path and leave the lock file unchanged.
+- `eb-local doctor` now warns when `LMOD_EXACT_MATCH` is enabled (`yes`, `1`, `true`, `on`), noting that bare `module load EESSI-extend` fails in manual shells while `eb-local` itself exports `LMOD_EXACT_MATCH=no`.
+- `eb-local eb` loaded EESSI-extend by its bare name, so on a site that sets `LMOD_EXACT_MATCH=yes` (as several HPC clusters do for every login and job) Lmod refused the load with "exist but cannot be loaded as requested" and eb never ran. The launcher now loads the configured `stack.extend` module, `EESSI-extend/2026.06-easybuild` by default, and sets `LMOD_EXACT_MATCH=no` for its own process, as a build already does.
+- `mountsFile` quotes each field of a Kernel-based Virtual Machine (KVM) mounts line. The guest reads each quoted line back as words. A build directory whose path contains a space or an apostrophe stays a writable share. A relative path and an absolute path are checked the same way for `--share` and for `--share-ro`. The raw path is refused when it contains a newline or a null byte (NUL), before the root check and before `fsx.absPath` can apply `..`. `--share` and `--share-ro` print the same fixed sentence for that, the path is not in it, and the run exits 2. A raw path that contains a newline or a null byte (NUL) and would normalise to `/` is the newline or null byte (NUL) refusal. A carriage return stays in the share path. When the raw path has neither byte, the root check stats the normalised path, which is the path passed on. The same device and inode as `/` is refused: a symbolic link to `/`, a chain of such links, `/proc/self/root` and a bind mount of `/`. The inode alone is not compared, so another file system stays shareable when its device differs. `$dir/link/..` normalises to `$dir`, and that directory is what is checked. A stat failure leaves the path out of the root refusal. `isDir` skips that path for `--share` and for `--share-ro`: a missing component, a path through a file, a directory that cannot be searched and a symbolic-link loop. The other shares stay. The run does not exit 2 with an empty stderr. `openWritableShare` opens a writable user share with `O_PATH` and `O_DIRECTORY`, following a final symbolic link, and compares `fstat` of that descriptor with `/`. Mode `0733` is search and write for the caller. Mode `0111` is search for every class. Mode `0751` is read, write and search for the owner, and search for other. `O_PATH` and `O_DIRECTORY` open all three. `openShareDir` opens the host root, the job directory, each CVMFS repository `isDir` accepts, and each `--share-ro` the same way. Each share gets a `dir_fd` and a pin `/ebvm-pin/<tag>`. The parent of the pin is `/ebvm-pin`, outside the exported directory. The host tmpfs mount is the job directory's `pin` directory. `spawnPinned` starts every `virtiofsd`. `writeIdMap` writes the user id map `<uid> <uid> 1` and the group id map `<gid> <gid> 1`, so `virtiofsd` runs as the caller's uid. The ids file sets the guest's `EBVM_UID` and `EBVM_GID` to the caller's ids, and the guest init passes them to `setpriv`. Before `execve`, the child reads `PT_INTERP` and bind-mounts, from `/old`, the first missing component of the executable and of that interpreter. An existing directory stays in place, so the pin stays visible. Before the Quick Emulator (QEMU) starts, `fstat` of the job descriptor is compared with the job directory path. A different device or inode prints `the job directory changed` and the run exits 2. The path is not in that sentence. Before `virtiofsd` is executed, its child enters an unprivileged user namespace and mount namespace, mounts a private tmpfs, and opens a directory descriptor on that tmpfs. Every component of the pin path is a directory on that tmpfs. The share is bind-mounted there with `MS_BIND` and `MS_REC`, so a mount nested in the share stays visible, and the bind is kept only when its device and inode match the descriptor. When that tree contains the host tmpfs mount, the child detaches the nested tmpfs with `MNT_DETACH` before `pivot_root`. For the job directory the relative path is `pin`. For the host root the relative path is the job directory's `pin` directory. A read-only share calls `bindReadonly` on the pin. `bindReadonly` marks the pin and every mount under it read-only. `bindReadonly` calls `mount_setattr` with `AT_FDCWD`, the pin path, `AT_RECURSIVE` and `MOUNT_ATTR_RDONLY`. `bindReadonly` remounts each of those mounts from `/proc/self/mountinfo` with `MS_BIND|MS_REMOUNT|MS_RDONLY` when `mount_setattr` returns `ENOSYS`, and `bindReadonly` keeps `nosuid`, `nodev` and `noexec` from that mount's options. `bindReadonly` fails the pin when `mount_setattr` or a remount fails. The tmpfs root stays writable. A write through the pin or through any mount under it returns `EROFS`. The guest mount option stays `ro`. `virtiofsdArgv` leaves `--readonly` out of the `virtiofsd` command. The child calls `pivot_root` on that tmpfs, using the directory descriptor opened at mount time. The previous root stays at `/old`. `--shared-dir` is the pin path, so replacing the job directory with a symbolic link does not change the directory `virtiofsd` opens. `--socket-path` is `/old` plus the host socket path. `virtiofsd` creates that socket before it canonicalises `--shared-dir`. It does not receive the descriptor. The descriptor stays `CLOEXEC` in the parent, so QEMU does not inherit it. `virtiofsd`'s `--fd` option is the listening socket. The guest mount name stays the normalised path. The read-only share of `/` is still the path `/`. A mounts field that contains a newline or a null byte (NUL) prints one fixed sentence and the run exits 2. When the namespace, the bind or the pivot cannot be made, the run prints `a share needs a private mount namespace` and exits 2. The path is not in that sentence. Out of memory prints `out of memory` and exits 125. When `virtiofsd` does not create the socket, the sentence names the socket and the share. A failure to write a job file names that path. `qemuArgv` doubles each comma in a `-chardev` socket `path`, and QEMU opens that socket when a job directory path from `EB_LOCAL_VM_DIR` or `TMPDIR` contains a comma.
+- statfs reports a used-up quota as a negative available-block count.
+  eb-local read that count as unsigned, so a prefix with no free space passed the check and the build started.
+  A negative count is now no free bytes.
+
+### Documentation
+
+- Documentation now builds through the shared `pixi` `docs` environment (`ox-rst` export to `docs/source/`, `zig_api` API generation, `sphinx-build -W -n`, `test_export.py`, `check_site.py`, and `lychee` link checks), removing committed generated Markdown pages from `docs/`.
+- The `Copy it` link in `docs/howto/use-eessi-without-cvmfs.md` has the fixed anchor `copy-it`.
+
+### Miscellaneous
+
+- Command-line tests for list and doctor run under zig build cli.
+  The explicit-install check hides the host site files before it reads the verdict.
+- Command-line tests for list filters, version column labels, and missing output run under zig build cli.
+  The Python list mode cases are deleted in the same change.
+  A trailing-slash filter must stay accepted.
+- Command-line tests for lmod-cache spider, verify and prefix runs execute under zig build cli.
+  The Python methods those tests replace are deleted in the same change.
+  The file tests/test_lmod_cache.py keeps the module stand-in string, because the write-close tests still import it.
+- Command-line tests for overlay materialize, check, bump and plan run under zig build cli.
+  The Python overlay command-line file is deleted in the same change.
+  The release prepare script updates the version pin in the Zig overlay test.
+- Comments above `default_repo` and `default_version` in `src/mirror.zig` name the path `repository()` uses when `EESSI_CVMFS_REPO` is unset or empty and the version `run()` uses when `EESSI_VERSION` is unset or empty.
+- Move changelog, pages, and release workflows to Python 3.14 and current pinned actions, bump the CI `eb-stack` pin to `0.10.0`, and harden `pages.yml` and `shellcheck.yml` with timeouts, concurrency, and `persist-credentials: false`.
+- The Zig unit job installs virtiofsd.
+  The job fails when the unit log says virtiofsd is not installed.
+  The interpreter test reads PT_INTERP from virtiofsd.
+  It copies that loader to a path of the same length under /opt.
+  On aarch64 that loader is /lib/ld-linux-aarch64.so.1.
+- The capacity checks read minus two, minus one hundred, the smallest signed value and the high bit as no free bytes.
+  The inode count stays as reported.
+  A zero fragment size uses the block size for a positive available count.
+  The free-block count stays positive, so the sign is taken from the available count.
+- The comment checks refuse a vertical tab, a form feed, an escape, a bare carriage return, and the delete character on that line.
+  They refuse a control byte in a string.
+  A carriage return followed by a line feed ends the comment, and the next key keeps its line number.
+  A tab in a comment is kept.
+- The hello check requires `_GNU_SOURCE` before the first include and a call to `sched_getcpu`.
+  The hello must compile when an implicit declaration is an error.
+- The musl CPU comments in `src/staticlink.zig` and `tests/test_static_cli.py` say `readelf -A` runs only for arm objects and `objdump -d` runs only for i386, i586 and i686.
+- The remount path and option checks in `src/vm.zig` use the shared helpers from `storage` and `mountinfo`, with no behaviour change.
+- `zig build unit` passes on a cluster compute node: the static-link CPU test compiles with the Zig that runs the build, named in `EB_LOCAL_TEST_ZIG`, rather than a `zig` on `PATH`, and the mode 0733 and 0751 share tests skip when `sudo -n` is unavailable, as the other tests that need root already do.
+
+  The pinned-share tests no longer fail on RHEL 9 hosts: their preload hook wrapped `realpath` through `dlsym`, which there resolves to the old `GLIBC_2.2.5` symbol that rejects a NULL buffer, so virtiofsd could not canonicalise its shared directory. The hook now always passes a buffer.
+- eb-local builds against zig-common develop at commit a83627e33453f2b3bb97a2cb4085fde8178e4ad2.
+  The module cache timestamp file keeps the nanoseconds of the cache file and stays one second older than it.
+  A failed update of an existing timestamp file puts the previous seconds and nanoseconds back.
+  A release software bill of materials names that pin by its commit.
+
+
 ## 3.6.0 (2026-11-27)
 
 ### Features

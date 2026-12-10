@@ -1,1 +1,0 @@
-Move changelog, pages, and release workflows to Python 3.14 and current pinned actions, bump the CI `eb-stack` pin to `0.10.0`, and harden `pages.yml` and `shellcheck.yml` with timeouts, concurrency, and `persist-credentials: false`.

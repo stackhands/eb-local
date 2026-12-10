@@ -10,15 +10,14 @@
 #     under a heading for NEW_VERSION and removes them;
 #   - build.zig.zon and src/main.zig: the version;
 #   - example output and download commands that print or name the version, in
-#     docs/orgmode, the doctor fixture and the version-line test;
-#   - docs/: the Markdown pages, exported again from their Org sources.
+#     docs/orgmode, the doctor fixture and the version-line test.
 #
 # Not done here, because it is prose: the paragraph of docs/orgmode/howto/install.org
 # that says what the previous release lacks, and the list of options added
 # since the previous release in docs/orgmode/reference/cli.org. Edit those in
 # a commit before the bump.
 #
-# Needs: towncrier (or uvx), emacs for docs/export.el. Exits non-zero, with the
+# Needs: towncrier (or uvx). Exits non-zero, with the
 # tree as it found it, when the version is not X.Y.Z or is not new.
 set -euo pipefail
 
@@ -55,8 +54,6 @@ for page in "${pages[@]}"; do
 done
 # The version-line test names the version it expects.
 sed -i "s/\"eb-local ${old_re} (/\"eb-local ${new} (/" tests/cli/overlay.zig
-
-emacs --batch -l docs/export.el > /dev/null 2>&1
 
 echo "release-prepare: ${old} -> ${new}"
 git status --short | awk '{print $1}' | sort | uniq -c

@@ -1,1 +1,0 @@
-Documentation now builds through the shared `pixi` `docs` environment (`ox-rst` export to `docs/source/`, `zig_api` API generation, `sphinx-build -W -n`, `test_export.py`, `check_site.py`, and `lychee` link checks), removing committed generated Markdown pages from `docs/`.

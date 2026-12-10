@@ -155,6 +155,13 @@ pub fn initPath(a: Allocator, env: *const std.process.Environ.Map) Allocator.Err
 /// prints the same bytes.
 pub const cargo_linker = @embedFile("cargo-linker.sh");
 
+/// Name the host's CA bundle for the tools that take it from a variable.
+/// EESSI's cargo and curl look for the bundle where their own distribution
+/// keeps it. A host that keeps it elsewhere has no file there, and they
+/// refuse every HTTPS request. A variable the shell already set is kept.
+/// `script`, every build script and `dev` include the same bytes.
+pub const host_ca_bundle = @embedFile("host-ca-bundle.sh");
+
 const script_before =
     \\set -eo pipefail
     \\trap 'trap - INT; kill -s INT "$$"' INT
@@ -306,8 +313,9 @@ const script_after =
 /// write the first one's directories. Once the module has loaded, eb runs
 /// only if EASYBUILD_INSTALLPATH is in the tree the install variable
 /// selects and no EASYBUILD_INSTALLPATH_SOFTWARE or _MODULES moves part of
-/// the install elsewhere. The Cargo linker lines are `cargo_linker`.
-pub const script = script_before ++ cargo_linker ++ script_after;
+/// the install elsewhere. The CA bundle lines are `host_ca_bundle`, and
+/// the Cargo linker lines are `cargo_linker`.
+pub const script = script_before ++ host_ca_bundle ++ cargo_linker ++ script_after;
 
 /// The argument vector that runs eb through EESSI-extend for `sel`: a bash
 /// with no profile and no rc file running the launcher script, with the
@@ -914,6 +922,14 @@ test "eb includes the cargo linker file once" {
     const at = std.mem.indexOf(u8, script, cargo_linker) orelse return error.Missing;
     try std.testing.expect(std.mem.indexOfPos(u8, script, at + cargo_linker.len, cargo_linker) == null);
     try std.testing.expect(std.mem.endsWith(u8, cargo_linker, "fi\n"));
+}
+
+test "eb names the host CA bundle once, before eb runs" {
+    const at = std.mem.indexOf(u8, script, host_ca_bundle) orelse return error.Missing;
+    try std.testing.expect(std.mem.indexOfPos(u8, script, at + host_ca_bundle.len, host_ca_bundle) == null);
+    try std.testing.expect(at > std.mem.indexOf(u8, script, "source \"$init\"").?);
+    try std.testing.expect(at < std.mem.indexOf(u8, script, "exec eb \"$@\"").?);
+    try std.testing.expect(std.mem.endsWith(u8, host_ca_bundle, "fi\n"));
 }
 
 test "rustc is optional and a host wrapper does not reach eb" {
