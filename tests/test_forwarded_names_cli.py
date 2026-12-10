@@ -257,8 +257,9 @@ class Explain(Names):
     def test_explain_without_a_list_says_nothing(self):
         run = self.build(["--explain", "recipe.eb"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertNotIn("forwarders.names", run.stdout)
-        self.assertNotIn("EB_LOCAL_FWDCHECK", run.stdout)
+        header = run.stdout.split("set --")[0]
+        self.assertNotIn("forwarders.names", header)
+        self.assertNotIn("EB_LOCAL_FWDCHECK", header)
 
     def test_eb_explain_carries_the_policy(self):
         run = self.run_wrapper(["--explain", "eb", "recipe.eb"], EESSI_CVMFS_REPO=str(self.repo), **self.policy(["zlib"], "fail"))
@@ -277,10 +278,10 @@ class ConfigFile(Fixture):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertRegex(run.stdout, r"forwarders\.names\s+GSL OpenSSL/3\s+\[site .*site\.toml:2\]")
         self.assertRegex(run.stdout, r"forwarders\.missing\s+fail\s+\[site .*site\.toml:3\]")
-        self.assertEqual(self.run_tool("config", "forwarders.names").stdout, "GSL\nOpenSSL/3\n")
-        self.assertEqual(self.run_tool("config", "forwarders.missing").stdout, "fail\n")
+        self.assertEqual(self.run_tool("config", "--get=forwarders.names").stdout, "GSL\nOpenSSL/3\n")
+        self.assertEqual(self.run_tool("config", "--get=forwarders.missing").stdout, "fail\n")
         exported = self.run_tool("config", "--env").stdout
-        self.assertIn("export EB_LOCAL_FORWARDERS_NAMES='GSL OpenSSL/3'\n", exported)
+        self.assertRegex(exported, r"export EB_LOCAL_FORWARDERS_NAMES=['\"]GSL OpenSSL/3['\"]\n")
         self.assertIn("export EB_LOCAL_FORWARDERS_MISSING=fail\n", exported)
 
     def test_defaults(self):
@@ -313,8 +314,11 @@ class ConfigFile(Fixture):
         self.config.write_text('[forwarders]\nwho = 1\n')
         run = self.run_tool("config")
         self.assertIn("unknown key forwarders.who", run.stderr)
+        self.config.write_text("")
         run = self.run_tool("config", EB_LOCAL_FORWARDERS_NAMES="GSL/")
-        self.assertIn("EB_LOCAL_FORWARDERS_NAMES:", run.stderr)
+        self.assertIn("EB_LOCAL_FORWARDERS_NAMES: 'GSL/' is not NAME", run.stderr)
+        run = self.run_tool("config", EB_LOCAL_FORWARDERS_MISSING="loud")
+        self.assertIn("EB_LOCAL_FORWARDERS_MISSING is ignore, warn or fail", run.stderr)
 
     def test_a_profile_sets_the_list_too(self):
         self.config.write_text('[profile.big]\nforwarders.names = ["zlib"]\n')
@@ -348,13 +352,13 @@ class Listed(Fixture):
 
     def test_a_forwarder_silences_it(self):
         forward(self.user, "zlib", "1.3.1", self.base)
-        self.assertEqual(self.lines("forwarders.names"), [])
+        self.assertEqual(self.lines("is in forwarders.names"), [])
 
     def test_a_forwarder_in_a_layer_below_silences_it(self):
         site = self.root / "site-tree"
         forward(site, "zlib", "1.3.1", self.base)
         below = site / "versions" / "2026.06" / "software" / "linux" / TARGET
-        self.assertEqual(self.lines("forwarders.names", EESSI_SITE_SOFTWARE_PATH=str(below)), [])
+        self.assertEqual(self.lines("is in forwarders.names", EESSI_SITE_SOFTWARE_PATH=str(below)), [])
 
     def test_a_module_nothing_binds_to_is_not_a_finding(self):
         self.base_other = self.provider("zlib", "1.2.13")

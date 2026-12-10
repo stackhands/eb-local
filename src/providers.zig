@@ -461,6 +461,8 @@ fn bindTo(inst: Installed, root: []const u8) ?Bind {
     return null;
 }
 
+/// The bind holds at least one kind that names a path, so removing or
+/// replacing the provider breaks the tree.
 pub fn bindPath(b: Bind) bool {
     for (b.kinds) |k| if (pathKind(std.meta.stringToEnum(Kind, k.kind) orelse continue)) return true;
     return false;
