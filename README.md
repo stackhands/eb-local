@@ -128,6 +128,16 @@ The shim has no command behavior of its own.
 
 MIT, see [LICENSE](https://github.com/stackhands/eb-local/blob/main/LICENSE).
 
+## Lesson
+
+The [stackhands lesson](https://supersurf.rgoswami.me/stackhands/) runs `eb-local` on a production cluster. Each step shows the command, the output it printed, and the EasyBuild, EESSI and Slurm commands that do the same job by hand. Its [reference page](https://supersurf.rgoswami.me/stackhands/reference.html) maps every command to an episode.
+
+- [Project and personal builds with eb-local](https://supersurf.rgoswami.me/stackhands/02-user-builds-with-eb-local.html)
+- [Sharing and relocating closures](https://supersurf.rgoswami.me/stackhands/06-sharing-and-relocating-closures.html)
+- [A user request: GROMACS with PLUMED](https://supersurf.rgoswami.me/stackhands/08-user-request-gromacs-plumed.html)
+- [Building for a CPU you are not on](https://supersurf.rgoswami.me/stackhands/09-building-for-another-cpu.html)
+- [From scratch: adding eOn and a variant to an EESSI stack](https://supersurf.rgoswami.me/stackhands/07-from-scratch-eon.html)
+
 <!-- stackhands:begin -->
 ## Part of stackhands
 
