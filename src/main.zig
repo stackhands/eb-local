@@ -5948,12 +5948,14 @@ fn cmdMaskRun(c: Ctx, g: Global, args: []const []const u8) u8 {
 
 /// `doctor --cpu-target TARGET`: whether this machine can present TARGET, and
 /// by which route.
-fn reportCpuTarget(c: Ctx, text: []const u8, out: *std.ArrayList(u8), json_lines: ?*std.ArrayList(DoctorLine)) void {
+/// True when no route builds the target here, or the route it would take
+/// lacks a program.
+fn reportCpuTarget(c: Ctx, text: []const u8, out: *std.ArrayList(u8), json_lines: ?*std.ArrayList(DoctorLine)) bool {
     const a = c.a;
     const path_env = c.env.get("PATH") orelse "";
     const host = cpumask.readHost(a, hostSubdir(c), vmHelperKnown()) orelse {
         note(a, out, json_lines, "warn", "--cpu-target works on x86_64 and aarch64 machines only", .{});
-        return;
+        return true;
     };
     note(a, out, json_lines, "info", "host: {s}, {s}, kernel {s}", .{ @tagName(host.arch), cpumask.hostModel(a), cpumask.kernelRelease(a) });
     if (host.subdir) |h| note(a, out, json_lines, "info", "EESSI detects this host as {s}", .{h}) else note(a, out, json_lines, "info", "the EESSI archdetect script was not found; the host's own target is not known", .{});
@@ -5986,7 +5988,7 @@ fn reportCpuTarget(c: Ctx, text: []const u8, out: *std.ArrayList(u8), json_lines
         .subdir => |sd| sd,
         .refused => |m| {
             note(a, out, json_lines, "warn", "{s}", .{m});
-            return;
+            return true;
         },
     };
     const profile = cpumask.findProfile(cpumask.builtinProfiles(a), subdir);
@@ -6003,11 +6005,17 @@ fn reportCpuTarget(c: Ctx, text: []const u8, out: *std.ArrayList(u8), json_lines
             const target_arch = if (std.mem.startsWith(u8, subdir, "aarch64/")) "aarch64" else "x86_64";
             if (r == .tcg and vm.userEmulator(a, c.env, target_arch) == null) {
                 note(a, out, json_lines, "warn", "--mask auto takes the tcg route for {s}, and neither qemu-{s} nor qemu-{s}-static is on PATH or in EB_LOCAL_QEMU_DIR: a build refuses until one is", .{ subdir, target_arch, target_arch });
+                return true;
             } else if (r == .kvm and qemu_missing) {
                 note(a, out, json_lines, "warn", "--mask auto takes the kvm route for {s}, and {s} is not on PATH: a build refuses until it is, or until EB_LOCAL_QEMU_DIR names its directory", .{ subdir, qemu_name });
+                return true;
             } else note(a, out, json_lines, "ok  ", "--mask auto builds {s} by the {s} route", .{ subdir, @tagName(r) });
+            return false;
         },
-        .refuse => |m| note(a, out, json_lines, "warn", "{s} cannot be built here: {s}", .{ subdir, m }),
+        .refuse => |m| {
+            note(a, out, json_lines, "warn", "{s} cannot be built here: {s}", .{ subdir, m });
+            return true;
+        },
     }
 }
 
@@ -7641,7 +7649,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     }
     if (opts.mpi) reportMpi(c, s, &out, lines_ptr);
     if (opts.profiling) reportProfiling(c, &out, lines_ptr);
-    if (opts.cpu_target) |t| reportCpuTarget(c, t, &out, lines_ptr);
+    const target_out = if (opts.cpu_target) |t| reportCpuTarget(c, t, &out, lines_ptr) else false;
     if (opts.workspace) |workspace| {
         if (reportWorkspace(c, s, workspace, &out, lines_ptr)) failed = true;
     }
@@ -7654,6 +7662,8 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
         (if (managed_build) "Something above says FAIL; builds stop there." else "Something above says FAIL; `eb-local eb` stops there, and `eb-local RECIPE` needs a site file.")
     else if (strict_fail)
         "Something above says warn (--strict); warnings fail under --strict."
+    else if (target_out)
+        "The --cpu-target build stops at the warn line above; nothing else stops a build for this machine's own CPU."
     else if (managed_build)
         "Nothing above stops a build."
     else
@@ -9042,10 +9052,11 @@ fn runMain(init: std.process.Init) u8 {
             return if (emit(comptime cli.versionLine(tool, version, build_options.commit))) 0 else 1;
         }
         if (std.meta.stringToEnum(Command, first)) |cmd| {
-            if (cmd != .build) {
-                command = cmd;
-                args = args[1..];
-            }
+            // A build has no word of its own: the easyconfig is the command.
+            // The word would reach EasyBuild as an easyconfig name.
+            if (cmd == .build) die("build is not a command: give the easyconfig, as in eb-local RECIPE.eb", .{});
+            command = cmd;
+            args = args[1..];
         } else if (std.mem.eql(u8, first, "--env")) {
             command = .env;
             args = args[1..];
@@ -9545,6 +9556,14 @@ fn runMain(init: std.process.Init) u8 {
     // if it were not there, and eb would install the optimised module.
     if (g.variant != null and command != .build and command != .submit)
         die("--variant goes with a recipe or with submit, not with {s}", .{@tagName(command)});
+    // --cpu-target decides which CPU a recipe build sees. Another command
+    // would run on this machine's own CPU as if it were not there.
+    if (g.cpu_target != null and command != .build and command != .submit)
+        die("--cpu-target goes with a recipe or with submit, not with {s}; doctor takes it after the word doctor", .{@tagName(command)});
+    // The route, the archspec exception and the audit belong to a masked
+    // build; without a target the build would be native and unaudited.
+    if (g.cpu_target == null and (g.mask != .auto or g.mask_allow_archspec or g.no_audit))
+        die("--mask, --mask-allow-archspec-mismatch and --no-audit go with --cpu-target TARGET", .{});
     // The cache is a pair of files. It does not read the site file.
     if (command == .@"lmod-cache") return lmodcache.run(init.io, a, c.env, cache);
     if (command == .overlay) {

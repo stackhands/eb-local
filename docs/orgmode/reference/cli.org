@@ -274,8 +274,8 @@ After =eb=, every word goes to =eb= except =-h= and =--help=; after =eb --=, eve
 | =--config FILE=        | Read FILE in place of the site file when root or the owner of this program owns it; otherwise in place of =~/.config/eb-local/config.toml=, when you own it. The other file is still read. |
 | =--explain=            | Before an easyconfig, or before =eb=: print what would run, and create and run nothing.                                                                                        |
 | =--variant NAME=       | Before an easyconfig: build it as the =perf= or =debug= variant, described in the =--variant= section below. Before =submit=: =submit= keeps the option and puts it on the batch command. Another command refuses it. |
-| =--cpu-target TARGET= | Before an easyconfig: build for the CPU target TARGET on this machine, described in the =--cpu-target= section below. |
-| =--mask ROUTE=         | With =--cpu-target=: =auto=, =cpuid=, =kvm= or =tcg=. |
+| =--cpu-target TARGET= | Before an easyconfig: build for the CPU target TARGET on this machine, described in the =--cpu-target= section below. Before =submit=: =submit= keeps it. Another command refuses it with status 2; =doctor= takes its own =--cpu-target= after the word =doctor=. |
+| =--mask ROUTE=         | With =--cpu-target=: =auto=, =cpuid=, =kvm= or =tcg=. Without =--cpu-target=, this option, =--mask-allow-archspec-mismatch= and =--no-audit= are refused with status 2. |
 | =--mask-allow-archspec-mismatch= | With =--cpu-target= on the kvm or tcg route: accept an archspec name that differs from the target. archspec reports =aarch64= under qemu-user for lack of =evtstrm=, so an aarch64 =--mask tcg= build needs it. |
 | =--no-audit=           | With =--cpu-target=: skip the instruction audit after the build. |
 | =-h=, =--help=, =help= | Print the usage on stdout and exit 0.                                                                                                                                          |
@@ -300,8 +300,9 @@ Between =v3.6.0= and =v3.7.0= the command line adds the =closure= and =mirror= s
 ** A build
 
 Build =<easyconfig>= with EasyBuild through EESSI-extend, for the CPU target of this node, and install it into the prefix, or into the project directory with =--project=.
-A build runs only inside a Slurm job, in a workspace of its own in the job's node-local mount, =<storage.node_local_root>/<storage.node_local_mount>=.
-Outside a job it builds nothing: it names the allocation the site suggests, and an =sbatch= line for each node type in =build.node_types=, and exits 2.
+On a Slurm site a build runs only inside a Slurm job, in a workspace of its own in the job's node-local mount, =<storage.node_local_root>/<storage.node_local_mount>=.
+On a machine with Slurm, outside a job it builds nothing: it names the allocation the site suggests, and an =sbatch= line for each node type in =build.node_types=, and exits 2.
+On a machine with no =sbatch= and no Slurm variables, or with =--workstation=, or with =storage.mode = "local"=, the build runs where it is, in private local storage.
 Its first line names the command that prints what it runs:
 
 #+begin_example
@@ -986,7 +987,7 @@ One that is not in the trash for the prefix is exit 2, and so is a path in the t
 
 ** site
 
-Print or write a site file from a template: =slurm=, built in, or a template file of the site's own, named with a slash.
+Print or write a site file from a template: =slurm= or =workstation=, built in, or a template file of the site's own, named with a slash.
 
 | Word or option     | Meaning                                                                                                     |
 |--------------------+-------------------------------------------------------------------------------------------------------------|

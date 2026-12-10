@@ -115,6 +115,25 @@ class CpuTargetCli(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("--cpu-target needs a value", r.stderr)
 
+    def test_cpu_target_is_refused_before_a_command_that_ignores_it(self):
+        for command in (["eb", "--version"], ["env"], ["list"], ["doctor"]):
+            with self.subTest(command=command[0]):
+                r = self.run_cli("--cpu-target", "zen4", *command)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn(f"--cpu-target goes with a recipe or with submit, not with {command[0]}", r.stderr)
+
+    def test_route_options_need_a_target(self):
+        for options in (["--mask", "tcg"], ["--no-audit"], ["--mask-allow-archspec-mismatch"]):
+            with self.subTest(options=options):
+                r = self.run_cli(*options, "--explain", "x.eb")
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("go with --cpu-target TARGET", r.stderr)
+
+    def test_the_word_build_is_not_passed_to_easybuild(self):
+        r = self.run_cli("build", "x.eb")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("build is not a command", r.stderr)
+
     def test_doctor_names_what_it_checks(self):
         r = self.run_cli("doctor", "--cpu-target", "zen4")
         self.assertIn("host: ", r.stdout)

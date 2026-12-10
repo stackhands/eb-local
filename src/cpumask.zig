@@ -379,11 +379,10 @@ pub fn choose(a: Allocator, mode: Mode, target: []const u8, profile: ?Profile, h
             }
             const why = cpuidProblem(a, target, profile, host) orelse return .{ .route = .cpuid };
             if (host.kvm and host.vm_helper) {
-                if (kvmProblem(a, target, profile, host)) |lacks| return .{ .refuse = fmt(a, "cannot present {s} here: {s}", .{ target, lacks }) };
+                if (kvmProblem(a, target, profile, host)) |lacks| return .{ .refuse = lacks };
                 return .{ .route = .kvm };
             }
-            return .{ .refuse = fmt(a, "cannot present {s} here: {s}; kvm is {s}. --mask tcg emulates it, slowly", .{
-                target,
+            return .{ .refuse = fmt(a, "{s}; kvm is {s}. --mask tcg emulates it, slowly", .{
                 why,
                 if (!host.vm_helper) "not built into this eb-local" else "not usable (/dev/kvm)",
             }) };
