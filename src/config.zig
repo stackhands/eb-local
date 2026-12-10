@@ -22,6 +22,11 @@ pub const Shadows = enum { ignore, warn, fail };
 /// `[forwarders] missing`: what a build does when it depends on a listed
 /// module that has no forwarder.
 pub const ForwardMissing = enum { ignore, warn, fail };
+/// `[forwarders] hook`: whether the environments `env` and `dev` print load
+/// the loader hook. `off` sets nothing; `env` exports `LD_AUDIT` and
+/// `EB_LOCAL_FORWARD_MAP` when the prefix holds the files `forward-map
+/// --write` makes.
+pub const ForwardHook = enum { off, env };
 
 /// Where managed builds put their workspace. `auto` uses a Slurm
 /// allocation when one is configured, and a workstation otherwise.
@@ -151,6 +156,8 @@ pub const Settings = struct {
     forwarders_names: Setting([]const []const u8) = .{ .value = &.{} },
     /// `[forwarders] missing`: how a listed module without a forwarder is reported.
     forwarders_missing: Setting(ForwardMissing) = .{ .value = .warn },
+    /// `[forwarders] hook`: see `ForwardHook`.
+    forwarders_hook: Setting(ForwardHook) = .{ .value = .off },
     /// `[tools] eb_staged_rebuild`: the eb-staged-rebuild program that `adopt`,
     /// `takeover` and `giveback` run. Empty uses the first on PATH.
     tools_eb_staged_rebuild: Setting([]const u8) = .{ .value = "" },
@@ -725,6 +732,10 @@ const Loader = struct {
                         const v = try l.string(src, f, "forwarders.missing");
                         const m = std.meta.stringToEnum(ForwardMissing, v) orelse return l.fail("{s}:{d}: forwarders.missing is ignore, warn or fail", .{ src.path, f.line });
                         l.s.forwarders_missing = .{ .value = m, .from = ff };
+                    } else if (std.mem.eql(u8, f.key, "hook")) {
+                        const v = try l.string(src, f, "forwarders.hook");
+                        const h = std.meta.stringToEnum(ForwardHook, v) orelse return l.fail("{s}:{d}: forwarders.hook is off or env", .{ src.path, f.line });
+                        l.s.forwarders_hook = .{ .value = h, .from = ff };
                     } else return l.fail("{s}:{d}: unknown key forwarders.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "tools")) {
@@ -1031,6 +1042,10 @@ pub fn load(
     if (env.get("EB_LOCAL_FORWARDERS_MISSING")) |v| if (v.len > 0) {
         const m = std.meta.stringToEnum(ForwardMissing, v) orelse return l.fail("EB_LOCAL_FORWARDERS_MISSING is ignore, warn or fail", .{});
         s.forwarders_missing = .{ .value = m, .from = "environment EB_LOCAL_FORWARDERS_MISSING" };
+    };
+    if (env.get("EB_LOCAL_FORWARDERS_HOOK")) |v| if (v.len > 0) {
+        const h = std.meta.stringToEnum(ForwardHook, v) orelse return l.fail("EB_LOCAL_FORWARDERS_HOOK is off or env", .{});
+        s.forwarders_hook = .{ .value = h, .from = "environment EB_LOCAL_FORWARDERS_HOOK" };
     };
     if (env.get("EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS")) |v| if (v.len > 0) {
         const n = std.fmt.parseInt(u32, v, 10) catch return l.fail("EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS must be a number of days", .{});
@@ -1836,6 +1851,24 @@ test "forwarders names and missing are layered, validated and set by the environ
     try t.refuse(&.{.{ .path = "site.toml", .text = "[forwarders]\nmissing = \"loud\"\n", .layer = .site }}, "site.toml:2: forwarders.missing is ignore, warn or fail");
     try t.refuse(&.{.{ .path = "site.toml", .text = "[forwarders]\nnames = \"GSL\"\n", .layer = .site }}, "forwarders.names must be an array of strings");
     try t.refuse(&.{.{ .path = "site.toml", .text = "[forwarders]\nwho = 1\n", .layer = .site }}, "unknown key forwarders.who");
+}
+
+test "forwarders hook is off unless a file or the environment says env" {
+    var t = Fixture.init();
+    defer t.deinit();
+    const none = [_]Source{};
+    try std.testing.expectEqual(ForwardHook.off, (try t.load(&none, .{})).forwarders_hook.value);
+    var s = try t.load(&.{.{ .path = "site.toml", .text = "[forwarders]\nhook = \"env\"\n", .layer = .site }}, .{});
+    try std.testing.expectEqual(ForwardHook.env, s.forwarders_hook.value);
+    try std.testing.expectEqualStrings("site site.toml:2", s.forwarders_hook.from);
+    try t.env.put("EB_LOCAL_FORWARDERS_HOOK", "off");
+    s = try t.load(&.{.{ .path = "site.toml", .text = "[forwarders]\nhook = \"env\"\n", .layer = .site }}, .{});
+    try std.testing.expectEqual(ForwardHook.off, s.forwarders_hook.value);
+    try std.testing.expectEqualStrings("environment EB_LOCAL_FORWARDERS_HOOK", s.forwarders_hook.from);
+    try t.env.put("EB_LOCAL_FORWARDERS_HOOK", "build");
+    try t.refuse(&none, "EB_LOCAL_FORWARDERS_HOOK is off or env");
+    try t.env.put("EB_LOCAL_FORWARDERS_HOOK", "");
+    try t.refuse(&.{.{ .path = "site.toml", .text = "[forwarders]\nhook = \"on\"\n", .layer = .site }}, "site.toml:2: forwarders.hook is off or env");
 }
 
 test "doctor.mpi_transports is a site list of ofi and ucx" {

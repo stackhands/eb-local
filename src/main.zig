@@ -49,6 +49,10 @@ pub const vm = @import("vm.zig");
 pub const plan_check = @import("plan_check.zig");
 /// `eb-local mirror`: a partial EESSI copy for a host without CernVM-FS.
 pub const mirror = @import("mirror.zig");
+/// The rewrite table of the loader hook, which `forward-map` writes.
+pub const forward_map = @import("forward_map.zig");
+/// `eb-local forward-exec`: a command with forwarder targets over the base directories.
+pub const forward_exec = @import("forward_exec.zig");
 /// Deterministic PAX tar + gzip/zstd codec for `eb-local closure`.
 pub const closure_tar = @import("closure_tar.zig");
 /// Pure-Zig OpenSSH SSHSIG Ed25519 signature verifier/signer for closures.
@@ -184,6 +188,20 @@ const usage_text =
     \\  eb-local giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
     \\                                       point the forwarder at the base tree again, after the same
     \\                                       coverage line and the end condition recorded with the take over
+    \\  eb-local forward-map [--write] [--target TARGET] [--explain] [--json]
+    \\                                       the table of the loader hook for the selected layer: a line
+    \\                                       BASE_DIR<TAB>FORWARDER_DIR for each forwarder that stands in
+    \\                                       front of a base copy. With the hook in LD_AUDIT, a load that
+    \\                                       a base-built library or plugin makes from the base directory
+    \\                                       goes to the forwarder. --write puts the hook and the table in
+    \\                                       the layer; --explain prints the variables and the linker flag
+    \\  eb-local forward-exec [--target TARGET] [--share KEY | --no-share] [--dry-run] [--explain] [--] COMMAND [ARGUMENT...]
+    \\                                       run COMMAND in a user and mount namespace where each forwarder
+    \\                                       of the selected layer that points away from the base has its
+    \\                                       target bound read-only over the base directory, so programs of
+    \\                                       the base stack map it too. Tasks of one Slurm job or PMIx
+    \\                                       namespace on a node share one namespace; --share names another
+    \\                                       key. --dry-run and --explain print the bwrap and unshare lines
     \\  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
     \\                                       what in this shell, node or configuration would
     \\                                       stop a build or a module load; changes nothing;
@@ -632,6 +650,9 @@ fn environmentPrelude(c: Ctx, s: config.Settings, p: Place, pure: bool, setup: [
             \\
         , .{q(a, json)}));
     }
+    // Last, after every module is loaded: the loader hook is then in the
+    // processes started from the shell, not in the ones that set it up.
+    add(a, &out, hookEnvLines(c, s, p));
     return out.items;
 }
 
@@ -3416,6 +3437,7 @@ fn cmdConfig(c: Ctx, s: config.Settings, check: bool, json: bool) u8 {
     const forwarded = std.mem.join(a, " ", s.forwarders_names.value) catch oom();
     row(&settings, a, json, "forwarders.names", if (forwarded.len == 0) "(none)" else forwarded, s.forwarders_names.from);
     row(&settings, a, json, "forwarders.missing", @tagName(s.forwarders_missing.value), s.forwarders_missing.from);
+    row(&settings, a, json, "forwarders.hook", @tagName(s.forwarders_hook.value), s.forwarders_hook.from);
     row(&settings, a, json, "clean.logs_older_than_days", str(a, "{d}", .{s.logs_older_than_days.value}), s.logs_older_than_days.from);
     row(&settings, a, json, "tools.eb_staged_rebuild", if (s.tools_eb_staged_rebuild.value.len == 0) "(eb-staged-rebuild on PATH)" else s.tools_eb_staged_rebuild.value, s.tools_eb_staged_rebuild.from);
     row(&settings, a, json, "nimvault.program", if (s.nimvault_program.value.len == 0) "(nimvault on PATH)" else s.nimvault_program.value, s.nimvault_program.from);
@@ -3527,6 +3549,7 @@ fn cmdConfigEnv(c: Ctx, s: config.Settings) u8 {
     line(a, &out, "EB_LOCAL_ENV_SHADOWS", @tagName(s.env_shadows.value));
     line(a, &out, "EB_LOCAL_FORWARDERS_NAMES", std.mem.join(a, " ", s.forwarders_names.value) catch oom());
     line(a, &out, "EB_LOCAL_FORWARDERS_MISSING", @tagName(s.forwarders_missing.value));
+    line(a, &out, "EB_LOCAL_FORWARDERS_HOOK", @tagName(s.forwarders_hook.value));
     line(a, &out, "EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS", str(a, "{d}", .{s.logs_older_than_days.value}));
     line(a, &out, "EB_LOCAL_TOOLS_EB_STAGED_REBUILD", s.tools_eb_staged_rebuild.value);
     line(a, &out, "EB_LOCAL_NIMVAULT_PROGRAM", s.nimvault_program.value);
@@ -3623,6 +3646,8 @@ fn cmdConfigGet(c: Ctx, s: config.Settings, key: []const u8) u8 {
         return list(s.forwarders_names.value);
     } else if (std.mem.eql(u8, key, "forwarders.missing")) {
         return scalar(@tagName(s.forwarders_missing.value));
+    } else if (std.mem.eql(u8, key, "forwarders.hook")) {
+        return scalar(@tagName(s.forwarders_hook.value));
     } else if (std.mem.eql(u8, key, "clean.logs_older_than_days")) {
         return scalar(str(a, "{d}", .{s.logs_older_than_days.value}));
     } else if (std.mem.eql(u8, key, "tools.eb_staged_rebuild")) {
@@ -7237,6 +7262,9 @@ const ConsumerJson = struct {
     kinds: []const providers.KindCount,
     source: []const u8,
     record_stale: bool,
+    /// The tree bypasses the forwarder, and an active loader hook sends its
+    /// loads from the base copy to the forwarder.
+    covered_by_hook: bool,
 };
 const ConsProviderJson = struct {
     root: []const u8,
@@ -7265,7 +7293,14 @@ const CoverageJson = struct {
     bind_base_directly: u32,
     follow_name: u32,
     compiled_in: u32,
+    /// How many of `bind_base_directly` an active loader hook covers.
+    covered_by_hook: u32,
     not_determined: []const u8 = plugin_note,
+};
+/// The loader hook that is active for the processes started from this shell.
+const ConsHookJson = struct {
+    library: []const u8,
+    active_by: []const u8,
 };
 const ConsReport = struct {
     schema_version: u32 = jsonout.schema_version,
@@ -7275,6 +7310,8 @@ const ConsReport = struct {
     consumers_counted_in: []const []const u8,
     providers: []const ConsProviderJson,
     coverage: []const CoverageJson,
+    /// Null when no loader hook is active.
+    hook: ?ConsHookJson,
 };
 
 /// The installed trees that bind to NAME/VERSION, per provider.
@@ -7288,6 +7325,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
     warnUnwritable(unwritable.items);
 
     const fwds = providers.listForwarders(a, st, o.target);
+    const hook_table = activeHookTable(c, s, p);
     const Row = struct { pr: providers.Provider, active: bool };
     var rows: std.ArrayList(Row) = .empty;
     var known: std.ArrayList(providers.Provider) = .empty;
@@ -7353,7 +7391,12 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
             }
             var kinds: std.ArrayList(u8) = .empty;
             for (cn.kinds, 0..) |k, i| kinds.print(a, "{s}{s} {d}", .{ if (i == 0) "" else ", ", k.kind, k.count }) catch oom();
-            out.print(a, "    {s: <7} {s}  {s}  {s}  via: {s}{s}\n", .{ @tagName(cn.layer), cn.module, kinds.items, cn.root, @tagName(cn.via), if (cn.record_stale) " (record stale)" else "" }) catch oom();
+            var covered = false;
+            if (cn.group == .bypass) for (fwds) |f| {
+                if (f.base_root == null or !std.mem.eql(u8, f.base_root.?, r.pr.root)) continue;
+                if (hookCovers(hook_table, f)) covered = true;
+            };
+            out.print(a, "    {s: <7} {s}  {s}  {s}  via: {s}{s}{s}\n", .{ @tagName(cn.layer), cn.module, kinds.items, cn.root, @tagName(cn.via), if (cn.record_stale) " (record stale)" else "", if (covered) "  [covered by the loader hook]" else "" }) catch oom();
             cj.append(a, .{
                 .module = cn.module,
                 .root = cn.root,
@@ -7364,6 +7407,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
                 .kinds = cn.kinds,
                 .source = @tagName(cn.via),
                 .record_stale = cn.record_stale,
+                .covered_by_hook = covered,
             }) catch oom();
         }
         json_rows.append(a, .{
@@ -7386,8 +7430,10 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
         const base_pr: providers.Provider = .{ .layer = .base, .source = "", .tree = "", .target = f.target, .module = f.module, .root = base_root, .mtime = 0 };
         const of_base = if (base_root.len > 0) providers.consumersOf(a, installed, base_pr, false, null, fwds) else &[_]providers.Consumer{};
         const cov = providers.coverage(a, of_link, of_base);
-        cov_json.append(a, .{ .link = f.link, .target = f.target, .through_forwarder = cov.through, .bind_base_directly = cov.direct, .follow_name = cov.name, .compiled_in = cov.built_in }) catch oom();
+        const hooked: u32 = if (hookCovers(hook_table, f)) cov.direct else 0;
+        cov_json.append(a, .{ .link = f.link, .target = f.target, .through_forwarder = cov.through, .bind_base_directly = cov.direct, .follow_name = cov.name, .compiled_in = cov.built_in, .covered_by_hook = hooked }) catch oom();
         cov_text.appendSlice(a, coverageText(a, f.link, cov)) catch oom();
+        if (hooked > 0) cov_text.print(a, "The loader hook covers the {d} that bind to the base copy directly: in a process that loads the hook, their loads from the base directory go to the forwarder and follow a switch without a rebuild.\n", .{hooked}) catch oom();
     }
     if (g.json_out) {
         jsonout.emit(a, ConsReport{
@@ -7396,12 +7442,485 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
             .consumers_counted_in = counted,
             .providers = json_rows.items,
             .coverage = cov_json.items,
+            .hook = if (hook_table != null) .{ .library = hookFiles(c, p).lib, .active_by = hookActiveBy(c, s, hookFiles(c, p)).? } else null,
         });
         return 0;
     }
     out.print(a, "Consumers are counted in: {s}. The base is not scanned.\n", .{std.mem.join(a, ", ", counted) catch oom()}) catch oom();
     out.appendSlice(a, cov_text.items) catch oom();
     return if (emit(out.items)) 0 else 1;
+}
+
+// ---- the loader hook and the mount ----------------------------------------
+
+/// The loader hook, as `zig build` makes it for the architecture of this binary.
+const forward_hook_so = @embedFile("forward_hook_so");
+const hook_lib_name = "libeb-local-forward.so";
+const hook_write = "eb-local forward-map --write";
+
+/// Where `forward-map --write` puts the hook and its table in a prefix. The
+/// directory is named for the architecture: a prefix that nodes of two
+/// architectures share holds a hook for each.
+const HookFiles = struct {
+    dir: []const u8,
+    lib: []const u8,
+    map: []const u8,
+};
+
+fn hookFiles(c: Ctx, p: Place) HookFiles {
+    const a = c.a;
+    const prefix = storage.canonical(a, p.prefix, c.cwd) catch oom();
+    const dir = str(a, "{s}/.eb-local/forward/{s}", .{ prefix, @tagName(@import("builtin").cpu.arch) });
+    return .{ .dir = dir, .lib = str(a, "{s}/{s}", .{ dir, hook_lib_name }), .map = str(a, "{s}/{s}", .{ dir, forward_map.file_name }) };
+}
+
+/// The selected prefix as the only layer above the base. The table and the
+/// mounts are those of one prefix, so they do not change with the install
+/// variables of the shell that asks.
+fn layerStack(c: Ctx, p: Place) providers.Stack {
+    const sources = c.a.alloc(providers.Source, 1) catch oom();
+    sources[0] = .{ .path = storage.canonical(c.a, p.prefix, c.cwd) catch oom(), .layer = if (p.project) .project else .user };
+    return .{ .repo = cvmfs.repository(c.env).path, .sources = sources };
+}
+
+/// `--target` of `forward-map` and `forward-exec`, as a subdirectory. Null
+/// selects every CPU-target tree of the prefix: no detection runs.
+fn mapTarget(c: Ctx, explicit: ?[]const u8) ?[]const u8 {
+    const t = explicit orelse return null;
+    return switch (cpumask.resolveTarget(c.a, t)) {
+        .subdir => |sd| sd,
+        .refused => |m| die("--target {s}: {s}", .{ t, m }),
+    };
+}
+
+/// The base directory a forwarder stands in front of: the one `providers`
+/// found, else the same name in the base tree of the forwarder's own tree.
+fn forwardBase(a: Allocator, st: providers.Stack, f: providers.Forwarder) ?[]const u8 {
+    if (f.base_root) |r| return r;
+    const at = std.mem.lastIndexOf(u8, f.tree, "/versions/") orelse return null;
+    const cand = str(a, "{s}{s}/software/{s}", .{ st.repo, f.tree[at..], f.module });
+    return if (isDir(cand)) cand else null;
+}
+
+const MapRowJson = struct {
+    module: []const u8,
+    target: []const u8,
+    base: []const u8,
+    forwarder: []const u8,
+};
+
+/// The table of a prefix: a row per forwarder that has a base copy.
+const MapPlan = struct {
+    rows: []const forward_map.Entry,
+    detail: []const MapRowJson,
+    /// The forwarders left out, each with the reason.
+    skipped: []const []const u8,
+    text: []const u8,
+};
+
+fn forwardMapPlan(c: Ctx, st: providers.Stack, target: ?[]const u8) MapPlan {
+    const a = c.a;
+    var rows: std.ArrayList(forward_map.Entry) = .empty;
+    var detail: std.ArrayList(MapRowJson) = .empty;
+    var skipped: std.ArrayList([]const u8) = .empty;
+    for (providers.listForwarders(a, st, target)) |f| {
+        const base = forwardBase(a, st, f) orelse {
+            skipped.append(a, str(a, "{s} [{s}]: the base has no copy, so no load names a base path", .{ f.module, f.target })) catch oom();
+            continue;
+        };
+        if (!forward_map.usable(base) or !forward_map.usable(f.link)) {
+            skipped.append(a, str(a, "{s} [{s}]: a path with a tab or a line break, or of {d} bytes or more, cannot be a row", .{ f.module, f.target, forward_map.max_path })) catch oom();
+            continue;
+        }
+        var dup = false;
+        for (rows.items) |r| if (std.mem.eql(u8, r.from, base)) {
+            dup = true;
+        };
+        if (dup) continue;
+        rows.append(a, .{ .from = base, .to = f.link }) catch oom();
+        detail.append(a, .{ .module = f.module, .target = f.target, .base = base, .forwarder = f.link }) catch oom();
+    }
+    return .{ .rows = rows.items, .detail = detail.items, .skipped = skipped.items, .text = forward_map.render(a, rows.items, target) catch oom() };
+}
+
+fn readLimit(a: Allocator, path: []const u8, limit: usize) ?[]const u8 {
+    const f = fsx.openRegular(fsx.cwd, path, true) catch return null;
+    defer sys.close(f.fd);
+    return fsx.readAll(a, f.fd, limit) catch null;
+}
+
+/// The hook and the table of a prefix, as they are on disk.
+const HookState = struct {
+    lib_present: bool = false,
+    /// The hook on disk is the one this binary carries.
+    lib_current: bool = false,
+    map_text: ?[]const u8 = null,
+    map_parses: bool = false,
+    map_rows: usize = 0,
+    /// The table is not what the forwarders on disk make, for the target it names.
+    stale: bool = false,
+
+    fn label(h: HookState) []const u8 {
+        if (h.map_text == null) return "missing";
+        if (!h.map_parses) return "malformed";
+        return if (h.stale) "stale" else "current";
+    }
+};
+
+fn hookState(c: Ctx, st: providers.Stack, files: HookFiles) HookState {
+    const a = c.a;
+    var h: HookState = .{};
+    if (readLimit(a, files.lib, 8 << 20)) |bytes| {
+        h.lib_present = true;
+        h.lib_current = std.mem.eql(u8, bytes, forward_hook_so);
+    } else h.lib_present = isFile(files.lib);
+    const text = readLimit(a, files.map, forward_map.max_bytes + 1) orelse {
+        // A table past the limit is there, and is no table.
+        if (isFile(files.map)) h.map_text = "";
+        return h;
+    };
+    h.map_text = text;
+    const table = a.create(forward_map.Table) catch oom();
+    table.* = .{};
+    if (forward_map.parse(text, table)) |_| {
+        h.map_parses = true;
+        h.map_rows = table.len;
+    } else |_| {}
+    h.stale = !std.mem.eql(u8, text, forwardMapPlan(c, st, forward_map.targetOf(text)).text);
+    return h;
+}
+
+/// Why processes started from here load the hook of this prefix: `LD_AUDIT`
+/// names it, or `forwarders.hook` makes `env` and `dev` export it. Null when
+/// neither holds.
+fn hookActiveBy(c: Ctx, s: config.Settings, files: HookFiles) ?[]const u8 {
+    if (nonEmpty(c.env.get("LD_AUDIT"))) |v| {
+        var it = std.mem.tokenizeAny(u8, v, ": ");
+        while (it.next()) |entry| if (std.mem.eql(u8, entry, files.lib)) return "LD_AUDIT in this shell";
+    }
+    if (s.forwarders_hook.value == .env) return str(c.a, "forwarders.hook = env [{s}]", .{s.forwarders_hook.from});
+    return null;
+}
+
+/// The table an active hook of this prefix reads, parsed: the file
+/// `EB_LOCAL_FORWARD_MAP` names in this shell when `LD_AUDIT` loads the hook
+/// here, else the one beside the hook. Null when the hook is not active, is
+/// missing, or has no table it accepts.
+fn activeHookTable(c: Ctx, s: config.Settings, p: Place) ?*const forward_map.Table {
+    const a = c.a;
+    const files = hookFiles(c, p);
+    _ = hookActiveBy(c, s, files) orelse return null;
+    if (!isFile(files.lib)) return null;
+    const path = nonEmpty(c.env.get(forward_map.env_name)) orelse files.map;
+    const text = readLimit(a, path, forward_map.max_bytes + 1) orelse return null;
+    const table = a.create(forward_map.Table) catch oom();
+    table.* = .{};
+    forward_map.parse(text, table) catch return null;
+    return table;
+}
+
+/// The hook's table sends a load from the base copy of `f` to its link.
+fn hookCovers(table: ?*const forward_map.Table, f: providers.Forwarder) bool {
+    const t = table orelse return false;
+    const base = f.base_root orelse return false;
+    for (t.rows()) |row| if (std.mem.eql(u8, row.from, base)) return std.mem.eql(u8, row.to, f.link);
+    return false;
+}
+
+/// The lines `env` and `dev` add when `forwarders.hook` is `env`, or "" with
+/// the reason on standard error.
+fn hookEnvLines(c: Ctx, s: config.Settings, p: Place) []const u8 {
+    if (s.forwarders_hook.value != .env) return "";
+    const a = c.a;
+    const files = hookFiles(c, p);
+    const h = hookState(c, layerStack(c, p), files);
+    if (!h.lib_present or h.map_text == null) {
+        warn("forwarders.hook is env [{s}] and {s} is missing, so the lines set no LD_AUDIT; write it with: {s}", .{ s.forwarders_hook.from, if (h.lib_present) files.map else files.lib, hook_write });
+        return "";
+    }
+    if (!h.map_parses) {
+        warn("forwarders.hook is env [{s}] and the hook accepts no table in {s}, so it rewrites nothing; write it again with: {s}", .{ s.forwarders_hook.from, files.map, hook_write });
+    } else if (h.stale) {
+        warn("{s} is not what the forwarders of {s} make; the hook follows the table until this runs: {s}", .{ files.map, p.prefix, hook_write });
+    }
+    return str(a, "export LD_AUDIT={s}\nexport {s}={s}\n", .{ q(a, files.lib), forward_map.env_name, q(a, files.map) });
+}
+
+/// Write the hook and the table of `plan`. The hook is replaced only when
+/// its bytes differ, and both by a rename, so a process that has either
+/// mapped or open keeps the file it has.
+fn writeHookFiles(c: Ctx, p: Place, files: HookFiles, plan: MapPlan) void {
+    const a = c.a;
+    if (!forward_map.fits(plan.text)) die("the table of {s} has {d} rows in {d} bytes, past what the hook reads ({d} rows, {d} bytes); nothing was written. --target restricts it to one CPU target.", .{ p.prefix, plan.rows.len, plan.text.len, forward_map.max_entries, forward_map.max_bytes });
+    _ = linux.syscall1(.umask, buildUmask(p));
+    common.atomic.makedirs(files.dir) catch |e| die("cannot make {s} ({s})", .{ files.dir, storage.describeError(e) });
+    const current = if (readLimit(a, files.lib, 8 << 20)) |bytes| std.mem.eql(u8, bytes, forward_hook_so) else false;
+    for ([_]struct { path: []const u8, data: []const u8, mode: u32, skip: bool }{
+        .{ .path = files.lib, .data = forward_hook_so, .mode = 0o755, .skip = current },
+        .{ .path = files.map, .data = plan.text, .mode = 0o644, .skip = false },
+    }) |w| {
+        if (w.skip) continue;
+        var why: common.atomic.Why = .{};
+        defer why.deinit(a);
+        common.atomic.atomicWrite(a, w.path, w.data, .{ .mode = w.mode }, &why) catch |e|
+            die("cannot write {s}: {s}", .{ w.path, if (why.msg.len > 0) why.msg else storage.describeError(e) });
+    }
+}
+
+/// After a forwarder was added: a table that exists is written again for the
+/// target it names, so the hook covers the new name. The line goes to
+/// standard error, which leaves standard output to the program that ran.
+fn refreshForwardMap(c: Ctx, p: Place) void {
+    const files = hookFiles(c, p);
+    const text = readLimit(c.a, files.map, forward_map.max_bytes + 1) orelse return;
+    const plan = forwardMapPlan(c, layerStack(c, p), forward_map.targetOf(text));
+    if (std.mem.eql(u8, text, plan.text)) return;
+    if (!forward_map.fits(plan.text)) {
+        warn("{s} is stale and its new table is past what the hook reads; see: eb-local forward-map --explain", .{files.map});
+        return;
+    }
+    writeHookFiles(c, p, files, plan);
+    cli.err("eb-local: wrote {s} again: {d} row(s) for the loader hook\n", .{ files.map, plan.rows.len });
+}
+
+const ForwardMapEnv = struct { LD_AUDIT: []const u8, EB_LOCAL_FORWARD_MAP: []const u8 };
+const ForwardMapReport = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "forward-map",
+    prefix: []const u8,
+    /// The CPU target the table is restricted to; null for every target tree.
+    target: ?[]const u8,
+    hook: []const u8,
+    map: []const u8,
+    written: bool,
+    /// The table on disk against the forwarders: missing, current, stale or malformed.
+    state: []const u8,
+    hook_present: bool,
+    hook_current: bool,
+    rows: []const MapRowJson,
+    skipped: []const []const u8,
+    environment: ForwardMapEnv,
+    linker_flag: []const u8,
+    /// `forwarders.hook`.
+    setting: []const u8,
+};
+
+/// `forward-map`: the table of the selected prefix, on standard output or,
+/// with `--write`, beside a copy of the hook.
+fn cmdForwardMap(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
+    const a = c.a;
+    const p = place(c, s);
+    const st = layerStack(c, p);
+    const target = mapTarget(c, o.target);
+    const files = hookFiles(c, p);
+    const plan = forwardMapPlan(c, st, target);
+    const write = o.write and !o.explain;
+    if (write) writeHookFiles(c, p, files, plan);
+    const h = hookState(c, st, files);
+    const flag = str(a, "-Wl,--depaudit={s}", .{files.lib});
+    if (g.json_out) {
+        jsonout.emit(a, ForwardMapReport{
+            .prefix = st.sources[0].path,
+            .target = target,
+            .hook = files.lib,
+            .map = files.map,
+            .written = write,
+            .state = h.label(),
+            .hook_present = h.lib_present,
+            .hook_current = h.lib_current,
+            .rows = plan.detail,
+            .skipped = plan.skipped,
+            .environment = .{ .LD_AUDIT = files.lib, .EB_LOCAL_FORWARD_MAP = files.map },
+            .linker_flag = flag,
+            .setting = @tagName(s.forwarders_hook.value),
+        });
+        return 0;
+    }
+    const exports = str(a, "export LD_AUDIT={s}\nexport {s}={s}\n", .{ q(a, files.lib), forward_map.env_name, q(a, files.map) });
+    var out: std.ArrayList(u8) = .empty;
+    if (o.explain) {
+        out.appendSlice(a, "# eb-local forward-map --explain: the table, the files and the variables. Nothing was written.\n") catch oom();
+        out.print(a, "# {d} forwarder(s) of {s}, for {s}, stand in front of a base copy. A load from the base directory goes to the forwarder:\n", .{ plan.rows.len, st.sources[0].path, target orelse "every CPU target" }) catch oom();
+        for (plan.detail) |r| out.print(a, "#   {s} [{s}]  {s} -> {s}\n", .{ r.module, r.target, r.base, r.forwarder }) catch oom();
+        for (plan.skipped) |line| out.print(a, "#   left out: {s}\n", .{line}) catch oom();
+        out.print(a, "# --write puts the hook at {s} ({d} bytes) and the table at {s}.\n", .{ files.lib, forward_hook_so.len, files.map }) catch oom();
+        out.print(a, "# On disk the hook is {s} and the table is {s}.\n", .{ if (!h.lib_present) "missing" else if (h.lib_current) "current" else "not the one this eb-local carries", h.label() }) catch oom();
+        out.print(a, "# forwarders.hook is {s} [{s}]: eb-local env and eb-local dev {s}.\n", .{ @tagName(s.forwarders_hook.value), s.forwarders_hook.from, if (s.forwarders_hook.value == .env) "export the two variables below" else "set neither variable" }) catch oom();
+        out.appendSlice(a, "# The dynamic loader of every process that has these variables loads the hook. A set-user-ID program ignores it.\n") catch oom();
+        out.appendSlice(a, exports) catch oom();
+        out.print(a, "# A program linked with this flag loads the hook without the variables, and reads {s} beside the hook:\n#   {s}\n", .{ forward_map.file_name, flag }) catch oom();
+        return if (emit(out.items)) 0 else 1;
+    }
+    for (plan.skipped) |line| warn("left out of the table: {s}", .{line});
+    if (!write) return if (emit(plan.text)) 0 else 1;
+    out.print(a, "eb-local: wrote the loader hook {s} and its table of {d} row(s), {s}.\n", .{ files.lib, plan.rows.len, files.map }) catch oom();
+    if (s.forwarders_hook.value == .env) {
+        out.print(a, "eb-local: forwarders.hook is env [{s}]: eb-local env and eb-local dev export LD_AUDIT and {s}.\n", .{ s.forwarders_hook.from, forward_map.env_name }) catch oom();
+    } else {
+        out.appendSlice(a, "eb-local: to load it in a shell or a job, set both variables, or set forwarders.hook to env and use eb-local env:\n") catch oom();
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, exports, "\n"), '\n');
+        while (lines.next()) |line| out.print(a, "  {s}\n", .{line}) catch oom();
+    }
+    return if (emit(out.items)) 0 else 1;
+}
+
+/// `doctor`: the loader hook of the selected prefix, when something asks for
+/// it: `forwarders.hook`, an `LD_AUDIT` that names a hook, or its files on disk.
+fn doctorHook(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
+    const a = c.a;
+    const files = hookFiles(c, p);
+    const by = hookActiveBy(c, s, files);
+    var foreign_hook: ?[]const u8 = null;
+    if (nonEmpty(c.env.get("LD_AUDIT"))) |v| {
+        var it = std.mem.tokenizeAny(u8, v, ": ");
+        while (it.next()) |entry| {
+            if (std.mem.eql(u8, std.fs.path.basename(entry), hook_lib_name) and !std.mem.eql(u8, entry, files.lib)) foreign_hook = entry;
+        }
+    }
+    const h = hookState(c, layerStack(c, p), files);
+    if (by == null and foreign_hook == null and !h.lib_present and h.map_text == null) return;
+    if (foreign_hook) |lib| {
+        if (!isFile(lib)) note(a, out, lines, "warn", "LD_AUDIT names the loader hook {s}, which does not exist; the loader reports it on standard error in every process and loads nothing", .{lib});
+    }
+    const why = by orelse {
+        if (h.lib_present or h.map_text != null) note(a, out, lines, "info", "the loader hook of {s} is written ({s}) and nothing loads it: forwarders.hook is off [{s}] and LD_AUDIT does not name it", .{ p.prefix, files.dir, s.forwarders_hook.from });
+        return;
+    };
+    if (!h.lib_present) {
+        note(a, out, lines, "warn", "the loader hook {s} is missing ({s}); consumers that reach a forwarded module through a base library get the base copy. Write it with: {s}", .{ files.lib, why, hook_write });
+    } else if (hookLoadFault(c, files.lib)) |fault| {
+        note(a, out, lines, "warn", "the loader hook {s} cannot be loaded ({s}): {s}. Write it again with: {s}", .{ files.lib, why, fault, hook_write });
+    } else if (!h.lib_current) {
+        note(a, out, lines, "info", "the loader hook {s} is not the one this eb-local carries; {s} replaces it", .{ files.lib, hook_write });
+    }
+    const in_env = std.mem.startsWith(u8, why, "LD_AUDIT");
+    if (h.map_text == null) {
+        note(a, out, lines, "warn", "the loader hook has no table: {s} is missing ({s}), so it rewrites nothing. Write it with: {s}", .{ files.map, why, hook_write });
+    } else if (!h.map_parses) {
+        note(a, out, lines, "warn", "the loader hook accepts no table in {s}: it is malformed or past {d} rows or {d} bytes, so it rewrites nothing. Write it again with: {s}", .{ files.map, forward_map.max_entries, forward_map.max_bytes, hook_write });
+    } else if (h.stale) {
+        note(a, out, lines, "warn", "{s} is stale: it is not what the forwarders of {s} make, so the hook misses or misdirects a name. Write it again with: {s}", .{ files.map, p.prefix, hook_write });
+    } else if (h.map_rows == 0 and in_env) {
+        note(a, out, lines, "warn", "LD_AUDIT loads the loader hook in every process and its table {s} is empty: {s} has no forwarder with a base copy. Unset LD_AUDIT, or adopt a name", .{ files.map, p.prefix });
+    } else if (h.map_rows == 0) {
+        note(a, out, lines, "info", "the loader hook's table {s} is empty: {s} has no forwarder with a base copy", .{ files.map, p.prefix });
+    } else {
+        note(a, out, lines, "ok  ", "the loader hook {s} has a current table of {d} row(s) ({s})", .{ files.lib, h.map_rows, why });
+    }
+    if (nonEmpty(c.env.get(forward_map.env_name))) |named| {
+        if (!std.mem.eql(u8, named, files.map)) note(a, out, lines, "info", "{s} names {s}, not the table beside the hook; the hook reads the one the variable names", .{ forward_map.env_name, named });
+    }
+}
+
+/// Why the dynamic loader refuses `lib` as an audit library, from one run of
+/// `true` with `LD_AUDIT` set: the loader names a library it cannot use on
+/// standard error and goes on. Null when it loads, or when the run could not
+/// be made.
+fn hookLoadFault(c: Ctx, lib: []const u8) ?[]const u8 {
+    const a = c.a;
+    const probe = (proc.which(a, "true", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse return null;
+    var env = c.env.clone(a) catch oom();
+    env.put("LD_AUDIT", lib) catch oom();
+    _ = env.swapRemove(forward_map.env_name);
+    const r = proc.run(a, probe, &.{probe}, envpOf(a, &env), .{ .stdout_limit = 4096, .stderr_limit = 8192, .timeout_ms = 10_000 }) catch return null;
+    const text = std.mem.trim(u8, r.stderr, " \n");
+    if (std.mem.indexOf(u8, text, lib) == null) return null;
+    return a.dupe(u8, text) catch oom();
+}
+
+/// The directory of the state files of shared namespaces: one that is local
+/// to the node where there is one.
+fn forwardRuntimeDir(c: Ctx) []const u8 {
+    if (nonEmpty(c.env.get("XDG_RUNTIME_DIR"))) |d| {
+        if (d[0] == '/' and isDir(d)) return str(c.a, "{s}/eb-local-forward", .{std.mem.trimEnd(u8, d, "/")});
+    }
+    const uid = linux.getuid();
+    if (isDir("/dev/shm")) return str(c.a, "/dev/shm/eb-local-forward-{d}", .{uid});
+    return str(c.a, "{s}/eb-local-forward-{d}", .{ nonEmpty(c.env.get("TMPDIR")) orelse "/tmp", uid });
+}
+
+/// The share key when none is given: the tasks of one Slurm job, else of one
+/// PMIx namespace, share a namespace on a node.
+fn forwardShareKey(c: Ctx) ?[]const u8 {
+    for ([_][2][]const u8{ .{ "SLURM_JOB_ID", "slurm" }, .{ "PMIX_NAMESPACE", "pmix" } }) |kv| {
+        const v = nonEmpty(c.env.get(kv[0])) orelse continue;
+        const key = std.fmt.allocPrint(c.a, "{s}-{s}", .{ kv[1], v[0..@min(v.len, 80)] }) catch oom();
+        for (key) |*ch| if (!std.ascii.isAlphanumeric(ch.*) and ch.* != '.' and ch.* != '_' and ch.* != '-') {
+            ch.* = '_';
+        };
+        return key;
+    }
+    return null;
+}
+
+/// `forward-exec`: a command in a namespace where each forwarder of the
+/// selected prefix that points away from the base has its target bound
+/// read-only over the base directory.
+fn cmdForwardExec(c: Ctx, s: config.Settings, o: ForwardOpts) u8 {
+    const a = c.a;
+    // `locate`, not `place`: a wrapper that runs once per task prints no
+    // advice about the project directory.
+    const p = locate(c, s);
+    const st = layerStack(c, p);
+    const target = mapTarget(c, o.target);
+    var binds: std.ArrayList(mirror.BindOver) = .empty;
+    var notes: std.ArrayList(u8) = .empty;
+    for (providers.listForwarders(a, st, target)) |f| {
+        if (f.target_kind == .base) {
+            notes.print(a, "# {s} [{s}]: points at the base; no mount\n", .{ f.module, f.target }) catch oom();
+            continue;
+        }
+        const base = forwardBase(a, st, f) orelse {
+            notes.print(a, "# {s} [{s}]: the base has no copy; nothing to cover\n", .{ f.module, f.target }) catch oom();
+            continue;
+        };
+        if (!f.target_present) {
+            warn("forwarder {s} [{s}] points at {s}, which does not exist; {s} stays the base copy", .{ f.module, f.target, f.resolved, base });
+            continue;
+        }
+        notes.print(a, "# {s} [{s}]: {s} over {s}\n", .{ f.module, f.target, f.resolved, base }) catch oom();
+        binds.append(a, .{ .target = base, .source = f.resolved }) catch oom();
+    }
+    if (o.share) |k| if (!forward_exec.validKey(k)) die("--share takes a key of letters, digits, '.', '_' and '-', at most 100 bytes; got '{s}'", .{k});
+    const share: ?[]const u8 = if (o.no_share) null else (o.share orelse forwardShareKey(c));
+    const runtime_dir = forwardRuntimeDir(c);
+    if (o.explain or o.dry_run) {
+        if (o.extra.len == 0) die("forward-exec takes a command: eb-local forward-exec [OPTION]... [--] COMMAND [ARGUMENT]...", .{});
+        var out: std.ArrayList(u8) = .empty;
+        out.print(a, "# eb-local forward-exec {s}: what it would run. Nothing was run.\n", .{if (o.explain) "--explain" else "--dry-run"}) catch oom();
+        out.print(a, "# {d} forwarder(s) of {s}, for {s}, point away from the base. Each target is bound read-only over the base directory, in a user and mount namespace:\n", .{ binds.items.len, st.sources[0].path, target orelse "every CPU target" }) catch oom();
+        out.appendSlice(a, notes.items) catch oom();
+        const cmd = commandText(a, o.extra);
+        if (binds.items.len == 0) {
+            out.print(a, "# With no mount to make, the command runs as it is:\n{s}\n", .{cmd}) catch oom();
+            return if (emit(out.items)) 0 else 1;
+        }
+        if (share) |k| {
+            out.print(a, "# Tasks that start with the share key {s} on one node use one namespace, recorded in {s}/{s}@NODE.ns;\n# --no-share gives each task its own, and tasks in separate user namespaces cannot use shared memory between them.\n", .{ k, runtime_dir, k }) catch oom();
+        } else out.appendSlice(a, "# This task gets a namespace of its own: no share key (--share KEY, SLURM_JOB_ID or PMIX_NAMESPACE).\n") catch oom();
+        out.appendSlice(a, "# The same mounts with bubblewrap, a namespace per call:\nbwrap --dev-bind / /") catch oom();
+        for (binds.items) |b| out.print(a, " --ro-bind {s} {s}", .{ q(a, b.source), q(a, b.target) }) catch oom();
+        out.print(a, " -- {s}\n", .{cmd}) catch oom();
+        out.appendSlice(a, "# The same with util-linux, a namespace per call; the mounts stay writable where the target is:\nunshare --user --map-root-user --mount sh -c '") catch oom();
+        for (binds.items) |_| out.appendSlice(a, "mount --bind \"$1\" \"$2\" && shift 2 && ") catch oom();
+        out.appendSlice(a, "exec \"$@\"' sh") catch oom();
+        for (binds.items) |b| out.print(a, " {s} {s}", .{ q(a, b.source), q(a, b.target) }) catch oom();
+        out.print(a, " {s}\n", .{cmd}) catch oom();
+        return if (emit(out.items)) 0 else 1;
+    }
+    if (share == null and binds.items.len > 0) {
+        for ([_][]const u8{ "PMIX_NAMESPACE", "PMIX_RANK", "PMI_RANK", "OMPI_COMM_WORLD_SIZE" }) |name| if (c.env.get(name) != null) {
+            warn("forward-exec: {s} is set and this task gets a user namespace of its own. Tasks in separate user namespaces cannot open each other's /proc files, so an MPI library loses its shared-memory transport between the ranks of a node. Share one namespace (drop --no-share), or use the loader hook: eb-local forward-map --explain", .{name});
+            break;
+        };
+    }
+    return forward_exec.run(a, c.env, c.envp, .{
+        .binds = binds.items,
+        .share = share,
+        .runtime_dir = runtime_dir,
+        .command = o.extra,
+        .cwd = c.cwd,
+    });
 }
 
 // ---- adopt, takeover and giveback -----------------------------------------
@@ -7420,7 +7939,13 @@ const ForwardOpts = struct {
     explain: bool = false,
     all_listed: bool = false,
     expect_lib_change: bool = false,
-    /// Arguments after `--`, for the other tool.
+    /// `forward-map --write`.
+    write: bool = false,
+    /// `forward-exec --share KEY`.
+    share: ?[]const u8 = null,
+    /// `forward-exec --no-share`.
+    no_share: bool = false,
+    /// Arguments after `--`, for the other tool; the command of `forward-exec`.
     extra: []const []const u8 = &.{},
 };
 
@@ -7674,7 +8199,9 @@ fn cmdAdopt(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
     if (o.explain) return explainForward(c, "adopt", esr, &.{text});
     if (esr.why.len > 0) return missingStageTool(esr.why, &.{text});
     makeForwardTrees(c, p, fp, o.dry_run);
-    return stop(runAttached(a, argv, c.envp));
+    const status = stop(runAttached(a, argv, c.envp));
+    if (status == 0 and !o.dry_run) refreshForwardMap(c, p);
+    return status;
 }
 
 /// The directories `forward` writes into. It makes none of its own, and a
@@ -7770,6 +8297,7 @@ fn adoptAllListed(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts, p: Plac
             status = rc;
         }
     }
+    refreshForwardMap(c, p);
     return status;
 }
 
@@ -8627,6 +9155,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
 
     if (doctorShadows(c, s, p, &out, lines_ptr)) failed = true;
     doctorForwarders(c, s, p, &out, lines_ptr);
+    doctorHook(c, s, p, &out, lines_ptr);
 
     // What this shell carries.
     var leftovers: usize = 0;
@@ -10102,7 +10631,7 @@ fn cmdRestore(c: Ctx, s: config.Settings, modules: []const []const u8, dry_run: 
 
 // ---- entry ----------------------------------------------------------------
 
-const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure, providers, consumers, adopt, takeover, giveback };
+const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure, providers, consumers, adopt, takeover, giveback, @"forward-map", @"forward-exec" };
 
 /// The command a word names, other than the default build.
 fn subcommand(word: []const u8) ?Command {
@@ -10309,7 +10838,7 @@ fn runMain(init: std.process.Init) u8 {
             for (args[i..]) |arg| rest.append(a, arg) catch oom();
             break;
         }
-        if (command == .takeover and fwd_passthrough) {
+        if ((command == .takeover or command == .@"forward-exec") and fwd_passthrough) {
             fwd_extra.append(a, x) catch oom();
             continue;
         }
@@ -10740,6 +11269,33 @@ fn runMain(init: std.process.Init) u8 {
                     fwd.module = x;
                 }
             },
+            .@"forward-map", .@"forward-exec" => {
+                if (std.mem.eql(u8, x, "--explain")) {
+                    fwd.explain = true;
+                } else if (std.mem.eql(u8, x, "--target") or joined(x, "--target") != null) {
+                    if (fwd.target != null) die("{s} takes one --target", .{@tagName(command)});
+                    fwd.target = if (joined(x, "--target")) |v| v else value(args, &i, "--target");
+                } else if (command == .@"forward-map" and std.mem.eql(u8, x, "--write")) {
+                    fwd.write = true;
+                } else if (command == .@"forward-map" and std.mem.eql(u8, x, "--json")) {
+                    g.json_out = true;
+                } else if (command == .@"forward-exec" and std.mem.eql(u8, x, "--dry-run")) {
+                    fwd.dry_run = true;
+                } else if (command == .@"forward-exec" and (std.mem.eql(u8, x, "--share") or joined(x, "--share") != null)) {
+                    if (fwd.share != null) die("forward-exec takes one --share", .{});
+                    fwd.share = if (joined(x, "--share")) |v| v else value(args, &i, "--share");
+                } else if (command == .@"forward-exec" and std.mem.eql(u8, x, "--no-share")) {
+                    fwd.no_share = true;
+                } else if (command == .@"forward-exec" and std.mem.eql(u8, x, "--")) {
+                    fwd_passthrough = true;
+                } else if (x.len > 0 and x[0] == '-') {
+                    die("{s} does not know '{s}'", .{ @tagName(command), x });
+                } else if (command == .@"forward-exec") {
+                    // The first word that is not an option starts the command.
+                    fwd_passthrough = true;
+                    fwd_extra.append(a, x) catch oom();
+                } else die("forward-map takes no argument; got '{s}'", .{x});
+            },
             .providers, .consumers => {
                 if (std.mem.eql(u8, x, "--json")) {
                     g.json_out = true;
@@ -10914,6 +11470,13 @@ fn runMain(init: std.process.Init) u8 {
             fwd.extra = fwd_extra.items;
             break :blk cmdTakeover(c, s, g, fwd);
         },
+        .@"forward-map" => cmdForwardMap(c, s, g, fwd),
+        .@"forward-exec" => blk: {
+            if (fwd.share != null and fwd.no_share) die("forward-exec takes --share KEY or --no-share, not both", .{});
+            fwd.extra = fwd_extra.items;
+            if (fwd.extra.len == 0) die("forward-exec takes a command: eb-local forward-exec [OPTION]... [--] COMMAND [ARGUMENT]...", .{});
+            break :blk cmdForwardExec(c, s, fwd);
+        },
         .restore => cmdRestore(c, s, rest.items, uninstall.dry_run),
         .list => blk: {
             if (list_missing and g.json_out) die("list takes --missing or --json, not both", .{});
@@ -10959,6 +11522,8 @@ test {
     _ = elfcheck;
     _ = extend;
     _ = plan_check;
+    _ = forward_map;
+    _ = forward_exec;
     _ = lmodcache;
     _ = modulerc;
     _ = jsonout;
