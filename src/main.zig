@@ -7450,9 +7450,13 @@ fn doctorForwardedNames(c: Ctx, s: config.Settings, p: Place, st: providers.Stac
     for (mine) |t| {
         if (t.target.len == 0 or t.version.len == 0) continue;
         if (!providers.treeHasInstalls(a, t.abs_root)) continue;
+        // A site tree is named by its path and carries no CPU target of its own,
+        // so the target is read off the end of the path.
+        const suffix = str(a, "/software/linux/{s}", .{t.target});
         var below: std.ArrayList(providers.Tree) = .empty;
-        for (providers.trees(a, st, t.target)) |u| {
-            if (providers.layerRank(u.source.layer) >= providers.layerRank(selected)) below.append(a, u) catch oom();
+        for (providers.trees(a, st, null)) |u| {
+            if (providers.layerRank(u.source.layer) < providers.layerRank(selected)) continue;
+            if (std.mem.eql(u8, u.target, t.target) or std.mem.endsWith(u8, u.abs_root, suffix)) below.append(a, u) catch oom();
         }
         for (s.forwarders_names.value) |entry| {
             const slash = std.mem.indexOfScalar(u8, entry, '/');
