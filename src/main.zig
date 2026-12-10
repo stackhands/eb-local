@@ -45,6 +45,8 @@ pub const cpumask = @import("cpumask.zig");
 pub const recipe_overlay = @import("recipe_overlay.zig");
 /// `eb-local __vm-run`: a command under a virtual CPU that presents a target.
 pub const vm = @import("vm.zig");
+/// `eb-local __plan-check`: what a build script decides from `eb -D`.
+pub const plan_check = @import("plan_check.zig");
 /// `eb-local mirror`: a partial EESSI copy for a host without CernVM-FS.
 pub const mirror = @import("mirror.zig");
 /// Deterministic PAX tar + gzip/zstd codec for `eb-local closure`.
@@ -6210,6 +6212,7 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
         out.appendSlice(a, "# A value EESSI-extend or the caller sets is kept and extended, never replaced.\n") catch oom();
         out.print(a, "export EB_LOCAL_RPATH_FILTER_ADD={s}\n", .{q(a, fwd_filter.add)}) catch oom();
     }
+    if (planCheckPath(a)) |exe| out.print(a, "# The forwarder checks run `{s} __plan-check` on the plan of one eb -D run.\nexport EB_LOCAL_PLAN_CHECK={s}\n", .{ exe, q(a, exe) }) catch oom();
     if (forwardPolicy(c, s, p)) |fp| {
         out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is {s} [{s}]: before eb runs, the script plans the build with eb -D\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, fp.missing, s.forwarders_missing.from }) catch oom();
         out.appendSlice(a, "# and takes each module the plan marks x that the base provides for this CPU target, that a listed entry covers and that has no forwarder\n") catch oom();
@@ -6281,6 +6284,13 @@ fn buildTrees(c: Ctx, refused: []const RefusedTree, prefix: []const u8) Durable 
             die("{s} leads to {s}, under {s}, {s}; nothing was built.\n  " ++ outlive ++ ": replace the symbolic link in {s} with a directory, or " ++ prefix_fix ++ ".", .{ path, resolved, t.path, t.what, path });
     }
     return d;
+}
+
+/// The program the build scripts call for the forwarder checks: this one.
+/// Null when its own path cannot be read; the script then refuses to go on.
+fn planCheckPath(a: Allocator) ?[]const u8 {
+    var buf: [sys.path_max]u8 = undefined;
+    return a.dupe(u8, selfExe(&buf) orelse return null) catch oom();
 }
 
 const ForwardFilter = struct {
@@ -6600,7 +6610,7 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
     _ = env.swapRemove("EB_LOCAL_VARIANT");
     _ = env.swapRemove("EB_LOCAL_VARIANT_BLOCK");
     for (forward_policy_vars) |name| _ = env.swapRemove(name);
-    for ([_][]const u8{ "EB_LOCAL_RPATH_FILTER_ADD", "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS" }) |name| _ = env.swapRemove(name);
+    for ([_][]const u8{ "EB_LOCAL_RPATH_FILTER_ADD", "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS", "EB_LOCAL_PLAN_CHECK" }) |name| _ = env.swapRemove(name);
     for (shell_startup) |name| _ = env.swapRemove(name);
     for (s.secrets.items) |sec| if (config.withheldSource(s, sec)) |name| {
         _ = env.swapRemove(name);
@@ -6636,6 +6646,7 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
             warn("{s} on the command line replaces the EASYBUILD_RPATH_FILTER above; consumers built now can record the base path of a forwarded module", .{x});
     }
     if (forwardPolicy(c, s, p)) |fp| for (fp.pairs()) |kv| env.put(kv[0], kv[1]) catch oom();
+    if (planCheckPath(a)) |exe| env.put("EB_LOCAL_PLAN_CHECK", exe) catch oom();
     var wrap: []const []const u8 = &.{};
     if (mask_plan) |m| {
         switch (maskMaterialize(c, m, std.fs.path.join(a, &.{ work, "mask" }) catch oom())) {
@@ -9656,6 +9667,13 @@ fn runMain(init: std.process.Init) u8 {
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return vm.run(a, c.env, cwd, rest);
     }
+    // The internal helper `__plan-check` is what the build scripts call with
+    // the plan `eb -D` printed; it is not a documented command either.
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__plan-check")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return plan_check.run(a, c.env, rest);
+    }
     // `mirror` takes options of its own, and none of the configuration.
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "mirror")) {
         const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
@@ -10384,6 +10402,7 @@ test {
     _ = rpath;
     _ = elfcheck;
     _ = extend;
+    _ = plan_check;
     _ = lmodcache;
     _ = modulerc;
     _ = jsonout;
@@ -10464,6 +10483,11 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
         env.put(kv[0], kv[1]) catch oom();
         exports.append(c.a, kv) catch oom();
     };
+    _ = env.swapRemove("EB_LOCAL_PLAN_CHECK");
+    if (planCheckPath(c.a)) |exe| {
+        env.put("EB_LOCAL_PLAN_CHECK", exe) catch oom();
+        exports.append(c.a, .{ "EB_LOCAL_PLAN_CHECK", exe }) catch oom();
+    }
 
     if (env.get("EASYBUILD_SOURCEPATH") == null) {
         const install_root = env.get("EESSI_USER_INSTALL") orelse env.get("EESSI_PROJECT_INSTALL");
