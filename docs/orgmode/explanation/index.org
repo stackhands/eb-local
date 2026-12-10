@@ -9,6 +9,7 @@ Start with [[file:vs-stock-eessi.org][Why eb-local over stock EESSI-extend and m
 
    vs-stock-eessi
    closures
+   providers-consumers-shadows
    dev-environment-lifecycle
    eb-local-and-eb-stack
    install-variables

@@ -30,7 +30,8 @@ A file whose name does not end in =.toml= is a 1.x =eb-local.conf=: one =key = v
 | =extend_module=     | =stack.extend=              |
 | =allocation_hint=   | =build.allocation_hint=     |
 | =dev_buildenv=      | =dev.buildenv=              |
-| =trash=             | =clean.trash=               |
+| =trash=             | =env.shadows=                | =ignore=, =warn= or =fail=                            | =warn=                                     | What =env=, =dev= and =doctor= do when the selected prefix has a module that hides a copy of the same =NAME/VERSION= in a lower layer (the project prefix, the site tree or the EESSI base). =ignore= checks nothing, =warn= prints one line on stderr for =env= and =dev= and one line per module in =doctor=, and =fail= also makes =env= and =dev= print nothing and exit 1. A later change adds shadow records and switches the default to =fail= for shadows without one. =env --strict= is unrelated: it checks the EESSI init file. |
+| =clean.trash=               |
 
 * Layers
 

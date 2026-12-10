@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "easybuild/eb-local-bindings.json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "module",
+    "target",
+    "identity",
+    "binds"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "module": {
+      "type": "string"
+    },
+    "target": {
+      "type": "string"
+    },
+    "identity": {
+      "type": "string"
+    },
+    "binds": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "module",
+          "root",
+          "layer",
+          "provider_mtime",
+          "kinds"
+        ],
+        "properties": {
+          "module": {
+            "type": "string"
+          },
+          "root": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "layer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_mtime": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "count"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "rpath",
+                    "needed",
+                    "interp",
+                    "module",
+                    "declared",
+                    "shebang",
+                    "text"
+                  ]
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

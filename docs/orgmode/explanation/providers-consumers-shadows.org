@@ -1,0 +1,43 @@
+#+title: Providers, consumers and shadows
+
+A module name is resolved twice, by two mechanisms that do not know about each other.
+Lmod resolves =NAME/VERSION= when you =module load= it: the first directory on =MODULEPATH= that has it wins, and that can change the day you install a copy somewhere higher up.
+The linker resolved every library when the program was built, and wrote the absolute install directory of each dependency into the binary.
+That never changes.
+So choosing which copy of a module a shell loads costs nothing, and choosing which copy an existing binary loads is not possible without rebuilding or rewriting it.
+
+* Vocabulary
+
+- A *provider* is one installed tree of a module, in one layer, for one CPU target. A name can have several providers: in a user prefix, a project prefix, the site tree and the EESSI base under =/cvmfs=.
+- The *active* provider is the one Lmod loads in a given shell: the first on =MODULEPATH=.
+- A *consumer* is an installed tree that records another provider's path, or its name.
+- A *shadow* is a provider in a higher layer for a name a lower layer also has. A copy of =foo/1.2= you built last year keeps loading after the site rebuilt =foo/1.2=, and nothing in =module load= says so.
+
+* Why the name and the binary resolve separately
+
+EESSI binaries carry =DT_RPATH=, not =DT_RUNPATH=. The dynamic loader reads =DT_RPATH= before =LD_LIBRARY_PATH=, and a library found there never consults =MODULEPATH=.
+=EESSI-extend= sets =EASYBUILD_RPATH=1=, so what you build on top binds the same way.
+Three consequences follow:
+
+1. Putting a fixed library earlier on =MODULEPATH= changes what =module load= gives a new shell. It changes nothing for a binary that already recorded the old library's directory.
+2. Setting =LD_LIBRARY_PATH= to the fixed library does not change it either, for the same reason: the recorded run path comes first. =eb-local dev= warns about =LD_LIBRARY_PATH= for this reason.
+3. Removing or replacing a provider breaks its consumers, because they bind to the provider's path, not to its name.
+
+A consumer that loads a module by name (the =module= kind) follows the active provider when it changes. A consumer bound by path (=rpath=, =needed=, =interp=, =shebang=, =text=) does not. A consumer that only lists the dependency in its recipe (=declared=) shows no link at all: a static library, a header-only dependency or vendored source left no trace in the ELF files, and only a rebuild takes a fix.
+
+* What eb-local records and shows
+
+- After a build, [[file:../reference/bindings.org][=easybuild/eb-local-bindings.json=]] lists the providers each new tree points at, by kind.
+- =eb-local consumers NAME/VERSION= lists the trees that bind to it, grouped by what changing the provider means for them.
+- =eb-local providers= lists every provider of a name across the layers, the active one marked, with its age and consumer count.
+- =env=, =dev= and =doctor= say when your prefix shadows a lower layer, and when the lower copy is newer. The setting =env.shadows= chooses what that does.
+- =eb-local uninstall= refuses to remove a provider while trees bind to it by path.
+
+The base, under =/cvmfs=, has hundreds of modules and is not scanned. Its consumer counts cover the prefixes you name.
+
+* Limits
+
+A change of active provider never edits a consumer. This change reports; it does not rebind or rebuild anything.
+The record cannot show a dependency that left no trace in the files, which is why =declared= exists as its own kind.
+
+See [[file:../howto/see-what-binds-to-a-module.org][See what binds to a module before you remove or replace it]] for the commands in use.

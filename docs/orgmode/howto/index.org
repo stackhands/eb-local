@@ -31,5 +31,6 @@ The title names the task.
    set-module-defaults-and-aliases
    overlay-a-recipe
    clean-up
+   see-what-binds-to-a-module
    scope-secrets
 #+end_export

@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local consumers --json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "module",
+    "kind_filter",
+    "consumers_counted_in",
+    "providers"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "kind": {
+      "const": "consumers"
+    },
+    "module": {
+      "type": "string"
+    },
+    "kind_filter": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "consumers_counted_in": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "providers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "root",
+          "layer",
+          "target",
+          "active",
+          "present",
+          "mtime",
+          "identity",
+          "consumers"
+        ],
+        "properties": {
+          "root": {
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "present": {
+            "type": "boolean"
+          },
+          "mtime": {
+            "type": "integer"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "consumers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "module",
+                "root",
+                "layer",
+                "target",
+                "group",
+                "label",
+                "kinds",
+                "source"
+              ],
+              "properties": {
+                "module": {
+                  "type": "string"
+                },
+                "root": {
+                  "type": "string"
+                },
+                "layer": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "group": {
+                  "enum": [
+                    "path",
+                    "name",
+                    "built_in"
+                  ]
+                },
+                "label": {
+                  "type": "string"
+                },
+                "kinds": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "kind",
+                      "count"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "rpath",
+                          "needed",
+                          "interp",
+                          "module",
+                          "declared",
+                          "shebang",
+                          "text"
+                        ]
+                      },
+                      "count": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                },
+                "source": {
+                  "enum": [
+                    "file",
+                    "cache",
+                    "scan"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}
