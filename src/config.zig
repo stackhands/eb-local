@@ -19,6 +19,9 @@ pub const Trash = enum { auto, rtrash, none };
 /// shadow a lower layer: `ignore` says nothing, `warn` reports them, `fail`
 /// also stops `env` and `dev`.
 pub const Shadows = enum { ignore, warn, fail };
+/// `[forwarders] missing`: what a build does when it depends on a listed
+/// module that has no forwarder.
+pub const ForwardMissing = enum { ignore, warn, fail };
 
 /// Where managed builds put their workspace. `auto` uses a Slurm
 /// allocation when one is configured, and a workstation otherwise.
@@ -143,6 +146,11 @@ pub const Settings = struct {
     trash: Setting(Trash) = .{ .value = .auto },
     /// `[env] shadows`: how a module that hides a lower layer's copy is reported.
     env_shadows: Setting(Shadows) = .{ .value = .warn },
+    /// `[forwarders] names`: the modules a site forwards, as NAME,
+    /// NAME/VERSION-PREFIX or NAME/VERSION; see `forwardMatches`.
+    forwarders_names: Setting([]const []const u8) = .{ .value = &.{} },
+    /// `[forwarders] missing`: how a listed module without a forwarder is reported.
+    forwarders_missing: Setting(ForwardMissing) = .{ .value = .warn },
     logs_older_than_days: Setting(u32) = .{ .value = 30 },
     storage_mode: Setting(StorageMode) = .{ .value = .auto },
     node_local_root: Setting([]const u8) = .{ .value = "" },
@@ -392,6 +400,45 @@ pub fn validToolchain(tc: []const u8) bool {
         for (part) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-')) return false;
     }
     return true;
+}
+
+/// An entry of `forwarders.names`: a module name, or a name and a version
+/// part, with letters, digits and `. _ + -` only. A version part does not
+/// end in `.` or `-`, so the boundary rule of `forwardMatches` has one reading.
+pub fn validForwardEntry(entry: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, entry, '/');
+    const name = parts.next().?;
+    const version = parts.next();
+    if (parts.next() != null) return false;
+    for ([_]?[]const u8{ name, version }) |maybe| {
+        const part = maybe orelse continue;
+        if (part.len == 0 or !std.ascii.isAlphanumeric(part[0])) return false;
+        for (part) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '+' or c == '-')) return false;
+    }
+    if (version) |v| if (v[v.len - 1] == '.' or v[v.len - 1] == '-') return false;
+    return true;
+}
+
+/// A `forwarders.names` entry covers `module` (NAME/VERSION). A bare NAME
+/// covers every version. NAME/V covers the version V exactly, and every
+/// version that starts with V followed by `.` or `-`: `OpenSSL/3` covers
+/// `OpenSSL/3`, `OpenSSL/3.5.1` and `OpenSSL/3-GCCcore-15.2.0`, not
+/// `OpenSSL/30`. The name matches exactly, case included.
+pub fn forwardMatches(entry: []const u8, module: []const u8) bool {
+    const mslash = std.mem.indexOfScalar(u8, module, '/') orelse return false;
+    const mname = module[0..mslash];
+    const mver = module[mslash + 1 ..];
+    const eslash = std.mem.indexOfScalar(u8, entry, '/') orelse return std.mem.eql(u8, entry, mname);
+    if (!std.mem.eql(u8, entry[0..eslash], mname)) return false;
+    const want = entry[eslash + 1 ..];
+    if (std.mem.eql(u8, want, mver)) return true;
+    return mver.len > want.len and std.mem.startsWith(u8, mver, want) and (mver[want.len] == '.' or mver[want.len] == '-');
+}
+
+/// The first entry of `names` that covers `module`, or null.
+pub fn forwardEntryFor(names: []const []const u8, module: []const u8) ?[]const u8 {
+    for (names) |n| if (forwardMatches(n, module)) return n;
+    return null;
 }
 
 /// The JSON list the EESSI hooks read, [{"name": N, "version": V}, ...];
@@ -662,6 +709,20 @@ const Loader = struct {
                         const sh = std.meta.stringToEnum(Shadows, v) orelse return l.fail("{s}:{d}: env.shadows is ignore, warn or fail", .{ src.path, f.line });
                         l.s.env_shadows = .{ .value = sh, .from = ff };
                     } else return l.fail("{s}:{d}: unknown key env.{s}", .{ src.path, f.line, f.key });
+                }
+            } else if (std.mem.eql(u8, k, "forwarders")) {
+                const sub = try l.table(src, e, "forwarders");
+                for (sub.entries.items) |*f| {
+                    const ff = try l.where(src, f.line, profile);
+                    if (std.mem.eql(u8, f.key, "names")) {
+                        const v = try l.stringList(src, f, "forwarders.names");
+                        for (v) |n| if (!validForwardEntry(n)) return l.fail("{s}:{d}: forwarders.names: '{s}' is not NAME, NAME/VERSION-PREFIX or NAME/VERSION", .{ src.path, f.line, n });
+                        l.s.forwarders_names = .{ .value = v, .from = ff };
+                    } else if (std.mem.eql(u8, f.key, "missing")) {
+                        const v = try l.string(src, f, "forwarders.missing");
+                        const m = std.meta.stringToEnum(ForwardMissing, v) orelse return l.fail("{s}:{d}: forwarders.missing is ignore, warn or fail", .{ src.path, f.line });
+                        l.s.forwarders_missing = .{ .value = m, .from = ff };
+                    } else return l.fail("{s}:{d}: unknown key forwarders.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "nimvault")) {
                 const sub = try l.table(src, e, "nimvault");
@@ -942,6 +1003,21 @@ pub fn load(
     if (env.get("EB_LOCAL_ENV_SHADOWS")) |v| if (v.len > 0) {
         const sh = std.meta.stringToEnum(Shadows, v) orelse return l.fail("EB_LOCAL_ENV_SHADOWS is ignore, warn or fail", .{});
         s.env_shadows = .{ .value = sh, .from = "environment EB_LOCAL_ENV_SHADOWS" };
+    };
+    // An empty EB_LOCAL_FORWARDERS_NAMES empties the list, as an empty
+    // EB_LOCAL_DEV_MODULES empties its own.
+    if (env.get("EB_LOCAL_FORWARDERS_NAMES")) |v| {
+        var out: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.tokenizeAny(u8, v, " \t");
+        while (it.next()) |n| {
+            if (!validForwardEntry(n)) return l.fail("EB_LOCAL_FORWARDERS_NAMES: '{s}' is not NAME, NAME/VERSION-PREFIX or NAME/VERSION", .{n});
+            try out.append(a, n);
+        }
+        s.forwarders_names = .{ .value = out.items, .from = "environment EB_LOCAL_FORWARDERS_NAMES" };
+    }
+    if (env.get("EB_LOCAL_FORWARDERS_MISSING")) |v| if (v.len > 0) {
+        const m = std.meta.stringToEnum(ForwardMissing, v) orelse return l.fail("EB_LOCAL_FORWARDERS_MISSING is ignore, warn or fail", .{});
+        s.forwarders_missing = .{ .value = m, .from = "environment EB_LOCAL_FORWARDERS_MISSING" };
     };
     if (env.get("EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS")) |v| if (v.len > 0) {
         const n = std.fmt.parseInt(u32, v, 10) catch return l.fail("EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS must be a number of days", .{});
@@ -1658,6 +1734,68 @@ test "env.shadows is warn unless set, and is ignore, warn or fail" {
     try t.refuse(&.{.{ .path = "user.toml", .text = "[env]\nmode = \"x\"\n", .layer = .user }}, "unknown key env.mode");
     try t.env.put("EB_LOCAL_ENV_SHADOWS", "loud");
     try t.refuse(&none, "ignore, warn or fail");
+}
+
+test "forwarders names match a name, a version prefix at . or -, or a version" {
+    try std.testing.expect(forwardMatches("GSL", "GSL/2.8-GCC-15.2.0"));
+    try std.testing.expect(!forwardMatches("GSL", "GSL2/1.0"));
+    try std.testing.expect(!forwardMatches("gsl", "GSL/2.8"));
+    try std.testing.expect(forwardMatches("OpenSSL/3", "OpenSSL/3"));
+    try std.testing.expect(forwardMatches("OpenSSL/3", "OpenSSL/3.5.1"));
+    try std.testing.expect(forwardMatches("OpenSSL/3", "OpenSSL/3-GCCcore-15.2.0"));
+    try std.testing.expect(!forwardMatches("OpenSSL/3", "OpenSSL/30"));
+    try std.testing.expect(!forwardMatches("OpenSSL/3", "OpenSSL/31.0"));
+    try std.testing.expect(forwardMatches("zlib/1.3.1", "zlib/1.3.1"));
+    try std.testing.expect(!forwardMatches("zlib/1.3.1", "zlib/1.3.10"));
+    try std.testing.expect(!forwardMatches("zlib/1.3.1", "zlib/1.3"));
+    try std.testing.expect(!forwardMatches("zlib/1.3", "zlib2/1.3"));
+    for ([_][]const u8{ "GSL", "OpenSSL/3", "zlib/1.3.1", "a_b+c/1.0-x" }) |ok| try std.testing.expect(validForwardEntry(ok));
+    for ([_][]const u8{ "", "/", "GSL/", "/3", "a/b/c", "OpenSSL/3.", "OpenSSL/3-", "GS L", "GSL*", "../x", "GSL/.." }) |bad| try std.testing.expect(!validForwardEntry(bad));
+}
+
+test "forwarders names and missing are layered, validated and set by the environment" {
+    var t = Fixture.init();
+    defer t.deinit();
+    const none = [_]Source{};
+    const bare = try t.load(&none, .{});
+    try std.testing.expectEqual(@as(usize, 0), bare.forwarders_names.value.len);
+    try std.testing.expectEqual(ForwardMissing.warn, bare.forwarders_missing.value);
+
+    const site = "[forwarders]\nnames = [\"GSL\", \"OpenSSL/3\"]\nmissing = \"fail\"\n";
+    var s = try t.load(&.{.{ .path = "site.toml", .text = site, .layer = .site }}, .{});
+    try std.testing.expectEqual(@as(usize, 2), s.forwarders_names.value.len);
+    try std.testing.expectEqualStrings("OpenSSL/3", s.forwarders_names.value[1]);
+    try std.testing.expectEqualStrings("site site.toml:2", s.forwarders_names.from);
+    try std.testing.expectEqual(ForwardMissing.fail, s.forwarders_missing.value);
+    try std.testing.expectEqualStrings("site site.toml:3", s.forwarders_missing.from);
+
+    s = try t.load(&.{
+        .{ .path = "site.toml", .text = site, .layer = .site },
+        .{ .path = "user.toml", .text = "[forwarders]\nnames = [\"zlib/1.3.1\"]\n", .layer = .user },
+    }, .{});
+    try std.testing.expectEqual(@as(usize, 1), s.forwarders_names.value.len);
+    try std.testing.expectEqual(ForwardMissing.fail, s.forwarders_missing.value);
+
+    try t.env.put("EB_LOCAL_FORWARDERS_NAMES", "GSL zlib/1");
+    try t.env.put("EB_LOCAL_FORWARDERS_MISSING", "ignore");
+    s = try t.load(&none, .{});
+    try std.testing.expectEqual(@as(usize, 2), s.forwarders_names.value.len);
+    try std.testing.expectEqual(ForwardMissing.ignore, s.forwarders_missing.value);
+    try std.testing.expectEqualStrings("environment EB_LOCAL_FORWARDERS_NAMES", s.forwarders_names.from);
+    try t.env.put("EB_LOCAL_FORWARDERS_NAMES", "");
+    s = try t.load(&.{.{ .path = "site.toml", .text = site, .layer = .site }}, .{});
+    try std.testing.expectEqual(@as(usize, 0), s.forwarders_names.value.len);
+
+    try t.env.put("EB_LOCAL_FORWARDERS_NAMES", "GSL/");
+    try t.refuse(&none, "not NAME, NAME/VERSION-PREFIX or NAME/VERSION");
+    try t.env.put("EB_LOCAL_FORWARDERS_NAMES", "");
+    try t.env.put("EB_LOCAL_FORWARDERS_MISSING", "loud");
+    try t.refuse(&none, "ignore, warn or fail");
+    try t.env.put("EB_LOCAL_FORWARDERS_MISSING", "");
+    try t.refuse(&.{.{ .path = "site.toml", .text = "[forwarders]\nnames = [\"OpenSSL/3.\"]\n", .layer = .site }}, "site.toml:2: forwarders.names: 'OpenSSL/3.' is not");
+    try t.refuse(&.{.{ .path = "site.toml", .text = "[forwarders]\nmissing = \"loud\"\n", .layer = .site }}, "site.toml:2: forwarders.missing is ignore, warn or fail");
+    try t.refuse(&.{.{ .path = "site.toml", .text = "[forwarders]\nnames = \"GSL\"\n", .layer = .site }}, "forwarders.names must be an array of strings");
+    try t.refuse(&.{.{ .path = "site.toml", .text = "[forwarders]\nwho = 1\n", .layer = .site }}, "unknown key forwarders.who");
 }
 
 test "doctor.mpi_transports is a site list of ofi and ucx" {
