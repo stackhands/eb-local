@@ -33,5 +33,6 @@ The title names the task.
    clean-up
    see-what-binds-to-a-module
    take-a-base-module-over
+   reach-every-consumer-of-a-forwarded-module
    scope-secrets
 #+end_export
