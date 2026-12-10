@@ -24,6 +24,10 @@ eb-local [OPTION]... submit [--on NAME,...] [--print] <easyconfig> [eb options]
 eb-local [OPTION]... list [--json | --missing] [NAME[/VERSION]...]
 eb-local [OPTION]... providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
 eb-local [OPTION]... consumers NAME/VERSION [--json] [--target TARGET] [--provider DIR] [--kind KIND] [--prefix DIR]...
+eb-local [OPTION]... adopt NAME/VERSION [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
+eb-local [OPTION]... adopt --all-listed [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
+eb-local [OPTION]... takeover EASYCONFIG.eb [--end-condition TEXT] [--run-id ID] [--dry-run] [--explain] [-- ARG...]
+eb-local [OPTION]... giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
 eb-local [OPTION]... doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
 eb-local lmod-cache --modulepath DIR[:DIR] --cache-dir DIR --timestamp FILE [--spider CMD] [--verify]
 eb-local lmod-cache --prefix DIR [--eessi-version VER] [--update-cmd CMD] [--dry-run]
@@ -149,6 +153,23 @@ directory you own.
                                        a forwarded name ends with a coverage line.
                                        --provider DIR names one provider; --kind filters by
                                        rpath, needed, interp, module, declared, shebang or text
+  eb-local adopt NAME/VERSION [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
+  eb-local adopt --all-listed [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
+                                       make the selected layer's software/NAME/VERSION a link to
+                                       the base stack's tree for this CPU target, with eb-staged-rebuild
+                                       forward; refuses when the base lacks the module, when the layer
+                                       holds a real directory there, and when it is a forwarder already.
+                                       --all-listed adopts each base module that forwarders.names
+                                       lists and a tree of the prefix uses, or that an entry names as
+                                       NAME/VERSION; with --dry-run it prints the commands only
+  eb-local takeover EASYCONFIG.eb [--end-condition TEXT] [--run-id ID] [--dry-run] [--explain] [-- ARG...]
+                                       prints what a switch of the forwarder reaches (its coverage
+                                       line), then builds the easyconfig into a hidden generation
+                                       with eb-staged-rebuild run and swaps the link, in the environment
+                                       a build gets; ARG... go to eb-staged-rebuild run
+  eb-local giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
+                                       point the forwarder at the base tree again, after the same
+                                       coverage line and the end condition recorded with the take over
   eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
                                        what in this shell, node or configuration would
                                        stop a build or a module load; changes nothing;
@@ -818,6 +839,52 @@ A provider that bindings still name, and whose tree is gone, is reported as such
 | =--json=          | One line of JSON with =schema_version= 1 and =kind= =consumers=: for each provider its =root=, =layer=, =target=, =active=, =present=, =mtime=, =identity=, =forwarder= (as in =providers=) and the =consumers=, each with =group= (=bypass=, =path=, =name= or =built_in=), =label=, =kinds=, =source= (=file=, =cache= or =scan=) and =record_stale=; and =coverage=, one object for each forwarder with =link=, =target=, =through_forwarder=, =bind_base_directly=, =follow_name=, =compiled_in= and =not_determined=; see [[file:json/consumers.schema.json][consumers.schema.json]]. |
 
 Exit status is 0 with consumers or without. A usage error exits 2.
+
+** adopt
+
+Make =software/NAME/VERSION= of the selected layer (=--project DIR=, else the user prefix) a symbolic link to the base stack's tree for one CPU target, with its module file, by running =eb-staged-rebuild forward=. The target is =--target=, else =EESSI_SOFTWARE_SUBDIR=, else the CPU target EESSI detects here. The program is =tools.eb_staged_rebuild=, else the first =eb-staged-rebuild= on =PATH=; when neither exists, =adopt= prints the command it would have run and exits 2.
+
+The arguments passed are =forward --software TREE/software --modules TREE/modules --module NAME/VERSION --to BASE/software/NAME/VERSION --module-file BASE/modules/all/NAME/VERSION.lua --base-root REPOSITORY --reason TEXT=, then =--end-condition=, =--dry-run= and =--json= when given. The directories under the layer's tree are made first, unless =--dry-run= is given.
+
+=adopt= refuses, with status 2 and nothing changed, when the base lacks the module or its module file for the target; when the layer holds a real directory at that path (a name is adopted before anything is installed under it, and a directory is converted in a drained window with the =--convert-directory= option of eb-staged-rebuild); and when the path is a forwarder already, naming where it points.
+
+=--all-listed= adopts each module of the base that matches an entry of =forwarders.names= and that either some installed tree of the prefix binds to, or that the entry names exactly as =NAME/VERSION=. It prints one line per module: =adopted=, a failure with the status, or why the module was skipped. With =--dry-run= it prints the commands and runs nothing.
+
+| Option                  | Meaning                                                                                          |
+|-------------------------+--------------------------------------------------------------------------------------------------|
+| =--reason TEXT=         | The reason eb-staged-rebuild records. The default names the command and the CPU target.          |
+| =--end-condition TEXT=  | The condition under which the forwarder ends, recorded by eb-staged-rebuild.                     |
+| =--target TARGET=       | The CPU target.                                                                                  |
+| =--all-listed=          | Adopt every listed module that a tree uses, in place of one NAME/VERSION.                        |
+| =--dry-run=             | Pass =--dry-run= on; with =--all-listed=, print the commands only.                               |
+| =--explain=             | Print the command line and say that the environment is the one eb-local was started with. Run nothing. |
+| =--json=                | Pass =--json= on.                                                                                |
+
+** takeover
+
+Build an easyconfig into a hidden generation of a forwarded name and swap the link, by running =eb-staged-rebuild run= in the environment a build gets (the install variable, the EESSI modules, the storage checks). The module the easyconfig installs is found with =eb -D=; it must be a forwarder in the selected layer, else =takeover= refuses and names =eb-local adopt=. The coverage line of =consumers= is printed before the switch. The run-path filter of a build applies; the plan check of a build does not, because the other tool makes its own plan.
+
+The arguments are =run --software TREE/software --modules TREE/modules=, then =--run-id=, =--end-condition= and =--dry-run= when given, the arguments after =--=, and =-- EASYCONFIG=. Arguments after =--= go to =eb-staged-rebuild run=. =--cpu-target= and =--json= are not takeover options.
+
+| Option                  | Meaning                                                                                          |
+|-------------------------+--------------------------------------------------------------------------------------------------|
+| =--end-condition TEXT=  | Passed to =run=.                                                                                 |
+| =--run-id ID=           | Passed to =run=; it names the generation.                                                        |
+| =--dry-run=             | Passed to =run=.                                                                                 |
+| =--explain=             | Print the launcher script, with the take-over program as its last command. Run nothing.          |
+
+** giveback
+
+Point the forwarder of =NAME/VERSION= at the base tree again, with =eb-staged-rebuild forward= and the arguments of =adopt=, adding =--expect-lib-change= when given. The coverage line of =consumers= is printed first, and, when =eb-staged-rebuild forward --list --json= reports one for the module, the end condition recorded with the take over. A tool that has no such listing prints no end-condition line. It refuses when the base lacks the module, and when the path is not a forwarder.
+
+| Option                  | Meaning                                                                                          |
+|-------------------------+--------------------------------------------------------------------------------------------------|
+| =--reason TEXT=         | The reason eb-staged-rebuild records.                                                            |
+| =--expect-lib-change=   | Tell eb-staged-rebuild that the libraries differ.                                                |
+| =--target TARGET=       | The CPU target.                                                                                  |
+| =--dry-run=             | Pass =--dry-run= on.                                                                             |
+| =--explain=             | Print the command line. Run nothing.                                                             |
+| =--json=                | Pass =--json= on; the coverage and end-condition lines go to standard error.                     |
 
 ** doctor
 

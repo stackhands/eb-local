@@ -32,5 +32,6 @@ The title names the task.
    overlay-a-recipe
    clean-up
    see-what-binds-to-a-module
+   take-a-base-module-over
    scope-secrets
 #+end_export

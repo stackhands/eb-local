@@ -40,8 +40,21 @@ The base, under =/cvmfs=, has hundreds of modules and is not scanned. Its consum
 
 A forwarder is, in a local layer, a module =NAME/VERSION= that the read-only base stack also provides, with =software/NAME/VERSION= as a symbolic link to another provider tree: the base tree, or a hidden generation, =software/NAME/.VERSION.ID= in the same tree, that holds a locally patched build.
 The module file =modules/all/NAME/VERSION.lua= names the local path as its root.
-Another tool creates a forwarder and retargets it; eb-local reads them.
+Another tool, =eb-staged-rebuild=, creates a forwarder and retargets it; eb-local reads them and wraps three of that tool's commands; see [[*Commands][Commands]].
 =providers= shows one as =forwarder -> TARGET=, with =base=, =generation= or =other= for where the target lies.
+
+** Commands
+
+=eb-staged-rebuild= owns the link, the hidden generations and their journal. eb-local owns what that tool cannot know: which layer is selected, which CPU target the shell works for, where the base repository is, which module an easyconfig installs, and which trees bind to the name. Three commands join the two:
+
+| Command                 | Runs                       | What eb-local adds                                                                        |
+|-------------------------+----------------------------+-------------------------------------------------------------------------------------------|
+| =eb-local adopt=        | =eb-staged-rebuild forward= | The software and module trees of the layer, the base tree and module file, the base root as the trusted root, and the refusals that need to look at the layer and the base. |
+| =eb-local takeover=     | =eb-staged-rebuild run=     | The module the easyconfig installs, the check that it is a forwarder, the coverage line, and the build environment. |
+| =eb-local giveback=     | =eb-staged-rebuild forward= | The base tree as the target, and the coverage line and recorded end condition before the switch. |
+
+The coverage line comes first because a switch changes only what loads through the link. Trees that bound to the base copy directly keep running the old library until they are rebuilt, and the line counts them.
+[[file:../howto/take-a-base-module-over.org][Take a base module over]] runs the three in order.
 
 ** Why the local path gets recorded
 

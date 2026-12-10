@@ -164,8 +164,10 @@ pub const host_ca_bundle = @embedFile("host-ca-bundle.sh");
 
 /// Lines that extend EasyBuild's run-path filter with the base directories of
 /// the names a prefix forwards, and refuse to run when the plan installs into
-/// a symbolic-link install directory. `script` and every build script include
-/// the same bytes, after the install path is known and before `eb` runs.
+/// a symbolic-link install directory. The decisions are `eb-local
+/// __plan-check`, found through EB_LOCAL_PLAN_CHECK. `script` and every build
+/// script include the same bytes, after the install path is known and before
+/// `eb` runs.
 pub const forwarder_guard = @embedFile("forwarder-guard.sh");
 
 const script_before =
