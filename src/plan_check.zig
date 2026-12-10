@@ -136,8 +136,10 @@ var no_ctx: u8 = 0;
 /// The probe of the real file system.
 pub const real_probe: Probe = .{ .ctx = &no_ctx, .is_link = realIsLink, .is_dir = realIsDir };
 
+/// What a listed module without a forwarder does to the build.
 pub const Missing = enum { warn, fail };
 
+/// What the checks read: the layer, the target, the base and the policy.
 pub const Options = struct {
     /// The selected layer's tree for the CPU target, where `software/NAME/VERSION` lives.
     installpath: []const u8,
