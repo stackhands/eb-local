@@ -50,6 +50,8 @@ pub const Entry = struct {
     mark: Mark,
     /// `NAME/VERSION`, the directory below `software/`.
     module: []const u8,
+    /// The easyconfig the line names, as printed.
+    spec: []const u8 = "",
 };
 
 fn markOf(c: u8) Mark {
@@ -94,7 +96,8 @@ pub fn parseLine(line_in: []const u8) ?Entry {
         if (std.mem.indexOfScalarPos(u8, line, from, ')')) |close| {
             const module = moduleName(line[from..close]);
             if (module.len == 0) return null;
-            return .{ .mark = markOf(line[head.len]), .module = module };
+            const spec = std.mem.trim(u8, line[head.len + 3 .. at], " ");
+            return .{ .mark = markOf(line[head.len]), .module = module, .spec = spec };
         }
         end = at;
     }
@@ -302,6 +305,11 @@ test "the four markers and the module name" {
     try testing.expectEqual(Mark.other, parseLine(" * [?] /ec/a.eb (module: a/1)").?.mark);
     try testing.expect(Mark.install.writes() and Mark.rebuild.writes() and Mark.force.writes() and Mark.other.writes());
     try testing.expect(!Mark.present.writes());
+}
+
+test "the easyconfig of a plan line" {
+    const e = parseLine(" * [ ] /ec/some dir/zlib-1.3.1.eb (module: zlib/1.3.1)").?;
+    try testing.expectEqualStrings("/ec/some dir/zlib-1.3.1.eb", e.spec);
 }
 
 test "lines that are not plan lines" {

@@ -13,6 +13,8 @@
 # forwarders.missing is not ignore) read the same plan. One `eb -D` run serves
 # both checks, and a plan-only run installs nothing and passes. A plan that eb
 # cannot make is an empty plan: the run goes on and eb reports its own error.
+# A take over (EB_LOCAL_RUN_TOOL names the program that runs in place of eb)
+# builds into a hidden generation and swaps the link itself, so it makes no plan.
 eb_local_linked=
 for eb_local_dir in "$installpath"/software/*/*; do
     if [ -L "$eb_local_dir" ]; then
@@ -32,7 +34,7 @@ if [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ]; then
     eb_local_filter=$("$EB_LOCAL_PLAN_CHECK" __plan-check --filter-add "$EB_LOCAL_RPATH_FILTER_ADD") || exit 2
     export EASYBUILD_RPATH_FILTER=$eb_local_filter
 fi
-if [ -n "$eb_local_linked" ] || [ -n "$eb_local_policy" ]; then
+if [ -z "${EB_LOCAL_RUN_TOOL:-}" ] && { [ -n "$eb_local_linked" ] || [ -n "$eb_local_policy" ]; }; then
     eb_local_plan_only=
     for eb_local_arg in "$@"; do
         case $eb_local_arg in

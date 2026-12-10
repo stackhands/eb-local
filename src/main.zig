@@ -167,6 +167,23 @@ const usage_text =
     \\                                       a forwarded name ends with a coverage line.
     \\                                       --provider DIR names one provider; --kind filters by
     \\                                       rpath, needed, interp, module, declared, shebang or text
+    \\  eb-local adopt NAME/VERSION [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
+    \\  eb-local adopt --all-listed [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
+    \\                                       make the selected layer's software/NAME/VERSION a link to
+    \\                                       the base stack's tree for this CPU target, with eb-staged-rebuild
+    \\                                       forward; refuses when the base lacks the module, when the layer
+    \\                                       holds a real directory there, and when it is a forwarder already.
+    \\                                       --all-listed adopts each base module that forwarders.names
+    \\                                       lists and a tree of the prefix uses, or that an entry names as
+    \\                                       NAME/VERSION; with --dry-run it prints the commands only
+    \\  eb-local takeover EASYCONFIG.eb [--end-condition TEXT] [--run-id ID] [--dry-run] [--explain] [-- ARG...]
+    \\                                       prints what a switch of the forwarder reaches (its coverage
+    \\                                       line), then builds the easyconfig into a hidden generation
+    \\                                       with eb-staged-rebuild run and swaps the link, in the environment
+    \\                                       a build gets; ARG... go to eb-staged-rebuild run
+    \\  eb-local giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
+    \\                                       point the forwarder at the base tree again, after the same
+    \\                                       coverage line and the end condition recorded with the take over
     \\  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
     \\                                       what in this shell, node or configuration would
     \\                                       stop a build or a module load; changes nothing;
@@ -841,6 +858,11 @@ const Global = struct {
     locked: bool = false,
     /// `dev --static[=MODE]`. Null leaves dev.static. A bare flag is exec.
     static_mode: ?[]const u8 = null,
+    /// `takeover`: the program the build script runs in place of eb, with the
+    /// build's arguments.
+    run_tool: ?[]const u8 = null,
+    /// `takeover`: the words after the options that rerun it, for a batch job.
+    run_replay: []const []const u8 = &.{},
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -3395,6 +3417,7 @@ fn cmdConfig(c: Ctx, s: config.Settings, check: bool, json: bool) u8 {
     row(&settings, a, json, "forwarders.names", if (forwarded.len == 0) "(none)" else forwarded, s.forwarders_names.from);
     row(&settings, a, json, "forwarders.missing", @tagName(s.forwarders_missing.value), s.forwarders_missing.from);
     row(&settings, a, json, "clean.logs_older_than_days", str(a, "{d}", .{s.logs_older_than_days.value}), s.logs_older_than_days.from);
+    row(&settings, a, json, "tools.eb_staged_rebuild", if (s.tools_eb_staged_rebuild.value.len == 0) "(eb-staged-rebuild on PATH)" else s.tools_eb_staged_rebuild.value, s.tools_eb_staged_rebuild.from);
     row(&settings, a, json, "nimvault.program", if (s.nimvault_program.value.len == 0) "(nimvault on PATH)" else s.nimvault_program.value, s.nimvault_program.from);
     row(&settings, a, json, "nimvault.vault", if (s.nimvault_vault.value.len == 0) "(nimvault finds it)" else s.nimvault_vault.value, s.nimvault_vault.from);
     row(&settings, a, json, "storage.mode", @tagName(s.storage_mode.value), s.storage_mode.from);
@@ -3505,6 +3528,7 @@ fn cmdConfigEnv(c: Ctx, s: config.Settings) u8 {
     line(a, &out, "EB_LOCAL_FORWARDERS_NAMES", std.mem.join(a, " ", s.forwarders_names.value) catch oom());
     line(a, &out, "EB_LOCAL_FORWARDERS_MISSING", @tagName(s.forwarders_missing.value));
     line(a, &out, "EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS", str(a, "{d}", .{s.logs_older_than_days.value}));
+    line(a, &out, "EB_LOCAL_TOOLS_EB_STAGED_REBUILD", s.tools_eb_staged_rebuild.value);
     line(a, &out, "EB_LOCAL_NIMVAULT_PROGRAM", s.nimvault_program.value);
     line(a, &out, "EB_LOCAL_NIMVAULT_VAULT", s.nimvault_vault.value);
     for (s.secrets.items) |sec| line(a, &out, str(a, "{s}{s}", .{ config.secret_env_prefix, sec.name }), sec.source);
@@ -3601,6 +3625,8 @@ fn cmdConfigGet(c: Ctx, s: config.Settings, key: []const u8) u8 {
         return scalar(@tagName(s.forwarders_missing.value));
     } else if (std.mem.eql(u8, key, "clean.logs_older_than_days")) {
         return scalar(str(a, "{d}", .{s.logs_older_than_days.value}));
+    } else if (std.mem.eql(u8, key, "tools.eb_staged_rebuild")) {
+        return scalar(s.tools_eb_staged_rebuild.value);
     } else if (std.mem.eql(u8, key, "nimvault.program")) {
         return scalar(s.nimvault_program.value);
     } else if (std.mem.eql(u8, key, "nimvault.vault")) {
@@ -5630,6 +5656,12 @@ const build_script_tail_b =
     \\    fi
     \\fi
     \\trap - INT
+    \\# A take over runs the program EB_LOCAL_RUN_TOOL names, with the arguments given.
+    \\if [ -n "${EB_LOCAL_RUN_TOOL:-}" ]; then
+    \\    eb_local_run_tool=$EB_LOCAL_RUN_TOOL
+    \\    unset EB_LOCAL_RUN_TOOL
+    \\    exec "$eb_local_run_tool" "$@"
+    \\fi
     \\exec eb "$@"
 ;
 
@@ -6212,6 +6244,7 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
         out.appendSlice(a, "# A value EESSI-extend or the caller sets is kept and extended, never replaced.\n") catch oom();
         out.print(a, "export EB_LOCAL_RPATH_FILTER_ADD={s}\n", .{q(a, fwd_filter.add)}) catch oom();
     }
+    if (g.run_tool) |tool_path| out.print(a, "# A take over: in place of eb, the script runs {s} with the arguments below, and makes no plan with eb -D.\nexport EB_LOCAL_RUN_TOOL={s}\n", .{ q(a, tool_path), q(a, tool_path) }) catch oom();
     if (planCheckPath(a)) |exe| out.print(a, "# The forwarder checks run `{s} __plan-check` on the plan of one eb -D run.\nexport EB_LOCAL_PLAN_CHECK={s}\n", .{ exe, q(a, exe) }) catch oom();
     if (forwardPolicy(c, s, p)) |fp| {
         out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is {s} [{s}]: before eb runs, the script plans the build with eb -D\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, fp.missing, s.forwarders_missing.from }) catch oom();
@@ -6410,8 +6443,14 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         const shown_prefix = storage.canonical(a, p.prefix, c.cwd) catch oom();
         _ = buildTrees(c, refused, shown_prefix);
         var shown: std.ArrayList(u8) = .empty;
-        shown.appendSlice(a, replay(a, "--explain", s, g, shown_prefix, &.{})) catch oom();
-        for (args) |x| shown.print(a, " {s}", .{q(a, x)}) catch oom();
+        if (g.run_tool != null) {
+            shown.appendSlice(a, replay(a, g.run_replay[0], s, g, shown_prefix, &.{})) catch oom();
+            for (g.run_replay[1..]) |x| shown.print(a, " {s}", .{q(a, x)}) catch oom();
+            shown.appendSlice(a, " --explain") catch oom();
+        } else {
+            shown.appendSlice(a, replay(a, "--explain", s, g, shown_prefix, &.{})) catch oom();
+            for (args) |x| shown.print(a, " {s}", .{q(a, x)}) catch oom();
+        }
         say("eb-local: what this runs: eb-local {s}", .{shown.items});
         if (stdout.failed) return unlisted("built");
     }
@@ -6610,7 +6649,7 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
     _ = env.swapRemove("EB_LOCAL_VARIANT");
     _ = env.swapRemove("EB_LOCAL_VARIANT_BLOCK");
     for (forward_policy_vars) |name| _ = env.swapRemove(name);
-    for ([_][]const u8{ "EB_LOCAL_RPATH_FILTER_ADD", "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS", "EB_LOCAL_PLAN_CHECK" }) |name| _ = env.swapRemove(name);
+    for ([_][]const u8{ "EB_LOCAL_RPATH_FILTER_ADD", "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS", "EB_LOCAL_PLAN_CHECK", "EB_LOCAL_RUN_TOOL" }) |name| _ = env.swapRemove(name);
     for (shell_startup) |name| _ = env.swapRemove(name);
     for (s.secrets.items) |sec| if (config.withheldSource(s, sec)) |name| {
         _ = env.swapRemove(name);
@@ -6647,6 +6686,7 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
     }
     if (forwardPolicy(c, s, p)) |fp| for (fp.pairs()) |kv| env.put(kv[0], kv[1]) catch oom();
     if (planCheckPath(a)) |exe| env.put("EB_LOCAL_PLAN_CHECK", exe) catch oom();
+    if (g.run_tool) |tool_path| env.put("EB_LOCAL_RUN_TOOL", tool_path) catch oom();
     var wrap: []const []const u8 = &.{};
     if (mask_plan) |m| {
         switch (maskMaterialize(c, m, std.fs.path.join(a, &.{ work, "mask" }) catch oom())) {
@@ -7213,6 +7253,11 @@ const ConsProviderJson = struct {
 /// What the scan does not determine, as the coverage line says it.
 const plugin_note = "Consumers that load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first; this scan does not determine them.";
 
+/// The coverage line of `consumers`, and of the commands that switch a forwarder.
+fn coverageText(a: Allocator, link: []const u8, cov: providers.Coverage) []const u8 {
+    return str(a, "Coverage of {s}: {d} load it through the forwarder, {d} bind to the base copy directly (a rebuild follows a switch), {d} follow the name only, {d} have it compiled in. {s}\n", .{ link, cov.through, cov.direct, cov.name, cov.built_in, plugin_note });
+}
+
 const CoverageJson = struct {
     link: []const u8,
     target: []const u8,
@@ -7342,7 +7387,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
         const of_base = if (base_root.len > 0) providers.consumersOf(a, installed, base_pr, false, null, fwds) else &[_]providers.Consumer{};
         const cov = providers.coverage(a, of_link, of_base);
         cov_json.append(a, .{ .link = f.link, .target = f.target, .through_forwarder = cov.through, .bind_base_directly = cov.direct, .follow_name = cov.name, .compiled_in = cov.built_in }) catch oom();
-        cov_text.print(a, "Coverage of {s}: {d} load it through the forwarder, {d} bind to the base copy directly (a rebuild follows a switch), {d} follow the name only, {d} have it compiled in. {s}\n", .{ f.link, cov.through, cov.direct, cov.name, cov.built_in, plugin_note }) catch oom();
+        cov_text.appendSlice(a, coverageText(a, f.link, cov)) catch oom();
     }
     if (g.json_out) {
         jsonout.emit(a, ConsReport{
@@ -7357,6 +7402,468 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
     out.print(a, "Consumers are counted in: {s}. The base is not scanned.\n", .{std.mem.join(a, ", ", counted) catch oom()}) catch oom();
     out.appendSlice(a, cov_text.items) catch oom();
     return if (emit(out.items)) 0 else 1;
+}
+
+// ---- adopt, takeover and giveback -----------------------------------------
+
+/// The options of `adopt`, `takeover` and `giveback`.
+const ForwardOpts = struct {
+    /// `NAME/VERSION` of `adopt` and `giveback`.
+    module: ?[]const u8 = null,
+    /// The easyconfig of `takeover`.
+    easyconfig: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    end_condition: ?[]const u8 = null,
+    run_id: ?[]const u8 = null,
+    target: ?[]const u8 = null,
+    dry_run: bool = false,
+    explain: bool = false,
+    all_listed: bool = false,
+    expect_lib_change: bool = false,
+    /// Arguments after `--`, for the other tool.
+    extra: []const []const u8 = &.{},
+};
+
+const stage_tool = "eb-staged-rebuild";
+
+/// Where one CPU target's trees are, in the selected layer and in the base
+/// stack.
+const ForwardPlace = struct {
+    layer: providers.Layer,
+    prefix: []const u8,
+    version: []const u8,
+    target: []const u8,
+    /// `PREFIX/versions/VERSION/software/linux/TARGET`.
+    tree: []const u8,
+    software: []const u8,
+    modules: []const u8,
+    repo: []const u8,
+    /// The same tree in the base repository.
+    base_tree: []const u8,
+
+    fn base(self: ForwardPlace, a: Allocator, module: []const u8) []const u8 {
+        return str(a, "{s}/software/{s}", .{ self.base_tree, module });
+    }
+    fn baseModuleFile(self: ForwardPlace, a: Allocator, module: []const u8) []const u8 {
+        return str(a, "{s}/modules/all/{s}.lua", .{ self.base_tree, module });
+    }
+    fn live(self: ForwardPlace, a: Allocator, module: []const u8) []const u8 {
+        return str(a, "{s}/software/{s}", .{ self.tree, module });
+    }
+};
+
+/// The CPU target a forwarding command works for: `--target`, else the
+/// subdirectory of the loaded EESSI, else what EESSI's detection says here.
+fn forwardTarget(c: Ctx, explicit: ?[]const u8) []const u8 {
+    if (explicit) |t| return switch (cpumask.resolveTarget(c.a, t)) {
+        .subdir => |sd| sd,
+        .refused => |m| die("--target {s}: {s}", .{ t, m }),
+    };
+    if (nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR"))) |t| return std.mem.trimEnd(u8, t, "/");
+    if (hostSubdir(c)) |t| return t;
+    die("the CPU target is unknown: EESSI_SOFTWARE_SUBDIR is not set and EESSI's detection did not run; give --target TARGET", .{});
+}
+
+fn forwardPlace(c: Ctx, p: Place, target: []const u8) ForwardPlace {
+    const a = c.a;
+    const prefix = storage.canonical(a, p.prefix, c.cwd) catch oom();
+    const eessi_version = nonEmpty(c.env.get("EESSI_VERSION")) orelse providers.default_eessi_version;
+    const repo = cvmfs.repository(c.env).path;
+    const rel = str(a, "versions/{s}/software/linux/{s}", .{ eessi_version, target });
+    const tree = str(a, "{s}/{s}", .{ prefix, rel });
+    return .{
+        .layer = if (p.project) .project else .user,
+        .prefix = prefix,
+        .version = eessi_version,
+        .target = target,
+        .tree = tree,
+        .software = str(a, "{s}/software", .{tree}),
+        .modules = str(a, "{s}/modules", .{tree}),
+        .repo = repo,
+        .base_tree = str(a, "{s}/{s}", .{ repo, rel }),
+    };
+}
+
+/// The words of `forward` for one module: the layer's software and module
+/// trees, the base tree and module file, and the base repository as the
+/// trusted root.
+fn forwardArgv(a: Allocator, program: []const u8, fp: ForwardPlace, module: []const u8, o: ForwardOpts, json: bool, reason: []const u8) []const []const u8 {
+    var v: std.ArrayList([]const u8) = .empty;
+    v.appendSlice(a, &.{
+        program,         "forward",
+        "--software",    fp.software,
+        "--modules",     fp.modules,
+        "--module",      module,
+        "--to",          fp.base(a, module),
+        "--module-file", fp.baseModuleFile(a, module),
+        "--base-root",   fp.repo,
+        "--reason",      reason,
+    }) catch oom();
+    if (o.end_condition) |e| v.appendSlice(a, &.{ "--end-condition", e }) catch oom();
+    if (o.expect_lib_change) v.append(a, "--expect-lib-change") catch oom();
+    if (o.dry_run) v.append(a, "--dry-run") catch oom();
+    if (json) v.append(a, "--json") catch oom();
+    return v.items;
+}
+
+fn commandText(a: Allocator, argv: []const []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (argv, 0..) |x, i| out.print(a, "{s}{s}", .{ if (i == 0) "" else " ", q(a, x) }) catch oom();
+    return out.items;
+}
+
+/// The eb-staged-rebuild program: the setting, else the first on PATH.
+const StageTool = struct {
+    /// What a command line starts with.
+    path: []const u8,
+    /// Why it cannot run; empty when it can.
+    why: []const u8,
+};
+
+fn stageTool(c: Ctx, s: config.Settings) StageTool {
+    const a = c.a;
+    if (s.tools_eb_staged_rebuild.value.len > 0) {
+        const path = s.tools_eb_staged_rebuild.value;
+        const st = fsx.statAt(fsx.cwd, path, true) catch return .{ .path = path, .why = str(a, "tools.eb_staged_rebuild [{s}] names {s}, which does not exist", .{ s.tools_eb_staged_rebuild.from, path }) };
+        if (!st.isReg() or st.mode & 0o111 == 0) return .{ .path = path, .why = str(a, "tools.eb_staged_rebuild [{s}] names {s}, which is not an executable file", .{ s.tools_eb_staged_rebuild.from, path }) };
+        return .{ .path = path, .why = "" };
+    }
+    if (proc.which(a, stage_tool, c.env.get("PATH") orelse "") catch null) |found| return .{ .path = found, .why = "" };
+    return .{ .path = stage_tool, .why = stage_tool ++ " is not on PATH; set tools.eb_staged_rebuild or EB_LOCAL_TOOLS_EB_STAGED_REBUILD to its path" };
+}
+
+/// The refusal for a missing tool: why, and each command that would have run.
+fn missingStageTool(why: []const u8, commands: []const []const u8) u8 {
+    cli.err("eb-local: {s}. The command that would have run:\n", .{why});
+    for (commands) |cmd| cli.err("  {s}\n", .{cmd});
+    return 2;
+}
+
+/// `--explain`: the command, and the environment it gets.
+fn explainForward(c: Ctx, what: []const u8, st: StageTool, commands: []const []const u8) u8 {
+    var out: std.ArrayList(u8) = .empty;
+    out.print(c.a, "# eb-local --explain {s}: the command it runs. Nothing was run.\n", .{what}) catch oom();
+    if (st.why.len > 0) out.print(c.a, "# {s}.\n", .{st.why}) catch oom();
+    out.appendSlice(c.a, "# The environment is the one eb-local was started with; it sets nothing.\n") catch oom();
+    for (commands) |cmd| out.print(c.a, "{s}\n", .{cmd}) catch oom();
+    return if (emit(out.items)) 0 else 1;
+}
+
+/// The coverage of the forwarder of `module` in the selected layer, from the
+/// consumers of its link and of its base copy, as `consumers` counts them.
+const ForwardCoverage = struct {
+    forwarder: providers.Forwarder,
+    coverage: providers.Coverage,
+};
+
+fn forwardCoverage(c: Ctx, st: providers.Stack, fp: ForwardPlace, module: []const u8) ?ForwardCoverage {
+    const a = c.a;
+    const entries = providers.gather(a, st, .{ .names = &.{module}, .target = fp.target }, false);
+    var unwritable: std.ArrayList([]const u8) = .empty;
+    const installed = providers.loadInstalled(a, st, fp.target, true, &unwritable);
+    warnUnwritable(unwritable.items);
+    const fwds = providers.listForwarders(a, st, fp.target);
+    for (entries) |e| for (e.providers, 0..) |pr, i| {
+        const f = pr.forwarder orelse continue;
+        if (pr.layer != fp.layer or !std.mem.eql(u8, pr.target, fp.target)) continue;
+        return .{ .forwarder = f, .coverage = coverageOf(a, installed, fwds, pr, i == 0, f) };
+    };
+    return null;
+}
+
+/// What the switch of a forwarder reaches.
+fn coverageOf(a: Allocator, installed: []const providers.Installed, fwds: []const providers.Forwarder, pr: providers.Provider, active: bool, f: providers.Forwarder) providers.Coverage {
+    const base_root = f.base_root orelse "";
+    const of_link = providers.consumersOf(a, installed, pr, active, null, fwds);
+    const base_pr: providers.Provider = .{ .layer = .base, .source = "", .tree = "", .target = f.target, .module = f.module, .root = base_root, .mtime = 0 };
+    const of_base = if (base_root.len > 0) providers.consumersOf(a, installed, base_pr, false, null, fwds) else &[_]providers.Consumer{};
+    return providers.coverage(a, of_link, of_base);
+}
+
+/// The recorded end condition of the forwarder of `module`, when the
+/// program's `forward --list --json` reports one. A version of the program
+/// without that listing gives none.
+fn recordedEndCondition(c: Ctx, program: []const u8, fp: ForwardPlace, module: []const u8) ?[]const u8 {
+    const a = c.a;
+    const r = proc.run(a, program, &.{ program, "forward", "--list", "--json", "--software", fp.software, "--modules", fp.modules }, c.envp, .{ .stdout_limit = 4 << 20, .timeout_ms = 60_000 }) catch return null;
+    if (r.term.code() != 0) return null;
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, a, r.stdout, .{}) catch return null;
+    const list: []const std.json.Value = switch (doc) {
+        .array => |arr| arr.items,
+        .object => |obj| if (obj.get("forwarders")) |fw| switch (fw) {
+            .array => |arr| arr.items,
+            else => return null,
+        } else return null,
+        else => return null,
+    };
+    for (list) |item| {
+        const obj = switch (item) {
+            .object => |o| o,
+            else => continue,
+        };
+        const m = switch (obj.get("module") orelse continue) {
+            .string => |t| t,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, m, module)) continue;
+        return switch (obj.get("end_condition") orelse return null) {
+            .string => |t| if (t.len > 0) t else null,
+            else => null,
+        };
+    }
+    return null;
+}
+
+/// The coverage line and, when the program recorded one, the end condition,
+/// before a switch. With `--json` they go to standard error, so standard
+/// output stays the document of the program.
+fn sayCoverage(c: Ctx, fp: ForwardPlace, module: []const u8, cov: ForwardCoverage, program: ?[]const u8, json: bool) void {
+    const text = coverageText(c.a, cov.forwarder.link, cov.coverage);
+    if (json) cli.err("{s}", .{text}) else say("{s}", .{std.mem.trimEnd(u8, text, "\n")});
+    if (program) |t| if (recordedEndCondition(c, t, fp, module)) |e| {
+        if (json) cli.err("End condition recorded for {s}: {s}\n", .{ module, e }) else say("End condition recorded for {s}: {s}", .{ module, e });
+    };
+}
+
+fn validForwardModule(x: []const u8) bool {
+    return config.validModule(x) and std.mem.indexOfScalar(u8, x, '/') != null and !std.mem.endsWith(u8, x, "/");
+}
+
+/// What `adopt` finds at the live path of a module.
+const LiveState = union(enum) {
+    missing,
+    forwarder: providers.Forwarder,
+    directory,
+    other,
+};
+
+fn liveState(c: Ctx, st: providers.Stack, fp: ForwardPlace, module: []const u8) LiveState {
+    if (providers.forwarderAt(c.a, st, fp.tree, fp.target, fp.version, fp.layer, module)) |f| return .{ .forwarder = f };
+    const sx = fsx.statAt(fsx.cwd, fp.live(c.a, module), false) catch return .missing;
+    return if (sx.isDir()) .directory else .other;
+}
+
+/// The reason the base cannot be forwarded to, or null.
+fn baseLacks(c: Ctx, fp: ForwardPlace, module: []const u8) ?[]const u8 {
+    const dir = fp.base(c.a, module);
+    if (!isDir(dir)) return str(c.a, "the base stack does not provide {s} for CPU target {s}: {s} is not a directory", .{ module, fp.target, dir });
+    const file = fp.baseModuleFile(c.a, module);
+    if (!isFile(file)) return str(c.a, "the base stack does not provide {s} for CPU target {s}: its module file {s} does not exist", .{ module, fp.target, file });
+    return null;
+}
+
+fn cmdAdopt(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
+    const a = c.a;
+    const p = place(c, s);
+    const target = forwardTarget(c, o.target);
+    const fp = forwardPlace(c, p, target);
+    const st = providerStackFor(c, p, &.{}, target);
+    const esr = stageTool(c, s);
+    if (o.all_listed) return adoptAllListed(c, s, g, o, p, fp, st, esr);
+    const module = o.module orelse die("adopt takes NAME/VERSION, or --all-listed", .{});
+    if (baseLacks(c, fp, module)) |why| die("{s}; nothing was changed.", .{why});
+    switch (liveState(c, st, fp, module)) {
+        .missing => {},
+        .forwarder => |f| die("{s} [{s}] in {s} is already a forwarder: {s} leads to {s}; nothing was changed.", .{ module, target, fp.prefix, f.link, f.resolved }),
+        .directory => die("{s} [{s}] in {s} is a real directory, {s}, not a forwarder. A name is adopted before anything is installed under it. A directory is converted in a drained window, with its users stopped, by the {s} option --convert-directory; nothing was changed.", .{ module, target, fp.prefix, fp.live(a, module), stage_tool }),
+        .other => die("{s} is neither missing, a directory nor a link; nothing was changed.", .{fp.live(a, module)}),
+    }
+    const reason = o.reason orelse str(a, "adopted from the base stack for CPU target {s} by eb-local adopt", .{target});
+    const argv = forwardArgv(a, esr.path, fp, module, o, g.json_out, reason);
+    const text = commandText(a, argv);
+    if (o.explain) return explainForward(c, "adopt", esr, &.{text});
+    if (esr.why.len > 0) return missingStageTool(esr.why, &.{text});
+    makeForwardTrees(c, p, fp, o.dry_run);
+    return stop(runAttached(a, argv, c.envp));
+}
+
+/// The directories `forward` writes into. It makes none of its own, and a
+/// layer that has installed nothing for a target has neither.
+fn makeForwardTrees(c: Ctx, p: Place, fp: ForwardPlace, dry_run: bool) void {
+    if (dry_run) return;
+    _ = linux.syscall1(.umask, buildUmask(p));
+    for ([_][]const u8{ fp.software, str(c.a, "{s}/all", .{fp.modules}) }) |dir| {
+        common.atomic.makedirs(dir) catch |e| die("cannot make {s} ({s})", .{ dir, storage.describeError(e) });
+    }
+}
+
+/// Whether a tree of the prefix binds to `base_root`, or names `module`.
+fn prefixUses(installed: []const providers.Installed, fp: ForwardPlace, base_root: []const u8, module: []const u8) bool {
+    for (installed) |inst| {
+        if (!std.mem.eql(u8, inst.target, fp.target) or !storage.under(inst.root, fp.prefix)) continue;
+        for (inst.binds) |b| {
+            if (b.root) |r| {
+                if (std.mem.eql(u8, r, base_root)) return true;
+            } else if (std.mem.eql(u8, b.module, module)) return true;
+        }
+    }
+    return false;
+}
+
+/// `adopt --all-listed`: each module of the base that `forwarders.names`
+/// lists, that a tree of the prefix uses or that an entry names exactly.
+fn adoptAllListed(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts, p: Place, fp: ForwardPlace, st: providers.Stack, esr: StageTool) u8 {
+    const a = c.a;
+    if (o.module != null) die("adopt takes NAME/VERSION or --all-listed, not both", .{});
+    const names = s.forwarders_names.value;
+    if (names.len == 0) die("adopt --all-listed reads forwarders.names [{s}], which lists nothing", .{s.forwarders_names.from});
+    var unwritable: std.ArrayList([]const u8) = .empty;
+    const installed = providers.loadInstalled(a, st, fp.target, true, &unwritable);
+    warnUnwritable(unwritable.items);
+    var chosen: std.ArrayList([]const u8) = .empty;
+    for (names) |entry| {
+        const slash = std.mem.indexOfScalar(u8, entry, '/');
+        const name = if (slash) |i| entry[0..i] else entry;
+        for (providers.baseModulesOf(a, st, fp.version, fp.target, name)) |module| {
+            if (!config.forwardMatches(entry, module)) continue;
+            var seen = false;
+            for (chosen.items) |m| if (std.mem.eql(u8, m, module)) {
+                seen = true;
+            };
+            if (seen) continue;
+            const exact = std.mem.eql(u8, entry, module);
+            if (exact or prefixUses(installed, fp, fp.base(a, module), module)) chosen.append(a, module) catch oom();
+        }
+    }
+    if (chosen.items.len == 0) {
+        say("eb-local: no module that forwarders.names lists is used by a tree of {s} for {s}, or named there as NAME/VERSION; nothing to adopt.", .{ fp.prefix, fp.target });
+        return 0;
+    }
+    var commands: std.ArrayList([]const u8) = .empty;
+    var todo: std.ArrayList([]const u8) = .empty;
+    var plain = o;
+    plain.dry_run = false;
+    for (chosen.items) |module| {
+        const reason = o.reason orelse str(a, "adopted from the base stack for CPU target {s} by eb-local adopt", .{fp.target});
+        const text = commandText(a, forwardArgv(a, esr.path, fp, module, plain, g.json_out, reason));
+        if (baseLacks(c, fp, module)) |why| {
+            say("# {s}: {s}", .{ module, why });
+            continue;
+        }
+        switch (liveState(c, st, fp, module)) {
+            .missing => {},
+            .forwarder => |f| {
+                say("# {s}: already a forwarder, {s} leads to {s}", .{ module, f.link, f.resolved });
+                continue;
+            },
+            .directory, .other => {
+                say("# {s}: {s} is a real directory; a name is adopted before anything is installed under it", .{ module, fp.live(a, module) });
+                continue;
+            },
+        }
+        todo.append(a, module) catch oom();
+        commands.append(a, text) catch oom();
+    }
+    if (o.dry_run or o.explain) {
+        if (o.explain) return explainForward(c, "adopt --all-listed", esr, commands.items);
+        for (commands.items) |cmd| say("{s}", .{cmd});
+        return 0;
+    }
+    if (esr.why.len > 0) return missingStageTool(esr.why, commands.items);
+    makeForwardTrees(c, p, fp, false);
+    var status: u8 = 0;
+    for (todo.items) |module| {
+        const reason = o.reason orelse str(a, "adopted from the base stack for CPU target {s} by eb-local adopt", .{fp.target});
+        const rc = stop(runAttached(a, forwardArgv(a, esr.path, fp, module, plain, g.json_out, reason), c.envp));
+        if (rc == 0) say("eb-local: adopted {s} [{s}]", .{ module, fp.target }) else {
+            say("eb-local: adopt of {s} [{s}] failed with status {d}", .{ module, fp.target, rc });
+            status = rc;
+        }
+    }
+    return status;
+}
+
+fn cmdGiveback(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
+    const a = c.a;
+    const p = place(c, s);
+    const module = o.module orelse die("giveback takes NAME/VERSION", .{});
+    const target = forwardTarget(c, o.target);
+    const fp = forwardPlace(c, p, target);
+    const st = providerStackFor(c, p, &.{}, target);
+    const esr = stageTool(c, s);
+    if (baseLacks(c, fp, module)) |why| die("{s}; nothing was changed.", .{why});
+    switch (liveState(c, st, fp, module)) {
+        .forwarder => {},
+        .missing => die("{s} [{s}] in {s} is not a forwarder: {s} does not exist; there is nothing to give back.", .{ module, target, fp.prefix, fp.live(a, module) }),
+        .directory, .other => die("{s} [{s}] in {s} is not a forwarder: {s} is a real directory; there is nothing to give back.", .{ module, target, fp.prefix, fp.live(a, module) }),
+    }
+    const reason = o.reason orelse str(a, "given back to the base stack for CPU target {s} by eb-local giveback", .{target});
+    const argv = forwardArgv(a, esr.path, fp, module, o, g.json_out, reason);
+    const text = commandText(a, argv);
+    if (o.explain) return explainForward(c, "giveback", esr, &.{text});
+    if (forwardCoverage(c, st, fp, module)) |cov| sayCoverage(c, fp, module, cov, if (esr.why.len == 0) esr.path else null, g.json_out);
+    if (esr.why.len > 0) return missingStageTool(esr.why, &.{text});
+    return stop(runAttached(a, argv, c.envp));
+}
+
+/// NAME/VERSION of the module an easyconfig installs, from the plan `eb -D`
+/// prints through `eb-local eb`: the entry whose easyconfig has the file name
+/// given, else the last one.
+fn moduleOfEasyconfig(c: Ctx, s: config.Settings, g: Global, p: Place, ec: []const u8) []const u8 {
+    const a = c.a;
+    var self_buf: [sys.path_max]u8 = undefined;
+    const self = a.dupe(u8, selfExe(&self_buf) orelse die("cannot find this program's own path", .{})) catch oom();
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.append(a, self) catch oom();
+    if (g.config_file) |f| argv.appendSlice(a, &.{ "--config", storage.canonical(a, f, c.cwd) catch oom() }) catch oom();
+    if (s.profile) |pr| argv.appendSlice(a, &.{ "--profile", pr }) catch oom();
+    if (p.project) argv.appendSlice(a, &.{ "--project", p.prefix }) catch oom();
+    argv.appendSlice(a, &.{ "eb", "--", "-D", ec }) catch oom();
+    const r = proc.run(a, self, argv.items, c.envp, .{ .stdout_limit = 64 << 20, .stderr_limit = 8192, .timeout_ms = 600_000 }) catch |e|
+        die("cannot ask eb for the module of {s} ({s}); nothing was run.", .{ ec, @errorName(e) });
+    if (r.term.code() != 0) die("eb -D {s} ended with status {d}, so the module it installs is unknown; nothing was run.\n{s}", .{ ec, r.term.code(), std.mem.trim(u8, r.stderr, "\n") });
+    const entries = plan_check.parse(a, r.stdout) catch oom();
+    if (entries.len == 0) die("eb -D {s} printed no module, so the module it installs is unknown; nothing was run.", .{ec});
+    const want = std.fs.path.basename(ec);
+    for (entries) |e| if (std.mem.eql(u8, std.fs.path.basename(e.spec), want)) return e.module;
+    return entries[entries.len - 1].module;
+}
+
+fn cmdTakeover(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
+    const a = c.a;
+    const ec = o.easyconfig orelse die("takeover takes one EASYCONFIG.eb", .{});
+    const p = place(c, s);
+    const esr = stageTool(c, s);
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.append(a, "run") catch oom();
+    if (o.run_id) |id| argv.appendSlice(a, &.{ "--run-id", id }) catch oom();
+    if (o.end_condition) |e| argv.appendSlice(a, &.{ "--end-condition", e }) catch oom();
+    if (o.dry_run) argv.append(a, "--dry-run") catch oom();
+    argv.appendSlice(a, o.extra) catch oom();
+    argv.appendSlice(a, &.{ "--", ec }) catch oom();
+    const tail = argv.items;
+    var replay_words: std.ArrayList([]const u8) = .empty;
+    replay_words.appendSlice(a, &.{ "takeover", ec }) catch oom();
+    if (o.run_id) |id| replay_words.appendSlice(a, &.{ "--run-id", id }) catch oom();
+    if (o.end_condition) |e| replay_words.appendSlice(a, &.{ "--end-condition", e }) catch oom();
+    if (o.dry_run) replay_words.append(a, "--dry-run") catch oom();
+    if (o.extra.len > 0) {
+        replay_words.append(a, "--") catch oom();
+        replay_words.appendSlice(a, o.extra) catch oom();
+    }
+    var g2 = g;
+    g2.run_tool = esr.path;
+    g2.run_replay = replay_words.items;
+    if (o.explain) {
+        if (esr.why.len > 0) cli.err("eb-local: {s}\n", .{esr.why});
+        return explainBuild(c, s, g2, tail, null);
+    }
+    const target = forwardTarget(c, null);
+    const fp = forwardPlace(c, p, target);
+    const st = providerStackFor(c, p, &.{}, target);
+    const module = moduleOfEasyconfig(c, s, g, p, ec);
+    switch (liveState(c, st, fp, module)) {
+        .forwarder => {},
+        else => die("{s} [{s}] in {s} is not a forwarder, so there is nothing to take over. Adopt it first, before anything is installed under it: eb-local adopt {s}; nothing was run.", .{ module, target, fp.prefix, module }),
+    }
+    if (forwardCoverage(c, st, fp, module)) |cov| sayCoverage(c, fp, module, cov, null, false);
+    if (esr.why.len > 0) {
+        var shown: std.ArrayList([]const u8) = .empty;
+        shown.append(a, esr.path) catch oom();
+        shown.appendSlice(a, tail) catch oom();
+        return missingStageTool(esr.why, &.{commandText(a, shown.items)});
+    }
+    return cmdBuild(c, s, g2, tail);
 }
 
 /// The shadows of the selected prefix, from directory listings and one `stat`
@@ -8413,7 +8920,7 @@ fn jobCommand(c: Ctx, s: config.Settings, g: Global, p: Place, args: []const []c
     var line: std.ArrayList([]const u8) = .empty;
     line.appendSlice(a, &.{ "exec", qSingleLine(a, self) }) catch oom();
     appendConfigurationOptions(c, s, g, p, &line);
-    for (args) |x| line.append(a, qSingleLine(a, x)) catch oom();
+    for (if (g.run_tool != null) g.run_replay else args) |x| line.append(a, qSingleLine(a, x)) catch oom();
     return std.mem.join(a, " ", line.items) catch oom();
 }
 
@@ -9595,7 +10102,7 @@ fn cmdRestore(c: Ctx, s: config.Settings, modules: []const []const u8, dry_run: 
 
 // ---- entry ----------------------------------------------------------------
 
-const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure, providers, consumers };
+const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure, providers, consumers, adopt, takeover, giveback };
 
 /// The command a word names, other than the default build.
 fn subcommand(word: []const u8) ?Command {
@@ -9767,6 +10274,9 @@ fn runMain(init: std.process.Init) u8 {
     var doctor_workspace: ?[]const u8 = null;
     var list_missing = false;
     var prov: ProvOpts = .{};
+    var fwd: ForwardOpts = .{};
+    var fwd_extra: std.ArrayList([]const u8) = .empty;
+    var fwd_passthrough = false;
     var overlay_action: []const u8 = "";
     var overlay_materialize: recipe_overlay.MaterializeOptions = .{};
     var overlay_eb_stack: []const u8 = "";
@@ -9798,6 +10308,10 @@ fn runMain(init: std.process.Init) u8 {
             // eb's own --help, and any option eb-local also knows, is eb's.
             for (args[i..]) |arg| rest.append(a, arg) catch oom();
             break;
+        }
+        if (command == .takeover and fwd_passthrough) {
+            fwd_extra.append(a, x) catch oom();
+            continue;
         }
         if (command == .overlay and overlay_passthrough) {
             overlay_forward.append(a, x) catch oom();
@@ -10190,6 +10704,42 @@ fn runMain(init: std.process.Init) u8 {
                     g.json_out = true;
                 } else die("clean does not know '{s}'", .{x});
             },
+            .adopt, .takeover, .giveback => {
+                if (std.mem.eql(u8, x, "--dry-run")) {
+                    fwd.dry_run = true;
+                } else if (std.mem.eql(u8, x, "--explain")) {
+                    fwd.explain = true;
+                } else if (command != .takeover and std.mem.eql(u8, x, "--json")) {
+                    g.json_out = true;
+                } else if (command != .takeover and (std.mem.eql(u8, x, "--reason") or joined(x, "--reason") != null)) {
+                    if (fwd.reason != null) die("{s} takes one --reason", .{@tagName(command)});
+                    fwd.reason = if (joined(x, "--reason")) |v| v else value(args, &i, "--reason");
+                } else if (command != .giveback and (std.mem.eql(u8, x, "--end-condition") or joined(x, "--end-condition") != null)) {
+                    if (fwd.end_condition != null) die("{s} takes one --end-condition", .{@tagName(command)});
+                    fwd.end_condition = if (joined(x, "--end-condition")) |v| v else value(args, &i, "--end-condition");
+                } else if (command == .takeover and (std.mem.eql(u8, x, "--run-id") or joined(x, "--run-id") != null)) {
+                    if (fwd.run_id != null) die("takeover takes one --run-id", .{});
+                    fwd.run_id = if (joined(x, "--run-id")) |v| v else value(args, &i, "--run-id");
+                } else if (command != .takeover and (std.mem.eql(u8, x, "--target") or joined(x, "--target") != null)) {
+                    if (fwd.target != null) die("{s} takes one --target", .{@tagName(command)});
+                    fwd.target = if (joined(x, "--target")) |v| v else value(args, &i, "--target");
+                } else if (command == .adopt and std.mem.eql(u8, x, "--all-listed")) {
+                    fwd.all_listed = true;
+                } else if (command == .giveback and std.mem.eql(u8, x, "--expect-lib-change")) {
+                    fwd.expect_lib_change = true;
+                } else if (command == .takeover and std.mem.eql(u8, x, "--")) {
+                    fwd_passthrough = true;
+                } else if (x.len > 0 and x[0] == '-') {
+                    die("{s} does not know '{s}'", .{ @tagName(command), x });
+                } else if (command == .takeover) {
+                    if (fwd.easyconfig != null) die("takeover takes one EASYCONFIG.eb; got '{s}' after '{s}'", .{ x, fwd.easyconfig.? });
+                    fwd.easyconfig = x;
+                } else {
+                    if (!validForwardModule(x)) die("{s} takes NAME/VERSION; got '{s}'", .{ @tagName(command), x });
+                    if (fwd.module != null) die("{s} takes one NAME/VERSION", .{@tagName(command)});
+                    fwd.module = x;
+                }
+            },
             .providers, .consumers => {
                 if (std.mem.eql(u8, x, "--json")) {
                     g.json_out = true;
@@ -10358,6 +10908,12 @@ fn runMain(init: std.process.Init) u8 {
             if (rest.items.len != 1) die("consumers takes one NAME/VERSION", .{});
             break :blk cmdConsumers(c, s, g, rest.items[0], prov);
         },
+        .adopt => cmdAdopt(c, s, g, fwd),
+        .giveback => cmdGiveback(c, s, g, fwd),
+        .takeover => blk: {
+            fwd.extra = fwd_extra.items;
+            break :blk cmdTakeover(c, s, g, fwd);
+        },
         .restore => cmdRestore(c, s, rest.items, uninstall.dry_run),
         .list => blk: {
             if (list_missing and g.json_out) die("list takes --missing or --json, not both", .{});
@@ -10483,6 +11039,7 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
         env.put(kv[0], kv[1]) catch oom();
         exports.append(c.a, kv) catch oom();
     };
+    _ = env.swapRemove("EB_LOCAL_RUN_TOOL");
     _ = env.swapRemove("EB_LOCAL_PLAN_CHECK");
     if (planCheckPath(c.a)) |exe| {
         env.put("EB_LOCAL_PLAN_CHECK", exe) catch oom();

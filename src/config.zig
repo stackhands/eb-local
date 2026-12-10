@@ -151,6 +151,9 @@ pub const Settings = struct {
     forwarders_names: Setting([]const []const u8) = .{ .value = &.{} },
     /// `[forwarders] missing`: how a listed module without a forwarder is reported.
     forwarders_missing: Setting(ForwardMissing) = .{ .value = .warn },
+    /// `[tools] eb_staged_rebuild`: the eb-staged-rebuild program that `adopt`,
+    /// `takeover` and `giveback` run. Empty uses the first on PATH.
+    tools_eb_staged_rebuild: Setting([]const u8) = .{ .value = "" },
     logs_older_than_days: Setting(u32) = .{ .value = 30 },
     storage_mode: Setting(StorageMode) = .{ .value = .auto },
     node_local_root: Setting([]const u8) = .{ .value = "" },
@@ -724,6 +727,16 @@ const Loader = struct {
                         l.s.forwarders_missing = .{ .value = m, .from = ff };
                     } else return l.fail("{s}:{d}: unknown key forwarders.{s}", .{ src.path, f.line, f.key });
                 }
+            } else if (std.mem.eql(u8, k, "tools")) {
+                const sub = try l.table(src, e, "tools");
+                for (sub.entries.items) |*f| {
+                    const ff = try l.where(src, f.line, profile);
+                    if (std.mem.eql(u8, f.key, "eb_staged_rebuild")) {
+                        const v = try l.string(src, f, "tools.eb_staged_rebuild");
+                        if (v.len > 0 and !validAbsolute(v)) return l.fail("{s}:{d}: tools.eb_staged_rebuild must be an absolute path", .{ src.path, f.line });
+                        l.s.tools_eb_staged_rebuild = .{ .value = v, .from = ff };
+                    } else return l.fail("{s}:{d}: unknown key tools.{s}", .{ src.path, f.line, f.key });
+                }
             } else if (std.mem.eql(u8, k, "nimvault")) {
                 const sub = try l.table(src, e, "nimvault");
                 for (sub.entries.items) |*f| {
@@ -1025,6 +1038,10 @@ pub fn load(
         s.logs_older_than_days = .{ .value = n, .from = "environment EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS" };
     };
 
+    if (env.get("EB_LOCAL_TOOLS_EB_STAGED_REBUILD")) |v| {
+        if (v.len > 0 and !validAbsolute(v)) return l.fail("EB_LOCAL_TOOLS_EB_STAGED_REBUILD must be an absolute path", .{});
+        s.tools_eb_staged_rebuild = .{ .value = v, .from = "environment EB_LOCAL_TOOLS_EB_STAGED_REBUILD" };
+    }
     if (env.get("EB_LOCAL_NIMVAULT_PROGRAM")) |v| {
         if (v.len > 0 and !validAbsolute(v)) return l.fail("EB_LOCAL_NIMVAULT_PROGRAM must be an absolute path", .{});
         s.nimvault_program = .{ .value = v, .from = "environment EB_LOCAL_NIMVAULT_PROGRAM" };
@@ -1313,12 +1330,12 @@ test "an empty variable empties a setting that may be empty and is ignored by on
     defer t.deinit();
     const sources = [_]Source{
         .{ .path = "/etc/eb-local/config.toml", .text = site_text, .layer = .site },
-        .{ .path = "u.toml", .text = "[nimvault]\nprogram = \"/opt/nimvault/bin/nimvault\"\nvault = \"~/vault\"\n", .layer = .user },
+        .{ .path = "u.toml", .text = "[nimvault]\nprogram = \"/opt/nimvault/bin/nimvault\"\nvault = \"~/vault\"\n[tools]\neb_staged_rebuild = \"/opt/esr/bin/eb-staged-rebuild\"\n", .layer = .user },
     };
     for ([_][]const u8{
-        "EB_LOCAL_DEV_MODULES",    "EB_LOCAL_BUILD_ALLOCATION_HINT", "EB_LOCAL_NIMVAULT_PROGRAM",
-        "EB_LOCAL_NIMVAULT_VAULT", "EB_LOCAL_PREFIX",                "EB_LOCAL_STACK_MODULE",
-        "EB_LOCAL_CLEAN_TRASH",
+        "EB_LOCAL_DEV_MODULES",    "EB_LOCAL_BUILD_ALLOCATION_HINT",   "EB_LOCAL_NIMVAULT_PROGRAM",
+        "EB_LOCAL_NIMVAULT_VAULT", "EB_LOCAL_PREFIX",                  "EB_LOCAL_STACK_MODULE",
+        "EB_LOCAL_CLEAN_TRASH",    "EB_LOCAL_TOOLS_EB_STAGED_REBUILD",
     }) |name| try t.env.put(name, "");
     const s = try t.load(&sources, .{ .profile = "gpu" });
     try std.testing.expectEqual(@as(usize, 0), s.dev_modules.value.len);
@@ -1327,9 +1344,32 @@ test "an empty variable empties a setting that may be empty and is ignored by on
     try std.testing.expectEqualStrings("environment EB_LOCAL_BUILD_ALLOCATION_HINT", s.allocation_hint.from);
     try std.testing.expectEqualStrings("", s.nimvault_program.value);
     try std.testing.expectEqualStrings("", s.nimvault_vault.value);
+    try std.testing.expectEqualStrings("", s.tools_eb_staged_rebuild.value);
     try std.testing.expectEqualStrings("~/eessi", s.prefix.value);
     try std.testing.expectEqualStrings("EESSI/2026.06", s.stack_module.value);
     try std.testing.expectEqual(Trash.auto, s.trash.value);
+}
+
+test "tools.eb_staged_rebuild is an absolute path, layered and set by the environment" {
+    var t = Fixture.init();
+    defer t.deinit();
+    const bare = try t.load(&.{}, .{});
+    try std.testing.expectEqualStrings("", bare.tools_eb_staged_rebuild.value);
+    const user = [_]Source{.{ .path = "u.toml", .text = "[tools]\neb_staged_rebuild = \"/opt/esr/bin/eb-staged-rebuild\"\n", .layer = .user }};
+    var s = try t.load(&user, .{});
+    try std.testing.expectEqualStrings("/opt/esr/bin/eb-staged-rebuild", s.tools_eb_staged_rebuild.value);
+    try std.testing.expectEqualStrings("user u.toml:2", s.tools_eb_staged_rebuild.from);
+    try t.env.put("EB_LOCAL_TOOLS_EB_STAGED_REBUILD", "/usr/local/bin/eb-staged-rebuild");
+    s = try t.load(&user, .{});
+    try std.testing.expectEqualStrings("/usr/local/bin/eb-staged-rebuild", s.tools_eb_staged_rebuild.value);
+    try std.testing.expectEqualStrings("environment EB_LOCAL_TOOLS_EB_STAGED_REBUILD", s.tools_eb_staged_rebuild.from);
+    try t.env.put("EB_LOCAL_TOOLS_EB_STAGED_REBUILD", "relative/tool");
+    var d: Diagnostic = .{};
+    try std.testing.expectError(error.Invalid, config_load(t.arena.allocator(), &user, &t.env, .{}, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.message, "EB_LOCAL_TOOLS_EB_STAGED_REBUILD must be an absolute path") != null);
+    try t.env.put("EB_LOCAL_TOOLS_EB_STAGED_REBUILD", "");
+    try t.refuse(&.{.{ .path = "u.toml", .text = "[tools]\neb_staged_rebuild = \"eb-staged-rebuild\"\n", .layer = .user }}, "u.toml:2: tools.eb_staged_rebuild must be an absolute path");
+    try t.refuse(&.{.{ .path = "u.toml", .text = "[tools]\nother = 1\n", .layer = .user }}, "unknown key tools.other");
 }
 
 test "refusals" {
