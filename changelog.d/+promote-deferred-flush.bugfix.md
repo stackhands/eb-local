@@ -1,1 +1,0 @@
-Promote relocates its private staging tree with one flush at the end and one seal per read-only directory, instead of flushing and sealing around every rewritten or deleted file. On GPFS each flush costs about a second, and promoting a closure of a few thousand files spent most of an hour in them.

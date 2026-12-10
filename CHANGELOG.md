@@ -2,6 +2,28 @@
 
 <!-- towncrier release notes start -->
 
+## 3.9.0 (2026-12-10)
+
+### Features
+
+- A build writes `easybuild/eb-local-bindings.json` in each tree it installs: the providers the tree points at, by kind and count, in a deterministic order. A failure to write it is a warning and the build still succeeds.
+- `eb-local providers` lists every provider of a module across the user-prefix, project, site and EESSI base layers, with the active one marked, and `eb-local consumers NAME/VERSION` lists the installed trees that bind to it by `rpath`, `needed`, `interp`, `shebang`, `text`, by module name or by recipe only, with `--kind`, `--provider`, `--prefix` and `--json`. Trees without a current record are scanned once and cached under `<prefix>/.eb-local/bindings/`.
+- `eb-local uninstall` refuses, and names the trees, when an installed tree in the prefix or a `--prefix` binds by path to a module it would remove; `--force-with-consumers` removes it anyway.
+- `env`, `dev` and `doctor` report modules in the prefix that hide the same `NAME/VERSION` in a lower layer, and name those whose lower copy is newer. `[env] shadows` (`EB_LOCAL_ENV_SHADOWS`) is `ignore`, `warn` (the default) or `fail`. The check reads directory listings and stats module files; it opens no tree.
+
+### Fixes
+
+- Promote moves a read-only installation (EasyBuild leaves installs read-only) into the project tree. Moving a directory to another parent needs write permission on the directory itself, so promote failed with AccessDenied; the directory is now made owner-writable for the move and sealed again after it.
+- Promote no longer fails with EPERM while relocating a read-only tree on GPFS: zig-common records no access list for a directory whose NFSv4 ACL GPFS answers only as a view of the mode.
+- Promote relocates its private staging tree with one flush at the end and one seal per read-only directory, instead of flushing and sealing around every rewritten or deleted file. On GPFS each flush costs about a second, and promoting a closure of a few thousand files spent most of an hour in them.
+- `--cpu-target` before a command other than a recipe or `submit` is refused with status 2; `eb-local --cpu-target zen4 eb ...` and `... env` ran on the machine's own CPU with no message. `--mask`, `--mask-allow-archspec-mismatch` and `--no-audit` without `--cpu-target` are refused too, where the build was native and unaudited. `doctor --cpu-target` no longer ends with `Nothing above stops a build` after it has said the target cannot be built, and its refusal no longer repeats `cannot present TARGET here`. `eb-local build RECIPE.eb` is refused with the right form, where the word `build` went to EasyBuild as an easyconfig. `closure export` says an option needs a value where it said the option was unknown.
+
+### Documentation
+
+- Every page carries a meta description taken from its first paragraph, and the landing-page strip and keyboard focus rings are readable in the dark theme.
+- New explanation "Providers, consumers and shadows", how-to "See what binds to a module before you remove or replace it", and reference "The bindings record".
+
+
 ## 3.8.3 (2026-12-10)
 
 ### Fixes
