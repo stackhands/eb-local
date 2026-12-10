@@ -2,6 +2,22 @@
 
 <!-- towncrier release notes start -->
 
+## 3.10.0 (2026-12-10)
+
+### Features
+
+- A build and `eb-local eb` extend EasyBuild's run-path filter, `EASYBUILD_RPATH_FILTER`, with `<base root>/.*` for each forwarded module whose target is the base or a generation adopted from it, so a consumer records the local path whatever order a library's own config files put the directories in. A value already set is extended, never replaced; with none set the value starts with `/lib.*,/usr.*`. `--explain` shows it. A build and `eb-local eb` stop with status 2, building nothing, when the install directory of an easyconfig they would build is a symbolic link, because EasyBuild would clean the tree behind the link; a forwarded name is rebuilt with the staged-rebuild tool. After a build, a symbolic link below `software/` is no longer taken for something the build installed.
+- `eb-local providers` and `consumers` understand forwarders, modules whose `software/NAME/VERSION` is a symbolic link to the base tree or to a hidden generation of the same tree. A forwarder shows as `forwarder -> TARGET` with the layer of the target; `--json` carries `forwarder` with `link`, `target` and `target_kind`. `consumers` adds a `bypasses the forwarder` group for trees that bind to the base copy by path and do not load it through the link, and ends with a coverage line: trees that load it through the forwarder, bind to the base copy directly, follow the name only or have it compiled in, plus a note that plugin consumers are not determined. `--json` carries the counts as `coverage`. `doctor` warns for a forwarder with a missing target, a target that is neither the base nor a generation of the same tree, a module file that is missing or names another root, a name forwarded in one CPU target tree and not in another that has installs, and a tree that bypasses a forwarder.
+
+### Fixes
+
+- `eb-local consumers` attributes a `needed` library to the first run-path directory that holds it, as the loader does. A directory outside every provider that holds the soname now ends the search, so the library is no longer attributed to a provider listed after it.
+
+### Documentation
+
+- The explanation "Providers, consumers and shadows" has a section "Forwarders": what one is, why the local path gets recorded, the bypass through a library's own config files and the filter that closes it, why a linked install directory is never built into, and what coverage means and leaves open. The how-to "See what binds to a module before you remove or replace it" reads the coverage before a switch, and the command and environment references list the new output, the filter and the refusal.
+
+
 ## 3.9.0 (2026-12-10)
 
 ### Features
