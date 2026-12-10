@@ -3389,6 +3389,9 @@ fn cmdConfig(c: Ctx, s: config.Settings, check: bool, json: bool) u8 {
     row(&settings, a, json, "doctor.mpi_transports", if (transports.len == 0) "(none)" else transports, s.mpi_transports.from);
     row(&settings, a, json, "clean.trash", @tagName(s.trash.value), s.trash.from);
     row(&settings, a, json, "env.shadows", @tagName(s.env_shadows.value), s.env_shadows.from);
+    const forwarded = std.mem.join(a, " ", s.forwarders_names.value) catch oom();
+    row(&settings, a, json, "forwarders.names", if (forwarded.len == 0) "(none)" else forwarded, s.forwarders_names.from);
+    row(&settings, a, json, "forwarders.missing", @tagName(s.forwarders_missing.value), s.forwarders_missing.from);
     row(&settings, a, json, "clean.logs_older_than_days", str(a, "{d}", .{s.logs_older_than_days.value}), s.logs_older_than_days.from);
     row(&settings, a, json, "nimvault.program", if (s.nimvault_program.value.len == 0) "(nimvault on PATH)" else s.nimvault_program.value, s.nimvault_program.from);
     row(&settings, a, json, "nimvault.vault", if (s.nimvault_vault.value.len == 0) "(nimvault finds it)" else s.nimvault_vault.value, s.nimvault_vault.from);
@@ -3497,6 +3500,8 @@ fn cmdConfigEnv(c: Ctx, s: config.Settings) u8 {
     line(a, &out, "EB_LOCAL_BUILD_ALLOCATION_HINT", s.allocation_hint.value);
     line(a, &out, "EB_LOCAL_CLEAN_TRASH", @tagName(s.trash.value));
     line(a, &out, "EB_LOCAL_ENV_SHADOWS", @tagName(s.env_shadows.value));
+    line(a, &out, "EB_LOCAL_FORWARDERS_NAMES", std.mem.join(a, " ", s.forwarders_names.value) catch oom());
+    line(a, &out, "EB_LOCAL_FORWARDERS_MISSING", @tagName(s.forwarders_missing.value));
     line(a, &out, "EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS", str(a, "{d}", .{s.logs_older_than_days.value}));
     line(a, &out, "EB_LOCAL_NIMVAULT_PROGRAM", s.nimvault_program.value);
     line(a, &out, "EB_LOCAL_NIMVAULT_VAULT", s.nimvault_vault.value);
@@ -3588,6 +3593,10 @@ fn cmdConfigGet(c: Ctx, s: config.Settings, key: []const u8) u8 {
         return scalar(@tagName(s.trash.value));
     } else if (std.mem.eql(u8, key, "env.shadows")) {
         return scalar(@tagName(s.env_shadows.value));
+    } else if (std.mem.eql(u8, key, "forwarders.names")) {
+        return list(s.forwarders_names.value);
+    } else if (std.mem.eql(u8, key, "forwarders.missing")) {
+        return scalar(@tagName(s.forwarders_missing.value));
     } else if (std.mem.eql(u8, key, "clean.logs_older_than_days")) {
         return scalar(str(a, "{d}", .{s.logs_older_than_days.value}));
     } else if (std.mem.eql(u8, key, "nimvault.program")) {
@@ -6201,6 +6210,14 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
         out.appendSlice(a, "# A value EESSI-extend or the caller sets is kept and extended, never replaced.\n") catch oom();
         out.print(a, "export EB_LOCAL_RPATH_FILTER_ADD={s}\n", .{q(a, fwd_filter.add)}) catch oom();
     }
+    if (forwardPolicy(c, s, p)) |fp| {
+        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is {s} [{s}]: before eb runs, the script plans the build with eb -D\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, fp.missing, s.forwarders_missing.from }) catch oom();
+        out.appendSlice(a, "# and takes each module the plan marks x that the base provides for this CPU target, that a listed entry covers and that has no forwarder\n") catch oom();
+        out.appendSlice(a, "# in this prefix or below it. With fail the build stops with status 2; with warn it prints the list on stderr and goes on.\n") catch oom();
+        for (fp.pairs()) |kv| out.print(a, "export {s}={s}\n", .{ kv[0], q(a, kv[1]) }) catch oom();
+    } else if (s.forwarders_names.value.len > 0) {
+        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is ignore [{s}]: no plan is made for it.\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, s.forwarders_missing.from }) catch oom();
+    }
     if (mask_plan) |m| {
         out.print(a, "# --cpu-target {s}: the {s} route", .{ m.subdir, @tagName(m.route) }) catch oom();
         switch (m.route) {
@@ -6291,6 +6308,47 @@ fn forwarderFilter(c: Ctx, p: Place, cpu_target: ?[]const u8) ForwardFilter {
 /// EESSI-extend has loaded.
 fn filterValue(c: Ctx, f: ForwardFilter) []const u8 {
     return providers.rpathFilterValue(c.a, c.env.get("EASYBUILD_RPATH_FILTER"), f.add);
+}
+
+/// What the build script's forwarded-names check reads: the policy of
+/// `[forwarders]`, the base repository, and the target trees of the selected
+/// layer and the layers under it, colon separated. Null when the policy has
+/// no names or `missing` is `ignore`: the script then runs no plan for it.
+const ForwardPolicy = struct {
+    names: []const u8,
+    missing: []const u8,
+    repo: []const u8,
+    trees: []const u8,
+
+    fn pairs(self: ForwardPolicy) [4][2][]const u8 {
+        return .{
+            .{ "EB_LOCAL_FWDCHECK_NAMES", self.names },
+            .{ "EB_LOCAL_FWDCHECK_MISSING", self.missing },
+            .{ "EB_LOCAL_FWDCHECK_REPO", self.repo },
+            .{ "EB_LOCAL_FWDCHECK_TREES", self.trees },
+        };
+    }
+};
+
+const forward_policy_vars = [_][]const u8{ "EB_LOCAL_FWDCHECK_NAMES", "EB_LOCAL_FWDCHECK_MISSING", "EB_LOCAL_FWDCHECK_REPO", "EB_LOCAL_FWDCHECK_TREES" };
+
+fn forwardPolicy(c: Ctx, s: config.Settings, p: Place) ?ForwardPolicy {
+    if (s.forwarders_names.value.len == 0 or s.forwarders_missing.value == .ignore) return null;
+    const st = providerStackFor(c, p, &.{}, null);
+    const selected: providers.Layer = if (p.project) .project else .user;
+    var trees: std.ArrayList(u8) = .empty;
+    for (providers.trees(c.a, st, null)) |t| {
+        if (providers.layerRank(t.source.layer) < providers.layerRank(selected)) continue;
+        if (std.mem.indexOfScalar(u8, t.abs_root, ':') != null) continue;
+        if (trees.items.len > 0) trees.append(c.a, ':') catch oom();
+        trees.appendSlice(c.a, t.abs_root) catch oom();
+    }
+    return .{
+        .names = std.mem.join(c.a, " ", s.forwarders_names.value) catch oom(),
+        .missing = @tagName(s.forwarders_missing.value),
+        .repo = st.repo,
+        .trees = trees.items,
+    };
 }
 
 fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 {
@@ -6541,6 +6599,7 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
     _ = env.swapRemove("EB_LOCAL_SITE_TOOLCHAINS");
     _ = env.swapRemove("EB_LOCAL_VARIANT");
     _ = env.swapRemove("EB_LOCAL_VARIANT_BLOCK");
+    for (forward_policy_vars) |name| _ = env.swapRemove(name);
     for ([_][]const u8{ "EB_LOCAL_RPATH_FILTER_ADD", "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS" }) |name| _ = env.swapRemove(name);
     for (shell_startup) |name| _ = env.swapRemove(name);
     for (s.secrets.items) |sec| if (config.withheldSource(s, sec)) |name| {
@@ -6576,6 +6635,7 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         for (args) |x| if (std.mem.startsWith(u8, x, "--rpath-filter"))
             warn("{s} on the command line replaces the EASYBUILD_RPATH_FILTER above; consumers built now can record the base path of a forwarded module", .{x});
     }
+    if (forwardPolicy(c, s, p)) |fp| for (fp.pairs()) |kv| env.put(kv[0], kv[1]) catch oom();
     var wrap: []const []const u8 = &.{};
     if (mask_plan) |m| {
         switch (maskMaterialize(c, m, std.fs.path.join(a, &.{ work, "mask" }) catch oom())) {
@@ -7038,6 +7098,9 @@ const ProviderJson = struct {
     present: bool,
     consumers: usize,
     forwarder: ?ForwarderJson,
+    /// On the base copy of a module `forwarders.names` lists: `listed` with no
+    /// forwarder in the layers shown, `forwarded` with one. Null elsewhere.
+    forward_policy: ?[]const u8,
 };
 const ProvEntryJson = struct { module: []const u8, target: []const u8, providers: []const ProviderJson };
 const ProvReport = struct {
@@ -7071,8 +7134,14 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
     for (entries) |e| {
         var rows: std.ArrayList(ProviderJson) = .empty;
         out.print(a, "{s}  [{s}]\n", .{ e.module, if (e.target.len == 0) "site tree" else e.target }) catch oom();
+        const in_list = config.forwardEntryFor(s.forwarders_names.value, e.module) != null;
+        var has_forwarder = false;
+        for (e.providers) |pr| if (pr.forwarder != null) {
+            has_forwarder = true;
+        };
         for (e.providers, 0..) |pr, i| {
             const n = providers.consumersOf(a, installed, pr, i == 0, null, fwds).len;
+            const policy: ?[]const u8 = if (in_list and pr.layer == .base) (if (has_forwarder) "forwarded" else "listed") else null;
             rows.append(a, .{
                 .layer = @tagName(pr.layer),
                 .active = i == 0,
@@ -7083,9 +7152,11 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
                 .present = pr.present,
                 .consumers = n,
                 .forwarder = forwarderJson(pr.forwarder),
+                .forward_policy = policy,
             }) catch oom();
             out.print(a, "  {s} {s: <7} {s}  {d: >4} consumer(s)  {s}", .{ if (i == 0) "*" else " ", @tagName(pr.layer), providers.formatTime(a, pr.mtime), n, pr.root }) catch oom();
             if (pr.forwarder) |f| out.print(a, "  forwarder -> {s} ({s})", .{ f.resolved, providers.targetKindLabel(f.target_kind) }) catch oom();
+            if (policy) |pol| if (std.mem.eql(u8, pol, "listed")) out.appendSlice(a, "  [listed, not forwarded]") catch oom();
             out.append(a, '\n') catch oom();
         }
         json_entries.append(a, .{ .module = e.module, .target = e.target, .providers = rows.items }) catch oom();
@@ -7323,7 +7394,7 @@ fn doctorShadows(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), 
 /// trees that go around the ones that can. Directory listings and `readlink`
 /// find the forwarders; the bindings of the installed trees are read only when
 /// there is one.
-fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
+fn doctorForwarders(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
     const a = c.a;
     const st = providerStackFor(c, p, &.{}, null);
     const prefix = storage.canonical(a, p.prefix, c.cwd) catch return;
@@ -7333,7 +7404,8 @@ fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.Arra
     }
     var fwds: std.ArrayList(providers.Forwarder) = .empty;
     for (mine.items) |t| fwds.appendSlice(a, providers.forwardersOf(a, st, t)) catch oom();
-    if (fwds.items.len == 0) return;
+    const names_active = s.forwarders_names.value.len > 0 and s.forwarders_missing.value != .ignore;
+    if (fwds.items.len == 0 and !names_active) return;
     for (fwds.items) |f| {
         const where = if (f.target.len == 0) "site tree" else f.target;
         if (!f.target_present) {
@@ -7361,6 +7433,62 @@ fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.Arra
         for (installed) |inst| {
             if (!providers.bypasses(inst, f)) continue;
             note(a, out, lines, "warn", "{s} bypasses the forwarder for {s}: it records the base path {s}, so a switch of the forwarder does not reach it until it is rebuilt", .{ inst.root, f.module, base_root });
+        }
+    }
+    if (names_active) doctorForwardedNames(c, s, p, st, mine.items, installed, prefix, out, lines);
+}
+
+/// `[forwarders] names` against the CPU-target trees of the selected prefix
+/// that have installs. For each entry and tree: a name the base provides that
+/// some tree of the prefix binds to by path, with no forwarder (and no install
+/// of its own) in the prefix or the layers under it, is a warning; an entry
+/// that covers nothing the base provides for the target is noted, because a
+/// misspelt entry switches the policy off for that name.
+fn doctorForwardedNames(c: Ctx, s: config.Settings, p: Place, st: providers.Stack, mine: []const providers.Tree, installed: []const providers.Installed, prefix: []const u8, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
+    const a = c.a;
+    const selected: providers.Layer = if (p.project) .project else .user;
+    for (mine) |t| {
+        if (t.target.len == 0 or t.version.len == 0) continue;
+        if (!providers.treeHasInstalls(a, t.abs_root)) continue;
+        // A site tree is named by its path and carries no CPU target of its own,
+        // so the target is read off the end of the path.
+        const suffix = str(a, "/software/linux/{s}", .{t.target});
+        var below: std.ArrayList(providers.Tree) = .empty;
+        for (providers.trees(a, st, null)) |u| {
+            if (providers.layerRank(u.source.layer) < providers.layerRank(selected)) continue;
+            if (std.mem.eql(u8, u.target, t.target) or std.mem.endsWith(u8, u.abs_root, suffix)) below.append(a, u) catch oom();
+        }
+        for (s.forwarders_names.value) |entry| {
+            const slash = std.mem.indexOfScalar(u8, entry, '/');
+            const name = if (slash) |i| entry[0..i] else entry;
+            var matched = false;
+            for (providers.baseModulesOf(a, st, t.version, t.target, name)) |module| {
+                if (!config.forwardMatches(entry, module)) continue;
+                matched = true;
+                const base_root = str(a, "{s}/versions/{s}/software/linux/{s}/software/{s}", .{ st.repo, t.version, t.target, module });
+                var covered = false;
+                for (below.items) |u| {
+                    const at = str(a, "{s}/software/{s}", .{ u.abs_root, module });
+                    const sx = fsx.statAt(fsx.cwd, at, false) catch continue;
+                    if (sx.isLink() or sx.isDir()) covered = true;
+                }
+                if (covered) continue;
+                var n: usize = 0;
+                var first: []const u8 = "";
+                for (installed) |inst| {
+                    if (!std.mem.eql(u8, inst.target, t.target) or !storage.under(inst.root, prefix)) continue;
+                    for (inst.binds) |b| {
+                        const r = b.root orelse continue;
+                        if (!std.mem.eql(u8, r, base_root) or !providers.bindPath(b)) continue;
+                        if (n == 0) first = inst.root;
+                        n += 1;
+                        break;
+                    }
+                }
+                if (n == 0) continue;
+                note(a, out, lines, "warn", "{s} [{s}] is in forwarders.names ({s}) and the base provides it, but {s} has no forwarder for it and {d} tree(s) there bind to the base path {s}, for example {s}; they do not follow a take over until the name is adopted as a forwarder for {s} and they are rebuilt", .{ module, t.target, entry, prefix, n, base_root, first, t.target });
+            }
+            if (!matched) note(a, out, lines, "info", "forwarders.names entry {s} matches no module in the base for {s} (EESSI {s}); an entry that matches nothing switches the policy off for that name, so check the spelling", .{ entry, t.target, t.version });
         }
     }
 }
@@ -7980,7 +8108,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     }
 
     if (doctorShadows(c, s, p, &out, lines_ptr)) failed = true;
-    doctorForwarders(c, p, &out, lines_ptr);
+    doctorForwarders(c, s, p, &out, lines_ptr);
 
     // What this shell carries.
     var leftovers: usize = 0;
@@ -10331,6 +10459,11 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
         env.put("EB_LOCAL_RPATH_FILTER_ADD", fwd_filter.add) catch oom();
         exports.append(c.a, .{ "EB_LOCAL_RPATH_FILTER_ADD", fwd_filter.add }) catch oom();
     }
+    for (forward_policy_vars) |name| _ = env.swapRemove(name);
+    if (forwardPolicy(c, s, place(c, s))) |fp| for (fp.pairs()) |kv| {
+        env.put(kv[0], kv[1]) catch oom();
+        exports.append(c.a, kv) catch oom();
+    };
 
     if (env.get("EASYBUILD_SOURCEPATH") == null) {
         const install_root = env.get("EESSI_USER_INSTALL") orelse env.get("EESSI_PROJECT_INSTALL");

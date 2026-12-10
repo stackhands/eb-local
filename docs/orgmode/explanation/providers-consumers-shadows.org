@@ -93,6 +93,26 @@ It does not determine consumers that load the library as a plugin of another pro
 It also warns for a forwarder with a missing target, and for a target that is neither the base nor a generation of the same tree: whoever can write the target decides what every consumer runs.
 It warns for a module file that is missing or names another root, and for a name forwarded in one CPU target tree of a prefix and not in another that has installs.
 
+** Names a site forwards
+
+A forwarder helps the consumers built after it exists.
+A consumer built the day before a module is adopted as a forwarder recorded the base path, and so did one built for a CPU target where nobody made the forwarder.
+Those bind to the base path for good, and nothing at build time says so.
+The order is therefore: adopt each name for each CPU target first, then build what depends on it.
+
+=[forwarders] names= states the site's list, as =NAME=, =NAME/VERSION-PREFIX= or =NAME/VERSION=; see the [[file:../reference/configuration.org][configuration reference]] for how an entry matches.
+=missing= says what to do when the list and the stack disagree.
+
+- A build and =eb-local eb= run =eb -D= with the arguments of the build and read the plan. A module the plan marks as present, that the base provides for this CPU target, that an entry covers and that has no forwarder in the selected prefix or a layer below it for that target, is a missing forwarder. With =fail= the build stops with status 2 and lists each module with the reason: a consumer built now would record the base path and never follow a take over. With =warn= the list goes to stderr and the build proceeds. With =ignore=, or with no names, no extra =eb -D= run happens; when the guard against a linked install directory needs the plan, the two checks share one run.
+- =doctor= looks at each CPU-target tree of the prefix that has installs. It warns for a listed module the base provides, that a tree of the prefix binds to by path and that has no forwarder; it notes an entry that matches nothing the base provides for that target, because a misspelt entry switches the policy off for that name.
+- =providers= tags the base copy of a listed module that has no forwarder in the layers shown with =[listed, not forwarded]=.
+
+The check has limits.
+It cannot change consumers that exist: a tree built before the forwarder keeps the base path until it is rebuilt, and =doctor= and =consumers= name those trees.
+It reads the plan, so a dependency that the plan does not list, such as a library a build fetches or vendors, is not seen.
+It does not determine plugin consumers, as the coverage line says.
+A forwarder in a layer above the selected one does not count, because a build in the selected layer does not see it.
+
 * Limits
 
 A change of active provider never edits a consumer. This change reports; it does not rebind or rebuild anything.

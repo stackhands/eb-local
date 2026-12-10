@@ -61,7 +61,8 @@
                 "mtime",
                 "present",
                 "consumers",
-                "forwarder"
+                "forwarder",
+                "forward_policy"
               ],
               "properties": {
                 "layer": {
@@ -121,6 +122,14 @@
                     }
                   },
                   "additionalProperties": false
+                },
+                "forward_policy": {
+                  "enum": [
+                    "listed",
+                    "forwarded",
+                    null
+                  ],
+                  "description": "Set on the base copy of a module that forwarders.names lists: listed when no provider shown is a forwarder, forwarded when one is. Null on every other row."
                 }
               }
             }

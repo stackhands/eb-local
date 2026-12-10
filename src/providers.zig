@@ -360,6 +360,29 @@ pub fn listForwarders(a: Allocator, st: Stack, target: ?[]const u8) []const Forw
     return out.items;
 }
 
+/// The versions of `name` the base tree of EESSI `version` and CPU `target`
+/// has as directories below `software/NAME`, as `NAME/VERSION`, sorted.
+/// Hidden directories (generations) are left out.
+pub fn baseModulesOf(a: Allocator, st: Stack, version: []const u8, target: []const u8, name: []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const dir = std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}/software/{s}", .{ st.repo, version, target, name }) catch return out.items;
+    const dfd = fsx.openDir(fsx.cwd, dir, false) catch return out.items;
+    defer sys.close(dfd);
+    var it = fsx.DirIter.init(a, dfd) catch return out.items;
+    while (it.next() catch null) |e| {
+        if (e.name.len == 0 or e.name[0] == '.') continue;
+        const s1 = fsx.statAt(dfd, e.name, true) catch continue;
+        if (!s1.isDir()) continue;
+        out.append(a, std.fmt.allocPrint(a, "{s}/{s}", .{ name, e.name }) catch continue) catch {};
+    }
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    return out.items;
+}
+
 /// A target tree holds an install of its own: a real directory below
 /// `software/NAME`, not a forwarder and not a hidden generation.
 pub fn treeHasInstalls(a: Allocator, tree_root: []const u8) bool {
@@ -438,7 +461,9 @@ fn bindTo(inst: Installed, root: []const u8) ?Bind {
     return null;
 }
 
-fn bindPath(b: Bind) bool {
+/// The bind holds at least one kind that names a path, so removing or
+/// replacing the provider breaks the tree.
+pub fn bindPath(b: Bind) bool {
     for (b.kinds) |k| if (pathKind(std.meta.stringToEnum(Kind, k.kind) orelse continue)) return true;
     return false;
 }
