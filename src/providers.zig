@@ -608,7 +608,7 @@ fn cachePath(a: Allocator, cache_dir: []const u8, root: []const u8) []const u8 {
 
 /// The bindings of one tree: its record when it has one; else the scan cache
 /// when the tree's fingerprint still matches; else a scan, whose result is
-/// cached in `cache_dir`. A cache directory that cannot be written is added
+/// cached in `cache_dir` unless `write_cache` is false. A cache directory that cannot be written is added
 /// to `unwritable` once.
 pub fn loadBinds(
     a: Allocator,
@@ -616,6 +616,7 @@ pub fn loadBinds(
     tree: []const u8,
     module: []const u8,
     cache_dir: []const u8,
+    write_cache: bool,
     unwritable: *std.ArrayList([]const u8),
 ) struct { binds: []const Bind, via: Via, record_stale: bool = false } {
     const root = std.fs.path.join(a, &.{ tree, "software", module }) catch return .{ .binds = &.{}, .via = .scan };
@@ -639,6 +640,7 @@ pub fn loadBinds(
         } else |_| {}
     };
     const binds = scanTree(a, st, tree, module);
+    if (!write_cache) return .{ .binds = binds, .via = .scan, .record_stale = stale };
     const doc = render(a, CacheDoc{ .root = root, .key = &key, .binds = binds });
     var ok = false;
     if (cpath.len > 0 and doc.len > 0) {
@@ -691,7 +693,7 @@ pub fn trees(a: Allocator, st: Stack, target: ?[]const u8) []const Tree {
 
 /// Every installed module of every non-base tree, with its bindings.
 /// Scans and caches what has no record.
-pub fn loadInstalled(a: Allocator, st: Stack, target: ?[]const u8, unwritable: *std.ArrayList([]const u8)) []const Installed {
+pub fn loadInstalled(a: Allocator, st: Stack, target: ?[]const u8, write_cache: bool, unwritable: *std.ArrayList([]const u8)) []const Installed {
     var out: std.ArrayList(Installed) = .empty;
     for (trees(a, st, target)) |t| {
         const mods = closure_plan.listTreeModules(a, .{ .eessi_version = t.version, .target = t.target, .abs_root = t.abs_root, .rel_root = "" }) catch continue;
@@ -701,7 +703,7 @@ pub fn loadInstalled(a: Allocator, st: Stack, target: ?[]const u8, unwritable: *
             if (fsx.statAt(fsx.cwd, root, false)) |s0| {
                 if (!s0.isDir()) continue;
             } else |_| continue;
-            const got = loadBinds(a, st, t.abs_root, m, cache_dir, unwritable);
+            const got = loadBinds(a, st, t.abs_root, m, cache_dir, write_cache, unwritable);
             out.append(a, .{ .module = m, .root = root, .layer = t.source.layer, .target = t.target, .binds = got.binds, .via = got.via, .record_stale = got.record_stale }) catch {};
         }
     }

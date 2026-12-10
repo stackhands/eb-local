@@ -271,7 +271,6 @@ still read, and only a site file may set the storage settings.
 The eb-local script in a source checkout resolves its real directory,
 tries zig-out/bin/eb-local there, then searches each PATH directory for
 another eb-local.
-
 #+end_example
 
 * Arguments

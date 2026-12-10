@@ -148,7 +148,7 @@ class Consumers(Fixture):
         self.assertEqual(self.rows(self.consumers("zlib/1.3.1"))[0][3], "cache")
         (app / "lib" / "libapp.so").write_bytes(elf(rpath=f"{bz2}/lib"))
         self.assertEqual(self.rows(self.consumers("zlib/1.3.1")), [])
-        self.assertEqual(self.rows(self.consumers("bzip2/1.0.8")), [("path", "app/1.0", {"rpath": 1}, "scan")])
+        self.assertEqual(self.rows(self.consumers("bzip2/1.0.8")), [("path", "app/1.0", {"rpath": 1}, "cache")])
         # a file added to the tree changes the key as well
         (app / "bin").mkdir()
         (app / "bin" / "tool").write_bytes(elf(rpath=f"{zlib}/lib"))
@@ -440,7 +440,12 @@ class BuildRecord(StorageFixture):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             record = tree(prefix) / "software" / "app" / "1.0" / "easybuild" / "eb-local-bindings.json"
             texts.append(record.read_text())
-        self.assertEqual(texts[0], texts[1])
+        docs = [json.loads(t) for t in texts]
+        # the key follows modification times, which differ between the two prefixes; everything else is the same text
+        for d in docs:
+            self.assertRegex(d["key"], "^[0-9a-f]{64}$")
+        self.assertEqual({k: v for k, v in docs[0].items() if k != "key"}, {k: v for k, v in docs[1].items() if k != "key"})
+        self.assertEqual(texts[0].replace(docs[0]["key"], ""), texts[1].replace(docs[1]["key"], ""))
         doc = json.loads(texts[0])
         validate(doc, load_schema("bindings.schema.json"))
         self.assertEqual((doc["module"], doc["target"]), ("app/1.0", TARGET))

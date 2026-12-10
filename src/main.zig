@@ -6993,7 +6993,7 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
     const st = providerStackFor(c, p, o.prefixes.items, o.target);
     const entries = providers.gather(a, st, .{ .names = names, .target = o.target }, names.len == 0);
     var unwritable: std.ArrayList([]const u8) = .empty;
-    const installed = if (entries.len > 0) providers.loadInstalled(a, st, o.target, &unwritable) else &[_]providers.Installed{};
+    const installed = if (entries.len > 0) providers.loadInstalled(a, st, o.target, true, &unwritable) else &[_]providers.Installed{};
     warnUnwritable(unwritable.items);
     const counted = prefixNames(a, st);
 
@@ -7075,7 +7075,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
     const st = providerStackFor(c, p, o.prefixes.items, o.target);
     const entries = providers.gather(a, st, .{ .names = &.{module}, .target = o.target }, false);
     var unwritable: std.ArrayList([]const u8) = .empty;
-    const installed = providers.loadInstalled(a, st, o.target, &unwritable);
+    const installed = providers.loadInstalled(a, st, o.target, true, &unwritable);
     warnUnwritable(unwritable.items);
 
     const Row = struct { pr: providers.Provider, active: bool };
@@ -7244,7 +7244,7 @@ fn consumersBlock(c: Ctx, p: Place, found: Found, o: UninstallOpts) bool {
     for (found.installs.items) |d| {
         const r = providers.providerRoot(d) orelse continue;
         const target = elfcheck.targetOf(d);
-        const installed = providers.loadInstalled(a, st, target, &unwritable);
+        const installed = providers.loadInstalled(a, st, target, false, &unwritable);
         const prov: providers.Provider = .{ .layer = providers.layerOf(st, d), .source = p.prefix, .tree = providers.treeOfRoot(r), .target = target orelse "", .module = r.module, .root = d, .mtime = 0 };
         for (providers.consumersOf(a, installed, prov, false, null)) |cn| {
             if (cn.group != .path or listed(found.installs.items, cn.root)) continue;
