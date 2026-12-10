@@ -483,7 +483,9 @@ class BuildRecord(StorageFixture):
         lib.unlink()
         lib.write_bytes(elf(rpath=f"{other}/lib"))
         os.utime(lib, (NOW + 5, NOW + 5))
-        self.assertEqual(self.sources(env, "zlib/1.3.1"), set())
+        # the path bindings to zlib are gone; the module file still loads it by name
+        stale = subprocess.run([binary.ZIG, "consumers", "zlib/1.3.1", "--json"], capture_output=True, text=True, cwd=self.root, env=env)
+        self.assertEqual(Fixture.rows(json.loads(stale.stdout)), [("name", "app/1.0", {"module": 1}, "scan")])
         self.assertEqual(self.sources(env, "bzip2/1.0.8"), {("cache", True)})
         shown = subprocess.run([binary.ZIG, "consumers", "bzip2/1.0.8"], capture_output=True, text=True, cwd=self.root, env=env)
         self.assertIn("via: cache (record stale)", shown.stdout)
