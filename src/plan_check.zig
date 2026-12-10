@@ -65,20 +65,16 @@ fn markOf(c: u8) Mark {
 }
 
 /// The `NAME/VERSION` in the text after `(module: `. A flat naming scheme
-/// prints it alone. A hierarchical one prints two columns joined by ` | `, in
-/// either order: the short name, `NAME/VERSION`, and the module's place in
-/// the hierarchy. The short name is the first column with exactly one `/`;
-/// without one the first column stands. Empty when the column is blank.
+/// prints it alone. A hierarchical one prints `SUBDIR | NAME/VERSION`: the
+/// module's place in the hierarchy, then the short name (EasyBuild 5.4.2,
+/// `easybuild/tools/robot.py`, `dry_run`). The short name is the last column.
+/// Empty when the column is blank.
 pub fn moduleName(column: []const u8) []const u8 {
     const whole = std.mem.trim(u8, column, " \t");
-    var first: ?[]const u8 = null;
+    var last: []const u8 = "";
     var parts = std.mem.splitSequence(u8, whole, " | ");
-    while (parts.next()) |raw| {
-        const part = std.mem.trim(u8, raw, " \t");
-        if (first == null) first = part;
-        if (std.mem.count(u8, part, "/") == 1) return part;
-    }
-    return first orelse "";
+    while (parts.next()) |raw| last = std.mem.trim(u8, raw, " \t");
+    return last;
 }
 
 /// The module of one plan line, or null for a line that is not a module line:
@@ -345,12 +341,11 @@ test "the last module column that a parenthesis closes names the module" {
     try testing.expectEqualStrings("a/2", f.module);
 }
 
-test "a hierarchical module column, in either order" {
-    try testing.expectEqualStrings("zlib/1.3.1", parseLine(" * [ ] /ec/z.eb (module: zlib/1.3.1 | Core)").?.module);
-    try testing.expectEqualStrings("zlib/1.3.1", parseLine(" * [x] /ec/z.eb (module: Core/zlib/1.3.1 | zlib/1.3.1)").?.module);
-    try testing.expectEqualStrings("zlib/1.3.1", parseLine(" * [x] /ec/z.eb (module: zlib/1.3.1 | Compiler/GCCcore/12.3.0)").?.module);
+test "a hierarchical module column names the short name last" {
+    try testing.expectEqualStrings("zlib/1.3.1", parseLine(" * [x] /ec/z.eb (module: Core | zlib/1.3.1)").?.module);
     try testing.expectEqualStrings("zlib/1.3.1", parseLine(" * [R] /ec/z.eb (module: Compiler/GCCcore/12.3.0 | zlib/1.3.1)").?.module);
-    try testing.expectEqualStrings("Core", moduleName("Core | extra"));
+    try testing.expectEqualStrings("zlib/1.3.1", parseLine(" * [ ] /ec/z.eb (module: Compiler/intel | zlib/1.3.1)").?.module);
+    try testing.expectEqualStrings("zlib/1.3.1", moduleName(" zlib/1.3.1 "));
     try testing.expectEqualStrings("", moduleName("  "));
 }
 
@@ -425,7 +420,7 @@ test "a hierarchical column reaches the linked directory" {
     defer arena.deinit();
     const a = arena.allocator();
     const fake: Fake = .{ .links = &.{"/p/software/zlib/1.3.1"} };
-    const v = try decide(a, .{ .installpath = "/p" }, try parse(a, " * [ ] /ec/z.eb (module: zlib/1.3.1 | Core)\n"), fake.probe());
+    const v = try decide(a, .{ .installpath = "/p" }, try parse(a, " * [ ] /ec/z.eb (module: Core | zlib/1.3.1)\n"), fake.probe());
     try testing.expect(v.refuse);
 }
 
