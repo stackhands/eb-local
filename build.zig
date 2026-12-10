@@ -12,6 +12,29 @@ fn addMaskFiles(b: *std.Build, mod: *std.Build.Module) void {
     for (files) |f| mod.addAnonymousImport(f[0], .{ .root_source_file = b.path(f[1]) });
 }
 
+/// The loader hook as a shared object with no C library: `eb-local
+/// forward-map --write` puts a copy beside the table it writes, so the binary
+/// embeds it. It is built for Linux on the architecture of the binary.
+fn forwardHook(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const hook_target = b.resolveTargetQuery(.{
+        .cpu_arch = target.result.cpu.arch,
+        .os_tag = .linux,
+        .abi = .none,
+        .cpu_model = .baseline,
+    });
+    const hook_mod = b.createModule(.{
+        .root_source_file = b.path("src/forward_hook.zig"),
+        .target = hook_target,
+        .optimize = .small,
+        .strip = true,
+        .pic = true,
+        .single_threaded = true,
+        .stack_protector = false,
+        .stack_check = false,
+    });
+    return b.addLibrary(.{ .name = "eb-local-forward", .linkage = .dynamic, .root_module = hook_mod });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{ .default_target = .{ .abi = .musl, .cpu_model = .baseline } });
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
@@ -41,8 +64,12 @@ pub fn build(b: *std.Build) void {
         },
     });
     addMaskFiles(b, mod);
+    const hook = forwardHook(b, target);
+    mod.addAnonymousImport("forward_hook_so", .{ .root_source_file = hook.getEmittedBin() });
     const exe = b.addExecutable(.{ .name = "eb-local", .root_module = mod, .linkage = .static });
     b.installArtifact(exe);
+    // The hook as a file too, for LD_AUDIT and --depaudit set by hand.
+    b.installArtifact(hook);
     // The sources and profiles the binary embeds, for reading and for builds
     // that compile the preload library by hand.
     b.installDirectory(.{ .source_dir = b.path("share/eb-local/mask"), .install_dir = .prefix, .install_subdir = "share/eb-local/mask" });
@@ -87,6 +114,7 @@ pub fn build(b: *std.Build) void {
             },
         });
         addMaskFiles(b, suite_mod);
+        suite_mod.addAnonymousImport("forward_hook_so", .{ .root_source_file = hook.getEmittedBin() });
         break :blk b.addExecutable(.{ .name = "eb-local", .root_module = suite_mod, .linkage = .static });
     };
     const suite = b.addSystemCommand(&.{ "bash", "-c", "EB_LOCAL_BIN=\"$(realpath \"$0\")\" exec python3 -m unittest discover -s tests" });
