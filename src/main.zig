@@ -6925,7 +6925,7 @@ const ProvOpts = struct {
     kind: ?providers.Kind = null,
 };
 
-fn sourceRank(x: providers.Source, y: providers.Source) bool {
+fn sourceRank(_: void, x: providers.Source, y: providers.Source) bool {
     return @backingInt(x.layer) < @backingInt(y.layer);
 }
 
