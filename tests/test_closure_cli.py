@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -20,6 +21,18 @@ SCHEMAS = ROOT / "docs" / "orgmode" / "reference" / "json"
 EESSI_VER = "2026.06"
 ARCH = platform.machine()
 TARGET = f"{ARCH}/amd/zen4"
+CLOSURE = ROOT / "src" / "closure.zig"
+ACTIONS = ("plan", "have", "export", "verify", "import", "promote", "list", "sign", "exec", "view")
+
+
+def parsed_action_options(action):
+    """Each option the parser of one closure action compares an argument with."""
+    fn = "cmdExec" if action in ("exec", "view") else "cmd" + action.capitalize()
+    text = CLOSURE.read_text()
+    body = text[text.index(f"fn {fn}("):]
+    body = body[:body.index("\n}\n")]
+    names = re.findall(r'(?:optionValue\(args, &i, |std\.mem\.eql\(u8, x, )"(-[^"]+)"', body)
+    return [n for n in dict.fromkeys(names) if n != "--"]
 
 
 def validate_schema_basic(doc, schema_name):
@@ -664,6 +677,40 @@ class ClosureCliTests(unittest.TestCase):
         run = self.run_eb(["closure", "exec", "--expect", f"sha256:{cid}", str(arc), "--", "/bin/sh", "-c", f"test -f '{probe_file}' && echo mounted-ok"])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("mounted-ok", run.stdout)
+
+    def test_each_action_help_prints_its_options_and_exits_0(self):
+        for action in ACTIONS:
+            for flag in ("--help", "-h"):
+                with self.subTest(action=action, flag=flag):
+                    run = self.run_eb(["closure", action, flag])
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(run.stderr, "")
+                    self.assertTrue(run.stdout.startswith(f"usage: eb-local closure {action} "), run.stdout)
+                    missing = [o for o in parsed_action_options(action)
+                               if not re.search(rf"(?<![\w-]){re.escape(o)}(?![\w-])", run.stdout)]
+                    self.assertEqual(missing, [], run.stdout)
+
+    def test_the_closure_usage_names_every_action(self):
+        run = self.run_eb(["closure", "--help"])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for action in ACTIONS:
+            self.assertRegex(run.stdout, rf"(?m)^  {action} ")
+        self.assertIn("eb-local closure ACTION --help", run.stdout)
+
+    def test_view_errors_name_view(self):
+        bad = self.run_eb(["closure", "view", "--bogus"])
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+        self.assertIn("eb-local: closure: view: unknown option '--bogus'", bad.stderr)
+        self.assertNotIn("exec", bad.stderr)
+        missing = self.run_eb(["closure", "view"])
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertIn("eb-local: closure: view: archive path is required", missing.stderr)
+        no_command = self.run_eb(["closure", "view", str(self.root / "a.tar.gz")])
+        self.assertEqual(no_command.returncode, 2, no_command.stderr)
+        self.assertIn("eb-local: closure: view: name a command to run", no_command.stderr)
+        # exec keeps its own name.
+        bad_exec = self.run_eb(["closure", "exec", "--bogus"])
+        self.assertIn("eb-local: closure: exec: unknown option '--bogus'", bad_exec.stderr)
 
 
 if __name__ == "__main__":
