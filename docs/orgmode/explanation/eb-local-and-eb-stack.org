@@ -25,9 +25,17 @@ With that variable set, every argument eb-local gets goes to =eb=, as after =eb-
 In that mode eb-local reads no site file and checks no Slurm job; the variables the target sets, such as =EESSI_USER_INSTALL= and =WORKING_DIR=, choose where it installs and where it works.
 eb-stack does not build eb-local: it runs the eb-local installed where the target runs, which has to be 3.0.0 or later for that variable.
 
-Nothing goes the other way.
-eb-local starts no eb-stack command and reads no file eb-stack writes.
-A list from eb-stack, such as the recipes for the modules EESSI lacks, reaches eb-local through you, one build per recipe, as [[file:../howto/install-what-eessi-lacks.org][Install the modules EESSI lacks, found with eb-stack]] shows.
+In the other direction, eb-local runs eb-stack in two places, both optional, and never to build:
+
+- =eb-local closure plan=, and =closure export=, which plans first, run =eb-stack stack order= when eb-stack is on =PATH=.
+  eb-local copies the archived recipe of each installed module into a temporary directory and asks eb-stack for the order and the input hashes over them.
+  The closure manifest records =used_eb_stack= and embeds the easystack and the hashes.
+  Without eb-stack, or when that command fails, eb-local resolves the closure itself from the module files, the archived recipes and the ELF headers.
+- =eb-local overlay bump= and =overlay plan= run =eb-stack package bump= and =package plan= by subprocess, with the arguments you give after =--=, and need eb-stack on =PATH= or named with =--eb-stack PATH=.
+
+=eb-local closure verify --ledger-proof= reads the proof file that =eb-stack ledger prove= writes, and checks it without running eb-stack.
+
+A build list from eb-stack, such as the recipes for the modules EESSI lacks, reaches eb-local through you, one build per recipe, as [[file:../howto/install-what-eessi-lacks.org][Install the modules EESSI lacks, found with eb-stack]] shows.
 
 * Why the line falls at one build
 
