@@ -7394,7 +7394,7 @@ fn doctorShadows(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), 
 /// trees that go around the ones that can. Directory listings and `readlink`
 /// find the forwarders; the bindings of the installed trees are read only when
 /// there is one.
-fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
+fn doctorForwarders(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
     const a = c.a;
     const st = providerStackFor(c, p, &.{}, null);
     const prefix = storage.canonical(a, p.prefix, c.cwd) catch return;
@@ -7404,7 +7404,8 @@ fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.Arra
     }
     var fwds: std.ArrayList(providers.Forwarder) = .empty;
     for (mine.items) |t| fwds.appendSlice(a, providers.forwardersOf(a, st, t)) catch oom();
-    if (fwds.items.len == 0) return;
+    const names_active = s.forwarders_names.value.len > 0 and s.forwarders_missing.value != .ignore;
+    if (fwds.items.len == 0 and !names_active) return;
     for (fwds.items) |f| {
         const where = if (f.target.len == 0) "site tree" else f.target;
         if (!f.target_present) {
@@ -7432,6 +7433,58 @@ fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.Arra
         for (installed) |inst| {
             if (!providers.bypasses(inst, f)) continue;
             note(a, out, lines, "warn", "{s} bypasses the forwarder for {s}: it records the base path {s}, so a switch of the forwarder does not reach it until it is rebuilt", .{ inst.root, f.module, base_root });
+        }
+    }
+    if (names_active) doctorForwardedNames(c, s, p, st, mine.items, installed, prefix, out, lines);
+}
+
+/// `[forwarders] names` against the CPU-target trees of the selected prefix
+/// that have installs. For each entry and tree: a name the base provides that
+/// some tree of the prefix binds to by path, with no forwarder (and no install
+/// of its own) in the prefix or the layers under it, is a warning; an entry
+/// that covers nothing the base provides for the target is noted, because a
+/// misspelt entry switches the policy off for that name.
+fn doctorForwardedNames(c: Ctx, s: config.Settings, p: Place, st: providers.Stack, mine: []const providers.Tree, installed: []const providers.Installed, prefix: []const u8, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
+    const a = c.a;
+    const selected: providers.Layer = if (p.project) .project else .user;
+    for (mine) |t| {
+        if (t.target.len == 0 or t.version.len == 0) continue;
+        if (!providers.treeHasInstalls(a, t.abs_root)) continue;
+        var below: std.ArrayList(providers.Tree) = .empty;
+        for (providers.trees(a, st, t.target)) |u| {
+            if (providers.layerRank(u.source.layer) >= providers.layerRank(selected)) below.append(a, u) catch oom();
+        }
+        for (s.forwarders_names.value) |entry| {
+            const slash = std.mem.indexOfScalar(u8, entry, '/');
+            const name = if (slash) |i| entry[0..i] else entry;
+            var matched = false;
+            for (providers.baseModulesOf(a, st, t.version, t.target, name)) |module| {
+                if (!config.forwardMatches(entry, module)) continue;
+                matched = true;
+                const base_root = str(a, "{s}/versions/{s}/software/linux/{s}/software/{s}", .{ st.repo, t.version, t.target, module });
+                var covered = false;
+                for (below.items) |u| {
+                    const at = str(a, "{s}/software/{s}", .{ u.abs_root, module });
+                    const sx = fsx.statAt(fsx.cwd, at, false) catch continue;
+                    if (sx.isLink() or sx.isDir()) covered = true;
+                }
+                if (covered) continue;
+                var n: usize = 0;
+                var first: []const u8 = "";
+                for (installed) |inst| {
+                    if (!std.mem.eql(u8, inst.target, t.target) or !storage.under(inst.root, prefix)) continue;
+                    for (inst.binds) |b| {
+                        const r = b.root orelse continue;
+                        if (!std.mem.eql(u8, r, base_root) or !providers.bindPath(b)) continue;
+                        if (n == 0) first = inst.root;
+                        n += 1;
+                        break;
+                    }
+                }
+                if (n == 0) continue;
+                note(a, out, lines, "warn", "{s} [{s}] is in forwarders.names ({s}) and the base provides it, but {s} has no forwarder for it and {d} tree(s) there bind to the base path {s}, for example {s}; they do not follow a take over until the name is adopted as a forwarder for {s} and they are rebuilt", .{ module, t.target, entry, prefix, n, base_root, first, t.target });
+            }
+            if (!matched) note(a, out, lines, "info", "forwarders.names entry {s} matches no module in the base for {s} (EESSI {s}); an entry that matches nothing switches the policy off for that name, so check the spelling", .{ entry, t.target, t.version });
         }
     }
 }
@@ -8051,7 +8104,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     }
 
     if (doctorShadows(c, s, p, &out, lines_ptr)) failed = true;
-    doctorForwarders(c, p, &out, lines_ptr);
+    doctorForwarders(c, s, p, &out, lines_ptr);
 
     // What this shell carries.
     var leftovers: usize = 0;
