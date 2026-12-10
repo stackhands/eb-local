@@ -160,7 +160,13 @@ pub const Options = struct {
 pub const Verdict = struct {
     refuse: bool = false,
     text: []const u8 = "",
+    /// The linked install directory that stopped the run; empty for any other verdict.
+    linked: []const u8 = "",
 };
+
+/// The exit status that reports a linked install directory, named on standard
+/// output; the script prints the refusal, so the explained script shows it.
+pub const linked_status: u8 = 3;
 
 /// The message for a plan that installs into the linked directory `install`.
 pub fn linkedMessage(a: Allocator, install: []const u8) Allocator.Error![]const u8 {
@@ -181,7 +187,7 @@ pub fn decide(a: Allocator, o: Options, entries: []const Entry, probe: Probe) Al
     for (entries) |e| {
         if (!e.mark.writes()) continue;
         const install = try std.fmt.allocPrint(a, "{s}/software/{s}", .{ o.installpath, e.module });
-        if (probe.is_link(probe.ctx, install)) return .{ .refuse = true, .text = try linkedMessage(a, install) };
+        if (probe.is_link(probe.ctx, install)) return .{ .refuse = true, .text = try linkedMessage(a, install), .linked = install };
     }
     if (o.names.len == 0 or o.target.len == 0 or o.eessi_version.len == 0) return .{};
     var names: std.ArrayList([]const u8) = .empty;
@@ -289,6 +295,10 @@ pub fn run(a: Allocator, env: *const std.process.Environ.Map, args: []const []co
         cli.err("eb-local: __plan-check: out of memory\n", .{});
         return 1;
     };
+    if (verdict.linked.len > 0) {
+        cli.put(1, std.fmt.allocPrint(a, "{s}\n", .{verdict.linked}) catch "");
+        return linked_status;
+    }
     if (verdict.text.len > 0) cli.put(2, verdict.text);
     return if (verdict.refuse) 2 else 0;
 }
@@ -403,6 +413,7 @@ test "a plan that installs into a linked directory refuses; x leaves it alone" {
         const v = try decide(a, o, try parse(a, line), fake.probe());
         try testing.expect(v.refuse);
         try testing.expectEqualStrings("eb-local: /p/software/zlib/1.3.1 is a symbolic link, and this run would install into it. EasyBuild cleans an install directory through the path, which empties the tree behind the link. A forwarded name is rebuilt with the staged-rebuild tool; nothing was built.\n", v.text);
+        try testing.expectEqualStrings("/p/software/zlib/1.3.1", v.linked);
     }
     const kept = try decide(a, o, try parse(a, " * [x] /ec/z.eb (module: zlib/1.3.1)\n"), fake.probe());
     try testing.expect(!kept.refuse);
