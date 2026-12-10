@@ -2,6 +2,18 @@
 
 <!-- towncrier release notes start -->
 
+## 3.8.1 (2026-12-10)
+
+### Fixes
+
+- A build (`eb-local <easyconfig>`) and `eb-local eb` name the host's CA bundle in `SSL_CERT_FILE` and `CARGO_HTTP_CAINFO` before eb runs, as `eb-local dev` already did, when the host has none at `/etc/ssl/certs/ca-certificates.crt`. On Red Hat-family hosts, `cargo` and `curl` from EESSI inside a build (a Meson subproject that fetches crates) no longer fail with `Problem with the SSL CA cert`. A value the shell already set is kept.
+- `eb-local closure ACTION --help` (and `-h`) now prints the options of that action, one per line, and exits 0 for every action (`plan`, `have`, `export`, `verify`, `import`, `promote`, `list`, `sign`, `exec`, `view`); it was refused as an unknown option. Errors from `closure view` now say `view` rather than `exec`, and the `exec`/`view` help lists the trust options (`--expect`, `--sig`, `--allowed-signers`, `--ledger-proof`, `--ledger-pubkey`) the plain usage left out.
+
+### Documentation
+
+- The eb-local and eb-stack explanation said eb-local starts no eb-stack command. It names the two places it does: closure planning runs `eb-stack stack order` when available, and `overlay bump`/`overlay plan` run `eb-stack package`.
+
+
 ## 3.8.0 (2026-12-09)
 
 ### Features
