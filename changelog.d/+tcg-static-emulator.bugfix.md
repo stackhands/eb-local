@@ -1,0 +1,1 @@
+The `tcg` route finds the user-mode emulator under its statically linked name, `qemu-ARCH-static`, as well as `qemu-ARCH`. `doctor --cpu-target` lists the user-mode emulators and warns when the route it picks is `tcg` and none is installed; it judged that route by `qemu-system-ARCH`, which the route does not use.
