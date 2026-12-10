@@ -1,0 +1,75 @@
+#+title: The bindings record
+
+After a successful build, eb-local writes =easybuild/eb-local-bindings.json= inside each installation the build made, that is, in =<tree>/software/NAME/VERSION/=.
+It lists the other modules the installation points at, so that =eb-local consumers=, =providers= and =uninstall= read a small file and no ELF file.
+A write that fails is a warning; the build still succeeds, and the installation is scanned when someone asks.
+
+* Contents
+
+| Key              | Meaning                                                                                       |
+|------------------+-----------------------------------------------------------------------------------------------|
+| =schema_version= | =1=.                                                                                          |
+| =module=         | The installation's =NAME/VERSION=.                                                            |
+| =target=         | Its CPU target, such as =x86_64/amd/zen4=.                                                    |
+| =key=            | The content-change key of the installation when the record was written; see [[*Staleness]]. |
+| =identity=       | What identifies a provider in =binds=: =path+module-file-mtime=. The path is =root=, the time is =provider_mtime=. |
+| =binds=          | One object for each provider the installation points at.                                      |
+
+Each =binds= object has:
+
+| Key              | Meaning                                                                                       |
+|------------------+-----------------------------------------------------------------------------------------------|
+| =module=         | The provider's =NAME/VERSION=. For a =declared= binding it is the recipe's version, which may be shorter than the module's. |
+| =root=           | The provider's =.../software/NAME/VERSION= directory; =null= for a binding by name.           |
+| =layer=          | =user=, =project=, =other=, =site= or =base=, as classified when the record was written; =null= for a binding by name. |
+| =provider_mtime= | Modification time of the provider's module file in seconds since the epoch, or =null=.        |
+| =kinds=          | A list of =kind= and =count=, one entry for each kind found, in the order of the table below.  |
+
+The order is deterministic: bindings by path sorted by =root=, then bindings by name sorted by =module=. Nothing in the record depends on the time it was written.
+
+* Kinds
+
+| Kind       | How it is found                                                                                        | Count                    |
+|------------+--------------------------------------------------------------------------------------------------------+--------------------------|
+| =rpath=    | A =DT_RPATH= or =DT_RUNPATH= entry of an ELF file, with =$ORIGIN= expanded, lies in the provider.     | ELF files                |
+| =needed=   | A =DT_NEEDED= entry is a path into the provider, or a library found in an =rpath= directory of the provider. | ELF files         |
+| =interp=   | The =PT_INTERP= path lies in the provider.                                                             | ELF files                |
+| =module=   | The installation's module file loads the provider by name (=depends_on= or =load=).                    | 1                        |
+| =declared= | The archived easyconfig under =easybuild/*.eb= lists it in =dependencies= or =builddependencies=, and no module load and no path shows the link: static linking, header-only use or vendoring cannot be seen in the ELF files. | 1 |
+| =shebang=  | A script's interpreter path lies in the provider.                                                      | scripts                  |
+| =text=     | Another text file of up to 1 MiB, or a symbolic link, names a path in the provider.                    | files and links          |
+
+A directory of =rpath= counts whether or not a library is taken from it, as the loader consults it.
+The installation's own directory, and its =easybuild/= directory, are not scanned for paths.
+A path counts as a provider when it has the form =.../software/linux/TARGET/software/NAME/VERSION=.
+
+* Identity
+
+A provider's identity is its path plus the modification time of its module file.
+A content digest of the tree, as =closure= computes, reads every byte of it, which is not a cost an install, =env= or =providers= should pay, so none is recorded.
+
+* Staleness
+
+A record is used only while its =key= matches the installation.
+The key is a SHA-256 over an order-independent fold of the relative path, size and modification time (seconds and nanoseconds) of every file below =software/NAME/VERSION=, the target of every symbolic link, the =easybuild/*.eb= files, and the module file; the record itself is not part of it.
+It reads no content and costs one =lstat= for each file.
+It leaves out change time and mode, so a copy that keeps modification times, a =chmod=, an ACL change and sealing do not invalidate a record.
+A run path rewritten in place, a later patch, a manual edit, an added or removed file or a retargeted link does.
+When the key differs, the installation is scanned, and the result goes in the scan cache.
+=consumers= says =via: scan (record stale)= for such a tree, and its =--json= has =record_stale: true=.
+=closure import= and =closure promote= relocate a tree by rewriting text files in the staged copy, and the record is one of them: its roots under the old prefix become roots under the new one, as the run paths in the binaries do.
+That rewrite changes the files, so the key no longer matches and the relocated tree is scanned.
+
+* What the scan cannot see
+
+- Path strings inside binaries that a program uses with =dlopen= or builds at run time.
+- Text files over 1 MiB.
+- Anything compiled in: a static library, a header-only dependency or vendored source. These show as =declared= when the recipe lists them, and not at all otherwise.
+
+* Trees without a record
+
+The base, and installations made before this file existed, have no record.
+=consumers=, =providers= and =uninstall= scan such a tree once and cache the result in =<prefix>/.eb-local/bindings/=, one file for each tree.
+The cache key is the same fold with the change time and mode of each file added, over every file and link in the tree (without its =easybuild/= directory), its =easybuild/*.eb= files, and its module file.
+Any inode change gives another key, and the tree is scanned again; a =chmod= costs a rescan here, where it does not invalidate a record.
+A cache that cannot be written, as under a read-only prefix, is reported once and the scan repeats on each run.

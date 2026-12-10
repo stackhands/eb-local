@@ -57,6 +57,8 @@ pub const closure_ledger = @import("closure_ledger.zig");
 pub const closure_plan = @import("closure_plan.zig");
 /// `eb-local closure`: signed, relocatable software closure export/import/promote/exec.
 pub const closure = @import("closure.zig");
+/// Providers, consumers and shadows: what binds to which installed module.
+pub const providers = @import("providers.zig");
 /// `--json` for scriptable commands.
 const jsonout = @import("jsonout.zig");
 const Allocator = std.mem.Allocator;
@@ -149,6 +151,18 @@ const usage_text =
     \\                                       what this node's target lacks; --json prints one
     \\                                       line of JSON with schema_version 1; --missing
     \\                                       lists only modules missing on this node's target
+    \\  eb-local providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
+    \\                                       every provider of each module across the layers on
+    \\                                       MODULEPATH (user, project, site, base), the active one
+    \\                                       marked, with its modification time and consumer count;
+    \\                                       without names, only modules with more than one provider.
+    \\                                       --prefix names another prefix to read; it repeats
+    \\  eb-local consumers NAME/VERSION [--json] [--target TARGET] [--provider DIR] [--kind KIND] [--prefix DIR]...
+    \\                                       the installed trees that bind to NAME/VERSION, grouped by
+    \\                                       what a change of provider means for them: bound by path,
+    \\                                       follows the name, built in. --provider DIR names one
+    \\                                       provider; --kind filters by rpath, needed, interp,
+    \\                                       module, declared, shebang or text
     \\  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
     \\                                       what in this shell, node or configuration would
     \\                                       stop a build or a module load; changes nothing;
@@ -201,11 +215,14 @@ const usage_text =
     \\  eb-local profiles [--json]           the profiles the configuration defines; --json
     \\                                       prints one line of JSON with schema_version 1
     \\  eb-local uninstall NAME/VERSION... [--target TARGET] [--dry-run] [--delete]
-    \\                                       [--usage-log FILE]
+    \\                                       [--usage-log FILE] [--prefix DIR]... [--force-with-consumers]
     \\                                       remove an installation and its module file, for
     \\                                       every CPU target (or only TARGET), to the trash with
     \\                                       rtrash. --usage-log asks eb-keep-logs whether the
-    \\                                       prefix is in FILE, and removes nothing when that exits 2
+    \\                                       prefix is in FILE, and removes nothing when that exits 2.
+    \\                                       It also removes nothing while an installed tree in this
+    \\                                       prefix or a --prefix binds to it by path, unless
+    \\                                       --force-with-consumers
     \\  eb-local restore NAME/VERSION... [--dry-run]
     \\                                       bring them back from the trash, read-only again
     \\  eb-local site [list | show NAME | install NAME | check FILE] [--set KEY=VALUE]... [--to FILE] [--force]
@@ -1166,6 +1183,7 @@ fn emitEnvChange(c: Ctx, kind: []const u8, lines: []const u8) u8 {
 fn cmdEnv(c: Ctx, s: config.Settings, g: Global) u8 {
     refuseOutsideCvmfs(c, s);
     const p = place(c, s);
+    if (!shadowGate(c, s, g, p, "env")) return 1;
     const lines = emittedLines(c.a, envStrict(c, g), environmentLines(c, s, p, false, ""));
     if (g.json_out) return emitEnvChange(c, "env", lines);
     evalHint(replay(c.a, "env", s, g, p.prefix, &.{}));
@@ -2331,6 +2349,7 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
         } else mods.append(a, m) catch oom();
     };
     const installed = place(c, s);
+    if (!shadowGate(c, s, g, installed, "dev")) return 1;
     if (g.replace and (g.lock or g.locked))
         die("dev --replace does not go with --lock or --locked", .{});
     if (g.locked) {
@@ -3367,6 +3386,7 @@ fn cmdConfig(c: Ctx, s: config.Settings, check: bool, json: bool) u8 {
     const transports = std.mem.join(a, " ", s.mpi_transports.value) catch oom();
     row(&settings, a, json, "doctor.mpi_transports", if (transports.len == 0) "(none)" else transports, s.mpi_transports.from);
     row(&settings, a, json, "clean.trash", @tagName(s.trash.value), s.trash.from);
+    row(&settings, a, json, "env.shadows", @tagName(s.env_shadows.value), s.env_shadows.from);
     row(&settings, a, json, "clean.logs_older_than_days", str(a, "{d}", .{s.logs_older_than_days.value}), s.logs_older_than_days.from);
     row(&settings, a, json, "nimvault.program", if (s.nimvault_program.value.len == 0) "(nimvault on PATH)" else s.nimvault_program.value, s.nimvault_program.from);
     row(&settings, a, json, "nimvault.vault", if (s.nimvault_vault.value.len == 0) "(nimvault finds it)" else s.nimvault_vault.value, s.nimvault_vault.from);
@@ -3474,6 +3494,7 @@ fn cmdConfigEnv(c: Ctx, s: config.Settings) u8 {
     if (s.dev_zig.value.len > 0) line(a, &out, "EB_LOCAL_DEV_ZIG", s.dev_zig.value);
     line(a, &out, "EB_LOCAL_BUILD_ALLOCATION_HINT", s.allocation_hint.value);
     line(a, &out, "EB_LOCAL_CLEAN_TRASH", @tagName(s.trash.value));
+    line(a, &out, "EB_LOCAL_ENV_SHADOWS", @tagName(s.env_shadows.value));
     line(a, &out, "EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS", str(a, "{d}", .{s.logs_older_than_days.value}));
     line(a, &out, "EB_LOCAL_NIMVAULT_PROGRAM", s.nimvault_program.value);
     line(a, &out, "EB_LOCAL_NIMVAULT_VAULT", s.nimvault_vault.value);
@@ -3563,6 +3584,8 @@ fn cmdConfigGet(c: Ctx, s: config.Settings, key: []const u8) u8 {
         return list(s.mpi_transports.value);
     } else if (std.mem.eql(u8, key, "clean.trash")) {
         return scalar(@tagName(s.trash.value));
+    } else if (std.mem.eql(u8, key, "env.shadows")) {
+        return scalar(@tagName(s.env_shadows.value));
     } else if (std.mem.eql(u8, key, "clean.logs_older_than_days")) {
         return scalar(str(a, "{d}", .{s.logs_older_than_days.value}));
     } else if (std.mem.eql(u8, key, "nimvault.program")) {
@@ -6021,13 +6044,13 @@ fn reportCpuTarget(c: Ctx, text: []const u8, out: *std.ArrayList(u8), json_lines
 
 /// The software directories (NAME/VERSION) below the tree for `subdir` that
 /// this build made, by the time their directories were created.
-fn installedSince(c: Ctx, prefix: []const u8, subdir: []const u8, started: i64) []const []const u8 {
+fn installedSince(c: Ctx, prefix: []const u8, subdir: ?[]const u8, started: i64) []const []const u8 {
     const a = c.a;
     var trees: std.ArrayList([]const u8) = .empty;
     findTrees(c, std.fs.path.join(a, &.{ prefix, "versions" }) catch oom(), &trees, 0, false);
     var out: std.ArrayList([]const u8) = .empty;
     for (trees.items) |tree| {
-        if (!std.mem.eql(u8, treeTarget(tree), subdir)) continue;
+        if (subdir) |want| if (!std.mem.eql(u8, treeTarget(tree), want)) continue;
         const software = std.fs.path.join(a, &.{ tree, "software" }) catch oom();
         const sfd = fsx.openDir(fsx.cwd, software, false) catch continue;
         defer sys.close(sfd);
@@ -6544,6 +6567,8 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         }
     };
 
+    if (rc == 0) recordBindings(c, p, started);
+
     // Redaction requires ECHILD. A descendant still alive after the SIGKILL
     // deadline can write a secret into a log that was just cleaned, so a
     // timed-out reap leaves the logs alone and the build exits 1.
@@ -6888,6 +6913,348 @@ fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, 
         add(a, &out, "Load EESSI (eval \"$(eb-local env)\") to see what this node's CPU target lacks.\n");
     }
     return if (emit(out.items)) 0 else 1;
+}
+
+// ---- providers, consumers, shadows ----------------------------------------
+
+/// The options `providers` and `consumers` take.
+const ProvOpts = struct {
+    prefixes: std.ArrayList([]const u8) = .empty,
+    target: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    kind: ?providers.Kind = null,
+};
+
+fn sourceRank(_: void, x: providers.Source, y: providers.Source) bool {
+    return @backingInt(x.layer) < @backingInt(y.layer);
+}
+
+/// The layers this invocation knows: the selected prefix, the prefixes named
+/// with `--prefix`, the user and project installs and the site tree the shell
+/// names, and the EESSI base. Highest layer first.
+fn providerStackFor(c: Ctx, p: Place, extra: []const []const u8, target: ?[]const u8) providers.Stack {
+    const a = c.a;
+    var sources: std.ArrayList(providers.Source) = .empty;
+    const add = struct {
+        fn f(c2: Ctx, list: *std.ArrayList(providers.Source), path: []const u8, layer: providers.Layer, is_tree: bool) void {
+            const canon = storage.canonical(c2.a, path, c2.cwd) catch oom();
+            for (list.items) |x| if (std.mem.eql(u8, x.path, canon)) return;
+            list.append(c2.a, .{ .path = canon, .layer = layer, .is_tree = is_tree }) catch oom();
+        }
+    }.f;
+    add(c, &sources, p.prefix, if (p.project) .project else .user, false);
+    for (extra) |d| add(c, &sources, d, .other, false);
+    if (nonEmpty(c.env.get("EESSI_USER_INSTALL"))) |v| add(c, &sources, v, .user, false);
+    if (nonEmpty(c.env.get("EESSI_PROJECT_INSTALL"))) |v| add(c, &sources, v, .project, false);
+    if (nonEmpty(c.env.get("EESSI_SITE_SOFTWARE_PATH"))) |v| add(c, &sources, v, .site, true);
+    std.mem.sort(providers.Source, sources.items, {}, sourceRank);
+    var bases: std.ArrayList(providers.BaseTarget) = .empty;
+    const ver = nonEmpty(c.env.get("EESSI_VERSION"));
+    if (ver) |v| if (nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR"))) |t| bases.append(a, .{ .version = v, .target = std.mem.trimEnd(u8, t, "/") }) catch oom();
+    if (target) |t| if (std.mem.indexOfScalar(u8, t, '/') != null)
+        bases.append(a, .{ .version = ver orelse providers.default_eessi_version, .target = std.mem.trimEnd(u8, t, "/") }) catch oom();
+    return .{ .repo = cvmfs.repository(c.env).path, .sources = sources.items, .extra_bases = bases.items };
+}
+
+fn warnUnwritable(dirs: []const []const u8) void {
+    for (dirs) |d| warn("cannot write the scan cache in {s}; trees without a bindings record are scanned again on each run", .{d});
+}
+
+fn prefixNames(a: Allocator, st: providers.Stack) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (st.sources) |src| out.append(a, src.path) catch oom();
+    return out.items;
+}
+
+const ProviderJson = struct {
+    layer: []const u8,
+    active: bool,
+    source: []const u8,
+    tree: []const u8,
+    root: []const u8,
+    mtime: i64,
+    present: bool,
+    consumers: usize,
+};
+const ProvEntryJson = struct { module: []const u8, target: []const u8, providers: []const ProviderJson };
+const ProvReport = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "providers",
+    filters: []const []const u8,
+    only_multiple: bool,
+    consumers_counted_in: []const []const u8,
+    modules: []const ProvEntryJson,
+};
+
+/// Every provider of each module across the layers, the active one marked.
+fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8, o: ProvOpts) u8 {
+    const a = c.a;
+    const p = place(c, s);
+    const st = providerStackFor(c, p, o.prefixes.items, o.target);
+    const entries = providers.gather(a, st, .{ .names = names, .target = o.target }, names.len == 0);
+    var unwritable: std.ArrayList([]const u8) = .empty;
+    const installed = if (entries.len > 0) providers.loadInstalled(a, st, o.target, true, &unwritable) else &[_]providers.Installed{};
+    warnUnwritable(unwritable.items);
+    const counted = prefixNames(a, st);
+
+    var json_entries: std.ArrayList(ProvEntryJson) = .empty;
+    var out: std.ArrayList(u8) = .empty;
+    if (names.len == 0) {
+        out.appendSlice(a, "Modules with more than one provider; name a module to list one that has a single provider (* marks the active one):\n") catch oom();
+    } else {
+        out.appendSlice(a, "Providers of the modules named, highest layer first (* marks the active one):\n") catch oom();
+    }
+    for (entries) |e| {
+        var rows: std.ArrayList(ProviderJson) = .empty;
+        out.print(a, "{s}  [{s}]\n", .{ e.module, if (e.target.len == 0) "site tree" else e.target }) catch oom();
+        for (e.providers, 0..) |pr, i| {
+            const n = providers.consumersOf(a, installed, pr, i == 0, null).len;
+            rows.append(a, .{
+                .layer = @tagName(pr.layer),
+                .active = i == 0,
+                .source = pr.source,
+                .tree = pr.tree,
+                .root = pr.root,
+                .mtime = pr.mtime,
+                .present = pr.present,
+                .consumers = n,
+            }) catch oom();
+            out.print(a, "  {s} {s: <7} {s}  {d: >4} consumer(s)  {s}\n", .{ if (i == 0) "*" else " ", @tagName(pr.layer), providers.formatTime(a, pr.mtime), n, pr.root }) catch oom();
+        }
+        json_entries.append(a, .{ .module = e.module, .target = e.target, .providers = rows.items }) catch oom();
+    }
+    if (entries.len == 0) {
+        if (names.len == 0) {
+            out.appendSlice(a, "none: no module in the layers this invocation knows has two providers.\n") catch oom();
+        } else {
+            out.appendSlice(a, "none: no provider of the names given in the layers this invocation knows.\n") catch oom();
+        }
+    }
+    out.print(a, "Consumers are counted in: {s}. The base is not scanned.\n", .{std.mem.join(a, ", ", counted) catch oom()}) catch oom();
+    if (g.json_out) {
+        jsonout.emit(a, ProvReport{ .filters = names, .only_multiple = names.len == 0, .consumers_counted_in = counted, .modules = json_entries.items });
+        return 0;
+    }
+    return if (emit(out.items)) 0 else 1;
+}
+
+const ConsumerJson = struct {
+    module: []const u8,
+    root: []const u8,
+    layer: []const u8,
+    target: []const u8,
+    group: []const u8,
+    label: []const u8,
+    kinds: []const providers.KindCount,
+    source: []const u8,
+    record_stale: bool,
+};
+const ConsProviderJson = struct {
+    root: []const u8,
+    layer: []const u8,
+    target: []const u8,
+    active: bool,
+    present: bool,
+    mtime: i64,
+    identity: []const u8 = providers.identity_basis,
+    consumers: []const ConsumerJson,
+};
+const ConsReport = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "consumers",
+    module: []const u8,
+    kind_filter: ?[]const u8,
+    consumers_counted_in: []const []const u8,
+    providers: []const ConsProviderJson,
+};
+
+/// The installed trees that bind to NAME/VERSION, per provider.
+fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: ProvOpts) u8 {
+    const a = c.a;
+    const p = place(c, s);
+    const st = providerStackFor(c, p, o.prefixes.items, o.target);
+    const entries = providers.gather(a, st, .{ .names = &.{module}, .target = o.target }, false);
+    var unwritable: std.ArrayList([]const u8) = .empty;
+    const installed = providers.loadInstalled(a, st, o.target, true, &unwritable);
+    warnUnwritable(unwritable.items);
+
+    const Row = struct { pr: providers.Provider, active: bool };
+    var rows: std.ArrayList(Row) = .empty;
+    var known: std.ArrayList(providers.Provider) = .empty;
+    for (entries) |e| for (e.providers, 0..) |pr, i| {
+        known.append(a, pr) catch oom();
+        rows.append(a, .{ .pr = pr, .active = i == 0 }) catch oom();
+    };
+    if (o.provider) |dir| {
+        const canon = storage.canonical(a, dir, c.cwd) catch oom();
+        const root = providers.providerRoot(canon);
+        if (root == null or !std.mem.eql(u8, root.?.path, canon) or !std.mem.eql(u8, root.?.module, module))
+            die("--provider takes the .../software/{s} directory of a provider of {s}; got {s}", .{ module, module, dir });
+        var picked: ?Row = null;
+        for (rows.items) |r| if (std.mem.eql(u8, r.pr.root, canon)) {
+            picked = r;
+        };
+        rows.clearRetainingCapacity();
+        if (picked) |r| {
+            rows.append(a, r) catch oom();
+        } else {
+            const tr = providers.treeOfRoot(root.?);
+            rows.append(a, .{ .pr = .{
+                .layer = providers.layerOf(st, canon),
+                .source = tr,
+                .tree = tr,
+                .target = elfcheck.targetOf(canon) orelse "",
+                .module = module,
+                .root = canon,
+                .mtime = 0,
+                .present = isDir(canon),
+            }, .active = false }) catch oom();
+        }
+    } else {
+        for (providers.orphans(a, installed, module, known.items, o.target)) |orph| rows.append(a, .{ .pr = orph, .active = false }) catch oom();
+    }
+    const counted = prefixNames(a, st);
+
+    var out: std.ArrayList(u8) = .empty;
+    var json_rows: std.ArrayList(ConsProviderJson) = .empty;
+    if (rows.items.len == 0) out.print(a, "{s} has no provider in the layers this invocation knows.\n", .{module}) catch oom();
+    for (rows.items) |r| {
+        const cons = providers.consumersOf(a, installed, r.pr, r.active, o.kind);
+        out.print(a, "{s} [{s}] {s}{s} {s}\n", .{
+            module,
+            @tagName(r.pr.layer),
+            if (r.active) "active, " else "",
+            if (r.pr.present) providers.formatTime(a, r.pr.mtime) else "provider tree is gone",
+            r.pr.root,
+        }) catch oom();
+        var cj: std.ArrayList(ConsumerJson) = .empty;
+        if (cons.len == 0) out.appendSlice(a, "  no consumers\n") catch oom();
+        var last: ?providers.Group = null;
+        for (cons) |cn| {
+            if (last == null or last.? != cn.group) {
+                var n: usize = 0;
+                for (cons) |x| if (x.group == cn.group) {
+                    n += 1;
+                };
+                out.print(a, "  {s} ({d})\n", .{ providers.groupLabel(cn.group), n }) catch oom();
+                last = cn.group;
+            }
+            var kinds: std.ArrayList(u8) = .empty;
+            for (cn.kinds, 0..) |k, i| kinds.print(a, "{s}{s} {d}", .{ if (i == 0) "" else ", ", k.kind, k.count }) catch oom();
+            out.print(a, "    {s: <7} {s}  {s}  {s}  via: {s}{s}\n", .{ @tagName(cn.layer), cn.module, kinds.items, cn.root, @tagName(cn.via), if (cn.record_stale) " (record stale)" else "" }) catch oom();
+            cj.append(a, .{
+                .module = cn.module,
+                .root = cn.root,
+                .layer = @tagName(cn.layer),
+                .target = cn.target,
+                .group = @tagName(cn.group),
+                .label = providers.groupLabel(cn.group),
+                .kinds = cn.kinds,
+                .source = @tagName(cn.via),
+                .record_stale = cn.record_stale,
+            }) catch oom();
+        }
+        json_rows.append(a, .{
+            .root = r.pr.root,
+            .layer = @tagName(r.pr.layer),
+            .target = r.pr.target,
+            .active = r.active,
+            .present = r.pr.present,
+            .mtime = r.pr.mtime,
+            .consumers = cj.items,
+        }) catch oom();
+    }
+    if (g.json_out) {
+        jsonout.emit(a, ConsReport{
+            .module = module,
+            .kind_filter = if (o.kind) |k| @tagName(k) else null,
+            .consumers_counted_in = counted,
+            .providers = json_rows.items,
+        });
+        return 0;
+    }
+    out.print(a, "Consumers are counted in: {s}. The base is not scanned.\n", .{std.mem.join(a, ", ", counted) catch oom()}) catch oom();
+    return if (emit(out.items)) 0 else 1;
+}
+
+/// The shadows of the selected prefix, from directory listings and one `stat`
+/// per module in a lower layer; no ELF file is read. Prints the one-line
+/// notice, and returns false, after saying why, when `env.shadows` is `fail`
+/// and there are any.
+fn shadowGate(c: Ctx, s: config.Settings, g: Global, p: Place, command: []const u8) bool {
+    if (s.env_shadows.value == .ignore) return true;
+    const st = providerStackFor(c, p, &.{}, null);
+    const found = providers.shadows(c.a, st, p.prefix, null);
+    if (found.len == 0) return true;
+    var newer: usize = 0;
+    for (found) |f| if (f.lower_newer) {
+        newer += 1;
+    };
+    const how = replay(c.a, "providers", s, g, p.prefix, &.{});
+    warn("{d} module(s) in {s} shadow a copy in a lower layer, {d} of them with a newer lower copy; see them with: eb-local {s}", .{ found.len, p.prefix, newer, how });
+    if (s.env_shadows.value == .fail) {
+        warn("env.shadows is fail [{s}], so {s} prints nothing; remove the shadowing modules, or set env.shadows to warn or ignore", .{ s.env_shadows.from, command });
+        return false;
+    }
+    return true;
+}
+
+/// `doctor`: each shadow of the selected prefix, those with a newer lower copy named as such.
+fn doctorShadows(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) bool {
+    if (s.env_shadows.value == .ignore) return false;
+    const a = c.a;
+    const st = providerStackFor(c, p, &.{}, null);
+    var failed = false;
+    for (providers.shadows(a, st, p.prefix, null)) |f| {
+        const level: []const u8 = if (s.env_shadows.value == .fail) "FAIL" else "warn";
+        if (f.lower_newer) {
+            note(a, out, lines, level, "{s} [{s}] in {s} shadows the {s} copy, which is newer ({s} against {s}); remove yours or rebuild it. eb-local providers {s}", .{
+                f.module, f.target, p.prefix, @tagName(f.lower.layer), providers.formatTime(a, f.lower.mtime), providers.formatTime(a, f.upper.mtime), f.module,
+            });
+        } else {
+            note(a, out, lines, level, "{s} [{s}] in {s} shadows the {s} copy; eb-local providers {s} lists both", .{ f.module, f.target, p.prefix, @tagName(f.lower.layer), f.module });
+        }
+        if (s.env_shadows.value == .fail) failed = true;
+    }
+    return failed;
+}
+
+/// After a successful build: `easybuild/eb-local-bindings.json` in each tree
+/// it installed. A record that cannot be written is a warning.
+fn recordBindings(c: Ctx, p: Place, started: i64) void {
+    const a = c.a;
+    const st = providerStackFor(c, p, &.{}, null);
+    for (installedSince(c, p.prefix, null, started)) |dir| {
+        const r = providers.providerRoot(dir) orelse continue;
+        if (!std.mem.eql(u8, r.path, dir)) continue;
+        const tree = providers.treeOfRoot(r);
+        if (!providers.writeRecord(a, st, tree, r.module, treeTarget(tree)))
+            warn("cannot write {s}/easybuild/{s}; consumers of it are found by scanning", .{ dir, providers.bindings_file });
+    }
+}
+
+/// Names the installed trees that bind by path to what uninstall would remove.
+/// True when there are any and `--force-with-consumers` is absent.
+fn consumersBlock(c: Ctx, p: Place, found: Found, o: UninstallOpts) bool {
+    if (o.force_with_consumers) return false;
+    const a = c.a;
+    const st = providerStackFor(c, p, o.prefixes, null);
+    var unwritable: std.ArrayList([]const u8) = .empty;
+    var blocked = false;
+    for (found.installs.items) |d| {
+        const r = providers.providerRoot(d) orelse continue;
+        const target = elfcheck.targetOf(d);
+        const installed = providers.loadInstalled(a, st, target, false, &unwritable);
+        const prov: providers.Provider = .{ .layer = providers.layerOf(st, d), .source = p.prefix, .tree = providers.treeOfRoot(r), .target = target orelse "", .module = r.module, .root = d, .mtime = 0 };
+        for (providers.consumersOf(a, installed, prov, false, null)) |cn| {
+            if (cn.group != .path or listed(found.installs.items, cn.root)) continue;
+            if (!blocked) warn("these installed trees bind to what you named by path, and would stop working; uninstall them in the same command, or pass --force-with-consumers:", .{});
+            blocked = true;
+            warn("  {s} ({s})", .{ cn.root, @tagName(cn.layer) });
+        }
+    }
+    warnUnwritable(unwritable.items);
+    return blocked;
 }
 
 // ---- doctor ---------------------------------------------------------------
@@ -7465,6 +7832,8 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
             } else note(a, &out, lines_ptr, "info", "{s} does not exist yet; the first build creates it", .{p.prefix});
         }
     }
+
+    if (doctorShadows(c, s, p, &out, lines_ptr)) failed = true;
 
     // What this shell carries.
     var leftovers: usize = 0;
@@ -8410,6 +8779,10 @@ const UninstallOpts = struct {
     usage_log: ?[]const u8 = null,
     /// Limit removal and dependent checks to CPU target trees matching this name.
     target: ?[]const u8 = null,
+    /// `--force-with-consumers`: remove a provider that installed trees bind to.
+    force_with_consumers: bool = false,
+    /// `--prefix`: other prefixes whose trees count as consumers.
+    prefixes: []const []const u8 = &.{},
 };
 
 fn matchesTarget(tree: []const u8, wanted: ?[]const u8) bool {
@@ -8670,6 +9043,8 @@ fn uninstallPlan(c: Ctx, p: Place, versions: []const u8, modules: []const []cons
         for (dependents.items) |f| warn("  {s}", .{f});
         return null;
     }
+    // Consumers bind to a provider's path: removing it breaks them.
+    if (consumersBlock(c, p, found, o)) return null;
     // The usage log is eb-keep-logs' to read. Exit 2 from
     // `used --require-none` means the prefix is named there, or the log
     // could not be read; either way nothing is removed. Without the
@@ -8934,7 +9309,7 @@ fn cmdRestore(c: Ctx, s: config.Settings, modules: []const []const u8, dry_run: 
 
 // ---- entry ----------------------------------------------------------------
 
-const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure };
+const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure, providers, consumers };
 
 /// The command a word names, other than the default build.
 fn subcommand(word: []const u8) ?Command {
@@ -9098,6 +9473,7 @@ fn runMain(init: std.process.Init) u8 {
     var doctor_cpu_target: ?[]const u8 = null;
     var doctor_workspace: ?[]const u8 = null;
     var list_missing = false;
+    var prov: ProvOpts = .{};
     var overlay_action: []const u8 = "";
     var overlay_materialize: recipe_overlay.MaterializeOptions = .{};
     var overlay_eb_stack: []const u8 = "";
@@ -9521,9 +9897,38 @@ fn runMain(init: std.process.Init) u8 {
                     g.json_out = true;
                 } else die("clean does not know '{s}'", .{x});
             },
+            .providers, .consumers => {
+                if (std.mem.eql(u8, x, "--json")) {
+                    g.json_out = true;
+                } else if (std.mem.eql(u8, x, "--target") or joined(x, "--target") != null) {
+                    if (prov.target != null) die("{s} takes one --target", .{@tagName(command)});
+                    prov.target = if (joined(x, "--target")) |v| v else value(args, &i, "--target");
+                } else if (std.mem.eql(u8, x, "--prefix") or joined(x, "--prefix") != null) {
+                    prov.prefixes.append(a, if (joined(x, "--prefix")) |v| v else value(args, &i, "--prefix")) catch oom();
+                } else if (command == .consumers and (std.mem.eql(u8, x, "--provider") or joined(x, "--provider") != null)) {
+                    if (prov.provider != null) die("consumers takes one --provider", .{});
+                    prov.provider = if (joined(x, "--provider")) |v| v else value(args, &i, "--provider");
+                } else if (command == .consumers and (std.mem.eql(u8, x, "--kind") or joined(x, "--kind") != null)) {
+                    if (prov.kind != null) die("consumers takes one --kind", .{});
+                    const k = if (joined(x, "--kind")) |v| v else value(args, &i, "--kind");
+                    prov.kind = std.meta.stringToEnum(providers.Kind, k) orelse die("--kind takes rpath, needed, interp, module, declared, shebang or text", .{});
+                } else if (x.len > 0 and x[0] == '-') {
+                    die("{s} does not know '{s}'", .{ @tagName(command), x });
+                } else if (command == .providers) {
+                    if (!validListFilter(x) or std.mem.endsWith(u8, x, "/")) die("'{s}' is not a module name", .{x});
+                    rest.append(a, x) catch oom();
+                } else {
+                    if (!config.validModule(x) or std.mem.indexOfScalar(u8, x, '/') == null) die("consumers takes NAME/VERSION; got '{s}'", .{x});
+                    rest.append(a, x) catch oom();
+                }
+            },
             .uninstall, .restore => {
                 if (std.mem.eql(u8, x, "--dry-run")) {
                     uninstall.dry_run = true;
+                } else if (command == .uninstall and std.mem.eql(u8, x, "--force-with-consumers")) {
+                    uninstall.force_with_consumers = true;
+                } else if (command == .uninstall and (std.mem.eql(u8, x, "--prefix") or joined(x, "--prefix") != null)) {
+                    prov.prefixes.append(a, if (joined(x, "--prefix")) |v| v else value(args, &i, "--prefix")) catch oom();
                 } else if (command == .uninstall and std.mem.eql(u8, x, "--delete")) {
                     uninstall.delete = true;
                 } else if (command == .uninstall and std.mem.eql(u8, x, "--usage-log")) {
@@ -9651,7 +10056,15 @@ fn runMain(init: std.process.Init) u8 {
             break :blk cmdClean(c, s, g, clean, g.json_out);
         },
         .build => cmdBuild(c, s, g, rest.items),
-        .uninstall => cmdUninstall(c, s, rest.items, uninstall),
+        .uninstall => blk: {
+            uninstall.prefixes = prov.prefixes.items;
+            break :blk cmdUninstall(c, s, rest.items, uninstall);
+        },
+        .providers => cmdProviders(c, s, g, rest.items, prov),
+        .consumers => blk: {
+            if (rest.items.len != 1) die("consumers takes one NAME/VERSION", .{});
+            break :blk cmdConsumers(c, s, g, rest.items[0], prov);
+        },
         .restore => cmdRestore(c, s, rest.items, uninstall.dry_run),
         .list => blk: {
             if (list_missing and g.json_out) die("list takes --missing or --json, not both", .{});

@@ -22,6 +22,8 @@ eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--r
 eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--objdump PATH]
 eb-local [OPTION]... submit [--on NAME,...] [--print] <easyconfig> [eb options]
 eb-local [OPTION]... list [--json | --missing] [NAME[/VERSION]...]
+eb-local [OPTION]... providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
+eb-local [OPTION]... consumers NAME/VERSION [--json] [--target TARGET] [--provider DIR] [--kind KIND] [--prefix DIR]...
 eb-local [OPTION]... doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
 eb-local lmod-cache --modulepath DIR[:DIR] --cache-dir DIR --timestamp FILE [--spider CMD] [--verify]
 eb-local lmod-cache --prefix DIR [--eessi-version VER] [--update-cmd CMD] [--dry-run]
@@ -31,7 +33,7 @@ eb-local [OPTION]... clean [--logs-older-than DAYS] [--no-logs] [--sources] [--w
                            [--dry-run] [--delete] [--json]
 eb-local [OPTION]... config [--check | --env | --get KEY] [--json]
 eb-local [OPTION]... profiles [--json]
-eb-local [OPTION]... uninstall NAME/VERSION... [--target TARGET] [--dry-run] [--delete] [--usage-log FILE]
+eb-local [OPTION]... uninstall NAME/VERSION... [--target TARGET] [--dry-run] [--delete] [--usage-log FILE] [--prefix DIR]... [--force-with-consumers]
 eb-local [OPTION]... restore NAME/VERSION... [--dry-run]
 eb-local site [list | show NAME | install NAME | check FILE] [--set KEY=VALUE]... [--to FILE] [--force]
 eb-local overlay materialize --overlay FILE --base PATH [--out-dir DIR] [--dry-run | --check]
@@ -133,6 +135,18 @@ directory you own.
                                        what this node's target lacks; --json prints one
                                        line of JSON with schema_version 1; --missing
                                        lists only modules missing on this node's target
+  eb-local providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
+                                       every provider of each module across the layers on
+                                       MODULEPATH (user, project, site, base), the active one
+                                       marked, with its modification time and consumer count;
+                                       without names, only modules with more than one provider.
+                                       --prefix names another prefix to read; it repeats
+  eb-local consumers NAME/VERSION [--json] [--target TARGET] [--provider DIR] [--kind KIND] [--prefix DIR]...
+                                       the installed trees that bind to NAME/VERSION, grouped by
+                                       what a change of provider means for them: bound by path,
+                                       follows the name, built in. --provider DIR names one
+                                       provider; --kind filters by rpath, needed, interp,
+                                       module, declared, shebang or text
   eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
                                        what in this shell, node or configuration would
                                        stop a build or a module load; changes nothing;
@@ -185,11 +199,14 @@ directory you own.
   eb-local profiles [--json]           the profiles the configuration defines; --json
                                        prints one line of JSON with schema_version 1
   eb-local uninstall NAME/VERSION... [--target TARGET] [--dry-run] [--delete]
-                                       [--usage-log FILE]
+                                       [--usage-log FILE] [--prefix DIR]... [--force-with-consumers]
                                        remove an installation and its module file, for
                                        every CPU target (or only TARGET), to the trash with
                                        rtrash. --usage-log asks eb-keep-logs whether the
-                                       prefix is in FILE, and removes nothing when that exits 2
+                                       prefix is in FILE, and removes nothing when that exits 2.
+                                       It also removes nothing while an installed tree in this
+                                       prefix or a --prefix binds to it by path, unless
+                                       --force-with-consumers
   eb-local restore NAME/VERSION... [--dry-run]
                                        bring them back from the trash, read-only again
   eb-local site [list | show NAME | install NAME | check FILE] [--set KEY=VALUE]... [--to FILE] [--force]
@@ -444,6 +461,10 @@ When the shell that runs the lines has no =module= command, they return 1 before
 |------------+----------------------------------------------------------------------------------------------------------------------|
 | =--strict= | Check that the EESSI init file exists in the emitted lines and exit 2 if absent (also when =EB_LOCAL_ENV_STRICT=1=). The =exit= is in the lines, so it ends the shell that evaluates them: meant for a job script, not an interactive shell. |
 | =--json=   | Print, in place of the lines, the change they make to the environment, as one line of JSON. |
+
+When the prefix, or the project directory, holds a module that hides the same =NAME/VERSION= in a lower layer, =env= and =dev= print one line on stderr with the count, how many have a newer lower copy, and the command that lists them: =eb-local providers=.
+The check reads directory listings and makes one =stat= for each module in a layer below; it reads no ELF file.
+=env.shadows= in the configuration chooses =ignore=, =warn= (the default) or =fail=; with =fail=, =env= and =dev= print nothing and exit 1.
 
 With =--json=, eb-local runs the lines in a bash child and prints how that shell's environment then differs from the caller's: ={"schema_version":1,"kind":"env","set":[{"name":...,"value":...}],"unset":[...]}=, both lists sorted by name. A shell that cannot evaluate POSIX lines applies it; in nushell:
 
@@ -737,6 +758,53 @@ A =NAME= keeps the modules of that name, and a =NAME/VERSION= that module.
 =--json= prints one line of JSON with =schema_version= 1, =kind= =list=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =built= boolean per target, =missing_on_node=, and nullable =node_target= and =hint=.
 The shape is in [[file:json/list.schema.json][list.schema.json]].
 
+** providers
+
+Print, for each module, every provider across the layers on =MODULEPATH=, highest layer first: a user prefix, a project prefix, other prefixes named with =--prefix=, the site tree named by =EESSI_SITE_SOFTWARE_PATH=, and the EESSI base for the CPU target.
+A provider is one installed tree of a =NAME/VERSION= in one layer, for one CPU target.
+The first provider of a module for a target is the active one, marked =*=: Lmod loads it.
+Each line has the layer, the modification time of the module file, the number of consumers, and the provider directory.
+
+Without names, it prints only the modules with more than one provider and says so in its first line.
+With =NAME= or =NAME/VERSION=, it prints those modules, with one provider or several.
+The base is not scanned: it is looked at with one =stat= per module a local layer has, or per name given, and one directory listing for a bare =NAME=.
+Consumers are counted in the prefixes this invocation knows (the selected prefix, those named with =--prefix=, and the install variables the shell sets), never in the base.
+A tree without a [[file:bindings.org][bindings record]] is scanned once, and the result is cached under the prefix's =.eb-local/bindings/=.
+
+| Option           | Meaning                                                                                          |
+|------------------+--------------------------------------------------------------------------------------------------|
+| =--target TARGET= | Only the CPU tree matching TARGET: a full target such as =x86_64/amd/zen4=, or its last component. |
+| =--prefix DIR=   | Read another prefix as a layer, after the selected one. It repeats.                              |
+| =--json=         | One line of JSON with =schema_version= 1 and =kind= =providers=; see [[file:json/providers.schema.json][providers.schema.json]]. |
+
+Exit status is 0 whether or not a module has several providers.
+
+** consumers
+
+Print the installed trees that bind to =NAME/VERSION=, for each provider of it, grouped by what a change of provider means for them:
+
+| Group              | Kinds                                              | A change of provider                                  |
+|--------------------+----------------------------------------------------+-------------------------------------------------------|
+| =bound by path=    | =rpath=, =needed=, =interp=, =shebang=, =text=     | Does nothing to them, and removing the provider breaks them. |
+| =follows the name= | =module=                                           | They load whichever provider is active, so they follow it. |
+| =built in=         | =declared= alone                                   | The easyconfig lists it and nothing else shows the link: static linking, header-only use or vendoring. Nothing is found to change, and a rebuild is needed to take a fix. |
+
+The kinds are those of the [[file:bindings.org][bindings record]]. A tree has one count per kind.
+A name binding counts for the active provider of the consumer's CPU target only.
+Prefixes are read as for =providers=; trees without a record, or whose record is stale, are scanned and cached. Each line ends with =via:= and where the bindings came from, with =(record stale)= when a record no longer matches the tree.
+When =NAME/VERSION= has several providers and =--provider= is absent, each is reported in turn.
+A provider that bindings still name, and whose tree is gone, is reported as such.
+
+| Option            | Meaning                                                                                         |
+|-------------------+-------------------------------------------------------------------------------------------------|
+| =--target TARGET= | Only the CPU tree matching TARGET.                                                              |
+| =--provider DIR=  | Report only this provider: its =.../software/NAME/VERSION= directory.                          |
+| =--kind KIND=     | Only consumers with a binding of that kind: =rpath=, =needed=, =interp=, =module=, =declared=, =shebang= or =text=. |
+| =--prefix DIR=    | Read another prefix, after the selected one. It repeats.                                        |
+| =--json=          | One line of JSON with =schema_version= 1 and =kind= =consumers=: for each provider its =root=, =layer=, =target=, =active=, =present=, =mtime=, =identity= and the =consumers=, each with =group=, =label=, =kinds=, =source= (=file=, =cache= or =scan=) and =record_stale=; see [[file:json/consumers.schema.json][consumers.schema.json]]. |
+
+Exit status is 0 with consumers or without. A usage error exits 2.
+
 ** doctor
 
 Print one line for each check of what would stop a build, =eb-local eb= or a module load, each starting =ok=, =info=, =warn= or =FAIL=, then a line that says whether anything stops a build.
@@ -744,6 +812,7 @@ It checks the site file, the secrets a build reads (never their values), the pre
 With =--workspace PATH=, it also creates, writes, renames, executes and removes a small probe in that existing directory.
 With =--cpu-target TARGET=, it also reports whether this machine can present that CPU target: whether CPUID faulting works, whether =/dev/kvm= and the QEMU binaries exist, whether a mask profile exists for TARGET, and which route =--mask auto= takes.
 It reports the file-system type, whether the storage is node-local or shared, free bytes and inodes, a =noexec= mount, and whether the effective =XDG_CACHE_HOME= (or =$HOME/.cache= when unset) is inside the workspace.
+It names each module of the selected prefix that hides the same =NAME/VERSION= in a lower layer, with a =warn= line, and says when the lower copy is newer than the shadowing one; see =env.shadows=.
 The check does not create a build workspace and never starts a build.
 It names an entry of =PERL5LIB=, =PYTHONPATH=, =R_LIBS*=, =JULIA_LOAD_PATH=, =JULIA_DEPOT_PATH=, =NODE_PATH=, =CMAKE_PREFIX_PATH= or =PKG_CONFIG_PATH=, and a compiler-wrapper variable (=CC=, =CXX=, =FC=, =F77=, =F90=, =F95=, =CPP=, the =OMPI_=, =MPICH_= and =I_MPI_= forms, =RUSTC_WRAPPER=, =CARGO_BUILD_RUSTC_WRAPPER=, =RUSTC_WORKSPACE_WRAPPER=, =CARGO_TARGET_*_LINKER=, =R_MAKEVARS_USER=, =R_MAKEVARS_SITE=, =CCACHE_*=, =SCCACHE_*= and =CMAKE_*_COMPILER_LAUNCHER=), that resolves outside the approved prefixes. =RUSTFLAGS= and =CARGO_TARGET_*_RUSTFLAGS= are flag strings, not paths, so they are not named.
 A relative entry and an empty entry in those lists are foreign too, because the approved prefixes are absolute paths. =doctor= shows an empty entry as =''=.
@@ -973,6 +1042,15 @@ When that command exits 0, uninstall goes on as it would without the option, inc
 When it exits 2, or any other status, or =eb-keep-logs= is not on =PATH= or cannot be run, uninstall removes nothing, exits 2, and prints what =eb-keep-logs= wrote.
 Without =--usage-log=, uninstall does not run =eb-keep-logs=.
 =restore= does not take the option, and uninstall takes it once.
+
+| Option                     | Meaning                                                                                |
+|----------------------------+----------------------------------------------------------------------------------------|
+| =--prefix DIR=             | Another prefix whose trees count as consumers. It repeats.                             |
+| =--force-with-consumers=   | Remove a provider that installed trees bind to by path.                                |
+
+After the dependents check, it removes nothing, names the trees, and exits 2 when an installed tree in the prefix, or in a =--prefix=, binds by path (=rpath=, =needed=, =interp=, =shebang= or =text=) to an installation it would remove, and is not removed in the same command.
+Consumers are read from =easybuild/eb-local-bindings.json=, or scanned; see [[file:bindings.org][the bindings record]].
+Trees that only follow the name are covered by the dependents check.
 
 ** restore
 

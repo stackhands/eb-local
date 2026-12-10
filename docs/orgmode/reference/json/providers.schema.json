@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local providers --json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "filters",
+    "only_multiple",
+    "consumers_counted_in",
+    "modules"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "kind": {
+      "const": "providers"
+    },
+    "filters": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "only_multiple": {
+      "type": "boolean"
+    },
+    "consumers_counted_in": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "module",
+          "target",
+          "providers"
+        ],
+        "properties": {
+          "module": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "layer",
+                "active",
+                "source",
+                "tree",
+                "root",
+                "mtime",
+                "present",
+                "consumers"
+              ],
+              "properties": {
+                "layer": {
+                  "enum": [
+                    "user",
+                    "project",
+                    "other",
+                    "site",
+                    "base"
+                  ]
+                },
+                "active": {
+                  "type": "boolean"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "tree": {
+                  "type": "string"
+                },
+                "root": {
+                  "type": "string"
+                },
+                "mtime": {
+                  "type": "integer"
+                },
+                "present": {
+                  "type": "boolean"
+                },
+                "consumers": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

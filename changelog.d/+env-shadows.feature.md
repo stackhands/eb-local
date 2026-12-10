@@ -1,0 +1,1 @@
+`env`, `dev` and `doctor` report modules in the prefix that hide the same `NAME/VERSION` in a lower layer, and name those whose lower copy is newer. `[env] shadows` (`EB_LOCAL_ENV_SHADOWS`) is `ignore`, `warn` (the default) or `fail`. The check reads directory listings and stats module files; it opens no tree.

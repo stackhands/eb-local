@@ -75,6 +75,13 @@ Each CPU target has its own tree, so a module built on one node type is not ther
 `eb-local list` shows the modules you installed, with a column per CPU target, and `eb-local doctor` checks, one line each, what would stop a build, `eb-local eb` or a module load.
 [Find what is wrong with a build or a module](docs/orgmode/howto/find-what-is-wrong.org) has the steps, and [The eb-local command](docs/orgmode/reference/cli.org) lists what `doctor` checks.
 
+## What binds to a module
+
+A binary built on EESSI records the absolute path of each library it uses, so installing a second copy of a module under the same name does not change what an existing binary loads.
+`eb-local providers` lists the modules with copies in more than one layer, and `eb-local consumers NAME/VERSION` lists the installed trees that bind to one.
+`env`, `dev` and `doctor` say when your prefix shadows a lower layer, and `uninstall` refuses to remove a module that installed trees bind to by path.
+[See what binds to a module before you remove or replace it](docs/orgmode/howto/see-what-binds-to-a-module.org) has the steps, and [Providers, consumers and shadows](docs/orgmode/explanation/providers-consumers-shadows.org) the reasons.
+
 ## Clean up
 
 ```sh

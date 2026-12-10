@@ -1,0 +1,41 @@
+#+title: See what binds to a module before you remove or replace it
+
+Use this before you =eb-local uninstall= a module, or install a patched copy of a name that EESSI or your site already has.
+
+1. List the providers of the module, with the active one marked:
+
+   #+begin_src sh
+   eb-local providers zlib/1.3.1-GCCcore-15.2.0
+   #+end_src
+
+   Without a name, =providers= prints only the modules that have more than one provider, which are the shadows.
+
+2. List what binds to a provider:
+
+   #+begin_src sh
+   eb-local consumers zlib/1.3.1-GCCcore-15.2.0
+   #+end_src
+
+   A consumer under =bound by path= keeps the old provider's path in its binaries. Removing the provider breaks it, and installing a new copy under the same name does not change it: rebuild it.
+   A consumer under =follows the name= loads whichever provider is active.
+   A consumer under =built in= lists the module in its recipe and shows no link: rebuild it to take a change.
+
+3. Narrow it down. =--provider DIR= reports one provider, =--kind rpath= only the trees with a run path into it, and =--json= prints the same for a script.
+
+4. Include other prefixes. Only the selected prefix, and the install variables your shell sets, are read by default. Name the rest:
+
+   #+begin_src sh
+   eb-local consumers zlib/1.3.1-GCCcore-15.2.0 --prefix /projects/team/eessi
+   #+end_src
+
+5. Remove it. =uninstall= refuses while a tree binds to the module by path, and names the trees:
+
+   #+begin_src sh
+   eb-local uninstall zlib/1.3.1-GCCcore-15.2.0 --prefix /projects/team/eessi
+   #+end_src
+
+   Remove the consumers in the same command, or pass =--force-with-consumers= to remove the provider and leave them broken.
+
+Trees installed before bindings were recorded, and the trees of another prefix, are scanned on the first run and cached under =.eb-local/bindings/=; later runs read the cache until a file in the tree changes.
+
+See [[file:../explanation/providers-consumers-shadows.org][Providers, consumers and shadows]] for why the binding is by path, and [[file:../reference/bindings.org][the bindings record]] for the kinds.

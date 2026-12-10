@@ -1004,26 +1004,41 @@ pub fn parseEasyconfigDeps(a: Allocator, eb_text: []const u8) ![]EbDepTuple {
     }
 
     // 2. Parse `dependencies = [ ('Name', 'Ver', ...), ... ]` (may span multiple lines).
-    if (findBracketBlock(eb_text, "dependencies")) |block| {
-        var i: usize = 0;
-        while (i < block.len) : (i += 1) {
-            if (block[i] != '(') continue;
-            const close = std.mem.indexOfScalarPos(u8, block, i + 1, ')') orelse break;
-            const tup = block[i + 1 .. close];
-            var q1_end: usize = 0;
-            const n_opt = nextQuotedString(tup, 0, &q1_end);
-            var q2_end: usize = 0;
-            const v_opt = if (n_opt != null) nextQuotedString(tup, q1_end, &q2_end) else null;
-            if (n_opt != null and v_opt != null and n_opt.?.len > 0 and v_opt.?.len > 0) {
-                const key = try std.fmt.allocPrint(a, "{s}/{s}", .{ n_opt.?, v_opt.? });
-                if (!seen.contains(key)) {
-                    try seen.put(key, {});
-                    try out.append(a, .{ .name = try a.dupe(u8, n_opt.?), .version = try a.dupe(u8, v_opt.?) });
-                }
+    if (findBracketBlock(eb_text, "dependencies")) |block| try appendTuples(a, block, &seen, &out);
+    return out.toOwnedSlice(a);
+}
+
+/// Append each `('Name', 'Version', ...)` tuple of a bracketed easyconfig list
+/// to `out`, once per `Name/Version`.
+fn appendTuples(a: Allocator, block: []const u8, seen: *std.StringHashMap(void), out: *std.ArrayList(EbDepTuple)) !void {
+    var i: usize = 0;
+    while (i < block.len) : (i += 1) {
+        if (block[i] != '(') continue;
+        const close = std.mem.indexOfScalarPos(u8, block, i + 1, ')') orelse break;
+        const tup = block[i + 1 .. close];
+        var q1_end: usize = 0;
+        const n_opt = nextQuotedString(tup, 0, &q1_end);
+        var q2_end: usize = 0;
+        const v_opt = if (n_opt != null) nextQuotedString(tup, q1_end, &q2_end) else null;
+        if (n_opt != null and v_opt != null and n_opt.?.len > 0 and v_opt.?.len > 0) {
+            const key = try std.fmt.allocPrint(a, "{s}/{s}", .{ n_opt.?, v_opt.? });
+            if (!seen.contains(key)) {
+                try seen.put(key, {});
+                try out.append(a, .{ .name = try a.dupe(u8, n_opt.?), .version = try a.dupe(u8, v_opt.?) });
             }
-            i = close;
         }
+        i = close;
     }
+}
+
+/// Extract the `(name, version)` pairs of `builddependencies` from an archived
+/// EasyBuild `.eb` recipe.
+pub fn parseEasyconfigBuildDeps(a: Allocator, eb_text: []const u8) ![]EbDepTuple {
+    var out: std.ArrayList(EbDepTuple) = .empty;
+    errdefer out.deinit(a);
+    var seen = std.StringHashMap(void).init(a);
+    defer seen.deinit();
+    if (findBracketBlock(eb_text, "builddependencies")) |block| try appendTuples(a, block, &seen, &out);
     return out.toOwnedSlice(a);
 }
 
