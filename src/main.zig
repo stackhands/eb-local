@@ -237,7 +237,9 @@ const usage_text =
     \\  eb-local closure <plan|have|export|verify|import|promote|list|sign|exec|view> [options]
     \\                                       package, sign, verify, relocate, promote, or execute
     \\                                       self-contained software closures across user prefixes,
-    \\                                       shared project trees, and air-gapped hosts
+    \\                                       shared project trees, and air-gapped hosts;
+    \\                                       closure ACTION --help lists the options of one
+    \\                                       action
     \\  eb-local help | --version
     \\
     \\Every configured command, including eb, takes --profile NAME, --project DIR

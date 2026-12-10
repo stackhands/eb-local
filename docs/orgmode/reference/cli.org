@@ -221,7 +221,9 @@ directory you own.
   eb-local closure <plan|have|export|verify|import|promote|list|sign|exec|view> [options]
                                        package, sign, verify, relocate, promote, or execute
                                        self-contained software closures across user prefixes,
-                                       shared project trees, and air-gapped hosts
+                                       shared project trees, and air-gapped hosts;
+                                       closure ACTION --help lists the options of one
+                                       action
   eb-local help | --version
 
 Every configured command, including eb, takes --profile NAME, --project DIR
@@ -882,6 +884,7 @@ See [[file:../howto/use-eessi-without-cvmfs.org][Use EESSI on a host without Cer
 
 Package, cryptographically sign, verify, relocate, promote, or run self-contained EasyBuild software closures built on top of EESSI.
 Global options (=--project DIR=, =--profile NAME=, =--config FILE=) may appear either before or after =closure=.
+=eb-local closure ACTION --help= (or =-h=) prints the options of that action, one per line, and exits 0.
 
 | Subcommand | Meaning |
 |------------+---------|
@@ -893,7 +896,7 @@ Global options (=--project DIR=, =--profile NAME=, =--config FILE=) may appear e
 | =promote= | Stage and atomically import modules from the active prefix into a shared setgid project directory named by =--project DIR= or =--to PROJECT_DIR= under a group lock with group-writable permissions. Accepts =--target CPU=, =--mode= (=auto=, =rewrite=, =rebuild=), =--force=, =--dry-run=, =--no-elfcheck=, and =--json=. |
 | =list= | List imported closure receipts recorded under =<prefix>/.eb-local/closures/=. Accepts =--json=. |
 | =sign= | Create a detached OpenSSH =SSHSIG= signature (=eb-local-closure-v1= by default) for an existing archive using =--key FILE= (=-k=), optional =--sig FILE= (=-o=), =--namespace NS=, and =--json=. |
-| =exec=, =view= | Verify and extract an archive into a temporary directory and run =COMMAND= inside an unprivileged Linux user and mount namespace with the archive bind-mounted read-only at its original =source_prefix=, avoiding binary relocation altogether when prefixes grow longer. |
+| =exec=, =view= | Verify and extract an archive into a temporary directory and run =COMMAND= inside an unprivileged Linux user and mount namespace with the archive bind-mounted read-only at its original =source_prefix=, avoiding binary relocation altogether when prefixes grow longer. Accepts, before =ARCHIVE=, =--expect sha256:ID=, =--sig FILE=, =--allowed-signers FILE=, =--ledger-proof FILE=, and =--ledger-pubkey FILE=; an unverified archive is refused. |
 
 See [[file:closure.org][Closure archive and CLI reference]] and [[file:../howto/transfer-closures.org][Transfer and promote software closures]].
 

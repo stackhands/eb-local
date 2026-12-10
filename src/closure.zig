@@ -34,29 +34,191 @@ pub const status_refused: u8 = 2;
 /// Archive path of the JSON manifest placed as entry 0 of every closure.
 pub const manifest_path = "closure-manifest.json";
 
-const usage_text =
-    \\usage: eb-local closure <action> [options]
-    \\
-    \\Actions:
-    \\  plan    [MODULE...] [--target CPU] [--have FILE] [--include-sources|--no-sources]
-    \\          [--include-logs|--no-logs] [--json]
-    \\  have    [--target CPU] [--output FILE] [--json]
-    \\  export  [MODULE...] -o|--output PATH [--format zst|gz|tar] [--target CPU] [--have FILE]
-    \\          [--include-sources|--no-sources] [--include-logs|--no-logs]
-    \\          [--grant FILE] [--sign KEY] [--ledger-proof FILE] [--json]
-    \\  verify  [ARCHIVE|CLOSURE_ID] [--installed] [--expect sha256:ID] [--sig FILE]
-    \\          [--allowed-signers FILE] [--ledger-proof FILE] [--ledger-pubkey FILE] [--json]
-    \\  import  ARCHIVE [--expect sha256:ID] [--mode auto|rewrite|rebuild] [--dest DIR]
-    \\          [--sig FILE] [--allowed-signers FILE] [--ledger-proof FILE] [--ledger-pubkey FILE]
-    \\          [--force] [--dry-run] [--no-elfcheck] [--json]
-    \\  promote [MODULE...] --project|--to PROJECT_DIR [--mode auto|rewrite|rebuild] [--target CPU]
-    \\          [--force] [--dry-run] [--no-elfcheck] [--json]
-    \\  list    [--json]
-    \\  sign    ARCHIVE --key FILE [--sig FILE] [--namespace NS] [--json]
-    \\  exec    ARCHIVE [--] COMMAND [ARG...]
-    \\  view    ARCHIVE [--] COMMAND [ARG...]
+/// One `eb-local closure` action: the single source of both the action's own
+/// `--help` text and its line in the `eb-local closure` usage.
+const Action = struct {
+    name: []const u8,
+    /// Operands and options after the action name, on one line.
+    synopsis: []const u8,
+    /// One option per line, each indented two spaces.
+    options: []const u8,
+};
+
+const actions = [_]Action{
+    .{
+        .name = "plan",
+        .synopsis = "[MODULE...] [options]",
+        .options =
+        \\  --target CPU              resolve the modules of this CPU target
+        \\  --have FILE               leave out what a `closure have` inventory already holds
+        \\  --include-sources         report the sources export would bundle
+        \\  --no-sources              leave sources out
+        \\  --include-logs            report the redacted build logs export would bundle
+        \\  --no-logs                 leave build logs out
+        \\  --json                    print one line of JSON (closure-plan.schema.json)
+        \\  -h, --help                print this help
+        \\
+        ,
+    },
+    .{
+        .name = "have",
+        .synopsis = "[options]",
+        .options =
+        \\  --target CPU              inventory the modules of this CPU target
+        \\  -o, --output FILE         write the inventory to FILE instead of stdout
+        \\  --json                    print one line of JSON (closure-have.schema.json)
+        \\  -h, --help                print this help
+        \\
+        ,
+    },
+    .{
+        .name = "export",
+        .synopsis = "[MODULE...] -o|--output PATH [options]",
+        .options =
+        \\  -o, --output PATH         write the archive to PATH (required)
+        \\  --format FMT              zst, gz, or tar
+        \\  --target CPU              export the modules of this CPU target
+        \\  --have FILE               leave out what a `closure have` inventory already holds
+        \\  --include-sources         bundle sources that have source_urls
+        \\  --no-sources              leave sources out
+        \\  --include-logs            bundle build logs with secrets redacted
+        \\  --no-logs                 leave build logs out
+        \\  --grant FILE              signed grant that allows restricted packages
+        \\  --sign KEY                sign the archive with this OpenSSH Ed25519 key
+        \\  --ledger-proof FILE       record an eb-stack ledger inclusion proof
+        \\  --json                    print one line of JSON
+        \\  -h, --help                print this help
+        \\
+        ,
+    },
+    .{
+        .name = "verify",
+        .synopsis = "[ARCHIVE|CLOSURE_ID] [options]",
+        .options =
+        \\  --installed               recheck imported closures on disk instead of an archive
+        \\  --expect sha256:ID        require this closure_id or archive SHA-256
+        \\  --sig FILE                detached signature (default ARCHIVE.sig)
+        \\  --allowed-signers FILE    trust signatures from these OpenSSH signers
+        \\  --ledger-proof FILE       eb-stack ledger inclusion proof
+        \\  --ledger-pubkey FILE      trust ledger heads signed by this key
+        \\  --json                    print one line of JSON (closure-verify.schema.json)
+        \\  -h, --help                print this help
+        \\
+        ,
+    },
+    .{
+        .name = "import",
+        .synopsis = "ARCHIVE [options]",
+        .options =
+        \\  --expect sha256:ID        require this closure_id or archive SHA-256
+        \\  --mode MODE               auto, rewrite, or rebuild
+        \\  --dest DIR                import into DIR instead of the configured prefix
+        \\  --sig FILE                detached signature (default ARCHIVE.sig)
+        \\  --allowed-signers FILE    trust signatures from these OpenSSH signers
+        \\  --ledger-proof FILE       eb-stack ledger inclusion proof
+        \\  --ledger-pubkey FILE      trust ledger heads signed by this key
+        \\  --force                   replace modules already installed
+        \\  --dry-run                 verify and report without writing
+        \\  --no-elfcheck             skip the ELF audit after relocation
+        \\  --json                    print one line of JSON (closure-import.schema.json)
+        \\  -h, --help                print this help
+        \\
+        ,
+    },
+    .{
+        .name = "promote",
+        .synopsis = "[MODULE...] --project|--to PROJECT_DIR [options]",
+        .options =
+        \\  --project DIR, --to DIR   shared setgid project directory (required)
+        \\  --mode MODE               auto, rewrite, or rebuild
+        \\  --target CPU              promote the modules of this CPU target
+        \\  --force                   replace modules already installed
+        \\  --dry-run                 report without writing
+        \\  --no-elfcheck             skip the ELF audit after relocation
+        \\  --json                    print one line of JSON
+        \\  -h, --help                print this help
+        \\
+        ,
+    },
+    .{
+        .name = "list",
+        .synopsis = "[options]",
+        .options =
+        \\  --json                    print one line of JSON (closure-list.schema.json)
+        \\  -h, --help                print this help
+        \\
+        ,
+    },
+    .{
+        .name = "sign",
+        .synopsis = "ARCHIVE --key FILE [options]",
+        .options =
+        \\  -k, --key FILE            OpenSSH Ed25519 private key (required)
+        \\  -o, --sig FILE            write the signature to FILE (default ARCHIVE.sig)
+        \\  --namespace NS            SSHSIG namespace (default eb-local-closure-v1)
+        \\  --json                    print one line of JSON
+        \\  -h, --help                print this help
+        \\
+        ,
+    },
+    .{
+        .name = "exec",
+        .synopsis = "[options] ARCHIVE [--] COMMAND [ARG...]",
+        .options = exec_options,
+    },
+    .{
+        .name = "view",
+        .synopsis = "[options] ARCHIVE [--] COMMAND [ARG...]",
+        .options = exec_options,
+    },
+};
+
+/// exec and view share one parser and so one set of options.
+const exec_options =
+    \\  --expect sha256:ID        require this closure_id or archive SHA-256
+    \\  --sig FILE                detached signature (default ARCHIVE.sig)
+    \\  --allowed-signers FILE    trust signatures from these OpenSSH signers
+    \\  --ledger-proof FILE       eb-stack ledger inclusion proof
+    \\  --ledger-pubkey FILE      trust ledger heads signed by this key
+    \\  -h, --help                print this help (only before ARCHIVE)
     \\
 ;
+
+const usage_text = blk: {
+    var t: []const u8 =
+        \\usage: eb-local closure <action> [options]
+        \\
+        \\Actions:
+        \\
+    ;
+    for (actions) |act| {
+        t = t ++ "  " ++ act.name ++ "        "[0 .. 8 - act.name.len] ++ act.synopsis ++ "\n";
+    }
+    break :blk t ++
+        \\
+        \\Run 'eb-local closure ACTION --help' for the options of one action.
+        \\
+    ;
+};
+
+fn actionUsage(comptime act: Action) []const u8 {
+    return "usage: eb-local closure " ++ act.name ++ " " ++ act.synopsis ++ "\n\nOptions:\n" ++ act.options;
+}
+
+fn isHelp(x: []const u8) bool {
+    return std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "--help");
+}
+
+/// Print the help of one action to stdout; the exit code of `ACTION --help`.
+fn printActionUsage(name: []const u8) u8 {
+    inline for (actions) |act| {
+        if (std.mem.eql(u8, act.name, name)) {
+            _ = sys.writeAll(1, comptime actionUsage(act)) catch return status_failed;
+            return status_ok;
+        }
+    }
+    unreachable;
+}
 
 fn err(comptime fmt: []const u8, args: anytype) void {
     cli.err("eb-local: closure: " ++ fmt ++ "\n", args);
@@ -185,7 +347,7 @@ pub fn run(rc: RunCtx, args: []const []const u8) u8 {
     if (std.mem.eql(u8, action, "promote")) return cmdPromote(rc, rest);
     if (std.mem.eql(u8, action, "list")) return cmdList(rc, rest);
     if (std.mem.eql(u8, action, "sign")) return cmdSign(rc, rest);
-    if (std.mem.eql(u8, action, "exec") or std.mem.eql(u8, action, "view")) return cmdExec(rc, rest);
+    if (std.mem.eql(u8, action, "exec") or std.mem.eql(u8, action, "view")) return cmdExec(rc, action, rest);
 
     err("unknown action '{s}' (expected plan, have, export, verify, import, promote, list, sign, exec, or view)", .{action});
     return status_refused;
@@ -409,6 +571,8 @@ fn cmdPlan(rc: RunCtx, args: []const []const u8) u8 {
         } else if (isOption(x, "--target") or isOption(x, "--have")) {
             err("plan: {s} needs a value", .{x});
             return status_refused;
+        } else if (isHelp(x)) {
+            return printActionUsage("plan");
         } else if (x.len > 0 and x[0] == '-') {
             err("plan: unknown option '{s}'", .{x});
             return status_refused;
@@ -555,6 +719,8 @@ fn cmdHave(rc: RunCtx, args: []const []const u8) u8 {
             output = v;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
+        } else if (isHelp(x)) {
+            return printActionUsage("have");
         } else if (isOption(x, "--target") or isOption(x, "--output") or isOption(x, "-o")) {
             err("have: {s} needs a value", .{x});
             return status_refused;
@@ -998,6 +1164,8 @@ fn cmdExport(rc: RunCtx, args: []const []const u8) u8 {
             include_logs = false;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
+        } else if (isHelp(x)) {
+            return printActionUsage("export");
         } else if (x.len > 0 and x[0] == '-') {
             err("export: unknown option '{s}'", .{x});
             return status_refused;
@@ -1400,6 +1568,8 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             installed_flag = true;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
+        } else if (isHelp(x)) {
+            return printActionUsage("verify");
         } else if (x.len > 0 and x[0] == '-') {
             err("verify: unknown option '{s}'", .{x});
             return status_refused;
@@ -2123,6 +2293,8 @@ fn cmdImport(rc: RunCtx, args: []const []const u8) u8 {
             no_elfcheck = true;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
+        } else if (isHelp(x)) {
+            return printActionUsage("import");
         } else if (x.len > 0 and x[0] == '-') {
             err("import: unknown option '{s}'", .{x});
             return status_refused;
@@ -2235,6 +2407,8 @@ fn cmdPromote(rc: RunCtx, args: []const []const u8) u8 {
             no_elfcheck = true;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
+        } else if (isHelp(x)) {
+            return printActionUsage("promote");
         } else if (x.len > 0 and x[0] == '-') {
             err("promote: unknown option '{s}'", .{x});
             return status_refused;
@@ -2331,6 +2505,8 @@ fn cmdList(rc: RunCtx, args: []const []const u8) u8 {
     for (args) |x| {
         if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
+        } else if (isHelp(x)) {
+            return printActionUsage("list");
         } else {
             err("list: unknown option '{s}'", .{x});
             return status_refused;
@@ -2403,6 +2579,8 @@ fn cmdSign(rc: RunCtx, args: []const []const u8) u8 {
             namespace = v;
         } else if (std.mem.eql(u8, x, "--json")) {
             json_flag = true;
+        } else if (isHelp(x)) {
+            return printActionUsage("sign");
         } else if (x.len > 0 and x[0] == '-') {
             err("sign: unknown option '{s}'", .{x});
             return status_refused;
@@ -2460,7 +2638,8 @@ fn cmdSign(rc: RunCtx, args: []const []const u8) u8 {
     return status_ok;
 }
 
-fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
+/// `closure exec` and `closure view`; `name` is the action as typed, for its messages.
+fn cmdExec(rc: RunCtx, name: []const u8, args: []const []const u8) u8 {
     var archive: ?[]const u8 = null;
     var expect_raw: ?[]const u8 = null;
     var sig_path: ?[]const u8 = null;
@@ -2484,8 +2663,10 @@ fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
             ledger_proof = v;
         } else if (optionValue(args, &i, "--ledger-pubkey")) |v| {
             ledger_pubkey = v;
+        } else if (isHelp(x)) {
+            return printActionUsage(name);
         } else if (x.len > 0 and x[0] == '-') {
-            err("exec: unknown option '{s}'", .{x});
+            err("{s}: unknown option '{s}'", .{ name, x });
             return status_refused;
         } else if (archive == null) {
             archive = x;
@@ -2497,22 +2678,22 @@ fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
     }
 
     const arch = archive orelse {
-        err("exec: archive path is required", .{});
+        err("{s}: archive path is required", .{name});
         return status_refused;
     };
     const command = args[i..];
     if (command.len == 0) {
-        err("exec: name a command to run", .{});
+        err("{s}: name a command to run", .{name});
         return status_refused;
     }
 
     const verified = verifyArchiveFile(rc, arch, expect_raw, sig_path, allowed_path, ledger_proof, ledger_pubkey) catch |e| {
-        err("exec: archive verification failed ({s})", .{@errorName(e)});
+        err("{s}: archive verification failed ({s})", .{ name, @errorName(e) });
         return status_failed;
     };
     // #486 trust invariant: refuse to extract or execute an unverified closure.
     if (!verified.expect_verified and !verified.sig_trusted and !verified.ledger_trusted) {
-        err("exec: refusing unverified archive; pass --expect sha256:{s} or configure --allowed-signers / --ledger-pubkey", .{verified.manifest.closure_id});
+        err("{s}: refusing unverified archive; pass --expect sha256:{s} or configure --allowed-signers / --ledger-pubkey", .{ name, verified.manifest.closure_id });
         return status_refused;
     }
 
@@ -2521,7 +2702,7 @@ fn cmdExec(rc: RunCtx, args: []const []const u8) u8 {
     defer fsx.deleteTree(rc.a, fsx.cwd, extract_dir) catch {};
 
     closure_tar.extractEntries(rc.a, extract_dir, verified.entries[1..]) catch |e| {
-        err("exec: failed to extract closure ({s})", .{@errorName(e)});
+        err("{s}: failed to extract closure ({s})", .{ name, @errorName(e) });
         return status_failed;
     };
 
