@@ -7824,8 +7824,10 @@ fn cmdTakeover(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
     const ec = o.easyconfig orelse die("takeover takes one EASYCONFIG.eb", .{});
     const p = place(c, s);
     const esr = stageTool(c, s);
+    const target = forwardTarget(c, null);
+    const fp = forwardPlace(c, p, target);
     var argv: std.ArrayList([]const u8) = .empty;
-    argv.append(a, "run") catch oom();
+    argv.appendSlice(a, &.{ "run", "--software", fp.software, "--modules", fp.modules }) catch oom();
     if (o.run_id) |id| argv.appendSlice(a, &.{ "--run-id", id }) catch oom();
     if (o.end_condition) |e| argv.appendSlice(a, &.{ "--end-condition", e }) catch oom();
     if (o.dry_run) argv.append(a, "--dry-run") catch oom();
@@ -7848,8 +7850,6 @@ fn cmdTakeover(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
         if (esr.why.len > 0) cli.err("eb-local: {s}\n", .{esr.why});
         return explainBuild(c, s, g2, tail, null);
     }
-    const target = forwardTarget(c, null);
-    const fp = forwardPlace(c, p, target);
     const st = providerStackFor(c, p, &.{}, target);
     const module = moduleOfEasyconfig(c, s, g, p, ec);
     switch (liveState(c, st, fp, module)) {
@@ -11043,7 +11043,6 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
     _ = env.swapRemove("EB_LOCAL_PLAN_CHECK");
     if (planCheckPath(c.a)) |exe| {
         env.put("EB_LOCAL_PLAN_CHECK", exe) catch oom();
-        exports.append(c.a, .{ "EB_LOCAL_PLAN_CHECK", exe }) catch oom();
     }
 
     if (env.get("EASYBUILD_SOURCEPATH") == null) {
@@ -11099,9 +11098,10 @@ fn explainExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
     const name = extend.variable(sel.mode);
     const val = ext.env.get(name).?;
     out.print(a, "# {s}={s} selects a {s} install; the process umask is {s}.\n", .{ name, qSingleLine(a, val), @tagName(sel.mode), sel.umask }) catch oom();
-    if (ext.exports.len > 0) {
+    if (ext.exports.len > 0 or ext.env.get("EB_LOCAL_PLAN_CHECK") != null) {
         out.appendSlice(a, "# The script gets these environment variables:\n") catch oom();
         for (ext.exports) |kv| out.print(a, "export {s}={s}\n", .{ kv[0], q(a, kv[1]) }) catch oom();
+        if (ext.env.get("EB_LOCAL_PLAN_CHECK")) |exe| out.print(a, "export EB_LOCAL_PLAN_CHECK={s}\n", .{q(a, exe)}) catch oom();
     }
     out.appendSlice(a, "# It runs in a clean bash (no profile, no rc file):\n#  ") catch oom();
     for (argv[0..4]) |x| out.print(a, " {s}", .{x}) catch oom();

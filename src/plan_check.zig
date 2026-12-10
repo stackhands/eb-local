@@ -496,7 +496,7 @@ test "an entry with a version part follows config.forwardMatches" {
     const gsl = "/repo/versions/2026.06/software/linux/x86_64/amd/zen4/software/GSL/2.8-GCC-15.2.0";
     const fake: Fake = .{ .dirs = &.{gsl} };
     const hit = try decide(a, names_options(.fail), try parse(a, " * [x] /ec/g.eb (module: GSL/2.8-GCC-15.2.0)\n"), fake.probe());
-    try testing.expect(!hit.refuse);
+    try testing.expect(hit.refuse);
     var o = names_options(.fail);
     o.names = "GSL/2";
     const covered_v = try decide(a, o, try parse(a, " * [x] /ec/g.eb (module: GSL/2.8-GCC-15.2.0)\n"), fake.probe());

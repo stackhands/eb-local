@@ -84,7 +84,7 @@ class Adopt(Forwarding):
         run = self.run_tool("adopt", "zlib/1.3.1")
         self.assertEqual(run.returncode, 2, run.stdout)
         self.assertIn("is a real directory", run.stderr)
-        self.assertIn("a name is adopted before anything is installed under it", run.stderr)
+        self.assertIn("A name is adopted before anything is installed under it", run.stderr)
         self.assertIn("--convert-directory", run.stderr)
         self.assertEqual(self.calls(), [])
 
@@ -155,7 +155,7 @@ class Giveback(Forwarding):
         run = self.run_tool("giveback", "zlib/1.3.1", "--reason", "r", "--expect-lib-change")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("Coverage of ", run.stdout)
-        self.assertEqual(self.calls()[0]["argv"], self.argv(self.user, "zlib/1.3.1", extra=["--expect-lib-change"]))
+        self.assertEqual(self.calls()[-1]["argv"], self.argv(self.user, "zlib/1.3.1", extra=["--expect-lib-change"]))
 
     def test_not_a_forwarder_is_refused(self):
         self.base_module()

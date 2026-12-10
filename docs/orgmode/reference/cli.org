@@ -864,7 +864,7 @@ The arguments passed are =forward --software TREE/software --modules TREE/module
 
 Build an easyconfig into a hidden generation of a forwarded name and swap the link, by running =eb-staged-rebuild run= in the environment a build gets (the install variable, the EESSI modules, the storage checks). The module the easyconfig installs is found with =eb -D=; it must be a forwarder in the selected layer, else =takeover= refuses and names =eb-local adopt=. The coverage line of =consumers= is printed before the switch. The run-path filter of a build applies; the plan check of a build does not, because the other tool makes its own plan.
 
-Arguments after =--= go to =eb-staged-rebuild run=. =--cpu-target= and =--json= are not takeover options.
+The arguments are =run --software TREE/software --modules TREE/modules=, then =--run-id=, =--end-condition= and =--dry-run= when given, the arguments after =--=, and =-- EASYCONFIG=. Arguments after =--= go to =eb-staged-rebuild run=. =--cpu-target= and =--json= are not takeover options.
 
 | Option                  | Meaning                                                                                          |
 |-------------------------+--------------------------------------------------------------------------------------------------|
