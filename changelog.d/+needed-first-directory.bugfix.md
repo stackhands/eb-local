@@ -1,1 +1,0 @@
-`eb-local consumers` attributes a `needed` library to the first run-path directory that holds it, as the loader does. A directory outside every provider that holds the soname now ends the search, so the library is no longer attributed to a provider listed after it.
