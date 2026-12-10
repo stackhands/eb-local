@@ -1,0 +1,1 @@
+Promote moves a read-only installation (EasyBuild leaves installs read-only) into the project tree. Moving a directory to another parent needs write permission on the directory itself, so promote failed with AccessDenied; the directory is now made owner-writable for the move and sealed again after it.
