@@ -155,14 +155,16 @@ const usage_text =
     \\                                       every provider of each module across the layers on
     \\                                       MODULEPATH (user, project, site, base), the active one
     \\                                       marked, with its modification time and consumer count;
+    \\                                       a symbolic-link provider shows as forwarder -> TARGET;
     \\                                       without names, only modules with more than one provider.
     \\                                       --prefix names another prefix to read; it repeats
     \\  eb-local consumers NAME/VERSION [--json] [--target TARGET] [--provider DIR] [--kind KIND] [--prefix DIR]...
     \\                                       the installed trees that bind to NAME/VERSION, grouped by
-    \\                                       what a change of provider means for them: bound by path,
-    \\                                       follows the name, built in. --provider DIR names one
-    \\                                       provider; --kind filters by rpath, needed, interp,
-    \\                                       module, declared, shebang or text
+    \\                                       what a change of provider means for them: bypasses the
+    \\                                       forwarder, bound by path, follows the name, built in;
+    \\                                       a forwarded name ends with a coverage line.
+    \\                                       --provider DIR names one provider; --kind filters by
+    \\                                       rpath, needed, interp, module, declared, shebang or text
     \\  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
     \\                                       what in this shell, node or configuration would
     \\                                       stop a build or a module load; changes nothing;
