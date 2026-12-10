@@ -155,14 +155,16 @@ const usage_text =
     \\                                       every provider of each module across the layers on
     \\                                       MODULEPATH (user, project, site, base), the active one
     \\                                       marked, with its modification time and consumer count;
+    \\                                       a symbolic-link provider shows as forwarder -> TARGET;
     \\                                       without names, only modules with more than one provider.
     \\                                       --prefix names another prefix to read; it repeats
     \\  eb-local consumers NAME/VERSION [--json] [--target TARGET] [--provider DIR] [--kind KIND] [--prefix DIR]...
     \\                                       the installed trees that bind to NAME/VERSION, grouped by
-    \\                                       what a change of provider means for them: bound by path,
-    \\                                       follows the name, built in. --provider DIR names one
-    \\                                       provider; --kind filters by rpath, needed, interp,
-    \\                                       module, declared, shebang or text
+    \\                                       what a change of provider means for them: bypasses the
+    \\                                       forwarder, bound by path, follows the name, built in;
+    \\                                       a forwarded name ends with a coverage line.
+    \\                                       --provider DIR names one provider; --kind filters by
+    \\                                       rpath, needed, interp, module, declared, shebang or text
     \\  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
     \\                                       what in this shell, node or configuration would
     \\                                       stop a build or a module load; changes nothing;
@@ -5484,7 +5486,7 @@ const build_script_head = "set -eo pipefail\n" ++ (if (build_options.test_ops) t
     \\
 ;
 
-const build_script_tail =
+const build_script_tail_a =
     \\restore
     \\export "$install_var=$prefix"
     \\# Lmod finds every module of a load before it loads any; the extension
@@ -5600,6 +5602,10 @@ const build_script_tail =
     \\            ;;
     \\    esac
     \\fi
+    \\
+;
+
+const build_script_tail_b =
     \\# An eb from an isolated install (uv tool, pipx) stands beside the only
     \\# python that imports easybuild, and its launcher searches PATH instead.
     \\if [ -z "${EB_PYTHON:-}" ]; then
@@ -5615,6 +5621,8 @@ const build_script_tail =
     \\trap - INT
     \\exec eb "$@"
 ;
+
+const build_script_tail = build_script_tail_a ++ extend.forwarder_guard ++ build_script_tail_b;
 
 /// The easyconfig lines `--variant NAME` appends, or null for an unknown NAME.
 /// Both keep a SYSTEM-toolchain easyconfig's options, which has none, and add
@@ -6065,6 +6073,8 @@ fn installedSince(c: Ctx, prefix: []const u8, subdir: ?[]const u8, started: i64)
                 if (v.name.len == 0 or v.name[0] == '.' or !isDirAt(nfd, v.name)) continue;
                 const vp = std.fs.path.join(a, &.{ name_path, a.dupe(u8, v.name) catch oom() }) catch oom();
                 const st = fsx.statAt(fsx.cwd, vp, false) catch continue;
+                // A forwarder is a link to a tree this build did not make.
+                if (st.isLink()) continue;
                 if (st.ctime.sec >= started - 1) out.append(a, vp) catch oom();
             }
         }
@@ -6185,6 +6195,12 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
         out.print(a, "export EB_LOCAL_VARIANT={s}\n", .{q(a, v)}) catch oom();
         out.print(a, "export EB_LOCAL_VARIANT_BLOCK={s}\n", .{q(a, variantBlock(v).?)}) catch oom();
     }
+    const fwd_filter = forwarderFilter(c, p, if (mask_plan) |m| m.subdir else nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR")));
+    if (fwd_filter.add.len > 0) {
+        out.print(a, "# {d} forwarded module(s) in the selected prefix: the script sets EASYBUILD_RPATH_FILTER={s}\n", .{ fwd_filter.count, q(a, filterValue(c, fwd_filter)) }) catch oom();
+        out.appendSlice(a, "# A value EESSI-extend or the caller sets is kept and extended, never replaced.\n") catch oom();
+        out.print(a, "export EB_LOCAL_RPATH_FILTER_ADD={s}\n", .{q(a, fwd_filter.add)}) catch oom();
+    }
     if (mask_plan) |m| {
         out.print(a, "# --cpu-target {s}: the {s} route", .{ m.subdir, @tagName(m.route) }) catch oom();
         switch (m.route) {
@@ -6248,6 +6264,33 @@ fn buildTrees(c: Ctx, refused: []const RefusedTree, prefix: []const u8) Durable 
             die("{s} leads to {s}, under {s}, {s}; nothing was built.\n  " ++ outlive ++ ": replace the symbolic link in {s} with a directory, or " ++ prefix_fix ++ ".", .{ path, resolved, t.path, t.what, path });
     }
     return d;
+}
+
+const ForwardFilter = struct {
+    /// Comma-separated regular expressions, "" when no forwarder needs one.
+    add: []const u8,
+    count: usize,
+};
+
+/// The run-path filter entries for the forwarders a build in the selected
+/// prefix has below it: those of the selected layer and the layers under it,
+/// for `cpu_target` (every target when null).
+fn forwarderFilter(c: Ctx, p: Place, cpu_target: ?[]const u8) ForwardFilter {
+    const st = providerStackFor(c, p, &.{}, null);
+    const selected: providers.Layer = if (p.project) .project else .user;
+    var keep: std.ArrayList(providers.Forwarder) = .empty;
+    for (providers.listForwarders(c.a, st, cpu_target)) |f| {
+        if (providers.layerRank(f.layer) >= providers.layerRank(selected)) keep.append(c.a, f) catch oom();
+    }
+    const add = providers.rpathFilterAdd(c.a, keep.items);
+    return .{ .add = add, .count = if (add.len == 0) 0 else std.mem.count(u8, add, ",") + 1 };
+}
+
+/// The value the build script gives EASYBUILD_RPATH_FILTER, from what the
+/// caller's environment holds now. The script extends whatever is set once
+/// EESSI-extend has loaded.
+fn filterValue(c: Ctx, f: ForwardFilter) []const u8 {
+    return providers.rpathFilterValue(c.a, c.env.get("EASYBUILD_RPATH_FILTER"), f.add);
 }
 
 fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 {
@@ -6498,7 +6541,7 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
     _ = env.swapRemove("EB_LOCAL_SITE_TOOLCHAINS");
     _ = env.swapRemove("EB_LOCAL_VARIANT");
     _ = env.swapRemove("EB_LOCAL_VARIANT_BLOCK");
-    for ([_][]const u8{ "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS" }) |name| _ = env.swapRemove(name);
+    for ([_][]const u8{ "EB_LOCAL_RPATH_FILTER_ADD", "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS" }) |name| _ = env.swapRemove(name);
     for (shell_startup) |name| _ = env.swapRemove(name);
     for (s.secrets.items) |sec| if (config.withheldSource(s, sec)) |name| {
         _ = env.swapRemove(name);
@@ -6525,6 +6568,14 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
     for (buildVariables(a, work, d)) |kv| env.put(kv[0], kv[1]) catch oom();
     for (s.eessi.items) |v| env.put(v.name, v.value) catch oom();
     for (values) |v| env.put(v.name, v.value) catch oom();
+    _ = env.swapRemove("EB_LOCAL_RPATH_FILTER_ADD");
+    const fwd_filter = forwarderFilter(c, p, if (mask_plan) |m| m.subdir else nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR")));
+    if (fwd_filter.add.len > 0) {
+        env.put("EB_LOCAL_RPATH_FILTER_ADD", fwd_filter.add) catch oom();
+        say("eb-local: {d} forwarded module(s): EASYBUILD_RPATH_FILTER={s}", .{ fwd_filter.count, filterValue(c, fwd_filter) });
+        for (args) |x| if (std.mem.startsWith(u8, x, "--rpath-filter"))
+            warn("{s} on the command line replaces the EASYBUILD_RPATH_FILTER above; consumers built now can record the base path of a forwarded module", .{x});
+    }
     var wrap: []const []const u8 = &.{};
     if (mask_plan) |m| {
         switch (maskMaterialize(c, m, std.fs.path.join(a, &.{ work, "mask" }) catch oom())) {
@@ -6966,6 +7017,17 @@ fn prefixNames(a: Allocator, st: providers.Stack) []const []const u8 {
     return out.items;
 }
 
+const ForwarderJson = struct {
+    link: []const u8,
+    target: []const u8,
+    target_kind: []const u8,
+};
+
+fn forwarderJson(f: ?providers.Forwarder) ?ForwarderJson {
+    const fw = f orelse return null;
+    return .{ .link = fw.link_text, .target = fw.resolved, .target_kind = providers.targetKindLabel(fw.target_kind) };
+}
+
 const ProviderJson = struct {
     layer: []const u8,
     active: bool,
@@ -6975,6 +7037,7 @@ const ProviderJson = struct {
     mtime: i64,
     present: bool,
     consumers: usize,
+    forwarder: ?ForwarderJson,
 };
 const ProvEntryJson = struct { module: []const u8, target: []const u8, providers: []const ProviderJson };
 const ProvReport = struct {
@@ -6995,6 +7058,7 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
     var unwritable: std.ArrayList([]const u8) = .empty;
     const installed = if (entries.len > 0) providers.loadInstalled(a, st, o.target, true, &unwritable) else &[_]providers.Installed{};
     warnUnwritable(unwritable.items);
+    const fwds = if (entries.len > 0) providers.listForwarders(a, st, o.target) else &[_]providers.Forwarder{};
     const counted = prefixNames(a, st);
 
     var json_entries: std.ArrayList(ProvEntryJson) = .empty;
@@ -7008,7 +7072,7 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
         var rows: std.ArrayList(ProviderJson) = .empty;
         out.print(a, "{s}  [{s}]\n", .{ e.module, if (e.target.len == 0) "site tree" else e.target }) catch oom();
         for (e.providers, 0..) |pr, i| {
-            const n = providers.consumersOf(a, installed, pr, i == 0, null).len;
+            const n = providers.consumersOf(a, installed, pr, i == 0, null, fwds).len;
             rows.append(a, .{
                 .layer = @tagName(pr.layer),
                 .active = i == 0,
@@ -7018,8 +7082,11 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
                 .mtime = pr.mtime,
                 .present = pr.present,
                 .consumers = n,
+                .forwarder = forwarderJson(pr.forwarder),
             }) catch oom();
-            out.print(a, "  {s} {s: <7} {s}  {d: >4} consumer(s)  {s}\n", .{ if (i == 0) "*" else " ", @tagName(pr.layer), providers.formatTime(a, pr.mtime), n, pr.root }) catch oom();
+            out.print(a, "  {s} {s: <7} {s}  {d: >4} consumer(s)  {s}", .{ if (i == 0) "*" else " ", @tagName(pr.layer), providers.formatTime(a, pr.mtime), n, pr.root }) catch oom();
+            if (pr.forwarder) |f| out.print(a, "  forwarder -> {s} ({s})", .{ f.resolved, providers.targetKindLabel(f.target_kind) }) catch oom();
+            out.append(a, '\n') catch oom();
         }
         json_entries.append(a, .{ .module = e.module, .target = e.target, .providers = rows.items }) catch oom();
     }
@@ -7057,7 +7124,21 @@ const ConsProviderJson = struct {
     present: bool,
     mtime: i64,
     identity: []const u8 = providers.identity_basis,
+    forwarder: ?ForwarderJson,
     consumers: []const ConsumerJson,
+};
+
+/// What the scan does not determine, as the coverage line says it.
+const plugin_note = "Consumers that load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first; this scan does not determine them.";
+
+const CoverageJson = struct {
+    link: []const u8,
+    target: []const u8,
+    through_forwarder: u32,
+    bind_base_directly: u32,
+    follow_name: u32,
+    compiled_in: u32,
+    not_determined: []const u8 = plugin_note,
 };
 const ConsReport = struct {
     schema_version: u32 = jsonout.schema_version,
@@ -7066,6 +7147,7 @@ const ConsReport = struct {
     kind_filter: ?[]const u8,
     consumers_counted_in: []const []const u8,
     providers: []const ConsProviderJson,
+    coverage: []const CoverageJson,
 };
 
 /// The installed trees that bind to NAME/VERSION, per provider.
@@ -7078,6 +7160,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
     const installed = providers.loadInstalled(a, st, o.target, true, &unwritable);
     warnUnwritable(unwritable.items);
 
+    const fwds = providers.listForwarders(a, st, o.target);
     const Row = struct { pr: providers.Provider, active: bool };
     var rows: std.ArrayList(Row) = .empty;
     var known: std.ArrayList(providers.Provider) = .empty;
@@ -7119,14 +7202,16 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
     var json_rows: std.ArrayList(ConsProviderJson) = .empty;
     if (rows.items.len == 0) out.print(a, "{s} has no provider in the layers this invocation knows.\n", .{module}) catch oom();
     for (rows.items) |r| {
-        const cons = providers.consumersOf(a, installed, r.pr, r.active, o.kind);
-        out.print(a, "{s} [{s}] {s}{s} {s}\n", .{
+        const cons = providers.consumersOf(a, installed, r.pr, r.active, o.kind, fwds);
+        out.print(a, "{s} [{s}] {s}{s} {s}", .{
             module,
             @tagName(r.pr.layer),
             if (r.active) "active, " else "",
             if (r.pr.present) providers.formatTime(a, r.pr.mtime) else "provider tree is gone",
             r.pr.root,
         }) catch oom();
+        if (r.pr.forwarder) |f| out.print(a, "  forwarder -> {s} ({s})", .{ f.resolved, providers.targetKindLabel(f.target_kind) }) catch oom();
+        out.append(a, '\n') catch oom();
         var cj: std.ArrayList(ConsumerJson) = .empty;
         if (cons.len == 0) out.appendSlice(a, "  no consumers\n") catch oom();
         var last: ?providers.Group = null;
@@ -7161,8 +7246,21 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
             .active = r.active,
             .present = r.pr.present,
             .mtime = r.pr.mtime,
+            .forwarder = forwarderJson(r.pr.forwarder),
             .consumers = cj.items,
         }) catch oom();
+    }
+    var cov_json: std.ArrayList(CoverageJson) = .empty;
+    var cov_text: std.ArrayList(u8) = .empty;
+    for (rows.items) |r| {
+        const f = r.pr.forwarder orelse continue;
+        const base_root = f.base_root orelse "";
+        const of_link = providers.consumersOf(a, installed, r.pr, r.active, null, fwds);
+        const base_pr: providers.Provider = .{ .layer = .base, .source = "", .tree = "", .target = f.target, .module = f.module, .root = base_root, .mtime = 0 };
+        const of_base = if (base_root.len > 0) providers.consumersOf(a, installed, base_pr, false, null, fwds) else &[_]providers.Consumer{};
+        const cov = providers.coverage(a, of_link, of_base);
+        cov_json.append(a, .{ .link = f.link, .target = f.target, .through_forwarder = cov.through, .bind_base_directly = cov.direct, .follow_name = cov.name, .compiled_in = cov.built_in }) catch oom();
+        cov_text.print(a, "Coverage of {s}: {d} load it through the forwarder, {d} bind to the base copy directly (a rebuild follows a switch), {d} follow the name only, {d} have it compiled in. {s}\n", .{ f.link, cov.through, cov.direct, cov.name, cov.built_in, plugin_note }) catch oom();
     }
     if (g.json_out) {
         jsonout.emit(a, ConsReport{
@@ -7170,10 +7268,12 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
             .kind_filter = if (o.kind) |k| @tagName(k) else null,
             .consumers_counted_in = counted,
             .providers = json_rows.items,
+            .coverage = cov_json.items,
         });
         return 0;
     }
     out.print(a, "Consumers are counted in: {s}. The base is not scanned.\n", .{std.mem.join(a, ", ", counted) catch oom()}) catch oom();
+    out.appendSlice(a, cov_text.items) catch oom();
     return if (emit(out.items)) 0 else 1;
 }
 
@@ -7219,6 +7319,52 @@ fn doctorShadows(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), 
     return failed;
 }
 
+/// `doctor`: the forwarders of the selected prefix that cannot work, and the
+/// trees that go around the ones that can. Directory listings and `readlink`
+/// find the forwarders; the bindings of the installed trees are read only when
+/// there is one.
+fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
+    const a = c.a;
+    const st = providerStackFor(c, p, &.{}, null);
+    const prefix = storage.canonical(a, p.prefix, c.cwd) catch return;
+    var mine: std.ArrayList(providers.Tree) = .empty;
+    for (providers.trees(a, st, null)) |t| {
+        if (std.mem.eql(u8, t.source.path, prefix)) mine.append(a, t) catch oom();
+    }
+    var fwds: std.ArrayList(providers.Forwarder) = .empty;
+    for (mine.items) |t| fwds.appendSlice(a, providers.forwardersOf(a, st, t)) catch oom();
+    if (fwds.items.len == 0) return;
+    for (fwds.items) |f| {
+        const where = if (f.target.len == 0) "site tree" else f.target;
+        if (!f.target_present) {
+            note(a, out, lines, "warn", "forwarder {s} [{s}] in {s} points at {s}, which does not exist; a load of the name finds nothing", .{ f.module, where, prefix, f.resolved });
+        } else if (f.target_kind == .other) {
+            note(a, out, lines, "warn", "forwarder {s} [{s}] in {s} points at {s}, which is neither the base repository nor a generation of this tree; whoever can write the target decides what every consumer runs", .{ f.module, where, prefix, f.resolved });
+        }
+        if (!f.module_present) {
+            note(a, out, lines, "warn", "forwarder {s} [{s}] in {s} has no module file {s}; the name is not on MODULEPATH from this layer", .{ f.module, where, prefix, f.module_file });
+        } else if (!f.rootNamesLink()) {
+            note(a, out, lines, "warn", "forwarder {s} [{s}] in {s}: its module file {s} names the root {s}, not {s}; consumers record that path instead of the link", .{ f.module, where, prefix, f.module_file, f.module_root orelse "(none)", f.link });
+        }
+    }
+    for (fwds.items) |f| for (mine.items) |t| {
+        if (std.mem.eql(u8, t.target, f.target) or t.target.len == 0 or f.target.len == 0) continue;
+        if (providers.forwarderAt(a, st, t.abs_root, t.target, t.version, t.source.layer, f.module) != null) continue;
+        if (!providers.treeHasInstalls(a, t.abs_root)) continue;
+        note(a, out, lines, "warn", "{s} is forwarded in the {s} tree of {s} and not in the {s} tree, which has installs; consumers built there record the base path and do not follow a switch", .{ f.module, f.target, prefix, t.target });
+    };
+    var unwritable: std.ArrayList([]const u8) = .empty;
+    const installed = providers.loadInstalled(a, st, null, false, &unwritable);
+    warnUnwritable(unwritable.items);
+    for (fwds.items) |f| {
+        const base_root = f.base_root orelse continue;
+        for (installed) |inst| {
+            if (!providers.bypasses(inst, f)) continue;
+            note(a, out, lines, "warn", "{s} bypasses the forwarder for {s}: it records the base path {s}, so a switch of the forwarder does not reach it until it is rebuilt", .{ inst.root, f.module, base_root });
+        }
+    }
+}
+
 /// After a successful build: `easybuild/eb-local-bindings.json` in each tree
 /// it installed. A record that cannot be written is a warning.
 fn recordBindings(c: Ctx, p: Place, started: i64) void {
@@ -7246,7 +7392,7 @@ fn consumersBlock(c: Ctx, p: Place, found: Found, o: UninstallOpts) bool {
         const target = elfcheck.targetOf(d);
         const installed = providers.loadInstalled(a, st, target, false, &unwritable);
         const prov: providers.Provider = .{ .layer = providers.layerOf(st, d), .source = p.prefix, .tree = providers.treeOfRoot(r), .target = target orelse "", .module = r.module, .root = d, .mtime = 0 };
-        for (providers.consumersOf(a, installed, prov, false, null)) |cn| {
+        for (providers.consumersOf(a, installed, prov, false, null, &.{})) |cn| {
             if (cn.group != .path or listed(found.installs.items, cn.root)) continue;
             if (!blocked) warn("these installed trees bind to what you named by path, and would stop working; uninstall them in the same command, or pass --force-with-consumers:", .{});
             blocked = true;
@@ -7834,6 +7980,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     }
 
     if (doctorShadows(c, s, p, &out, lines_ptr)) failed = true;
+    doctorForwarders(c, p, &out, lines_ptr);
 
     // What this shell carries.
     var leftovers: usize = 0;
@@ -10177,6 +10324,12 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
         const json = config.toolchainsJson(c.a, s.site_toolchains.value) catch oom();
         env.put(extend_toolchains_var, json) catch oom();
         exports.append(c.a, .{ extend_toolchains_var, json }) catch oom();
+    }
+
+    const fwd_filter = forwarderFilter(c, place(c, s), nonEmpty(env.get("EESSI_SOFTWARE_SUBDIR")));
+    if (fwd_filter.add.len > 0) {
+        env.put("EB_LOCAL_RPATH_FILTER_ADD", fwd_filter.add) catch oom();
+        exports.append(c.a, .{ "EB_LOCAL_RPATH_FILTER_ADD", fwd_filter.add }) catch oom();
     }
 
     if (env.get("EASYBUILD_SOURCEPATH") == null) {

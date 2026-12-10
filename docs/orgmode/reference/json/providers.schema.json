@@ -60,7 +60,8 @@
                 "root",
                 "mtime",
                 "present",
-                "consumers"
+                "consumers",
+                "forwarder"
               ],
               "properties": {
                 "layer": {
@@ -92,6 +93,34 @@
                 },
                 "consumers": {
                   "type": "integer"
+                },
+                "forwarder": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "description": "Set when the provider root is a symbolic link: link is its text, target the absolute target, target_kind where that lies.",
+                  "required": [
+                    "link",
+                    "target",
+                    "target_kind"
+                  ],
+                  "properties": {
+                    "link": {
+                      "type": "string"
+                    },
+                    "target": {
+                      "type": "string"
+                    },
+                    "target_kind": {
+                      "enum": [
+                        "base",
+                        "generation",
+                        "other"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
                 }
               }
             }

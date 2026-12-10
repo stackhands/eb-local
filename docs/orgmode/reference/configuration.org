@@ -138,6 +138,8 @@ The site settings, =storage.*=, =build.site_toolchains= and =build.node_types=, 
 | =[eessi]=                    | a table of =EESSI_*= names and strings                | =(none)=                                   | Variables for the EESSI module and its EasyBuild hooks, which =env=, =dev= and a build export before EESSI loads.                      |
 | =[secrets]=                  | a table of names and sources                          | =(none)=                                   | Where each secret's value comes from: =env:VARIABLE=, =file:PATH= or =nimvault:ENTRY=.                                                   |
 
+Forwarders have no setting. A build and =eb-local eb= read the symbolic links below the selected prefix, and nothing turns the run-path filter or the refusal of a linked install directory off; see [[file:cli.org][the command reference]].
+
 A module name starts with a letter or digit, and holds letters, digits, =.=, =_=, =+=, =-= and single slashes, with no slash at the end and no part =..=.
 An unknown key, a value of the wrong type, a key set twice and a value a setting does not take are each refused, naming the file and the line.
 

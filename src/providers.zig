@@ -52,12 +52,14 @@ pub const Kind = enum {
 };
 const kind_n = std.enums.values(Kind).len;
 
-/// What a change of provider means for a consumer.
-pub const Group = enum { path, name, built_in };
+/// What a change of provider means for a consumer. `bypass` is a tree that
+/// binds by path to the base copy of a name a forwarder covers.
+pub const Group = enum { bypass, path, name, built_in };
 
 /// The label `consumers` prints for `g`.
 pub fn groupLabel(g: Group) []const u8 {
     return switch (g) {
+        .bypass => "bypasses the forwarder",
         .path => "bound by path",
         .name => "follows the name",
         .built_in => "built in",
@@ -170,6 +172,342 @@ pub fn layerOf(st: Stack, path: []const u8) Layer {
     return .other;
 }
 
+// ---- forwarders -----------------------------------------------------------
+
+/// Where the target of a forwarder lies.
+pub const TargetKind = enum {
+    /// Below the base repository.
+    base,
+    /// A hidden generation, `software/NAME/.VERSION.ID`, in the same tree.
+    generation,
+    /// Anywhere else.
+    other,
+};
+
+/// A module a local layer forwards: `software/NAME/VERSION` is a symbolic
+/// link, so a consumer built in that layer records the local path and follows
+/// the link when it is retargeted.
+pub const Forwarder = struct {
+    module: []const u8,
+    layer: Layer,
+    /// The target tree the link is in.
+    tree: []const u8,
+    /// The CPU target of `tree`; empty for a site tree.
+    target: []const u8,
+    /// The live path, `<tree>/software/NAME/VERSION`.
+    link: []const u8,
+    /// The text of the link.
+    link_text: []const u8,
+    /// The link text made absolute and normalised, without following any further link.
+    resolved: []const u8,
+    target_kind: TargetKind,
+    target_present: bool,
+    module_file: []const u8,
+    module_present: bool,
+    /// The `local root` the module file names.
+    module_root: ?[]const u8,
+    /// The base copy consumers can bind to instead of the link: the target
+    /// itself for a base target, the same name in the base of the same CPU
+    /// target for a generation that the base also has.
+    base_root: ?[]const u8,
+
+    /// The module file names the live path as its root.
+    pub fn rootNamesLink(f: Forwarder) bool {
+        const r = f.module_root orelse return false;
+        return std.mem.eql(u8, std.mem.trimEnd(u8, r, "/"), f.link);
+    }
+};
+
+/// The label of a target kind, as `providers` prints and `--json` carries it.
+pub fn targetKindLabel(k: TargetKind) []const u8 {
+    return @tagName(k);
+}
+
+/// The `local root = "..."` a module file names, or null.
+fn moduleRootOf(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        var line = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "local ")) line = std.mem.trimStart(u8, line["local ".len..], " \t");
+        if (!std.mem.startsWith(u8, line, "root")) continue;
+        var rest = std.mem.trimStart(u8, line["root".len..], " \t");
+        if (rest.len == 0 or rest[0] != '=') continue;
+        rest = std.mem.trimStart(u8, rest[1..], " \t");
+        if (rest.len < 2 or (rest[0] != '"' and rest[0] != '\'')) continue;
+        const close = std.mem.indexOfScalarPos(u8, rest, 1, rest[0]) orelse continue;
+        return rest[1..close];
+    }
+    return null;
+}
+
+fn readLinkText(a: Allocator, abs: []const u8) ?[]const u8 {
+    var zb: [sys.path_max:0]u8 = undefined;
+    var buf: [sys.path_max]u8 = undefined;
+    const zp = sys.z(&zb, abs) catch return null;
+    const n: isize = @bitCast(linux.readlinkat(linux.AT.FDCWD, zp.ptr, &buf, buf.len));
+    if (n <= 0 or n >= buf.len) return null;
+    return a.dupe(u8, buf[0..@intCast(n)]) catch null;
+}
+
+/// The forwarder at `<tree_root>/software/MODULE`, or null when that path is
+/// not a symbolic link. `version` is the EESSI version of the tree, empty for
+/// a tree outside `versions/`.
+pub fn forwarderAt(a: Allocator, st: Stack, tree_root: []const u8, target: []const u8, version: []const u8, layer: Layer, module: []const u8) ?Forwarder {
+    const link = std.fs.path.join(a, &.{ tree_root, "software", module }) catch return null;
+    const s0 = fsx.statAt(fsx.cwd, link, false) catch return null;
+    if (!s0.isLink()) return null;
+    const text = readLinkText(a, link) orelse return null;
+    const dir = std.fs.path.dirname(link) orelse "/";
+    const full = if (text[0] == '/') text else (std.fs.path.join(a, &.{ dir, text }) catch return null);
+    const resolved = normalized(a, full) orelse full;
+
+    const slash = std.mem.indexOfScalar(u8, module, '/') orelse return null;
+    const gen_prefix = std.fmt.allocPrint(a, ".{s}.", .{module[slash + 1 ..]}) catch return null;
+    const parent = std.fs.path.dirname(resolved) orelse "";
+    const own_dir = std.fs.path.join(a, &.{ tree_root, "software", module[0..slash] }) catch return null;
+    const kind: TargetKind = if (storage.under(resolved, st.repo))
+        .base
+    else if (std.mem.eql(u8, parent, own_dir) and std.mem.startsWith(u8, std.fs.path.basename(resolved), gen_prefix))
+        .generation
+    else
+        .other;
+
+    var base_root: ?[]const u8 = null;
+    switch (kind) {
+        .base => if (providerRoot(resolved)) |r| {
+            if (std.mem.eql(u8, r.path, resolved)) base_root = resolved;
+        },
+        .generation => if (version.len > 0 and target.len > 0) {
+            const cand = std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}/software/{s}", .{ st.repo, version, target, module }) catch null;
+            if (cand) |c| if (fsx.statAt(fsx.cwd, c, true)) |cs| {
+                if (cs.isDir()) base_root = c;
+            } else |_| {};
+        },
+        .other => {},
+    }
+
+    const mf = std.fmt.allocPrint(a, "{s}/modules/all/{s}.lua", .{ tree_root, module }) catch return null;
+    var module_root: ?[]const u8 = null;
+    var module_present = false;
+    if (readSmall(a, mf)) |mtext| {
+        module_present = true;
+        module_root = moduleRootOf(mtext);
+    }
+    const target_present = if (fsx.statAt(fsx.cwd, resolved, true)) |_| true else |_| false;
+    return .{
+        .module = module,
+        .layer = layer,
+        .tree = tree_root,
+        .target = target,
+        .link = link,
+        .link_text = text,
+        .resolved = resolved,
+        .target_kind = kind,
+        .target_present = target_present,
+        .module_file = mf,
+        .module_present = module_present,
+        .module_root = module_root,
+        .base_root = base_root,
+    };
+}
+
+/// The forwarders of one target tree, by module name. Directory listings and
+/// `readlink` only: no file below an install is read.
+pub fn forwardersOf(a: Allocator, st: Stack, t: Tree) []const Forwarder {
+    var out: std.ArrayList(Forwarder) = .empty;
+    const software = std.fs.path.join(a, &.{ t.abs_root, "software" }) catch return out.items;
+    const sfd = fsx.openDir(fsx.cwd, software, false) catch return out.items;
+    defer sys.close(sfd);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = fsx.DirIter.init(a, sfd) catch return out.items;
+    while (it.next() catch null) |e| {
+        if (e.name.len == 0 or e.name[0] == '.') continue;
+        const s1 = fsx.statAt(sfd, e.name, false) catch continue;
+        if (s1.isDir()) names.append(a, a.dupe(u8, e.name) catch continue) catch {};
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    for (names.items) |name| {
+        const nfd = fsx.openDir(sfd, name, false) catch continue;
+        defer sys.close(nfd);
+        var vit = fsx.DirIter.init(a, nfd) catch continue;
+        var versions: std.ArrayList([]const u8) = .empty;
+        while (vit.next() catch null) |v| {
+            if (v.name.len == 0 or v.name[0] == '.') continue;
+            const s2 = fsx.statAt(nfd, v.name, false) catch continue;
+            if (s2.isLink()) versions.append(a, a.dupe(u8, v.name) catch continue) catch {};
+        }
+        std.mem.sort([]const u8, versions.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        for (versions.items) |ver| {
+            const module = std.fmt.allocPrint(a, "{s}/{s}", .{ name, ver }) catch continue;
+            if (forwarderAt(a, st, t.abs_root, t.target, t.version, t.source.layer, module)) |f| out.append(a, f) catch {};
+        }
+    }
+    return out.items;
+}
+
+/// The forwarders of every non-base tree of `st`, restricted to `target`.
+pub fn listForwarders(a: Allocator, st: Stack, target: ?[]const u8) []const Forwarder {
+    var out: std.ArrayList(Forwarder) = .empty;
+    for (trees(a, st, target)) |t| out.appendSlice(a, forwardersOf(a, st, t)) catch {};
+    return out.items;
+}
+
+/// A target tree holds an install of its own: a real directory below
+/// `software/NAME`, not a forwarder and not a hidden generation.
+pub fn treeHasInstalls(a: Allocator, tree_root: []const u8) bool {
+    const software = std.fs.path.join(a, &.{ tree_root, "software" }) catch return false;
+    const sfd = fsx.openDir(fsx.cwd, software, false) catch return false;
+    defer sys.close(sfd);
+    var it = fsx.DirIter.init(a, sfd) catch return false;
+    while (it.next() catch null) |e| {
+        if (e.name.len == 0 or e.name[0] == '.') continue;
+        const nfd = fsx.openDir(sfd, e.name, false) catch continue;
+        defer sys.close(nfd);
+        var vit = fsx.DirIter.init(a, nfd) catch continue;
+        while (vit.next() catch null) |v| {
+            if (v.name.len == 0 or v.name[0] == '.') continue;
+            const s2 = fsx.statAt(nfd, v.name, false) catch continue;
+            if (s2.isDir()) return true;
+        }
+    }
+    return false;
+}
+
+/// `path` with every regular-expression metacharacter escaped.
+pub fn regexEscape(a: Allocator, path: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (path) |ch| {
+        if (std.mem.indexOfScalar(u8, "\\.+*?()[]{}|^$", ch) != null) out.append(a, '\\') catch return path;
+        out.append(a, ch) catch return path;
+    }
+    return out.items;
+}
+
+/// The regular expressions that make EasyBuild's RPATH wrapper skip the base
+/// directory of each forwarded module, comma separated, or "" when there is
+/// none. A base root with a comma in it cannot go in a comma-separated list
+/// and is left out.
+pub fn rpathFilterAdd(a: Allocator, fwds: []const Forwarder) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var seen: std.ArrayList([]const u8) = .empty;
+    for (fwds) |f| {
+        const root = f.base_root orelse continue;
+        if (std.mem.indexOfScalar(u8, root, ',') != null) continue;
+        var dup = false;
+        for (seen.items) |x| if (std.mem.eql(u8, x, root)) {
+            dup = true;
+        };
+        if (dup) continue;
+        seen.append(a, root) catch continue;
+        if (out.items.len > 0) out.append(a, ',') catch {};
+        out.appendSlice(a, regexEscape(a, root)) catch {};
+        out.appendSlice(a, "/.*") catch {};
+    }
+    return out.items;
+}
+
+/// The value `EASYBUILD_RPATH_FILTER` takes: `current` (EasyBuild's defaults
+/// when none is set) followed by the expressions of `add`.
+pub fn rpathFilterValue(a: Allocator, current: ?[]const u8, add: []const u8) []const u8 {
+    if (add.len == 0) return current orelse "";
+    const base = current orelse "/lib.*,/usr.*";
+    if (base.len == 0) return add;
+    return std.fmt.allocPrint(a, "{s},{s}", .{ base, add }) catch add;
+}
+
+/// A tree of `inst` sees the forwarder `f`: the same target tree, in the
+/// forwarder's layer or one above it.
+fn sees(inst: Installed, f: Forwarder) bool {
+    if (!std.mem.eql(u8, inst.target, f.target)) return false;
+    if (layerRank(inst.layer) > layerRank(f.layer)) return false;
+    return !std.mem.eql(u8, inst.root, f.link);
+}
+
+fn bindTo(inst: Installed, root: []const u8) ?Bind {
+    for (inst.binds) |b| if (b.root) |r| {
+        if (std.mem.eql(u8, r, root)) return b;
+    };
+    return null;
+}
+
+fn bindPath(b: Bind) bool {
+    for (b.kinds) |k| if (pathKind(std.meta.stringToEnum(Kind, k.kind) orelse continue)) return true;
+    return false;
+}
+
+fn bindKind(b: Bind, kind: Kind) u32 {
+    var n: u32 = 0;
+    for (b.kinds) |k| if (std.mem.eql(u8, k.kind, @tagName(kind))) {
+        n += k.count;
+    };
+    return n;
+}
+
+/// `inst` binds by path to the base copy `f` covers and does not load it
+/// through the link. The run-path order decides: `needed` is attributed to
+/// the first directory that holds the soname, so a tree whose `needed`
+/// resolves into the base copy loads from it even when the link is in its
+/// run path too. A tree that names both and has no `needed` evidence to tell
+/// them apart counts as following the link.
+pub fn bypasses(inst: Installed, f: Forwarder) bool {
+    const base_root = f.base_root orelse return false;
+    if (!sees(inst, f)) return false;
+    const base = bindTo(inst, base_root) orelse return false;
+    if (!bindPath(base)) return false;
+    const local = bindTo(inst, f.link) orelse return true;
+    if (!bindPath(local)) return true;
+    return bindKind(base, .needed) > 0;
+}
+
+/// What `consumers` counts for a forwarded name.
+pub const Coverage = struct {
+    /// Trees that load it through the forwarder.
+    through: u32 = 0,
+    /// Trees that bind to the base copy directly: a rebuild follows a switch.
+    direct: u32 = 0,
+    /// Trees that follow the name only.
+    name: u32 = 0,
+    /// Trees that declare it without path evidence.
+    built_in: u32 = 0,
+};
+
+/// The coverage of one forwarder from the consumers of its link and of its
+/// base copy. A tree counts once, as a bypass first, then as loading through
+/// the link, then by name, then as declared.
+pub fn coverage(a: Allocator, of_link: []const Consumer, of_base: []const Consumer) Coverage {
+    var seen: std.ArrayList([]const u8) = .empty;
+    var c: Coverage = .{};
+    for (of_base) |cn| {
+        if (cn.group != .bypass) continue;
+        seen.append(a, cn.root) catch {};
+        c.direct += 1;
+    }
+    for ([_]Group{ .path, .name, .built_in }) |g| for (of_link) |cn| {
+        if (cn.group != g) continue;
+        var dup = false;
+        for (seen.items) |x| if (std.mem.eql(u8, x, cn.root)) {
+            dup = true;
+        };
+        if (dup) continue;
+        seen.append(a, cn.root) catch {};
+        switch (g) {
+            .path => c.through += 1,
+            .name => c.name += 1,
+            .built_in => c.built_in += 1,
+            .bypass => {},
+        }
+    };
+    return c;
+}
+
 // ---- scanning -------------------------------------------------------------
 
 const max_text: u64 = 1 << 20;
@@ -223,10 +561,8 @@ fn elfRefs(acc: *const Acc, fs: *FileSet, elf: elfcheck.Elf, file_abs: []const u
             const p = std.mem.trim(u8, raw, " \t");
             if (p.len == 0 or p[0] != '/') continue;
             const norm = normalized(a, p) orelse continue;
-            if (providerRoot(norm)) |r| {
-                fs.add(acc, r.path, .rpath);
-                dirs.append(a, norm) catch {};
-            }
+            if (providerRoot(norm)) |r| fs.add(acc, r.path, .rpath);
+            dirs.append(a, norm) catch {};
         }
     }
     if (elf.interp) |ip| if (normalized(a, ip)) |norm| {
@@ -240,6 +576,9 @@ fn elfRefs(acc: *const Acc, fs: *FileSet, elf: elfcheck.Elf, file_abs: []const u
             continue;
         }
         if (closure_plan.isCoreAbiSoname(so)) continue;
+        // The loader takes the soname from the first run-path directory that
+        // holds it, so that directory alone names the provider. A directory
+        // outside every provider that holds it ends the search unattributed.
         for (dirs.items) |d| {
             const cand = std.fs.path.join(a, &.{ d, so }) catch continue;
             if (fsx.statAt(fsx.cwd, cand, true)) |_| {
@@ -724,6 +1063,8 @@ pub const Provider = struct {
     mtime: i64,
     /// False for a provider only a binding names: its tree is gone.
     present: bool = true,
+    /// Set when `root` is a symbolic link: the provider is a forwarder.
+    forwarder: ?Forwarder = null,
 };
 
 /// The providers of one module for one target, highest layer first. The first is active.
@@ -748,7 +1089,8 @@ fn nameWanted(module: []const u8, names: []const []const u8) bool {
     return false;
 }
 
-fn layerRank(l: Layer) u8 {
+/// The position of a layer on `MODULEPATH`, highest first: 0 is the first.
+pub fn layerRank(l: Layer) u8 {
     return @backingInt(l);
 }
 
@@ -781,6 +1123,7 @@ pub fn gather(a: Allocator, st: Stack, filter: Filter, only_multiple: bool) []En
                 .module = m,
                 .root = std.fs.path.join(a, &.{ t.abs_root, "software", m }) catch continue,
                 .mtime = mtimeOf(mf) orelse 0,
+                .forwarder = forwarderAt(a, st, t.abs_root, t.target, t.version, t.source.layer, m),
             };
             addProvider(a, &groups, &lists, Index.find(groups.items, m, t.target), m, t.target, p);
         }
@@ -913,7 +1256,7 @@ fn nameBound(b: Bind, module: []const u8) bool {
 
 /// How `inst` binds to the provider `p`, or null. A name binding counts for
 /// the active provider of its own CPU target only, as Lmod resolves it there.
-pub fn matchConsumer(inst: Installed, p: Provider, active: bool) ?Consumer {
+pub fn matchConsumer(inst: Installed, p: Provider, active: bool, fwds: []const Forwarder) ?Consumer {
     if (std.mem.eql(u8, inst.root, p.root)) return null;
     var counts = std.mem.zeroes([kind_n]u32);
     var any = false;
@@ -932,14 +1275,20 @@ pub fn matchConsumer(inst: Installed, p: Provider, active: bool) ?Consumer {
     for (std.enums.values(Kind)) |k| {
         if (counts[@backingInt(k)] > 0 and pathKind(k)) group = .path;
     }
+    if (group == .path) for (fwds) |f| {
+        const base_root = f.base_root orelse continue;
+        if (std.mem.eql(u8, base_root, p.root) and bypasses(inst, f)) group = .bypass;
+    };
     return .{ .module = inst.module, .root = inst.root, .layer = inst.layer, .target = inst.target, .kinds = &.{}, .via = inst.via, .record_stale = inst.record_stale, .group = group };
 }
 
-/// `matchConsumer` with the kinds filled in from `a`.
-pub fn consumersOf(a: Allocator, installed: []const Installed, p: Provider, active: bool, kind: ?Kind) []const Consumer {
+/// `matchConsumer` with the kinds filled in from `a`. `fwds` are the
+/// forwarders in view; a tree that binds to the base copy one of them covers,
+/// and does not load it through the link, is in the `bypass` group.
+pub fn consumersOf(a: Allocator, installed: []const Installed, p: Provider, active: bool, kind: ?Kind, fwds: []const Forwarder) []const Consumer {
     var out: std.ArrayList(Consumer) = .empty;
     for (installed) |inst| {
-        var c = matchConsumer(inst, p, active) orelse continue;
+        var c = matchConsumer(inst, p, active, fwds) orelse continue;
         var counts = std.mem.zeroes([kind_n]u32);
         for (inst.binds) |b| {
             const hit = if (b.root) |r|
@@ -1015,4 +1364,28 @@ test "dependsMatch accepts the recipe version and its suffixed module version" {
     try std.testing.expect(dependsMatch("zlib/1.3.1", "zlib", "1.3.1"));
     try std.testing.expect(!dependsMatch("zlib/1.3.10", "zlib", "1.3.1"));
     try std.testing.expect(!dependsMatch("bzip2/1.3.1", "zlib", "1.3.1"));
+}
+
+test "regexEscape escapes the dot and the plus of a path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("/b/GCC\\+\\+/1\\.2", regexEscape(a, "/b/GCC++/1.2"));
+}
+
+test "rpathFilterValue extends a set value and the defaults, never replaces them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("/lib.*,/usr.*,/x/.*", rpathFilterValue(a, null, "/x/.*"));
+    try std.testing.expectEqualStrings("/opt/.*,/x/.*", rpathFilterValue(a, "/opt/.*", "/x/.*"));
+    try std.testing.expectEqualStrings("/x/.*", rpathFilterValue(a, "", "/x/.*"));
+    try std.testing.expectEqualStrings("/opt/.*", rpathFilterValue(a, "/opt/.*", ""));
+}
+
+test "moduleRootOf reads the local root of a module file" {
+    try std.testing.expectEqualStrings("/p/software/zlib/1.3.1", moduleRootOf("-- m\nlocal root = \"/p/software/zlib/1.3.1\"\n").?);
+    try std.testing.expectEqualStrings("/q", moduleRootOf("  root='/q'\n").?);
+    try std.testing.expect(moduleRootOf("local rooted = \"/p\"\n") == null);
+    try std.testing.expect(moduleRootOf("-- none\n") == null);
 }

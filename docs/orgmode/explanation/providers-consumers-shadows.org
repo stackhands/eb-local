@@ -11,6 +11,7 @@ So choosing which copy of a module a shell loads costs nothing, and choosing whi
 - A *provider* is one installed tree of a module, in one layer, for one CPU target. A name can have several providers: in a user prefix, a project prefix, the site tree and the EESSI base under =/cvmfs=.
 - The *active* provider is the one Lmod loads in a given shell: the first on =MODULEPATH=.
 - A *consumer* is an installed tree that records another provider's path, or its name.
+- A *forwarder* is a provider whose =software/NAME/VERSION= is a symbolic link to another provider tree; see [[*Forwarders][Forwarders]].
 - A *shadow* is a provider in a higher layer for a name a lower layer also has. A copy of =foo/1.2= you built last year keeps loading after the site rebuilt =foo/1.2=, and nothing in =module load= says so.
 
 * Why the name and the binary resolve separately
@@ -29,11 +30,68 @@ A consumer that loads a module by name (the =module= kind) follows the active pr
 
 - After a build, [[file:../reference/bindings.org][=easybuild/eb-local-bindings.json=]] lists the providers each new tree points at, by kind.
 - =eb-local consumers NAME/VERSION= lists the trees that bind to it, grouped by what changing the provider means for them.
-- =eb-local providers= lists every provider of a name across the layers, the active one marked, with its age and consumer count.
+- =eb-local providers= lists every provider of a name across the layers, the active one marked, with its age and consumer count. A forwarder shows as =forwarder -> TARGET=.
 - =env=, =dev= and =doctor= say when your prefix shadows a lower layer, and when the lower copy is newer. The setting =env.shadows= chooses what that does.
 - =eb-local uninstall= refuses to remove a provider while trees bind to it by path.
 
 The base, under =/cvmfs=, has hundreds of modules and is not scanned. Its consumer counts cover the prefixes you name.
+
+* Forwarders
+
+A forwarder is, in a local layer, a module =NAME/VERSION= that the read-only base stack also provides, with =software/NAME/VERSION= as a symbolic link to another provider tree: the base tree, or a hidden generation, =software/NAME/.VERSION.ID= in the same tree, that holds a locally patched build.
+The module file =modules/all/NAME/VERSION.lua= names the local path as its root.
+Another tool creates a forwarder and retargets it; eb-local reads them.
+=providers= shows one as =forwarder -> TARGET=, with =base=, =generation= or =other= for where the target lies.
+
+** Why the local path gets recorded
+
+EasyBuild's RPATH wrappers take the run-path directories of a build from the roots of the modules it loaded.
+A consumer built in the layer sees the local path as the root of =NAME/VERSION=, so it records the local path, and the loader follows the link there.
+Retargeting the link then changes what every such consumer loads, with no rebuild: take over for a fix, give back when the base has it.
+
+** The bypass, and the filter that closes it
+
+The forwarded tree exposes the base tree's =pkg-config=, =*-config=, libtool and CMake files, and they name the base path.
+A build that takes its flags from them can put the base directory ahead of the local one.
+The wrapper script of EasyBuild 5.4.2 keeps the first path to a directory and drops later paths to the same directory, comparing by inode, so the consumer records the base path and never follows the link.
+Nothing fails; the consumer runs on the base copy.
+
+=EASYBUILD_RPATH_FILTER= holds comma-separated regular expressions, each matched against a whole path (=^...$=).
+A path that matches is left out of the run path.
+Setting it replaces EasyBuild's defaults, =/lib.*,/usr.*=, so a build repeats them.
+For each forwarded module whose target is the base, or a generation adopted from it, a build and =eb-local eb= add =<base root>/.*= to the value in force, with the =.= and =+= of the path escaped, and keep a value the caller or EESSI-extend set.
+The wrapper then skips the base path, and the local path is recorded in whatever order the flags arrive.
+=eb-local --explain= shows the value.
+A =--rpath-filter= on the command line overrides the environment, and a build says so.
+
+** A linked install directory is never built into
+
+EasyBuild prepares an install directory by cleaning it through the path.
+When =software/NAME/VERSION= is a link to a writable tree, =eb --rebuild NAME= empties the tree behind it: the base copy of a hand-made target, or the generation that is the working build.
+A build whose install path holds a link therefore asks =eb -D= what the run would install, and stops with status 2 when a listed name is a link.
+Rebuild a forwarded name with the staged-rebuild tool.
+There is no option to build through the link.
+
+** What coverage means
+
+=eb-local consumers NAME/VERSION= ends, for a forwarded name, with four counts of installed trees and one sentence:
+
+- Trees that load it through the forwarder: a run path or loader entry into the local path.
+- Trees that bind to the base copy directly: they recorded the base path, so a switch of the link does not reach them until they are rebuilt. They are the =bypasses the forwarder= group.
+- Trees that follow the name only: their module file loads whichever provider is active.
+- Trees that have it compiled in: the recipe declares the dependency and no file shows a path, as with static linking or vendored sources.
+
+The loader takes a library from the first run-path directory that holds it.
+A tree whose run path lists the base directory after the local one, and whose library is in both, loads through the link and is not a bypass.
+A tree that lists the base first loads the base copy.
+Each tree counts once, as a bypass first.
+A tree counts as bypassing when it sits in the forwarder's CPU target, in its layer or one above, because a build there sees the forwarder.
+
+The scan reads the files of installed trees.
+It does not determine consumers that load the library as a plugin of another program, such as Python extensions and MPI components: they get the copy the host process loaded first.
+=doctor= warns for each bypassing tree and names the base path it recorded.
+It also warns for a forwarder with a missing target, and for a target that is neither the base nor a generation of the same tree: whoever can write the target decides what every consumer runs.
+It warns for a module file that is missing or names another root, and for a name forwarded in one CPU target tree of a prefix and not in another that has installs.
 
 * Limits
 
