@@ -162,6 +162,12 @@ pub const cargo_linker = @embedFile("cargo-linker.sh");
 /// `script`, every build script and `dev` include the same bytes.
 pub const host_ca_bundle = @embedFile("host-ca-bundle.sh");
 
+/// Lines that extend EasyBuild's run-path filter with the base directories of
+/// the names a prefix forwards, and refuse to run when the plan installs into
+/// a symbolic-link install directory. `script` and every build script include
+/// the same bytes, after the install path is known and before `eb` runs.
+pub const forwarder_guard = @embedFile("forwarder-guard.sh");
+
 const script_before =
     \\set -eo pipefail
     \\trap 'trap - INT; kill -s INT "$$"' INT
@@ -218,7 +224,7 @@ const script_before =
     \\
 ;
 
-const script_after =
+const script_after_head =
     \\_arch=$(uname -m)
     \\export PATH="${EESSI_EPREFIX:-${repo}/versions/${ver}/compat/linux/${_arch}}/usr/bin:${PATH}"
     \\# Where the module installs, read before it loads: below the tree a user
@@ -288,6 +294,10 @@ const script_after =
     \\  echo "  The install variable did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. ${see}" >&2
     \\  exit 2
     \\fi
+    \\
+;
+
+const script_after_tail =
     \\# An eb from an isolated install (uv tool, pipx) stands beside the only
     \\# python that imports easybuild, and its launcher searches PATH instead.
     \\if [ -z "${EB_PYTHON:-}" ]; then
@@ -304,6 +314,8 @@ const script_after =
     \\exec eb "$@"
 ;
 
+const script_after = script_after_head ++ forwarder_guard ++ script_after_tail;
+
 /// `$1` is the umask, `$2` is the mode, and the rest are eb's arguments.
 /// EESSI's init is not safe under `nounset`. The compat-layer `ld` goes on
 /// `PATH` even when `rustc` is absent: a failing command substitution under
@@ -313,8 +325,9 @@ const script_after =
 /// write the first one's directories. Once the module has loaded, eb runs
 /// only if EASYBUILD_INSTALLPATH is in the tree the install variable
 /// selects and no EASYBUILD_INSTALLPATH_SOFTWARE or _MODULES moves part of
-/// the install elsewhere. The CA bundle lines are `host_ca_bundle`, and
-/// the Cargo linker lines are `cargo_linker`.
+/// the install elsewhere. The CA bundle lines are `host_ca_bundle`, the
+/// Cargo linker lines are `cargo_linker` and the forwarder lines are
+/// `forwarder_guard`.
 pub const script = script_before ++ host_ca_bundle ++ cargo_linker ++ script_after;
 
 /// The argument vector that runs eb through EESSI-extend for `sel`: a bash

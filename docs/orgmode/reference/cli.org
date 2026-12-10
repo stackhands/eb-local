@@ -139,14 +139,16 @@ directory you own.
                                        every provider of each module across the layers on
                                        MODULEPATH (user, project, site, base), the active one
                                        marked, with its modification time and consumer count;
+                                       a symbolic-link provider shows as forwarder -> TARGET;
                                        without names, only modules with more than one provider.
                                        --prefix names another prefix to read; it repeats
   eb-local consumers NAME/VERSION [--json] [--target TARGET] [--provider DIR] [--kind KIND] [--prefix DIR]...
                                        the installed trees that bind to NAME/VERSION, grouped by
-                                       what a change of provider means for them: bound by path,
-                                       follows the name, built in. --provider DIR names one
-                                       provider; --kind filters by rpath, needed, interp,
-                                       module, declared, shebang or text
+                                       what a change of provider means for them: bypasses the
+                                       forwarder, bound by path, follows the name, built in;
+                                       a forwarded name ends with a coverage line.
+                                       --provider DIR names one provider; --kind filters by
+                                       rpath, needed, interp, module, declared, shebang or text
   eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
                                        what in this shell, node or configuration would
                                        stop a build or a module load; changes nothing;
@@ -333,6 +335,11 @@ eb-local: done. To use the modules in a new shell or job:
   eval "$(eb-local env)"
 #+end_example
 
+A build in a prefix that holds a [[file:../explanation/providers-consumers-shadows.org][forwarder]] does two more things, and =eb-local eb= does the same:
+
+- It adds the base directory of each forwarded module to EasyBuild's run-path filter, =EASYBUILD_RPATH_FILTER=, and prints a line that names the value. A value the caller or EESSI-extend set stays, and the new entries follow it; with none set, the value starts with EasyBuild's defaults, =/lib.*,/usr.*=. A build that passes =--rpath-filter= on the command line replaces this value, and says so.
+- It stops with status 2, building nothing, when the install directory of an easyconfig it would build is a symbolic link, because EasyBuild would clean the tree behind the link. When the install path holds a link, the build first runs =eb -D= with the same arguments to learn what would be installed. With =--rebuild= or =--force= every name in that plan counts, as =-D= lists a rebuilt name as installed. A forwarded name is rebuilt with the staged-rebuild tool. No option lifts this.
+
 A failed build keeps its workspace until the job ends.
 A build exits with =eb='s status.
 In a shell without a module command, a build, =env= and =dev= source the first Lmod init they can read: =$LMOD_PKG/init/bash=, or =/usr/share/lmod/lmod/init/bash= with =LMOD_PKG= unset, then =/etc/profile.d/lmod.sh=, then EESSI's own, the one =eb-local eb= sources; =eb-local doctor= names the one a build would source.
@@ -342,7 +349,7 @@ Stopped by a signal, it removes the secret values from the logs and then stops w
 ** =--explain=
 
 Print the script a build runs, and create and run nothing, inside a Slurm job or outside one.
-The output is, in order: comments that say where the build installs, the checks it makes first, and whether each secret reaches =eb=; the variables it sets for the script, with =W= standing for its workspace; a =set --= line with the script's arguments; and the script itself.
+The output is, in order: comments that say where the build installs, the checks it makes first, and whether each secret reaches =eb=; the variables it sets for the script, with =W= standing for its workspace, and, when the prefix forwards a module, =EB_LOCAL_RPATH_FILTER_ADD= with a comment that shows the =EASYBUILD_RPATH_FILTER= the script then sets; a =set --= line with the script's arguments; and the script itself.
 With =build.node_types= in the site file, the comments also hold an =sbatch= line for each node type, which runs the same build as a batch job there.
 
 The script does what you would type to use EESSI-extend by hand: clear the install variables a login shell may carry, set one of =EESSI_USER_INSTALL= or =EESSI_PROJECT_INSTALL=, load =EESSI/2026.06=, then =EESSI-extend=, which reads that variable as it loads, check that the install path EESSI-extend set is in =<prefix>/versions=, and run =eb=.
@@ -764,6 +771,7 @@ Print, for each module, every provider across the layers on =MODULEPATH=, highes
 A provider is one installed tree of a =NAME/VERSION= in one layer, for one CPU target.
 The first provider of a module for a target is the active one, marked =*=: Lmod loads it.
 Each line has the layer, the modification time of the module file, the number of consumers, and the provider directory.
+A provider directory that is a symbolic link is a [[file:../explanation/providers-consumers-shadows.org][forwarder]]; its line ends with =forwarder -> TARGET= and the layer of the target in parentheses: =base= (below the EESSI repository), =generation= (a hidden =.VERSION.ID= directory of the same tree) or =other=. A forwarder is active when it is first on =MODULEPATH=, as any provider is.
 
 Without names, it prints only the modules with more than one provider and says so in its first line.
 With =NAME= or =NAME/VERSION=, it prints those modules, with one provider or several.
@@ -775,7 +783,7 @@ A tree without a [[file:bindings.org][bindings record]] is scanned once, and the
 |------------------+--------------------------------------------------------------------------------------------------|
 | =--target TARGET= | Only the CPU tree matching TARGET: a full target such as =x86_64/amd/zen4=, or its last component. |
 | =--prefix DIR=   | Read another prefix as a layer, after the selected one. It repeats.                              |
-| =--json=         | One line of JSON with =schema_version= 1 and =kind= =providers=; see [[file:json/providers.schema.json][providers.schema.json]]. |
+| =--json=         | One line of JSON with =schema_version= 1 and =kind= =providers=; see [[file:json/providers.schema.json][providers.schema.json]]. Each provider has =forwarder=, null or an object with =link= (the link text), =target= (absolute) and =target_kind= (=base=, =generation= or =other=). |
 
 Exit status is 0 whether or not a module has several providers.
 
@@ -785,12 +793,15 @@ Print the installed trees that bind to =NAME/VERSION=, for each provider of it, 
 
 | Group              | Kinds                                              | A change of provider                                  |
 |--------------------+----------------------------------------------------+-------------------------------------------------------|
+| =bypasses the forwarder= | =rpath=, =needed=, =interp=, =shebang=, =text= into the base copy of a forwarded name | The link does not reach it: it loads the base copy directly, and a rebuild is needed to follow the link. |
 | =bound by path=    | =rpath=, =needed=, =interp=, =shebang=, =text=     | Does nothing to them, and removing the provider breaks them. |
 | =follows the name= | =module=                                           | They load whichever provider is active, so they follow it. |
 | =built in=         | =declared= alone                                   | The easyconfig lists it and nothing else shows the link: static linking, header-only use or vendoring. Nothing is found to change, and a rebuild is needed to take a fix. |
 
 The kinds are those of the [[file:bindings.org][bindings record]]. A tree has one count per kind.
 A name binding counts for the active provider of the consumer's CPU target only.
+=bypasses the forwarder= holds a tree in the forwarder's CPU target, in its layer or one above, that binds by path to the base copy a forwarder covers and does not load it through the link. The first run-path directory that holds a soname decides which provider the file loads from, so a base entry after a link entry that holds the same soname is no bypass. A tree that names both and has no =needed= to tell them apart counts as following the link.
+When =NAME/VERSION= has a forwarder, the last line is a coverage summary: the number of trees that load it through the forwarder, that bind to the base copy directly (a rebuild follows a switch), that follow the name only, and that have it compiled in, and a fixed sentence that consumers which load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first and are not determined by the scan. A tree counts once.
 Prefixes are read as for =providers=; trees without a record, or whose record is stale, are scanned and cached. Each line ends with =via:= and where the bindings came from, with =(record stale)= when a record no longer matches the tree.
 When =NAME/VERSION= has several providers and =--provider= is absent, each is reported in turn.
 A provider that bindings still name, and whose tree is gone, is reported as such.
@@ -801,7 +812,7 @@ A provider that bindings still name, and whose tree is gone, is reported as such
 | =--provider DIR=  | Report only this provider: its =.../software/NAME/VERSION= directory.                          |
 | =--kind KIND=     | Only consumers with a binding of that kind: =rpath=, =needed=, =interp=, =module=, =declared=, =shebang= or =text=. |
 | =--prefix DIR=    | Read another prefix, after the selected one. It repeats.                                        |
-| =--json=          | One line of JSON with =schema_version= 1 and =kind= =consumers=: for each provider its =root=, =layer=, =target=, =active=, =present=, =mtime=, =identity= and the =consumers=, each with =group=, =label=, =kinds=, =source= (=file=, =cache= or =scan=) and =record_stale=; see [[file:json/consumers.schema.json][consumers.schema.json]]. |
+| =--json=          | One line of JSON with =schema_version= 1 and =kind= =consumers=: for each provider its =root=, =layer=, =target=, =active=, =present=, =mtime=, =identity=, =forwarder= (as in =providers=) and the =consumers=, each with =group= (=bypass=, =path=, =name= or =built_in=), =label=, =kinds=, =source= (=file=, =cache= or =scan=) and =record_stale=; and =coverage=, one object for each forwarder with =link=, =target=, =through_forwarder=, =bind_base_directly=, =follow_name=, =compiled_in= and =not_determined=; see [[file:json/consumers.schema.json][consumers.schema.json]]. |
 
 Exit status is 0 with consumers or without. A usage error exits 2.
 
@@ -813,6 +824,7 @@ With =--workspace PATH=, it also creates, writes, renames, executes and removes 
 With =--cpu-target TARGET=, it also reports whether this machine can present that CPU target: whether CPUID faulting works, whether =/dev/kvm= and the QEMU binaries exist, whether a mask profile exists for TARGET, and which route =--mask auto= takes.
 It reports the file-system type, whether the storage is node-local or shared, free bytes and inodes, a =noexec= mount, and whether the effective =XDG_CACHE_HOME= (or =$HOME/.cache= when unset) is inside the workspace.
 It names each module of the selected prefix that hides the same =NAME/VERSION= in a lower layer, with a =warn= line, and says when the lower copy is newer than the shadowing one; see =env.shadows=.
+It warns for each forwarder of the selected prefix whose target is missing, whose target is neither the base repository nor a generation of the same tree (whoever can write the target decides what every consumer runs), or whose module file is missing or names a root other than the live path; for a name forwarded in one CPU target tree of the prefix and not in another target tree that has installs; and for each installed tree that bypasses a forwarder, naming the base path it recorded.
 The check does not create a build workspace and never starts a build.
 It names an entry of =PERL5LIB=, =PYTHONPATH=, =R_LIBS*=, =JULIA_LOAD_PATH=, =JULIA_DEPOT_PATH=, =NODE_PATH=, =CMAKE_PREFIX_PATH= or =PKG_CONFIG_PATH=, and a compiler-wrapper variable (=CC=, =CXX=, =FC=, =F77=, =F90=, =F95=, =CPP=, the =OMPI_=, =MPICH_= and =I_MPI_= forms, =RUSTC_WRAPPER=, =CARGO_BUILD_RUSTC_WRAPPER=, =RUSTC_WORKSPACE_WRAPPER=, =CARGO_TARGET_*_LINKER=, =R_MAKEVARS_USER=, =R_MAKEVARS_SITE=, =CCACHE_*=, =SCCACHE_*= and =CMAKE_*_COMPILER_LAUNCHER=), that resolves outside the approved prefixes. =RUSTFLAGS= and =CARGO_TARGET_*_RUSTFLAGS= are flag strings, not paths, so they are not named.
 A relative entry and an empty entry in those lists are foreign too, because the approved prefixes are absolute paths. =doctor= shows an empty entry as =''=.

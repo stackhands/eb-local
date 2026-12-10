@@ -8,7 +8,8 @@
     "module",
     "kind_filter",
     "consumers_counted_in",
-    "providers"
+    "providers",
+    "coverage"
   ],
   "properties": {
     "schema_version": {
@@ -44,6 +45,7 @@
           "present",
           "mtime",
           "identity",
+          "forwarder",
           "consumers"
         ],
         "properties": {
@@ -98,6 +100,7 @@
                 },
                 "group": {
                   "enum": [
+                    "bypass",
                     "path",
                     "name",
                     "built_in"
@@ -144,8 +147,76 @@
                 }
               }
             }
+          },
+          "forwarder": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Set when the provider root is a symbolic link: link is its text, target the absolute target, target_kind where that lies.",
+            "required": [
+              "link",
+              "target",
+              "target_kind"
+            ],
+            "properties": {
+              "link": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "target_kind": {
+                "enum": [
+                  "base",
+                  "generation",
+                  "other"
+                ]
+              }
+            },
+            "additionalProperties": false
           }
         }
+      }
+    },
+    "coverage": {
+      "type": "array",
+      "description": "One entry for each forwarder of the name: the trees that load it through the link, bind to the base copy directly, follow the name only, and have it compiled in. not_determined says what the scan leaves open.",
+      "items": {
+        "type": "object",
+        "required": [
+          "link",
+          "target",
+          "through_forwarder",
+          "bind_base_directly",
+          "follow_name",
+          "compiled_in",
+          "not_determined"
+        ],
+        "properties": {
+          "link": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "through_forwarder": {
+            "type": "integer"
+          },
+          "bind_base_directly": {
+            "type": "integer"
+          },
+          "follow_name": {
+            "type": "integer"
+          },
+          "compiled_in": {
+            "type": "integer"
+          },
+          "not_determined": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       }
     }
   },

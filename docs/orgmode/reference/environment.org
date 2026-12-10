@@ -139,6 +139,7 @@ It sets these, where =W= is the workspace the build makes in its job's node-loca
 | =EASYBUILD_TMP_LOGDIR=                       | =<prefix>/.eb-local/logs=     |
 | =LMOD_EXACT_MATCH=                           | =no=                          |
 
+When the selected prefix, or a layer under it, holds a forwarder whose target is the EESSI base or a generation adopted from it, the script also sets =EASYBUILD_RPATH_FILTER=: the value in force, or =/lib.*,/usr.*= when none is, then =,<base root>/.*= for each forwarded module, with the =.= and =+= of the path escaped. A value EESSI-extend or the caller sets is extended, never replaced. =EB_LOCAL_RPATH_FILTER_ADD= carries the added expressions into the script, which unsets it before =eb= runs; a value in the shell is replaced. =eb-local eb= does the same, and =--explain= shows both.
 It also sets the install variable, each =[eessi]= variable and the site toolchains as =env= does, and loads the EESSI and EESSI-extend modules; after each load it sets the variables above again, whatever the module set.
 Before =eb= runs it sets =SSL_CERT_FILE= and =CARGO_HTTP_CAINFO= to the host's CA bundle as =dev= does, when the host has none at =/etc/ssl/certs/ca-certificates.crt= and the variable is not set, so =cargo= and =curl= from EESSI reach HTTPS servers from inside a build, such as a Meson subproject that fetches crates.
 The secrets reach =eb='s environment only.
