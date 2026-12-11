@@ -656,7 +656,7 @@ fn environmentPrelude(c: Ctx, s: config.Settings, p: Place, pure: bool, setup: [
     }
     // Last, after every module is loaded: the loader hook is then in the
     // processes started from the shell, not in the ones that set it up.
-    add(a, &out, hookEnvLines(c, s, p));
+    add(a, &out, hookEnvLines(c, s, p, pure));
     return out.items;
 }
 
@@ -7618,9 +7618,35 @@ fn hookCovers(table: ?*const forward_map.Table, f: providers.Forwarder) bool {
     return false;
 }
 
+/// The value `LD_AUDIT` gets: the hook first, then each auditor the shell
+/// already named, in its order and without a second copy of the hook. The
+/// loader takes a colon-separated list and asks the auditors in that order.
+fn auditValue(a: Allocator, lib: []const u8, current: ?[]const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, lib) catch oom();
+    var it = std.mem.tokenizeScalar(u8, current orelse "", ':');
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry, lib)) continue;
+        out.append(a, ':') catch oom();
+        out.appendSlice(a, entry) catch oom();
+    }
+    return out.items;
+}
+
+test "auditValue puts the hook first and keeps the auditors the shell named" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("/p/hook.so", auditValue(a, "/p/hook.so", null));
+    try std.testing.expectEqualStrings("/p/hook.so", auditValue(a, "/p/hook.so", "/p/hook.so"));
+    try std.testing.expectEqualStrings("/p/hook.so:/opt/spindle.so", auditValue(a, "/p/hook.so", "/opt/spindle.so"));
+    try std.testing.expectEqualStrings("/p/hook.so:/a.so:/b.so", auditValue(a, "/p/hook.so", "/a.so:/p/hook.so::/b.so"));
+}
+
 /// The lines `env` and `dev` add when `forwarders.hook` is `env`, or "" with
-/// the reason on standard error.
-fn hookEnvLines(c: Ctx, s: config.Settings, p: Place) []const u8 {
+/// the reason on standard error. `pure` drops the auditors the shell named,
+/// as the lines before these unset `LD_AUDIT`.
+fn hookEnvLines(c: Ctx, s: config.Settings, p: Place, pure: bool) []const u8 {
     if (s.forwarders_hook.value != .env) return "";
     const a = c.a;
     const files = hookFiles(c, p);
@@ -7634,7 +7660,8 @@ fn hookEnvLines(c: Ctx, s: config.Settings, p: Place) []const u8 {
     } else if (h.stale) {
         warn("{s} is not what the forwarders of {s} make; the hook follows the table until this runs: {s}", .{ files.map, p.prefix, hook_write });
     }
-    return str(a, "export LD_AUDIT={s}\nexport {s}={s}\n", .{ q(a, files.lib), forward_map.env_name, q(a, files.map) });
+    const audit = auditValue(a, files.lib, if (pure) null else c.env.get("LD_AUDIT"));
+    return str(a, "export LD_AUDIT={s}\nexport {s}={s}\n", .{ q(a, audit), forward_map.env_name, q(a, files.map) });
 }
 
 /// Write the hook and the table of `plan`. The hook is replaced only when
