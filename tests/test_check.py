@@ -8,11 +8,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
 
 import binary
+from elffix import elf
 from test_json_cli import load_schema, validate
 
 GCC = shutil.which("gcc")
@@ -82,6 +84,48 @@ class Check(unittest.TestCase):
         run = self.check(prog)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn(f"=> {lib}/libdemo.so   [RPATH]", run.stdout)
+
+    def test_lib_and_platform_in_a_run_path_are_expanded(self):
+        # $LIB is lib64 for a 64-bit file. $PLATFORM names its machine.
+        lib = self.root / "tok/lib64/x86_64"
+        lib.mkdir(parents=True)
+        (lib / "libtok.so.1").write_bytes(elf())
+        prog = self.root / "tokprog"
+        prog.write_bytes(elf(needed=["libtok.so.1"], rpath=f"{self.root}/tok/$LIB/${{PLATFORM}}"))
+        run = self.check(prog)
+        self.assertIn(f"RPATH    {self.root}/tok/$LIB/${{PLATFORM}}", run.stdout)
+        self.assertIn(f"libtok.so.1 => {lib}/libtok.so.1   [RPATH]", run.stdout)
+
+        # A longer name that starts the same way is not the token.
+        other = self.root / "otherprog"
+        other.write_bytes(elf(needed=["libtok.so.1"], rpath=f"{self.root}/tok/$LIBS/$PLATFORMS"))
+        run = self.check(other)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("libtok.so.1 => not found", run.stdout)
+
+    def test_a_loader_header_of_size_zero_reads_as_no_loader(self):
+        # A split debug file keeps PT_INTERP with size 0. elffix writes
+        # PT_INTERP second; p_filesz and p_memsz are at 32 and 40.
+        at = 64 + 56
+        raw = bytearray(elf(interp="/lib64/ld-linux-x86-64.so.2"))
+        self.assertEqual(struct.unpack_from("<I", raw, at)[0], 3)
+        struct.pack_into("<QQ", raw, at + 32, 0, 0)
+        debug = self.root / "prog.debug"
+        debug.write_bytes(raw)
+        run = self.check(debug)
+        self.assertNotEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertNotIn("cannot read", run.stderr)
+        self.assertIn("static: no loader and no libraries", run.stdout)
+
+        # A loader path that ends without its terminator is damage.
+        raw = bytearray(elf(interp="/lib64/ld-linux-x86-64.so.2"))
+        size = struct.unpack_from("<Q", raw, at + 32)[0]
+        struct.pack_into("<QQ", raw, at + 32, size - 1, size - 1)
+        broken = self.root / "broken"
+        broken.write_bytes(raw)
+        run = self.check(broken)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn("Damaged", run.stderr)
 
     def test_needed_origin_is_expanded_for_plain_and_recursive_checks(self):
         (self.root / "lib.c").write_text("int f(void) { return 7; }\n")
