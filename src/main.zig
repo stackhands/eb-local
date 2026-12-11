@@ -272,12 +272,16 @@ const usage_text =
     \\                                       run COMMAND with the copy read-only at the EESSI path,
     \\                                       in a user namespace, on a host without CernVM-FS;
     \\                                       EB_LOCAL_MIRROR names the copy without --mirror
-    \\  eb-local closure <plan|have|export|verify|import|promote|list|sign|exec|view> [options]
+    \\  eb-local closure <plan|have|export|verify|import|promote|publish|list|sign|exec|view> [options]
     \\                                       package, sign, verify, relocate, promote, or execute
     \\                                       self-contained software closures across user prefixes,
     \\                                       shared project trees, and air-gapped hosts;
     \\                                       closure ACTION --help lists the options of one
     \\                                       action
+    \\  eb-local closure publish MODULE --to DIR [--target CPU] [--mode M] [--no-elfcheck]
+    \\        [--staged OPT]... [--json] [-- RECIPE [eb options]]
+    \\                                       promote MODULE into a project tree, or rebuild it
+    \\                                       there beside the live tree with eb-staged-rebuild
     \\  eb-local help | --version
     \\
     \\Every configured command, including eb, takes --profile NAME, --project DIR

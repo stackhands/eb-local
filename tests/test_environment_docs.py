@@ -41,6 +41,9 @@ class EnvironmentReference(unittest.TestCase):
         # its build script, which a build removes from what it inherits.
         internal = {name for name in mentioned(self.source) if name.startswith("EB_LOCAL_TEST_")}
         internal.add("EB_LOCAL_SITE_TOOLCHAINS")
+        # closure publish sets it for its own launcher; eb-local removes it
+        # from what a caller passes.
+        internal.add("EB_LOCAL_STAGED_REBUILD")
         self.assertIn("EB_LOCAL_EESSI_EXTEND", mentioned(self.source))
         self.assertEqual(sorted(mentioned(self.source) - internal - mentioned(self.page)), [])
 

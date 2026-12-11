@@ -324,6 +324,9 @@ const script_after_tail =
 
 const script_after = script_after_head ++ forwarder_guard ++ script_after_tail;
 
+/// Set by eb-local closure publish only; removed from the caller's environment.
+pub const staged_rebuild_var = "EB_LOCAL_STAGED_REBUILD";
+
 /// `$1` is the umask, `$2` is the mode, and the rest are eb's arguments.
 /// EESSI's init is not safe under `nounset`. The compat-layer `ld` goes on
 /// `PATH` even when `rustc` is absent: a failing command substitution under
@@ -336,9 +339,6 @@ const script_after = script_after_head ++ forwarder_guard ++ script_after_tail;
 /// the install elsewhere. The CA bundle lines are `host_ca_bundle`, the
 /// Cargo linker lines are `cargo_linker` and the forwarder lines are
 /// `forwarder_guard`.
-/// Set by eb-local closure publish only; removed from the caller's environment.
-pub const staged_rebuild_var = "EB_LOCAL_STAGED_REBUILD";
-
 pub const script = script_before ++ host_ca_bundle ++ cargo_linker ++ script_after;
 
 /// The argument vector that runs eb through EESSI-extend for `sel`: a bash
