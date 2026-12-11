@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.11.1 (2026-12-11)
+
+### Fixes
+
+- `eb-local check`, `providers`, `consumers`, `closure plan` and the VM helper read ELF files through `elfinfo` of zig-common 0.18.0. `consumers` and `closure plan` search for a needed library as ld.so(8) does: `DT_RPATH` counts when the file has no `DT_RUNPATH`. A file with both tags was recorded as loading a library from a directory its loader never searches, and `closure plan` took such a library as satisfied; it is now a host library warning. `closure plan` checks a needed library named with a slash as a path and no longer reports one that exists. Run path entries expand `$LIB` and `$PLATFORM` beside `$ORIGIN`. A file whose `PT_INTERP` has size 0, as a split debug file has, is read as a file with no loader and no longer makes `check` exit 2. A file whose `EI_VERSION` is not 1 is not a supported ELF file, and a needed library in a file with no `DT_STRTAB` is damage. The VM helper finds the loader of an ELF32 or big-endian program as well. A bindings record or cache entry written by an earlier version keeps its counts until the tree changes.
+
+
 ## 3.11.0 (2026-12-10)
 
 ### Features
