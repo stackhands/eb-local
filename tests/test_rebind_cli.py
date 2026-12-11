@@ -124,6 +124,13 @@ class Rebind(RebindFixture):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual((app / "lib" / "libapp.so").read_bytes(), before)
 
+    def test_dry_run_takes_no_lock_and_a_run_leaves_none_held(self):
+        self.assertEqual(self.run_tool("rebind", "zlib/1.3.1", "--dry-run").returncode, 0)
+        self.assertFalse((self.user / ".eb-local" / ".lock").exists())
+        self.assertEqual(self.run_tool("rebind", "zlib/1.3.1").returncode, 0)
+        again = self.run_tool("rebind", "zlib/1.3.1", EB_LOCAL_LOCK_TIMEOUT_MS="1000")
+        self.assertEqual(again.returncode, 0, again.stderr)
+
     def test_usage_errors(self):
         for args, text in ((("rebind",), "rebind takes NAME/VERSION"),
                            (("rebind", "zlib"), "rebind takes NAME/VERSION; got 'zlib'"),

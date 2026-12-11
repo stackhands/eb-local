@@ -8387,6 +8387,13 @@ fn cmdRebind(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
     const f = found orelse die("{s} [{s}] has no forwarder in {s}; nothing was changed.", .{ module, target, fp.prefix });
     const base = f.base_root orelse die("the base stack has no {s} for {s}, so no tree can bind to a base copy of it; nothing was changed.", .{ module, target });
 
+    // The prefix lock, as a build and uninstall take it: the trees are listed
+    // and rewritten under it, so no build installs into one meanwhile.
+    var prefix_lock: ?sys.fd_t = if (o.dry_run) null else acquirePrefixLock(c, p.prefix);
+    defer {
+        if (prefix_lock) |fd| storage.clearLockHolder(fd);
+        storage.releaseLockAfterError(&prefix_lock);
+    }
     var unwritable: std.ArrayList([]const u8) = .empty;
     const installed = providers.loadInstalled(a, st, target, true, &unwritable);
     warnUnwritable(unwritable.items);
