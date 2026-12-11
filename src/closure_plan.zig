@@ -234,7 +234,11 @@ fn walkTargetRoots(
 
     var it = try fsx.DirIter.init(a, dfd);
     while (try it.next()) |e| {
-        if (std.mem.eql(u8, e.name, "software") or std.mem.eql(u8, e.name, "modules") or std.mem.eql(u8, e.name, ".lmod")) continue;
+        if (std.mem.eql(u8, e.name, "software") or std.mem.eql(u8, e.name, "modules")) continue;
+        // No component of a CPU target starts with a dot. A hidden
+        // directory holds a tool's state, and a rebuild generation in it
+        // has a `software` directory of its own.
+        if (e.name.len == 0 or e.name[0] == '.') continue;
         const st = fsx.statAt(dfd, e.name, false) catch continue;
         if (!st.isDir()) continue;
         const child_abs = try std.fs.path.join(a, &.{ abs_dir, e.name });
@@ -1990,4 +1994,29 @@ test "the ELF graph opens a needed library named with a slash as a path" {
     const scan = try scanModuleElfGraph(a, prefix, "/cvmfs/software.eessi.io", "app/1.0", sw, &inst);
     try std.testing.expectEqual(@as(usize, 1), scan.host_libs.len);
     try std.testing.expectEqualStrings(gone, scan.host_libs[0].soname);
+}
+
+test "discoverTrees reads no hidden directory as a CPU target" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = try fsx.mkdtemp(a, "/tmp", "eb-local-trees-");
+    defer fsx.deleteTree(a, fsx.cwd, prefix) catch {};
+    const zen4 = try std.fs.path.join(a, &.{ prefix, "versions/2026.06/software/linux/x86_64/amd/zen4" });
+    for ([_][]const u8{
+        "software/demo/1",
+        "modules/all/demo",
+        // The generation of a rebuild run, in the state directory of the tree.
+        ".eb-staged-rebuild/generations/fix/software/demo/1",
+        ".eb-staged-rebuild/generations/fix/modules/all/demo",
+        ".lmod/cache/software",
+    }) |rel| try common.atomic.makedirs(try std.fs.path.join(a, &.{ zen4, rel }));
+    // A second target beside it is still found.
+    try common.atomic.makedirs(try std.fs.path.join(a, &.{ prefix, "versions/2026.06/software/linux/x86_64/generic/software" }));
+
+    const found = try discoverTrees(a, prefix);
+    try std.testing.expectEqual(@as(usize, 2), found.len);
+    try std.testing.expectEqualStrings("x86_64/amd/zen4", found[0].target);
+    try std.testing.expectEqualStrings(zen4, found[0].abs_root);
+    try std.testing.expectEqualStrings("x86_64/generic", found[1].target);
 }
