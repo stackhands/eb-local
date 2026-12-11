@@ -51,6 +51,7 @@
           "text_files",
           "symlinks",
           "pycache_files",
+          "run_path",
           "reason"
         ],
         "properties": {
@@ -81,6 +82,14 @@
           "pycache_files": {
             "type": "integer",
             "description": "Python bytecode files that named it; they are removed, and Python writes them again."
+          },
+          "run_path": {
+            "enum": [
+              "absolute",
+              "origin",
+              null
+            ],
+            "description": "How the run paths of the ELF files name the forwarder: absolute, or origin when the live path is longer than the base path and each entry is $ORIGIN and a relative path. Null for a tree with no ELF file that names the base directory, and for one that was refused."
           },
           "reason": {
             "type": [

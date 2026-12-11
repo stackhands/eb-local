@@ -65,7 +65,7 @@ The paths and the user name in the output are the fixture's, written in place of
 
    =--dry-run= counts the files of each tree that name the base directory, and the second command rewrites them, each by a rename: the base directory becomes =software/val/1.0= of the prefix.
    The tree then loads the library through the link in every shell and job, with nothing set, and follows the next take over or give back.
-   A path inside a binary file keeps its length, so a tree is refused when the local path is longer than the base path; the next level reaches it.
+   A path inside a binary file keeps its length. When the local path is longer than the base path, the run path of each ELF file gets entries relative to the file (=$ORIGIN/../../../val/1.0/lib=), and the output says so. A tree with the base path elsewhere in a binary file is refused and left as it was; the next level reaches it.
    =app/1.0= is not touched: none of its files names =val/1.0=.
    The steps below ran without this one, so their output still shows =tool/1.0= bound to the base copy, and what the other levels do for it.
 
