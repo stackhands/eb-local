@@ -35,7 +35,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zsh gawk locales virtiofsd
+          sudo NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends zsh gawk locales virtiofsd
           sudo locale-gen tr_TR.UTF-8
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != "0" ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
