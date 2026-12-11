@@ -45,8 +45,14 @@ pub const cpumask = @import("cpumask.zig");
 pub const recipe_overlay = @import("recipe_overlay.zig");
 /// `eb-local __vm-run`: a command under a virtual CPU that presents a target.
 pub const vm = @import("vm.zig");
+/// `eb-local __plan-check`: what a build script decides from `eb -D`.
+pub const plan_check = @import("plan_check.zig");
 /// `eb-local mirror`: a partial EESSI copy for a host without CernVM-FS.
 pub const mirror = @import("mirror.zig");
+/// The rewrite table of the loader hook, which `forward-map` writes.
+pub const forward_map = @import("forward_map.zig");
+/// `eb-local forward-exec`: a command with forwarder targets over the base directories.
+pub const forward_exec = @import("forward_exec.zig");
 /// Deterministic PAX tar + gzip/zstd codec for `eb-local closure`.
 pub const closure_tar = @import("closure_tar.zig");
 /// Pure-Zig OpenSSH SSHSIG Ed25519 signature verifier/signer for closures.
@@ -165,6 +171,37 @@ const usage_text =
     \\                                       a forwarded name ends with a coverage line.
     \\                                       --provider DIR names one provider; --kind filters by
     \\                                       rpath, needed, interp, module, declared, shebang or text
+    \\  eb-local adopt NAME/VERSION [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
+    \\  eb-local adopt --all-listed [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
+    \\                                       make the selected layer's software/NAME/VERSION a link to
+    \\                                       the base stack's tree for this CPU target, with eb-staged-rebuild
+    \\                                       forward; refuses when the base lacks the module, when the layer
+    \\                                       holds a real directory there, and when it is a forwarder already.
+    \\                                       --all-listed adopts each base module that forwarders.names
+    \\                                       lists and a tree of the prefix uses, or that an entry names as
+    \\                                       NAME/VERSION; with --dry-run it prints the commands only
+    \\  eb-local takeover EASYCONFIG.eb [--end-condition TEXT] [--run-id ID] [--dry-run] [--explain] [-- ARG...]
+    \\                                       prints what a switch of the forwarder reaches (its coverage
+    \\                                       line), then builds the easyconfig into a hidden generation
+    \\                                       with eb-staged-rebuild run and swaps the link, in the environment
+    \\                                       a build gets; ARG... go to eb-staged-rebuild run
+    \\  eb-local giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
+    \\                                       point the forwarder at the base tree again, after the same
+    \\                                       coverage line and the end condition recorded with the take over
+    \\  eb-local forward-map [--write] [--target TARGET] [--explain] [--json]
+    \\                                       the table of the loader hook for the selected layer: a line
+    \\                                       BASE_DIR<TAB>FORWARDER_DIR for each forwarder that stands in
+    \\                                       front of a base copy. With the hook in LD_AUDIT, a load that
+    \\                                       a base-built library or plugin makes from the base directory
+    \\                                       goes to the forwarder. --write puts the hook and the table in
+    \\                                       the layer; --explain prints the variables and the linker flag
+    \\  eb-local forward-exec [--target TARGET] [--share KEY | --no-share] [--dry-run] [--explain] [--] COMMAND [ARGUMENT...]
+    \\                                       run COMMAND in a user and mount namespace where each forwarder
+    \\                                       of the selected layer that points away from the base has its
+    \\                                       target bound read-only over the base directory, so programs of
+    \\                                       the base stack map it too. Tasks of one Slurm job or PMIx
+    \\                                       namespace on a node share one namespace; --share names another
+    \\                                       key. --dry-run and --explain print the bwrap and unshare lines
     \\  eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
     \\                                       what in this shell, node or configuration would
     \\                                       stop a build or a module load; changes nothing;
@@ -253,12 +290,16 @@ const usage_text =
     \\                                       run COMMAND with the copy read-only at the EESSI path,
     \\                                       in a user namespace, on a host without CernVM-FS;
     \\                                       EB_LOCAL_MIRROR names the copy without --mirror
-    \\  eb-local closure <plan|have|export|verify|import|promote|list|sign|exec|view> [options]
+    \\  eb-local closure <plan|have|export|verify|import|promote|publish|list|sign|exec|view> [options]
     \\                                       package, sign, verify, relocate, promote, or execute
     \\                                       self-contained software closures across user prefixes,
     \\                                       shared project trees, and air-gapped hosts;
     \\                                       closure ACTION --help lists the options of one
     \\                                       action
+    \\  eb-local closure publish MODULE --to DIR [--target CPU] [--mode M] [--no-elfcheck]
+    \\        [--staged OPT]... [--json] [-- RECIPE [eb options]]
+    \\                                       promote MODULE into a project tree, or rebuild it
+    \\                                       there beside the live tree with eb-staged-rebuild
     \\  eb-local help | --version
     \\
     \\Every configured command, including eb, takes --profile NAME, --project DIR
@@ -613,6 +654,9 @@ fn environmentPrelude(c: Ctx, s: config.Settings, p: Place, pure: bool, setup: [
             \\
         , .{q(a, json)}));
     }
+    // Last, after every module is loaded: the loader hook is then in the
+    // processes started from the shell, not in the ones that set it up.
+    add(a, &out, hookEnvLines(c, s, p));
     return out.items;
 }
 
@@ -839,6 +883,11 @@ const Global = struct {
     locked: bool = false,
     /// `dev --static[=MODE]`. Null leaves dev.static. A bare flag is exec.
     static_mode: ?[]const u8 = null,
+    /// `takeover`: the program the build script runs in place of eb, with the
+    /// build's arguments.
+    run_tool: ?[]const u8 = null,
+    /// `takeover`: the words after the options that rerun it, for a batch job.
+    run_replay: []const []const u8 = &.{},
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -3389,7 +3438,12 @@ fn cmdConfig(c: Ctx, s: config.Settings, check: bool, json: bool) u8 {
     row(&settings, a, json, "doctor.mpi_transports", if (transports.len == 0) "(none)" else transports, s.mpi_transports.from);
     row(&settings, a, json, "clean.trash", @tagName(s.trash.value), s.trash.from);
     row(&settings, a, json, "env.shadows", @tagName(s.env_shadows.value), s.env_shadows.from);
+    const forwarded = std.mem.join(a, " ", s.forwarders_names.value) catch oom();
+    row(&settings, a, json, "forwarders.names", if (forwarded.len == 0) "(none)" else forwarded, s.forwarders_names.from);
+    row(&settings, a, json, "forwarders.missing", @tagName(s.forwarders_missing.value), s.forwarders_missing.from);
+    row(&settings, a, json, "forwarders.hook", @tagName(s.forwarders_hook.value), s.forwarders_hook.from);
     row(&settings, a, json, "clean.logs_older_than_days", str(a, "{d}", .{s.logs_older_than_days.value}), s.logs_older_than_days.from);
+    row(&settings, a, json, "tools.eb_staged_rebuild", if (s.tools_eb_staged_rebuild.value.len == 0) "(eb-staged-rebuild on PATH)" else s.tools_eb_staged_rebuild.value, s.tools_eb_staged_rebuild.from);
     row(&settings, a, json, "nimvault.program", if (s.nimvault_program.value.len == 0) "(nimvault on PATH)" else s.nimvault_program.value, s.nimvault_program.from);
     row(&settings, a, json, "nimvault.vault", if (s.nimvault_vault.value.len == 0) "(nimvault finds it)" else s.nimvault_vault.value, s.nimvault_vault.from);
     row(&settings, a, json, "storage.mode", @tagName(s.storage_mode.value), s.storage_mode.from);
@@ -3497,7 +3551,11 @@ fn cmdConfigEnv(c: Ctx, s: config.Settings) u8 {
     line(a, &out, "EB_LOCAL_BUILD_ALLOCATION_HINT", s.allocation_hint.value);
     line(a, &out, "EB_LOCAL_CLEAN_TRASH", @tagName(s.trash.value));
     line(a, &out, "EB_LOCAL_ENV_SHADOWS", @tagName(s.env_shadows.value));
+    line(a, &out, "EB_LOCAL_FORWARDERS_NAMES", std.mem.join(a, " ", s.forwarders_names.value) catch oom());
+    line(a, &out, "EB_LOCAL_FORWARDERS_MISSING", @tagName(s.forwarders_missing.value));
+    line(a, &out, "EB_LOCAL_FORWARDERS_HOOK", @tagName(s.forwarders_hook.value));
     line(a, &out, "EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS", str(a, "{d}", .{s.logs_older_than_days.value}));
+    line(a, &out, "EB_LOCAL_TOOLS_EB_STAGED_REBUILD", s.tools_eb_staged_rebuild.value);
     line(a, &out, "EB_LOCAL_NIMVAULT_PROGRAM", s.nimvault_program.value);
     line(a, &out, "EB_LOCAL_NIMVAULT_VAULT", s.nimvault_vault.value);
     for (s.secrets.items) |sec| line(a, &out, str(a, "{s}{s}", .{ config.secret_env_prefix, sec.name }), sec.source);
@@ -3588,8 +3646,16 @@ fn cmdConfigGet(c: Ctx, s: config.Settings, key: []const u8) u8 {
         return scalar(@tagName(s.trash.value));
     } else if (std.mem.eql(u8, key, "env.shadows")) {
         return scalar(@tagName(s.env_shadows.value));
+    } else if (std.mem.eql(u8, key, "forwarders.names")) {
+        return list(s.forwarders_names.value);
+    } else if (std.mem.eql(u8, key, "forwarders.missing")) {
+        return scalar(@tagName(s.forwarders_missing.value));
+    } else if (std.mem.eql(u8, key, "forwarders.hook")) {
+        return scalar(@tagName(s.forwarders_hook.value));
     } else if (std.mem.eql(u8, key, "clean.logs_older_than_days")) {
         return scalar(str(a, "{d}", .{s.logs_older_than_days.value}));
+    } else if (std.mem.eql(u8, key, "tools.eb_staged_rebuild")) {
+        return scalar(s.tools_eb_staged_rebuild.value);
     } else if (std.mem.eql(u8, key, "nimvault.program")) {
         return scalar(s.nimvault_program.value);
     } else if (std.mem.eql(u8, key, "nimvault.vault")) {
@@ -5619,6 +5685,12 @@ const build_script_tail_b =
     \\    fi
     \\fi
     \\trap - INT
+    \\# A take over runs the program EB_LOCAL_RUN_TOOL names, with the arguments given.
+    \\if [ -n "${EB_LOCAL_RUN_TOOL:-}" ]; then
+    \\    eb_local_run_tool=$EB_LOCAL_RUN_TOOL
+    \\    unset EB_LOCAL_RUN_TOOL
+    \\    exec "$eb_local_run_tool" "$@"
+    \\fi
     \\exec eb "$@"
 ;
 
@@ -6201,6 +6273,16 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
         out.appendSlice(a, "# A value EESSI-extend or the caller sets is kept and extended, never replaced.\n") catch oom();
         out.print(a, "export EB_LOCAL_RPATH_FILTER_ADD={s}\n", .{q(a, fwd_filter.add)}) catch oom();
     }
+    if (g.run_tool) |tool_path| out.print(a, "# A take over: in place of eb, the script runs {s} with the arguments below, and makes no plan with eb -D.\nexport EB_LOCAL_RUN_TOOL={s}\n", .{ q(a, tool_path), q(a, tool_path) }) catch oom();
+    if (planCheckPath(a)) |exe| out.print(a, "# The forwarder checks run `{s} __plan-check` on the plan of one eb -D run.\nexport EB_LOCAL_PLAN_CHECK={s}\n", .{ exe, q(a, exe) }) catch oom();
+    if (forwardPolicy(c, s, p)) |fp| {
+        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is {s} [{s}]: before eb runs, the script plans the build with eb -D\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, fp.missing, s.forwarders_missing.from }) catch oom();
+        out.appendSlice(a, "# and takes each module the plan marks x that the base provides for this CPU target, that a listed entry covers and that has no forwarder\n") catch oom();
+        out.appendSlice(a, "# in this prefix or below it. With fail the build stops with status 2; with warn it prints the list on stderr and goes on.\n") catch oom();
+        for (fp.pairs()) |kv| out.print(a, "export {s}={s}\n", .{ kv[0], q(a, kv[1]) }) catch oom();
+    } else if (s.forwarders_names.value.len > 0) {
+        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is ignore [{s}]: no plan is made for it.\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, s.forwarders_missing.from }) catch oom();
+    }
     if (mask_plan) |m| {
         out.print(a, "# --cpu-target {s}: the {s} route", .{ m.subdir, @tagName(m.route) }) catch oom();
         switch (m.route) {
@@ -6266,6 +6348,13 @@ fn buildTrees(c: Ctx, refused: []const RefusedTree, prefix: []const u8) Durable 
     return d;
 }
 
+/// The program the build scripts call for the forwarder checks: this one.
+/// Null when its own path cannot be read; the script then refuses to go on.
+fn planCheckPath(a: Allocator) ?[]const u8 {
+    var buf: [sys.path_max]u8 = undefined;
+    return a.dupe(u8, selfExe(&buf) orelse return null) catch oom();
+}
+
 const ForwardFilter = struct {
     /// Comma-separated regular expressions, "" when no forwarder needs one.
     add: []const u8,
@@ -6291,6 +6380,47 @@ fn forwarderFilter(c: Ctx, p: Place, cpu_target: ?[]const u8) ForwardFilter {
 /// EESSI-extend has loaded.
 fn filterValue(c: Ctx, f: ForwardFilter) []const u8 {
     return providers.rpathFilterValue(c.a, c.env.get("EASYBUILD_RPATH_FILTER"), f.add);
+}
+
+/// What the build script's forwarded-names check reads: the policy of
+/// `[forwarders]`, the base repository, and the target trees of the selected
+/// layer and the layers under it, colon separated. Null when the policy has
+/// no names or `missing` is `ignore`: the script then runs no plan for it.
+const ForwardPolicy = struct {
+    names: []const u8,
+    missing: []const u8,
+    repo: []const u8,
+    trees: []const u8,
+
+    fn pairs(self: ForwardPolicy) [4][2][]const u8 {
+        return .{
+            .{ "EB_LOCAL_FWDCHECK_NAMES", self.names },
+            .{ "EB_LOCAL_FWDCHECK_MISSING", self.missing },
+            .{ "EB_LOCAL_FWDCHECK_REPO", self.repo },
+            .{ "EB_LOCAL_FWDCHECK_TREES", self.trees },
+        };
+    }
+};
+
+const forward_policy_vars = [_][]const u8{ "EB_LOCAL_FWDCHECK_NAMES", "EB_LOCAL_FWDCHECK_MISSING", "EB_LOCAL_FWDCHECK_REPO", "EB_LOCAL_FWDCHECK_TREES" };
+
+fn forwardPolicy(c: Ctx, s: config.Settings, p: Place) ?ForwardPolicy {
+    if (s.forwarders_names.value.len == 0 or s.forwarders_missing.value == .ignore) return null;
+    const st = providerStackFor(c, p, &.{}, null);
+    const selected: providers.Layer = if (p.project) .project else .user;
+    var trees: std.ArrayList(u8) = .empty;
+    for (providers.trees(c.a, st, null)) |t| {
+        if (providers.layerRank(t.source.layer) < providers.layerRank(selected)) continue;
+        if (std.mem.indexOfScalar(u8, t.abs_root, ':') != null) continue;
+        if (trees.items.len > 0) trees.append(c.a, ':') catch oom();
+        trees.appendSlice(c.a, t.abs_root) catch oom();
+    }
+    return .{
+        .names = std.mem.join(c.a, " ", s.forwarders_names.value) catch oom(),
+        .missing = @tagName(s.forwarders_missing.value),
+        .repo = st.repo,
+        .trees = trees.items,
+    };
 }
 
 fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 {
@@ -6342,8 +6472,14 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         const shown_prefix = storage.canonical(a, p.prefix, c.cwd) catch oom();
         _ = buildTrees(c, refused, shown_prefix);
         var shown: std.ArrayList(u8) = .empty;
-        shown.appendSlice(a, replay(a, "--explain", s, g, shown_prefix, &.{})) catch oom();
-        for (args) |x| shown.print(a, " {s}", .{q(a, x)}) catch oom();
+        if (g.run_tool != null) {
+            shown.appendSlice(a, replay(a, g.run_replay[0], s, g, shown_prefix, &.{})) catch oom();
+            for (g.run_replay[1..]) |x| shown.print(a, " {s}", .{q(a, x)}) catch oom();
+            shown.appendSlice(a, " --explain") catch oom();
+        } else {
+            shown.appendSlice(a, replay(a, "--explain", s, g, shown_prefix, &.{})) catch oom();
+            for (args) |x| shown.print(a, " {s}", .{q(a, x)}) catch oom();
+        }
         say("eb-local: what this runs: eb-local {s}", .{shown.items});
         if (stdout.failed) return unlisted("built");
     }
@@ -6541,7 +6677,8 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
     _ = env.swapRemove("EB_LOCAL_SITE_TOOLCHAINS");
     _ = env.swapRemove("EB_LOCAL_VARIANT");
     _ = env.swapRemove("EB_LOCAL_VARIANT_BLOCK");
-    for ([_][]const u8{ "EB_LOCAL_RPATH_FILTER_ADD", "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS" }) |name| _ = env.swapRemove(name);
+    for (forward_policy_vars) |name| _ = env.swapRemove(name);
+    for ([_][]const u8{ "EB_LOCAL_RPATH_FILTER_ADD", "EB_LOCAL_CPU_TARGET", "EB_LOCAL_MASK_ROUTE", "EB_LOCAL_ALLOW_ARCHSPEC", "EB_LOCAL_PROBE", "EB_LOCAL_SELF", "EB_LOCAL_HOOKS_FILE", "EB_LOCAL_BASE_HOOKS", "EB_LOCAL_PLAN_CHECK", "EB_LOCAL_RUN_TOOL" }) |name| _ = env.swapRemove(name);
     for (shell_startup) |name| _ = env.swapRemove(name);
     for (s.secrets.items) |sec| if (config.withheldSource(s, sec)) |name| {
         _ = env.swapRemove(name);
@@ -6576,6 +6713,9 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         for (args) |x| if (std.mem.startsWith(u8, x, "--rpath-filter"))
             warn("{s} on the command line replaces the EASYBUILD_RPATH_FILTER above; consumers built now can record the base path of a forwarded module", .{x});
     }
+    if (forwardPolicy(c, s, p)) |fp| for (fp.pairs()) |kv| env.put(kv[0], kv[1]) catch oom();
+    if (planCheckPath(a)) |exe| env.put("EB_LOCAL_PLAN_CHECK", exe) catch oom();
+    if (g.run_tool) |tool_path| env.put("EB_LOCAL_RUN_TOOL", tool_path) catch oom();
     var wrap: []const []const u8 = &.{};
     if (mask_plan) |m| {
         switch (maskMaterialize(c, m, std.fs.path.join(a, &.{ work, "mask" }) catch oom())) {
@@ -7038,6 +7178,9 @@ const ProviderJson = struct {
     present: bool,
     consumers: usize,
     forwarder: ?ForwarderJson,
+    /// On the base copy of a module `forwarders.names` lists: `listed` with no
+    /// forwarder in the layers shown, `forwarded` with one. Null elsewhere.
+    forward_policy: ?[]const u8,
 };
 const ProvEntryJson = struct { module: []const u8, target: []const u8, providers: []const ProviderJson };
 const ProvReport = struct {
@@ -7071,8 +7214,14 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
     for (entries) |e| {
         var rows: std.ArrayList(ProviderJson) = .empty;
         out.print(a, "{s}  [{s}]\n", .{ e.module, if (e.target.len == 0) "site tree" else e.target }) catch oom();
+        const in_list = config.forwardEntryFor(s.forwarders_names.value, e.module) != null;
+        var has_forwarder = false;
+        for (e.providers) |pr| if (pr.forwarder != null) {
+            has_forwarder = true;
+        };
         for (e.providers, 0..) |pr, i| {
             const n = providers.consumersOf(a, installed, pr, i == 0, null, fwds).len;
+            const policy: ?[]const u8 = if (in_list and pr.layer == .base) (if (has_forwarder) "forwarded" else "listed") else null;
             rows.append(a, .{
                 .layer = @tagName(pr.layer),
                 .active = i == 0,
@@ -7083,9 +7232,11 @@ fn cmdProviders(c: Ctx, s: config.Settings, g: Global, names: []const []const u8
                 .present = pr.present,
                 .consumers = n,
                 .forwarder = forwarderJson(pr.forwarder),
+                .forward_policy = policy,
             }) catch oom();
             out.print(a, "  {s} {s: <7} {s}  {d: >4} consumer(s)  {s}", .{ if (i == 0) "*" else " ", @tagName(pr.layer), providers.formatTime(a, pr.mtime), n, pr.root }) catch oom();
             if (pr.forwarder) |f| out.print(a, "  forwarder -> {s} ({s})", .{ f.resolved, providers.targetKindLabel(f.target_kind) }) catch oom();
+            if (policy) |pol| if (std.mem.eql(u8, pol, "listed")) out.appendSlice(a, "  [listed, not forwarded]") catch oom();
             out.append(a, '\n') catch oom();
         }
         json_entries.append(a, .{ .module = e.module, .target = e.target, .providers = rows.items }) catch oom();
@@ -7115,6 +7266,9 @@ const ConsumerJson = struct {
     kinds: []const providers.KindCount,
     source: []const u8,
     record_stale: bool,
+    /// The tree bypasses the forwarder, and an active loader hook sends its
+    /// loads from the base copy to the forwarder.
+    covered_by_hook: bool,
 };
 const ConsProviderJson = struct {
     root: []const u8,
@@ -7131,6 +7285,11 @@ const ConsProviderJson = struct {
 /// What the scan does not determine, as the coverage line says it.
 const plugin_note = "Consumers that load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first; this scan does not determine them.";
 
+/// The coverage line of `consumers`, and of the commands that switch a forwarder.
+fn coverageText(a: Allocator, link: []const u8, cov: providers.Coverage) []const u8 {
+    return str(a, "Coverage of {s}: {d} load it through the forwarder, {d} bind to the base copy directly (a rebuild follows a switch), {d} follow the name only, {d} have it compiled in. {s}\n", .{ link, cov.through, cov.direct, cov.name, cov.built_in, plugin_note });
+}
+
 const CoverageJson = struct {
     link: []const u8,
     target: []const u8,
@@ -7138,7 +7297,14 @@ const CoverageJson = struct {
     bind_base_directly: u32,
     follow_name: u32,
     compiled_in: u32,
+    /// How many of `bind_base_directly` an active loader hook covers.
+    covered_by_hook: u32,
     not_determined: []const u8 = plugin_note,
+};
+/// The loader hook that is active for the processes started from this shell.
+const ConsHookJson = struct {
+    library: []const u8,
+    active_by: []const u8,
 };
 const ConsReport = struct {
     schema_version: u32 = jsonout.schema_version,
@@ -7148,6 +7314,8 @@ const ConsReport = struct {
     consumers_counted_in: []const []const u8,
     providers: []const ConsProviderJson,
     coverage: []const CoverageJson,
+    /// Null when no loader hook is active.
+    hook: ?ConsHookJson,
 };
 
 /// The installed trees that bind to NAME/VERSION, per provider.
@@ -7161,6 +7329,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
     warnUnwritable(unwritable.items);
 
     const fwds = providers.listForwarders(a, st, o.target);
+    const hook_table = activeHookTable(c, s, p);
     const Row = struct { pr: providers.Provider, active: bool };
     var rows: std.ArrayList(Row) = .empty;
     var known: std.ArrayList(providers.Provider) = .empty;
@@ -7226,7 +7395,12 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
             }
             var kinds: std.ArrayList(u8) = .empty;
             for (cn.kinds, 0..) |k, i| kinds.print(a, "{s}{s} {d}", .{ if (i == 0) "" else ", ", k.kind, k.count }) catch oom();
-            out.print(a, "    {s: <7} {s}  {s}  {s}  via: {s}{s}\n", .{ @tagName(cn.layer), cn.module, kinds.items, cn.root, @tagName(cn.via), if (cn.record_stale) " (record stale)" else "" }) catch oom();
+            var covered = false;
+            if (cn.group == .bypass) for (fwds) |f| {
+                if (f.base_root == null or !std.mem.eql(u8, f.base_root.?, r.pr.root)) continue;
+                if (hookCovers(hook_table, f)) covered = true;
+            };
+            out.print(a, "    {s: <7} {s}  {s}  {s}  via: {s}{s}{s}\n", .{ @tagName(cn.layer), cn.module, kinds.items, cn.root, @tagName(cn.via), if (cn.record_stale) " (record stale)" else "", if (covered) "  [covered by the loader hook]" else "" }) catch oom();
             cj.append(a, .{
                 .module = cn.module,
                 .root = cn.root,
@@ -7237,6 +7411,7 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
                 .kinds = cn.kinds,
                 .source = @tagName(cn.via),
                 .record_stale = cn.record_stale,
+                .covered_by_hook = covered,
             }) catch oom();
         }
         json_rows.append(a, .{
@@ -7259,8 +7434,10 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
         const base_pr: providers.Provider = .{ .layer = .base, .source = "", .tree = "", .target = f.target, .module = f.module, .root = base_root, .mtime = 0 };
         const of_base = if (base_root.len > 0) providers.consumersOf(a, installed, base_pr, false, null, fwds) else &[_]providers.Consumer{};
         const cov = providers.coverage(a, of_link, of_base);
-        cov_json.append(a, .{ .link = f.link, .target = f.target, .through_forwarder = cov.through, .bind_base_directly = cov.direct, .follow_name = cov.name, .compiled_in = cov.built_in }) catch oom();
-        cov_text.print(a, "Coverage of {s}: {d} load it through the forwarder, {d} bind to the base copy directly (a rebuild follows a switch), {d} follow the name only, {d} have it compiled in. {s}\n", .{ f.link, cov.through, cov.direct, cov.name, cov.built_in, plugin_note }) catch oom();
+        const hooked: u32 = if (hookCovers(hook_table, f)) cov.direct else 0;
+        cov_json.append(a, .{ .link = f.link, .target = f.target, .through_forwarder = cov.through, .bind_base_directly = cov.direct, .follow_name = cov.name, .compiled_in = cov.built_in, .covered_by_hook = hooked }) catch oom();
+        cov_text.appendSlice(a, coverageText(a, f.link, cov)) catch oom();
+        if (hooked > 0) cov_text.print(a, "The loader hook covers the {d} that bind to the base copy directly: in a process that loads the hook, their loads from the base directory go to the forwarder and follow a switch without a rebuild.\n", .{hooked}) catch oom();
     }
     if (g.json_out) {
         jsonout.emit(a, ConsReport{
@@ -7269,12 +7446,956 @@ fn cmdConsumers(c: Ctx, s: config.Settings, g: Global, module: []const u8, o: Pr
             .consumers_counted_in = counted,
             .providers = json_rows.items,
             .coverage = cov_json.items,
+            .hook = if (hook_table != null) .{ .library = hookFiles(c, p).lib, .active_by = hookActiveBy(c, s, hookFiles(c, p)).? } else null,
         });
         return 0;
     }
     out.print(a, "Consumers are counted in: {s}. The base is not scanned.\n", .{std.mem.join(a, ", ", counted) catch oom()}) catch oom();
     out.appendSlice(a, cov_text.items) catch oom();
     return if (emit(out.items)) 0 else 1;
+}
+
+// ---- the loader hook and the mount ----------------------------------------
+
+/// The loader hook, as `zig build` makes it for the architecture of this binary.
+const forward_hook_so = @embedFile("forward_hook_so");
+const hook_lib_name = "libeb-local-forward.so";
+const hook_write = "eb-local forward-map --write";
+
+/// Where `forward-map --write` puts the hook and its table in a prefix. The
+/// directory is named for the architecture: a prefix that nodes of two
+/// architectures share holds a hook for each.
+const HookFiles = struct {
+    dir: []const u8,
+    lib: []const u8,
+    map: []const u8,
+};
+
+fn hookFiles(c: Ctx, p: Place) HookFiles {
+    const a = c.a;
+    const prefix = storage.canonical(a, p.prefix, c.cwd) catch oom();
+    const dir = str(a, "{s}/.eb-local/forward/{s}", .{ prefix, @tagName(@import("builtin").cpu.arch) });
+    return .{ .dir = dir, .lib = str(a, "{s}/{s}", .{ dir, hook_lib_name }), .map = str(a, "{s}/{s}", .{ dir, forward_map.file_name }) };
+}
+
+/// The selected prefix as the only layer above the base. The table and the
+/// mounts are those of one prefix, so they do not change with the install
+/// variables of the shell that asks.
+fn layerStack(c: Ctx, p: Place) providers.Stack {
+    const sources = c.a.alloc(providers.Source, 1) catch oom();
+    sources[0] = .{ .path = storage.canonical(c.a, p.prefix, c.cwd) catch oom(), .layer = if (p.project) .project else .user };
+    return .{ .repo = cvmfs.repository(c.env).path, .sources = sources };
+}
+
+/// `--target` of `forward-map` and `forward-exec`, as a subdirectory. Null
+/// selects every CPU-target tree of the prefix: no detection runs.
+fn mapTarget(c: Ctx, explicit: ?[]const u8) ?[]const u8 {
+    const t = explicit orelse return null;
+    return switch (cpumask.resolveTarget(c.a, t)) {
+        .subdir => |sd| sd,
+        .refused => |m| die("--target {s}: {s}", .{ t, m }),
+    };
+}
+
+/// The base directory a forwarder stands in front of: the one `providers`
+/// found, else the same name in the base tree of the forwarder's own tree.
+fn forwardBase(a: Allocator, st: providers.Stack, f: providers.Forwarder) ?[]const u8 {
+    if (f.base_root) |r| return r;
+    const at = std.mem.lastIndexOf(u8, f.tree, "/versions/") orelse return null;
+    const cand = str(a, "{s}{s}/software/{s}", .{ st.repo, f.tree[at..], f.module });
+    return if (isDir(cand)) cand else null;
+}
+
+const MapRowJson = struct {
+    module: []const u8,
+    target: []const u8,
+    base: []const u8,
+    forwarder: []const u8,
+};
+
+/// The table of a prefix: a row per forwarder that has a base copy.
+const MapPlan = struct {
+    rows: []const forward_map.Entry,
+    detail: []const MapRowJson,
+    /// The forwarders left out, each with the reason.
+    skipped: []const []const u8,
+    text: []const u8,
+};
+
+fn forwardMapPlan(c: Ctx, st: providers.Stack, target: ?[]const u8) MapPlan {
+    const a = c.a;
+    var rows: std.ArrayList(forward_map.Entry) = .empty;
+    var detail: std.ArrayList(MapRowJson) = .empty;
+    var skipped: std.ArrayList([]const u8) = .empty;
+    for (providers.listForwarders(a, st, target)) |f| {
+        const base = forwardBase(a, st, f) orelse {
+            skipped.append(a, str(a, "{s} [{s}]: the base has no copy, so no load names a base path", .{ f.module, f.target })) catch oom();
+            continue;
+        };
+        if (!forward_map.usable(base) or !forward_map.usable(f.link)) {
+            skipped.append(a, str(a, "{s} [{s}]: a path with a tab or a line break, or of {d} bytes or more, cannot be a row", .{ f.module, f.target, forward_map.max_path })) catch oom();
+            continue;
+        }
+        var dup = false;
+        for (rows.items) |r| if (std.mem.eql(u8, r.from, base)) {
+            dup = true;
+        };
+        if (dup) continue;
+        rows.append(a, .{ .from = base, .to = f.link }) catch oom();
+        detail.append(a, .{ .module = f.module, .target = f.target, .base = base, .forwarder = f.link }) catch oom();
+    }
+    return .{ .rows = rows.items, .detail = detail.items, .skipped = skipped.items, .text = forward_map.render(a, rows.items, target) catch oom() };
+}
+
+fn readLimit(a: Allocator, path: []const u8, limit: usize) ?[]const u8 {
+    const f = fsx.openRegular(fsx.cwd, path, true) catch return null;
+    defer sys.close(f.fd);
+    return fsx.readAll(a, f.fd, limit) catch null;
+}
+
+/// The hook and the table of a prefix, as they are on disk.
+const HookState = struct {
+    lib_present: bool = false,
+    /// The hook on disk is the one this binary carries.
+    lib_current: bool = false,
+    map_text: ?[]const u8 = null,
+    map_parses: bool = false,
+    map_rows: usize = 0,
+    /// The table is not what the forwarders on disk make, for the target it names.
+    stale: bool = false,
+
+    fn label(h: HookState) []const u8 {
+        if (h.map_text == null) return "missing";
+        if (!h.map_parses) return "malformed";
+        return if (h.stale) "stale" else "current";
+    }
+};
+
+fn hookState(c: Ctx, st: providers.Stack, files: HookFiles) HookState {
+    const a = c.a;
+    var h: HookState = .{};
+    if (readLimit(a, files.lib, 8 << 20)) |bytes| {
+        h.lib_present = true;
+        h.lib_current = std.mem.eql(u8, bytes, forward_hook_so);
+    } else h.lib_present = isFile(files.lib);
+    const text = readLimit(a, files.map, forward_map.max_bytes + 1) orelse {
+        // A table past the limit is there, and is no table.
+        if (isFile(files.map)) h.map_text = "";
+        return h;
+    };
+    h.map_text = text;
+    const table = a.create(forward_map.Table) catch oom();
+    table.* = .{};
+    if (forward_map.parse(text, table)) |_| {
+        h.map_parses = true;
+        h.map_rows = table.len;
+    } else |_| {}
+    h.stale = !std.mem.eql(u8, text, forwardMapPlan(c, st, forward_map.targetOf(text)).text);
+    return h;
+}
+
+/// Why processes started from here load the hook of this prefix: `LD_AUDIT`
+/// names it, or `forwarders.hook` makes `env` and `dev` export it. Null when
+/// neither holds.
+fn hookActiveBy(c: Ctx, s: config.Settings, files: HookFiles) ?[]const u8 {
+    if (nonEmpty(c.env.get("LD_AUDIT"))) |v| {
+        var it = std.mem.tokenizeAny(u8, v, ": ");
+        while (it.next()) |entry| if (std.mem.eql(u8, entry, files.lib)) return "LD_AUDIT in this shell";
+    }
+    if (s.forwarders_hook.value == .env) return str(c.a, "forwarders.hook = env [{s}]", .{s.forwarders_hook.from});
+    return null;
+}
+
+/// The table an active hook of this prefix reads, parsed: the file
+/// `EB_LOCAL_FORWARD_MAP` names in this shell when `LD_AUDIT` loads the hook
+/// here, else the one beside the hook. Null when the hook is not active, is
+/// missing, or has no table it accepts.
+fn activeHookTable(c: Ctx, s: config.Settings, p: Place) ?*const forward_map.Table {
+    const a = c.a;
+    const files = hookFiles(c, p);
+    _ = hookActiveBy(c, s, files) orelse return null;
+    if (!isFile(files.lib)) return null;
+    const path = nonEmpty(c.env.get(forward_map.env_name)) orelse files.map;
+    const text = readLimit(a, path, forward_map.max_bytes + 1) orelse return null;
+    const table = a.create(forward_map.Table) catch oom();
+    table.* = .{};
+    forward_map.parse(text, table) catch return null;
+    return table;
+}
+
+/// The hook's table sends a load from the base copy of `f` to its link.
+fn hookCovers(table: ?*const forward_map.Table, f: providers.Forwarder) bool {
+    const t = table orelse return false;
+    const base = f.base_root orelse return false;
+    for (t.rows()) |row| if (std.mem.eql(u8, row.from, base)) return std.mem.eql(u8, row.to, f.link);
+    return false;
+}
+
+/// The lines `env` and `dev` add when `forwarders.hook` is `env`, or "" with
+/// the reason on standard error.
+fn hookEnvLines(c: Ctx, s: config.Settings, p: Place) []const u8 {
+    if (s.forwarders_hook.value != .env) return "";
+    const a = c.a;
+    const files = hookFiles(c, p);
+    const h = hookState(c, layerStack(c, p), files);
+    if (!h.lib_present or h.map_text == null) {
+        warn("forwarders.hook is env [{s}] and {s} is missing, so the lines set no LD_AUDIT; write it with: {s}", .{ s.forwarders_hook.from, if (h.lib_present) files.map else files.lib, hook_write });
+        return "";
+    }
+    if (!h.map_parses) {
+        warn("forwarders.hook is env [{s}] and the hook accepts no table in {s}, so it rewrites nothing; write it again with: {s}", .{ s.forwarders_hook.from, files.map, hook_write });
+    } else if (h.stale) {
+        warn("{s} is not what the forwarders of {s} make; the hook follows the table until this runs: {s}", .{ files.map, p.prefix, hook_write });
+    }
+    return str(a, "export LD_AUDIT={s}\nexport {s}={s}\n", .{ q(a, files.lib), forward_map.env_name, q(a, files.map) });
+}
+
+/// Write the hook and the table of `plan`. The hook is replaced only when
+/// its bytes differ, and both by a rename, so a process that has either
+/// mapped or open keeps the file it has.
+fn writeHookFiles(c: Ctx, p: Place, files: HookFiles, plan: MapPlan) void {
+    const a = c.a;
+    if (!forward_map.fits(plan.text)) die("the table of {s} has {d} rows in {d} bytes, past what the hook reads ({d} rows, {d} bytes); nothing was written. --target restricts it to one CPU target.", .{ p.prefix, plan.rows.len, plan.text.len, forward_map.max_entries, forward_map.max_bytes });
+    _ = linux.syscall1(.umask, buildUmask(p));
+    common.atomic.makedirs(files.dir) catch |e| die("cannot make {s} ({s})", .{ files.dir, storage.describeError(e) });
+    const current = if (readLimit(a, files.lib, 8 << 20)) |bytes| std.mem.eql(u8, bytes, forward_hook_so) else false;
+    for ([_]struct { path: []const u8, data: []const u8, mode: u32, skip: bool }{
+        .{ .path = files.lib, .data = forward_hook_so, .mode = 0o755, .skip = current },
+        .{ .path = files.map, .data = plan.text, .mode = 0o644, .skip = false },
+    }) |w| {
+        if (w.skip) continue;
+        var why: common.atomic.Why = .{};
+        defer why.deinit(a);
+        common.atomic.atomicWrite(a, w.path, w.data, .{ .mode = w.mode }, &why) catch |e|
+            die("cannot write {s}: {s}", .{ w.path, if (why.msg.len > 0) why.msg else storage.describeError(e) });
+    }
+}
+
+/// After a forwarder was added: a table that exists is written again for the
+/// target it names, so the hook covers the new name. The line goes to
+/// standard error, which leaves standard output to the program that ran.
+fn refreshForwardMap(c: Ctx, p: Place) void {
+    const files = hookFiles(c, p);
+    const text = readLimit(c.a, files.map, forward_map.max_bytes + 1) orelse return;
+    const plan = forwardMapPlan(c, layerStack(c, p), forward_map.targetOf(text));
+    if (std.mem.eql(u8, text, plan.text)) return;
+    if (!forward_map.fits(plan.text)) {
+        warn("{s} is stale and its new table is past what the hook reads; see: eb-local forward-map --explain", .{files.map});
+        return;
+    }
+    writeHookFiles(c, p, files, plan);
+    cli.err("eb-local: wrote {s} again: {d} row(s) for the loader hook\n", .{ files.map, plan.rows.len });
+}
+
+const ForwardMapEnv = struct { LD_AUDIT: []const u8, EB_LOCAL_FORWARD_MAP: []const u8 };
+const ForwardMapReport = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "forward-map",
+    prefix: []const u8,
+    /// The CPU target the table is restricted to; null for every target tree.
+    target: ?[]const u8,
+    hook: []const u8,
+    map: []const u8,
+    written: bool,
+    /// The table on disk against the forwarders: missing, current, stale or malformed.
+    state: []const u8,
+    hook_present: bool,
+    hook_current: bool,
+    rows: []const MapRowJson,
+    skipped: []const []const u8,
+    environment: ForwardMapEnv,
+    linker_flag: []const u8,
+    /// `forwarders.hook`.
+    setting: []const u8,
+};
+
+/// `forward-map`: the table of the selected prefix, on standard output or,
+/// with `--write`, beside a copy of the hook.
+fn cmdForwardMap(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
+    const a = c.a;
+    const p = place(c, s);
+    const st = layerStack(c, p);
+    const target = mapTarget(c, o.target);
+    const files = hookFiles(c, p);
+    const plan = forwardMapPlan(c, st, target);
+    const write = o.write and !o.explain;
+    if (write) writeHookFiles(c, p, files, plan);
+    const h = hookState(c, st, files);
+    const flag = str(a, "-Wl,--depaudit={s}", .{files.lib});
+    if (g.json_out) {
+        jsonout.emit(a, ForwardMapReport{
+            .prefix = st.sources[0].path,
+            .target = target,
+            .hook = files.lib,
+            .map = files.map,
+            .written = write,
+            .state = h.label(),
+            .hook_present = h.lib_present,
+            .hook_current = h.lib_current,
+            .rows = plan.detail,
+            .skipped = plan.skipped,
+            .environment = .{ .LD_AUDIT = files.lib, .EB_LOCAL_FORWARD_MAP = files.map },
+            .linker_flag = flag,
+            .setting = @tagName(s.forwarders_hook.value),
+        });
+        return 0;
+    }
+    const exports = str(a, "export LD_AUDIT={s}\nexport {s}={s}\n", .{ q(a, files.lib), forward_map.env_name, q(a, files.map) });
+    var out: std.ArrayList(u8) = .empty;
+    if (o.explain) {
+        out.appendSlice(a, "# eb-local forward-map --explain: the table, the files and the variables. Nothing was written.\n") catch oom();
+        out.print(a, "# {d} forwarder(s) of {s}, for {s}, stand in front of a base copy. A load from the base directory goes to the forwarder:\n", .{ plan.rows.len, st.sources[0].path, target orelse "every CPU target" }) catch oom();
+        for (plan.detail) |r| out.print(a, "#   {s} [{s}]  {s} -> {s}\n", .{ r.module, r.target, r.base, r.forwarder }) catch oom();
+        for (plan.skipped) |line| out.print(a, "#   left out: {s}\n", .{line}) catch oom();
+        out.print(a, "# --write puts the hook at {s} ({d} bytes) and the table at {s}.\n", .{ files.lib, forward_hook_so.len, files.map }) catch oom();
+        out.print(a, "# On disk the hook is {s} and the table is {s}.\n", .{ if (!h.lib_present) "missing" else if (h.lib_current) "current" else "not the one this eb-local carries", h.label() }) catch oom();
+        out.print(a, "# forwarders.hook is {s} [{s}]: eb-local env and eb-local dev {s}.\n", .{ @tagName(s.forwarders_hook.value), s.forwarders_hook.from, if (s.forwarders_hook.value == .env) "export the two variables below" else "set neither variable" }) catch oom();
+        out.appendSlice(a, "# The dynamic loader of every process that has these variables loads the hook. A set-user-ID program ignores it.\n") catch oom();
+        out.appendSlice(a, exports) catch oom();
+        out.print(a, "# A program linked with this flag loads the hook without the variables, and reads {s} beside the hook:\n#   {s}\n", .{ forward_map.file_name, flag }) catch oom();
+        return if (emit(out.items)) 0 else 1;
+    }
+    for (plan.skipped) |line| warn("left out of the table: {s}", .{line});
+    if (!write) return if (emit(plan.text)) 0 else 1;
+    out.print(a, "eb-local: wrote the loader hook {s} and its table of {d} row(s), {s}.\n", .{ files.lib, plan.rows.len, files.map }) catch oom();
+    if (s.forwarders_hook.value == .env) {
+        out.print(a, "eb-local: forwarders.hook is env [{s}]: eb-local env and eb-local dev export LD_AUDIT and {s}.\n", .{ s.forwarders_hook.from, forward_map.env_name }) catch oom();
+    } else {
+        out.appendSlice(a, "eb-local: to load it in a shell or a job, set both variables, or set forwarders.hook to env and use eb-local env:\n") catch oom();
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, exports, "\n"), '\n');
+        while (lines.next()) |line| out.print(a, "  {s}\n", .{line}) catch oom();
+    }
+    return if (emit(out.items)) 0 else 1;
+}
+
+/// `doctor`: the loader hook of the selected prefix, when something asks for
+/// it: `forwarders.hook`, an `LD_AUDIT` that names a hook, or its files on disk.
+fn doctorHook(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
+    const a = c.a;
+    const files = hookFiles(c, p);
+    const by = hookActiveBy(c, s, files);
+    var foreign_hook: ?[]const u8 = null;
+    if (nonEmpty(c.env.get("LD_AUDIT"))) |v| {
+        var it = std.mem.tokenizeAny(u8, v, ": ");
+        while (it.next()) |entry| {
+            if (std.mem.eql(u8, std.fs.path.basename(entry), hook_lib_name) and !std.mem.eql(u8, entry, files.lib)) foreign_hook = entry;
+        }
+    }
+    const h = hookState(c, layerStack(c, p), files);
+    if (by == null and foreign_hook == null and !h.lib_present and h.map_text == null) return;
+    if (foreign_hook) |lib| {
+        if (!isFile(lib)) note(a, out, lines, "warn", "LD_AUDIT names the loader hook {s}, which does not exist; the loader reports it on standard error in every process and loads nothing", .{lib});
+    }
+    const why = by orelse {
+        if (h.lib_present or h.map_text != null) note(a, out, lines, "info", "the loader hook of {s} is written ({s}) and nothing loads it: forwarders.hook is off [{s}] and LD_AUDIT does not name it", .{ p.prefix, files.dir, s.forwarders_hook.from });
+        return;
+    };
+    if (!h.lib_present) {
+        note(a, out, lines, "warn", "the loader hook {s} is missing ({s}); consumers that reach a forwarded module through a base library get the base copy. Write it with: {s}", .{ files.lib, why, hook_write });
+    } else if (hookLoadFault(c, files.lib)) |fault| {
+        note(a, out, lines, "warn", "the loader hook {s} cannot be loaded ({s}): {s}. Write it again with: {s}", .{ files.lib, why, fault, hook_write });
+    } else if (!h.lib_current) {
+        note(a, out, lines, "info", "the loader hook {s} is not the one this eb-local carries; {s} replaces it", .{ files.lib, hook_write });
+    }
+    const in_env = std.mem.startsWith(u8, why, "LD_AUDIT");
+    if (h.map_text == null) {
+        note(a, out, lines, "warn", "the loader hook has no table: {s} is missing ({s}), so it rewrites nothing. Write it with: {s}", .{ files.map, why, hook_write });
+    } else if (!h.map_parses) {
+        note(a, out, lines, "warn", "the loader hook accepts no table in {s}: it is malformed or past {d} rows or {d} bytes, so it rewrites nothing. Write it again with: {s}", .{ files.map, forward_map.max_entries, forward_map.max_bytes, hook_write });
+    } else if (h.stale) {
+        note(a, out, lines, "warn", "{s} is stale: it is not what the forwarders of {s} make, so the hook misses or misdirects a name. Write it again with: {s}", .{ files.map, p.prefix, hook_write });
+    } else if (h.map_rows == 0 and in_env) {
+        note(a, out, lines, "warn", "LD_AUDIT loads the loader hook in every process and its table {s} is empty: {s} has no forwarder with a base copy. Unset LD_AUDIT, or adopt a name", .{ files.map, p.prefix });
+    } else if (h.map_rows == 0) {
+        note(a, out, lines, "info", "the loader hook's table {s} is empty: {s} has no forwarder with a base copy", .{ files.map, p.prefix });
+    } else {
+        note(a, out, lines, "ok  ", "the loader hook {s} has a current table of {d} row(s) ({s})", .{ files.lib, h.map_rows, why });
+    }
+    if (nonEmpty(c.env.get(forward_map.env_name))) |named| {
+        if (!std.mem.eql(u8, named, files.map)) note(a, out, lines, "info", "{s} names {s}, not the table beside the hook; the hook reads the one the variable names", .{ forward_map.env_name, named });
+    }
+}
+
+/// Why the dynamic loader refuses `lib` as an audit library, from one run of
+/// `true` with `LD_AUDIT` set: the loader names a library it cannot use on
+/// standard error and goes on. Null when it loads, or when the run could not
+/// be made.
+fn hookLoadFault(c: Ctx, lib: []const u8) ?[]const u8 {
+    const a = c.a;
+    const probe = (proc.which(a, "true", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse return null;
+    var env = c.env.clone(a) catch oom();
+    env.put("LD_AUDIT", lib) catch oom();
+    _ = env.swapRemove(forward_map.env_name);
+    const r = proc.run(a, probe, &.{probe}, envpOf(a, &env), .{ .stdout_limit = 4096, .stderr_limit = 8192, .timeout_ms = 10_000 }) catch return null;
+    const text = std.mem.trim(u8, r.stderr, " \n");
+    if (std.mem.indexOf(u8, text, lib) == null) return null;
+    return a.dupe(u8, text) catch oom();
+}
+
+/// The directory of the state files of shared namespaces: one that is local
+/// to the node where there is one.
+fn forwardRuntimeDir(c: Ctx) []const u8 {
+    if (nonEmpty(c.env.get("XDG_RUNTIME_DIR"))) |d| {
+        if (d[0] == '/' and isDir(d)) return str(c.a, "{s}/eb-local-forward", .{std.mem.trimEnd(u8, d, "/")});
+    }
+    const uid = linux.getuid();
+    if (isDir("/dev/shm")) return str(c.a, "/dev/shm/eb-local-forward-{d}", .{uid});
+    return str(c.a, "{s}/eb-local-forward-{d}", .{ nonEmpty(c.env.get("TMPDIR")) orelse "/tmp", uid });
+}
+
+/// The share key when none is given: the tasks of one Slurm job, else of one
+/// PMIx namespace, share a namespace on a node.
+fn forwardShareKey(c: Ctx) ?[]const u8 {
+    for ([_][2][]const u8{ .{ "SLURM_JOB_ID", "slurm" }, .{ "PMIX_NAMESPACE", "pmix" } }) |kv| {
+        const v = nonEmpty(c.env.get(kv[0])) orelse continue;
+        const key = std.fmt.allocPrint(c.a, "{s}-{s}", .{ kv[1], v[0..@min(v.len, 80)] }) catch oom();
+        for (key) |*ch| if (!std.ascii.isAlphanumeric(ch.*) and ch.* != '.' and ch.* != '_' and ch.* != '-') {
+            ch.* = '_';
+        };
+        return key;
+    }
+    return null;
+}
+
+/// `forward-exec`: a command in a namespace where each forwarder of the
+/// selected prefix that points away from the base has its target bound
+/// read-only over the base directory.
+fn cmdForwardExec(c: Ctx, s: config.Settings, o: ForwardOpts) u8 {
+    const a = c.a;
+    // `locate`, not `place`: a wrapper that runs once per task prints no
+    // advice about the project directory.
+    const p = locate(c, s);
+    const st = layerStack(c, p);
+    const target = mapTarget(c, o.target);
+    var binds: std.ArrayList(mirror.BindOver) = .empty;
+    var notes: std.ArrayList(u8) = .empty;
+    for (providers.listForwarders(a, st, target)) |f| {
+        if (f.target_kind == .base) {
+            notes.print(a, "# {s} [{s}]: points at the base; no mount\n", .{ f.module, f.target }) catch oom();
+            continue;
+        }
+        const base = forwardBase(a, st, f) orelse {
+            notes.print(a, "# {s} [{s}]: the base has no copy; nothing to cover\n", .{ f.module, f.target }) catch oom();
+            continue;
+        };
+        if (!f.target_present) {
+            warn("forwarder {s} [{s}] points at {s}, which does not exist; {s} stays the base copy", .{ f.module, f.target, f.resolved, base });
+            continue;
+        }
+        notes.print(a, "# {s} [{s}]: {s} over {s}\n", .{ f.module, f.target, f.resolved, base }) catch oom();
+        binds.append(a, .{ .target = base, .source = f.resolved }) catch oom();
+    }
+    if (o.share) |k| if (!forward_exec.validKey(k)) die("--share takes a key of letters, digits, '.', '_' and '-', at most 100 bytes; got '{s}'", .{k});
+    const share: ?[]const u8 = if (o.no_share) null else (o.share orelse forwardShareKey(c));
+    const runtime_dir = forwardRuntimeDir(c);
+    if (o.explain or o.dry_run) {
+        if (o.extra.len == 0) die("forward-exec takes a command: eb-local forward-exec [OPTION]... [--] COMMAND [ARGUMENT]...", .{});
+        var out: std.ArrayList(u8) = .empty;
+        out.print(a, "# eb-local forward-exec {s}: what it would run. Nothing was run.\n", .{if (o.explain) "--explain" else "--dry-run"}) catch oom();
+        out.print(a, "# {d} forwarder(s) of {s}, for {s}, point away from the base. Each target is bound read-only over the base directory, in a user and mount namespace:\n", .{ binds.items.len, st.sources[0].path, target orelse "every CPU target" }) catch oom();
+        out.appendSlice(a, notes.items) catch oom();
+        const cmd = commandText(a, o.extra);
+        if (binds.items.len == 0) {
+            out.print(a, "# With no mount to make, the command runs as it is:\n{s}\n", .{cmd}) catch oom();
+            return if (emit(out.items)) 0 else 1;
+        }
+        if (share) |k| {
+            out.print(a, "# Tasks that start with the share key {s} on one node use one namespace, recorded in {s}/{s}@NODE.ns;\n# --no-share gives each task its own, and tasks in separate user namespaces cannot use shared memory between them.\n", .{ k, runtime_dir, k }) catch oom();
+        } else out.appendSlice(a, "# This task gets a namespace of its own: no share key (--share KEY, SLURM_JOB_ID or PMIX_NAMESPACE).\n") catch oom();
+        out.appendSlice(a, "# The same mounts with bubblewrap, a namespace per call:\nbwrap --dev-bind / /") catch oom();
+        for (binds.items) |b| out.print(a, " --ro-bind {s} {s}", .{ q(a, b.source), q(a, b.target) }) catch oom();
+        out.print(a, " -- {s}\n", .{cmd}) catch oom();
+        out.appendSlice(a, "# The same with util-linux, a namespace per call; the mounts stay writable where the target is:\nunshare --user --map-root-user --mount sh -c '") catch oom();
+        for (binds.items) |_| out.appendSlice(a, "mount --bind \"$1\" \"$2\" && shift 2 && ") catch oom();
+        out.appendSlice(a, "exec \"$@\"' sh") catch oom();
+        for (binds.items) |b| out.print(a, " {s} {s}", .{ q(a, b.source), q(a, b.target) }) catch oom();
+        out.print(a, " {s}\n", .{cmd}) catch oom();
+        return if (emit(out.items)) 0 else 1;
+    }
+    if (share == null and binds.items.len > 0) {
+        for ([_][]const u8{ "PMIX_NAMESPACE", "PMIX_RANK", "PMI_RANK", "OMPI_COMM_WORLD_SIZE" }) |name| if (c.env.get(name) != null) {
+            warn("forward-exec: {s} is set and this task gets a user namespace of its own. Tasks in separate user namespaces cannot open each other's /proc files, so an MPI library loses its shared-memory transport between the ranks of a node. Share one namespace (drop --no-share), or use the loader hook: eb-local forward-map --explain", .{name});
+            break;
+        };
+    }
+    return forward_exec.run(a, c.env, c.envp, .{
+        .binds = binds.items,
+        .share = share,
+        .runtime_dir = runtime_dir,
+        .command = o.extra,
+        .cwd = c.cwd,
+    });
+}
+
+// ---- adopt, takeover and giveback -----------------------------------------
+
+/// The options of `adopt`, `takeover` and `giveback`.
+const ForwardOpts = struct {
+    /// `NAME/VERSION` of `adopt` and `giveback`.
+    module: ?[]const u8 = null,
+    /// The easyconfig of `takeover`.
+    easyconfig: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    end_condition: ?[]const u8 = null,
+    run_id: ?[]const u8 = null,
+    target: ?[]const u8 = null,
+    dry_run: bool = false,
+    explain: bool = false,
+    all_listed: bool = false,
+    expect_lib_change: bool = false,
+    /// `forward-map --write`.
+    write: bool = false,
+    /// `forward-exec --share KEY`.
+    share: ?[]const u8 = null,
+    /// `forward-exec --no-share`.
+    no_share: bool = false,
+    /// Arguments after `--`, for the other tool; the command of `forward-exec`.
+    extra: []const []const u8 = &.{},
+};
+
+const stage_tool = "eb-staged-rebuild";
+
+/// Where one CPU target's trees are, in the selected layer and in the base
+/// stack.
+const ForwardPlace = struct {
+    layer: providers.Layer,
+    prefix: []const u8,
+    version: []const u8,
+    target: []const u8,
+    /// `PREFIX/versions/VERSION/software/linux/TARGET`.
+    tree: []const u8,
+    software: []const u8,
+    modules: []const u8,
+    repo: []const u8,
+    /// The same tree in the base repository.
+    base_tree: []const u8,
+
+    fn base(self: ForwardPlace, a: Allocator, module: []const u8) []const u8 {
+        return str(a, "{s}/software/{s}", .{ self.base_tree, module });
+    }
+    fn baseModuleFile(self: ForwardPlace, a: Allocator, module: []const u8) []const u8 {
+        return str(a, "{s}/modules/all/{s}.lua", .{ self.base_tree, module });
+    }
+    fn live(self: ForwardPlace, a: Allocator, module: []const u8) []const u8 {
+        return str(a, "{s}/software/{s}", .{ self.tree, module });
+    }
+};
+
+/// The CPU target a forwarding command works for: `--target`, else the
+/// subdirectory of the loaded EESSI, else what EESSI's detection says here.
+fn forwardTarget(c: Ctx, explicit: ?[]const u8) []const u8 {
+    if (explicit) |t| return switch (cpumask.resolveTarget(c.a, t)) {
+        .subdir => |sd| sd,
+        .refused => |m| die("--target {s}: {s}", .{ t, m }),
+    };
+    if (nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR"))) |t| return std.mem.trimEnd(u8, t, "/");
+    if (hostSubdir(c)) |t| return t;
+    die("the CPU target is unknown: EESSI_SOFTWARE_SUBDIR is not set and EESSI's detection did not run; give --target TARGET", .{});
+}
+
+fn forwardPlace(c: Ctx, p: Place, target: []const u8) ForwardPlace {
+    const a = c.a;
+    const prefix = storage.canonical(a, p.prefix, c.cwd) catch oom();
+    const eessi_version = nonEmpty(c.env.get("EESSI_VERSION")) orelse providers.default_eessi_version;
+    const repo = cvmfs.repository(c.env).path;
+    const rel = str(a, "versions/{s}/software/linux/{s}", .{ eessi_version, target });
+    const tree = str(a, "{s}/{s}", .{ prefix, rel });
+    return .{
+        .layer = if (p.project) .project else .user,
+        .prefix = prefix,
+        .version = eessi_version,
+        .target = target,
+        .tree = tree,
+        .software = str(a, "{s}/software", .{tree}),
+        .modules = str(a, "{s}/modules", .{tree}),
+        .repo = repo,
+        .base_tree = str(a, "{s}/{s}", .{ repo, rel }),
+    };
+}
+
+/// The words of `forward` for one module: the layer's software and module
+/// trees, the base tree and module file, and the base repository as the
+/// trusted root.
+fn forwardArgv(a: Allocator, program: []const u8, fp: ForwardPlace, module: []const u8, o: ForwardOpts, json: bool, reason: []const u8) []const []const u8 {
+    var v: std.ArrayList([]const u8) = .empty;
+    v.appendSlice(a, &.{
+        program,         "forward",
+        "--software",    fp.software,
+        "--modules",     fp.modules,
+        "--module",      module,
+        "--to",          fp.base(a, module),
+        "--module-file", fp.baseModuleFile(a, module),
+        "--base-root",   fp.repo,
+        "--reason",      reason,
+    }) catch oom();
+    if (o.end_condition) |e| v.appendSlice(a, &.{ "--end-condition", e }) catch oom();
+    if (o.expect_lib_change) v.append(a, "--expect-lib-change") catch oom();
+    if (o.dry_run) v.append(a, "--dry-run") catch oom();
+    if (json) v.append(a, "--json") catch oom();
+    return v.items;
+}
+
+fn commandText(a: Allocator, argv: []const []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (argv, 0..) |x, i| out.print(a, "{s}{s}", .{ if (i == 0) "" else " ", q(a, x) }) catch oom();
+    return out.items;
+}
+
+/// The eb-staged-rebuild program: the setting, else the first on PATH.
+const StageTool = struct {
+    /// What a command line starts with.
+    path: []const u8,
+    /// Why it cannot run; empty when it can.
+    why: []const u8,
+};
+
+fn stageTool(c: Ctx, s: config.Settings) StageTool {
+    const a = c.a;
+    if (s.tools_eb_staged_rebuild.value.len > 0) {
+        const path = s.tools_eb_staged_rebuild.value;
+        const st = fsx.statAt(fsx.cwd, path, true) catch return .{ .path = path, .why = str(a, "tools.eb_staged_rebuild [{s}] names {s}, which does not exist", .{ s.tools_eb_staged_rebuild.from, path }) };
+        if (!st.isReg() or st.mode & 0o111 == 0) return .{ .path = path, .why = str(a, "tools.eb_staged_rebuild [{s}] names {s}, which is not an executable file", .{ s.tools_eb_staged_rebuild.from, path }) };
+        return .{ .path = path, .why = "" };
+    }
+    if (proc.which(a, stage_tool, c.env.get("PATH") orelse "") catch null) |found| return .{ .path = found, .why = "" };
+    return .{ .path = stage_tool, .why = stage_tool ++ " is not on PATH; set tools.eb_staged_rebuild or EB_LOCAL_TOOLS_EB_STAGED_REBUILD to its path" };
+}
+
+/// The refusal for a missing tool: why, and each command that would have run.
+fn missingStageTool(why: []const u8, commands: []const []const u8) u8 {
+    cli.err("eb-local: {s}. The command that would have run:\n", .{why});
+    for (commands) |cmd| cli.err("  {s}\n", .{cmd});
+    return 2;
+}
+
+/// `--explain`: the command, and the environment it gets.
+fn explainForward(c: Ctx, what: []const u8, st: StageTool, commands: []const []const u8) u8 {
+    var out: std.ArrayList(u8) = .empty;
+    out.print(c.a, "# eb-local --explain {s}: the command it runs. Nothing was run.\n", .{what}) catch oom();
+    if (st.why.len > 0) out.print(c.a, "# {s}.\n", .{st.why}) catch oom();
+    out.appendSlice(c.a, "# The environment is the one eb-local was started with; it sets nothing.\n") catch oom();
+    for (commands) |cmd| out.print(c.a, "{s}\n", .{cmd}) catch oom();
+    return if (emit(out.items)) 0 else 1;
+}
+
+/// The coverage of the forwarder of `module` in the selected layer, from the
+/// consumers of its link and of its base copy, as `consumers` counts them.
+const ForwardCoverage = struct {
+    forwarder: providers.Forwarder,
+    coverage: providers.Coverage,
+};
+
+fn forwardCoverage(c: Ctx, st: providers.Stack, fp: ForwardPlace, module: []const u8) ?ForwardCoverage {
+    const a = c.a;
+    const entries = providers.gather(a, st, .{ .names = &.{module}, .target = fp.target }, false);
+    var unwritable: std.ArrayList([]const u8) = .empty;
+    const installed = providers.loadInstalled(a, st, fp.target, true, &unwritable);
+    warnUnwritable(unwritable.items);
+    const fwds = providers.listForwarders(a, st, fp.target);
+    for (entries) |e| for (e.providers, 0..) |pr, i| {
+        const f = pr.forwarder orelse continue;
+        if (pr.layer != fp.layer or !std.mem.eql(u8, pr.target, fp.target)) continue;
+        return .{ .forwarder = f, .coverage = coverageOf(a, installed, fwds, pr, i == 0, f) };
+    };
+    return null;
+}
+
+/// What the switch of a forwarder reaches.
+fn coverageOf(a: Allocator, installed: []const providers.Installed, fwds: []const providers.Forwarder, pr: providers.Provider, active: bool, f: providers.Forwarder) providers.Coverage {
+    const base_root = f.base_root orelse "";
+    const of_link = providers.consumersOf(a, installed, pr, active, null, fwds);
+    const base_pr: providers.Provider = .{ .layer = .base, .source = "", .tree = "", .target = f.target, .module = f.module, .root = base_root, .mtime = 0 };
+    const of_base = if (base_root.len > 0) providers.consumersOf(a, installed, base_pr, false, null, fwds) else &[_]providers.Consumer{};
+    return providers.coverage(a, of_link, of_base);
+}
+
+/// The recorded end condition of the forwarder of `module`, when the
+/// program's `forward --list --json` reports one. A version of the program
+/// without that listing gives none.
+fn recordedEndCondition(c: Ctx, program: []const u8, fp: ForwardPlace, module: []const u8) ?[]const u8 {
+    const a = c.a;
+    const r = proc.run(a, program, &.{ program, "forward", "--list", "--json", "--software", fp.software, "--modules", fp.modules }, c.envp, .{ .stdout_limit = 4 << 20, .timeout_ms = 60_000 }) catch return null;
+    if (r.term.code() != 0) return null;
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, a, r.stdout, .{}) catch return null;
+    const list: []const std.json.Value = switch (doc) {
+        .array => |arr| arr.items,
+        .object => |obj| if (obj.get("forwarders")) |fw| switch (fw) {
+            .array => |arr| arr.items,
+            else => return null,
+        } else return null,
+        else => return null,
+    };
+    for (list) |item| {
+        const obj = switch (item) {
+            .object => |o| o,
+            else => continue,
+        };
+        const m = switch (obj.get("module") orelse continue) {
+            .string => |t| t,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, m, module)) continue;
+        return switch (obj.get("end_condition") orelse return null) {
+            .string => |t| if (t.len > 0) t else null,
+            else => null,
+        };
+    }
+    return null;
+}
+
+/// The coverage line and, when the program recorded one, the end condition,
+/// before a switch. With `--json` they go to standard error, so standard
+/// output stays the document of the program.
+fn sayCoverage(c: Ctx, fp: ForwardPlace, module: []const u8, cov: ForwardCoverage, program: ?[]const u8, json: bool) void {
+    const text = coverageText(c.a, cov.forwarder.link, cov.coverage);
+    if (json) cli.err("{s}", .{text}) else say("{s}", .{std.mem.trimEnd(u8, text, "\n")});
+    if (program) |t| if (recordedEndCondition(c, t, fp, module)) |e| {
+        if (json) cli.err("End condition recorded for {s}: {s}\n", .{ module, e }) else say("End condition recorded for {s}: {s}", .{ module, e });
+    };
+}
+
+fn validForwardModule(x: []const u8) bool {
+    return config.validModule(x) and std.mem.indexOfScalar(u8, x, '/') != null and !std.mem.endsWith(u8, x, "/");
+}
+
+/// What `adopt` finds at the live path of a module.
+const LiveState = union(enum) {
+    missing,
+    forwarder: providers.Forwarder,
+    directory,
+    other,
+};
+
+fn liveState(c: Ctx, st: providers.Stack, fp: ForwardPlace, module: []const u8) LiveState {
+    if (providers.forwarderAt(c.a, st, fp.tree, fp.target, fp.version, fp.layer, module)) |f| return .{ .forwarder = f };
+    const sx = fsx.statAt(fsx.cwd, fp.live(c.a, module), false) catch return .missing;
+    return if (sx.isDir()) .directory else .other;
+}
+
+/// The reason the base cannot be forwarded to, or null.
+fn baseLacks(c: Ctx, fp: ForwardPlace, module: []const u8) ?[]const u8 {
+    const dir = fp.base(c.a, module);
+    if (!isDir(dir)) return str(c.a, "the base stack does not provide {s} for CPU target {s}: {s} is not a directory", .{ module, fp.target, dir });
+    const file = fp.baseModuleFile(c.a, module);
+    if (!isFile(file)) return str(c.a, "the base stack does not provide {s} for CPU target {s}: its module file {s} does not exist", .{ module, fp.target, file });
+    return null;
+}
+
+fn cmdAdopt(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
+    const a = c.a;
+    const p = place(c, s);
+    const target = forwardTarget(c, o.target);
+    const fp = forwardPlace(c, p, target);
+    const st = providerStackFor(c, p, &.{}, target);
+    const esr = stageTool(c, s);
+    if (o.all_listed) return adoptAllListed(c, s, g, o, p, fp, st, esr);
+    const module = o.module orelse die("adopt takes NAME/VERSION, or --all-listed", .{});
+    if (baseLacks(c, fp, module)) |why| die("{s}; nothing was changed.", .{why});
+    switch (liveState(c, st, fp, module)) {
+        .missing => {},
+        .forwarder => |f| die("{s} [{s}] in {s} is already a forwarder: {s} leads to {s}; nothing was changed.", .{ module, target, fp.prefix, f.link, f.resolved }),
+        .directory => die("{s} [{s}] in {s} is a real directory, {s}, not a forwarder. A name is adopted before anything is installed under it. A directory is converted in a drained window, with its users stopped, by the {s} option --convert-directory; nothing was changed.", .{ module, target, fp.prefix, fp.live(a, module), stage_tool }),
+        .other => die("{s} is neither missing, a directory nor a link; nothing was changed.", .{fp.live(a, module)}),
+    }
+    const reason = o.reason orelse str(a, "adopted from the base stack for CPU target {s} by eb-local adopt", .{target});
+    const argv = forwardArgv(a, esr.path, fp, module, o, g.json_out, reason);
+    const text = commandText(a, argv);
+    if (o.explain) return explainForward(c, "adopt", esr, &.{text});
+    if (esr.why.len > 0) return missingStageTool(esr.why, &.{text});
+    makeForwardTrees(c, p, fp, o.dry_run);
+    const status = stop(runAttached(a, argv, c.envp));
+    if (status == 0 and !o.dry_run) refreshForwardMap(c, p);
+    return status;
+}
+
+/// The directories `forward` writes into. It makes none of its own, and a
+/// layer that has installed nothing for a target has neither.
+fn makeForwardTrees(c: Ctx, p: Place, fp: ForwardPlace, dry_run: bool) void {
+    if (dry_run) return;
+    _ = linux.syscall1(.umask, buildUmask(p));
+    for ([_][]const u8{ fp.software, str(c.a, "{s}/all", .{fp.modules}) }) |dir| {
+        common.atomic.makedirs(dir) catch |e| die("cannot make {s} ({s})", .{ dir, storage.describeError(e) });
+    }
+}
+
+/// Whether a tree of the prefix binds to `base_root`, or names `module`.
+fn prefixUses(installed: []const providers.Installed, fp: ForwardPlace, base_root: []const u8, module: []const u8) bool {
+    for (installed) |inst| {
+        if (!std.mem.eql(u8, inst.target, fp.target) or !storage.under(inst.root, fp.prefix)) continue;
+        for (inst.binds) |b| {
+            if (b.root) |r| {
+                if (std.mem.eql(u8, r, base_root)) return true;
+            } else if (std.mem.eql(u8, b.module, module)) return true;
+        }
+    }
+    return false;
+}
+
+/// `adopt --all-listed`: each module of the base that `forwarders.names`
+/// lists, that a tree of the prefix uses or that an entry names exactly.
+fn adoptAllListed(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts, p: Place, fp: ForwardPlace, st: providers.Stack, esr: StageTool) u8 {
+    const a = c.a;
+    if (o.module != null) die("adopt takes NAME/VERSION or --all-listed, not both", .{});
+    const names = s.forwarders_names.value;
+    if (names.len == 0) die("adopt --all-listed reads forwarders.names [{s}], which lists nothing", .{s.forwarders_names.from});
+    var unwritable: std.ArrayList([]const u8) = .empty;
+    const installed = providers.loadInstalled(a, st, fp.target, true, &unwritable);
+    warnUnwritable(unwritable.items);
+    var chosen: std.ArrayList([]const u8) = .empty;
+    for (names) |entry| {
+        const slash = std.mem.indexOfScalar(u8, entry, '/');
+        const name = if (slash) |i| entry[0..i] else entry;
+        for (providers.baseModulesOf(a, st, fp.version, fp.target, name)) |module| {
+            if (!config.forwardMatches(entry, module)) continue;
+            var seen = false;
+            for (chosen.items) |m| if (std.mem.eql(u8, m, module)) {
+                seen = true;
+            };
+            if (seen) continue;
+            const exact = std.mem.eql(u8, entry, module);
+            if (exact or prefixUses(installed, fp, fp.base(a, module), module)) chosen.append(a, module) catch oom();
+        }
+    }
+    if (chosen.items.len == 0) {
+        say("eb-local: no module that forwarders.names lists is used by a tree of {s} for {s}, or named there as NAME/VERSION; nothing to adopt.", .{ fp.prefix, fp.target });
+        return 0;
+    }
+    var commands: std.ArrayList([]const u8) = .empty;
+    var todo: std.ArrayList([]const u8) = .empty;
+    var plain = o;
+    plain.dry_run = false;
+    for (chosen.items) |module| {
+        const reason = o.reason orelse str(a, "adopted from the base stack for CPU target {s} by eb-local adopt", .{fp.target});
+        const text = commandText(a, forwardArgv(a, esr.path, fp, module, plain, g.json_out, reason));
+        if (baseLacks(c, fp, module)) |why| {
+            say("# {s}: {s}", .{ module, why });
+            continue;
+        }
+        switch (liveState(c, st, fp, module)) {
+            .missing => {},
+            .forwarder => |f| {
+                say("# {s}: already a forwarder, {s} leads to {s}", .{ module, f.link, f.resolved });
+                continue;
+            },
+            .directory, .other => {
+                say("# {s}: {s} is a real directory; a name is adopted before anything is installed under it", .{ module, fp.live(a, module) });
+                continue;
+            },
+        }
+        todo.append(a, module) catch oom();
+        commands.append(a, text) catch oom();
+    }
+    if (o.dry_run or o.explain) {
+        if (o.explain) return explainForward(c, "adopt --all-listed", esr, commands.items);
+        for (commands.items) |cmd| say("{s}", .{cmd});
+        return 0;
+    }
+    if (esr.why.len > 0) return missingStageTool(esr.why, commands.items);
+    makeForwardTrees(c, p, fp, false);
+    var status: u8 = 0;
+    for (todo.items) |module| {
+        const reason = o.reason orelse str(a, "adopted from the base stack for CPU target {s} by eb-local adopt", .{fp.target});
+        const rc = stop(runAttached(a, forwardArgv(a, esr.path, fp, module, plain, g.json_out, reason), c.envp));
+        if (rc == 0) say("eb-local: adopted {s} [{s}]", .{ module, fp.target }) else {
+            say("eb-local: adopt of {s} [{s}] failed with status {d}", .{ module, fp.target, rc });
+            status = rc;
+        }
+    }
+    refreshForwardMap(c, p);
+    return status;
+}
+
+fn cmdGiveback(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
+    const a = c.a;
+    const p = place(c, s);
+    const module = o.module orelse die("giveback takes NAME/VERSION", .{});
+    const target = forwardTarget(c, o.target);
+    const fp = forwardPlace(c, p, target);
+    const st = providerStackFor(c, p, &.{}, target);
+    const esr = stageTool(c, s);
+    if (baseLacks(c, fp, module)) |why| die("{s}; nothing was changed.", .{why});
+    switch (liveState(c, st, fp, module)) {
+        .forwarder => {},
+        .missing => die("{s} [{s}] in {s} is not a forwarder: {s} does not exist; there is nothing to give back.", .{ module, target, fp.prefix, fp.live(a, module) }),
+        .directory, .other => die("{s} [{s}] in {s} is not a forwarder: {s} is a real directory; there is nothing to give back.", .{ module, target, fp.prefix, fp.live(a, module) }),
+    }
+    const reason = o.reason orelse str(a, "given back to the base stack for CPU target {s} by eb-local giveback", .{target});
+    const argv = forwardArgv(a, esr.path, fp, module, o, g.json_out, reason);
+    const text = commandText(a, argv);
+    if (o.explain) return explainForward(c, "giveback", esr, &.{text});
+    if (forwardCoverage(c, st, fp, module)) |cov| sayCoverage(c, fp, module, cov, if (esr.why.len == 0) esr.path else null, g.json_out);
+    if (esr.why.len > 0) return missingStageTool(esr.why, &.{text});
+    return stop(runAttached(a, argv, c.envp));
+}
+
+/// NAME/VERSION of the module an easyconfig installs, from the plan `eb -D`
+/// prints through `eb-local eb`: the entry whose easyconfig has the file name
+/// given, else the last one.
+fn moduleOfEasyconfig(c: Ctx, s: config.Settings, g: Global, p: Place, ec: []const u8) []const u8 {
+    const a = c.a;
+    var self_buf: [sys.path_max]u8 = undefined;
+    const self = a.dupe(u8, selfExe(&self_buf) orelse die("cannot find this program's own path", .{})) catch oom();
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.append(a, self) catch oom();
+    if (g.config_file) |f| argv.appendSlice(a, &.{ "--config", storage.canonical(a, f, c.cwd) catch oom() }) catch oom();
+    if (s.profile) |pr| argv.appendSlice(a, &.{ "--profile", pr }) catch oom();
+    if (p.project) argv.appendSlice(a, &.{ "--project", p.prefix }) catch oom();
+    argv.appendSlice(a, &.{ "eb", "--", "-D", ec }) catch oom();
+    const r = proc.run(a, self, argv.items, c.envp, .{ .stdout_limit = 64 << 20, .stderr_limit = 8192, .timeout_ms = 600_000 }) catch |e|
+        die("cannot ask eb for the module of {s} ({s}); nothing was run.", .{ ec, @errorName(e) });
+    if (r.term.code() != 0) die("eb -D {s} ended with status {d}, so the module it installs is unknown; nothing was run.\n{s}", .{ ec, r.term.code(), std.mem.trim(u8, r.stderr, "\n") });
+    const entries = plan_check.parse(a, r.stdout) catch oom();
+    if (entries.len == 0) die("eb -D {s} printed no module, so the module it installs is unknown; nothing was run.", .{ec});
+    const want = std.fs.path.basename(ec);
+    for (entries) |e| if (std.mem.eql(u8, std.fs.path.basename(e.spec), want)) return e.module;
+    return entries[entries.len - 1].module;
+}
+
+fn cmdTakeover(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
+    const a = c.a;
+    const ec = o.easyconfig orelse die("takeover takes one EASYCONFIG.eb", .{});
+    const p = place(c, s);
+    const esr = stageTool(c, s);
+    const target = forwardTarget(c, null);
+    const fp = forwardPlace(c, p, target);
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.appendSlice(a, &.{ "run", "--software", fp.software, "--modules", fp.modules }) catch oom();
+    if (o.run_id) |id| argv.appendSlice(a, &.{ "--run-id", id }) catch oom();
+    if (o.end_condition) |e| argv.appendSlice(a, &.{ "--end-condition", e }) catch oom();
+    if (o.dry_run) argv.append(a, "--dry-run") catch oom();
+    argv.appendSlice(a, o.extra) catch oom();
+    argv.appendSlice(a, &.{ "--", ec }) catch oom();
+    const tail = argv.items;
+    var replay_words: std.ArrayList([]const u8) = .empty;
+    replay_words.appendSlice(a, &.{ "takeover", ec }) catch oom();
+    if (o.run_id) |id| replay_words.appendSlice(a, &.{ "--run-id", id }) catch oom();
+    if (o.end_condition) |e| replay_words.appendSlice(a, &.{ "--end-condition", e }) catch oom();
+    if (o.dry_run) replay_words.append(a, "--dry-run") catch oom();
+    if (o.extra.len > 0) {
+        replay_words.append(a, "--") catch oom();
+        replay_words.appendSlice(a, o.extra) catch oom();
+    }
+    var g2 = g;
+    g2.run_tool = esr.path;
+    g2.run_replay = replay_words.items;
+    if (o.explain) {
+        if (esr.why.len > 0) cli.err("eb-local: {s}\n", .{esr.why});
+        return explainBuild(c, s, g2, tail, null);
+    }
+    const st = providerStackFor(c, p, &.{}, target);
+    const module = moduleOfEasyconfig(c, s, g, p, ec);
+    switch (liveState(c, st, fp, module)) {
+        .forwarder => {},
+        else => die("{s} [{s}] in {s} is not a forwarder, so there is nothing to take over. Adopt it first, before anything is installed under it: eb-local adopt {s}; nothing was run.", .{ module, target, fp.prefix, module }),
+    }
+    if (forwardCoverage(c, st, fp, module)) |cov| sayCoverage(c, fp, module, cov, null, false);
+    if (esr.why.len > 0) {
+        var shown: std.ArrayList([]const u8) = .empty;
+        shown.append(a, esr.path) catch oom();
+        shown.appendSlice(a, tail) catch oom();
+        return missingStageTool(esr.why, &.{commandText(a, shown.items)});
+    }
+    return cmdBuild(c, s, g2, tail);
 }
 
 /// The shadows of the selected prefix, from directory listings and one `stat`
@@ -7323,7 +8444,7 @@ fn doctorShadows(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), 
 /// trees that go around the ones that can. Directory listings and `readlink`
 /// find the forwarders; the bindings of the installed trees are read only when
 /// there is one.
-fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
+fn doctorForwarders(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
     const a = c.a;
     const st = providerStackFor(c, p, &.{}, null);
     const prefix = storage.canonical(a, p.prefix, c.cwd) catch return;
@@ -7333,7 +8454,8 @@ fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.Arra
     }
     var fwds: std.ArrayList(providers.Forwarder) = .empty;
     for (mine.items) |t| fwds.appendSlice(a, providers.forwardersOf(a, st, t)) catch oom();
-    if (fwds.items.len == 0) return;
+    const names_active = s.forwarders_names.value.len > 0 and s.forwarders_missing.value != .ignore;
+    if (fwds.items.len == 0 and !names_active) return;
     for (fwds.items) |f| {
         const where = if (f.target.len == 0) "site tree" else f.target;
         if (!f.target_present) {
@@ -7361,6 +8483,62 @@ fn doctorForwarders(c: Ctx, p: Place, out: *std.ArrayList(u8), lines: ?*std.Arra
         for (installed) |inst| {
             if (!providers.bypasses(inst, f)) continue;
             note(a, out, lines, "warn", "{s} bypasses the forwarder for {s}: it records the base path {s}, so a switch of the forwarder does not reach it until it is rebuilt", .{ inst.root, f.module, base_root });
+        }
+    }
+    if (names_active) doctorForwardedNames(c, s, p, st, mine.items, installed, prefix, out, lines);
+}
+
+/// `[forwarders] names` against the CPU-target trees of the selected prefix
+/// that have installs. For each entry and tree: a name the base provides that
+/// some tree of the prefix binds to by path, with no forwarder (and no install
+/// of its own) in the prefix or the layers under it, is a warning; an entry
+/// that covers nothing the base provides for the target is noted, because a
+/// misspelt entry switches the policy off for that name.
+fn doctorForwardedNames(c: Ctx, s: config.Settings, p: Place, st: providers.Stack, mine: []const providers.Tree, installed: []const providers.Installed, prefix: []const u8, out: *std.ArrayList(u8), lines: ?*std.ArrayList(DoctorLine)) void {
+    const a = c.a;
+    const selected: providers.Layer = if (p.project) .project else .user;
+    for (mine) |t| {
+        if (t.target.len == 0 or t.version.len == 0) continue;
+        if (!providers.treeHasInstalls(a, t.abs_root)) continue;
+        // A site tree is named by its path and carries no CPU target of its own,
+        // so the target is read off the end of the path.
+        const suffix = str(a, "/software/linux/{s}", .{t.target});
+        var below: std.ArrayList(providers.Tree) = .empty;
+        for (providers.trees(a, st, null)) |u| {
+            if (providers.layerRank(u.source.layer) < providers.layerRank(selected)) continue;
+            if (std.mem.eql(u8, u.target, t.target) or std.mem.endsWith(u8, u.abs_root, suffix)) below.append(a, u) catch oom();
+        }
+        for (s.forwarders_names.value) |entry| {
+            const slash = std.mem.indexOfScalar(u8, entry, '/');
+            const name = if (slash) |i| entry[0..i] else entry;
+            var matched = false;
+            for (providers.baseModulesOf(a, st, t.version, t.target, name)) |module| {
+                if (!config.forwardMatches(entry, module)) continue;
+                matched = true;
+                const base_root = str(a, "{s}/versions/{s}/software/linux/{s}/software/{s}", .{ st.repo, t.version, t.target, module });
+                var covered = false;
+                for (below.items) |u| {
+                    const at = str(a, "{s}/software/{s}", .{ u.abs_root, module });
+                    const sx = fsx.statAt(fsx.cwd, at, false) catch continue;
+                    if (sx.isLink() or sx.isDir()) covered = true;
+                }
+                if (covered) continue;
+                var n: usize = 0;
+                var first: []const u8 = "";
+                for (installed) |inst| {
+                    if (!std.mem.eql(u8, inst.target, t.target) or !storage.under(inst.root, prefix)) continue;
+                    for (inst.binds) |b| {
+                        const r = b.root orelse continue;
+                        if (!std.mem.eql(u8, r, base_root) or !providers.bindPath(b)) continue;
+                        if (n == 0) first = inst.root;
+                        n += 1;
+                        break;
+                    }
+                }
+                if (n == 0) continue;
+                note(a, out, lines, "warn", "{s} [{s}] is in forwarders.names ({s}) and the base provides it, but {s} has no forwarder for it and {d} tree(s) there bind to the base path {s}, for example {s}; they do not follow a take over until the name is adopted as a forwarder for {s} and they are rebuilt", .{ module, t.target, entry, prefix, n, base_root, first, t.target });
+            }
+            if (!matched) note(a, out, lines, "info", "forwarders.names entry {s} matches no module in the base for {s} (EESSI {s}); an entry that matches nothing switches the policy off for that name, so check the spelling", .{ entry, t.target, t.version });
         }
     }
 }
@@ -7980,7 +9158,8 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     }
 
     if (doctorShadows(c, s, p, &out, lines_ptr)) failed = true;
-    doctorForwarders(c, p, &out, lines_ptr);
+    doctorForwarders(c, s, p, &out, lines_ptr);
+    doctorHook(c, s, p, &out, lines_ptr);
 
     // What this shell carries.
     var leftovers: usize = 0;
@@ -8274,7 +9453,7 @@ fn jobCommand(c: Ctx, s: config.Settings, g: Global, p: Place, args: []const []c
     var line: std.ArrayList([]const u8) = .empty;
     line.appendSlice(a, &.{ "exec", qSingleLine(a, self) }) catch oom();
     appendConfigurationOptions(c, s, g, p, &line);
-    for (args) |x| line.append(a, qSingleLine(a, x)) catch oom();
+    for (if (g.run_tool != null) g.run_replay else args) |x| line.append(a, qSingleLine(a, x)) catch oom();
     return std.mem.join(a, " ", line.items) catch oom();
 }
 
@@ -9456,7 +10635,7 @@ fn cmdRestore(c: Ctx, s: config.Settings, modules: []const []const u8, dry_run: 
 
 // ---- entry ----------------------------------------------------------------
 
-const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure, providers, consumers };
+const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure, providers, consumers, adopt, takeover, giveback, @"forward-map", @"forward-exec" };
 
 /// The command a word names, other than the default build.
 fn subcommand(word: []const u8) ?Command {
@@ -9527,6 +10706,13 @@ fn runMain(init: std.process.Init) u8 {
         const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return vm.run(a, c.env, cwd, rest);
+    }
+    // The internal helper `__plan-check` is what the build scripts call with
+    // the plan `eb -D` printed; it is not a documented command either.
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__plan-check")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return plan_check.run(a, c.env, rest);
     }
     // `mirror` takes options of its own, and none of the configuration.
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "mirror")) {
@@ -9621,6 +10807,9 @@ fn runMain(init: std.process.Init) u8 {
     var doctor_workspace: ?[]const u8 = null;
     var list_missing = false;
     var prov: ProvOpts = .{};
+    var fwd: ForwardOpts = .{};
+    var fwd_extra: std.ArrayList([]const u8) = .empty;
+    var fwd_passthrough = false;
     var overlay_action: []const u8 = "";
     var overlay_materialize: recipe_overlay.MaterializeOptions = .{};
     var overlay_eb_stack: []const u8 = "";
@@ -9652,6 +10841,10 @@ fn runMain(init: std.process.Init) u8 {
             // eb's own --help, and any option eb-local also knows, is eb's.
             for (args[i..]) |arg| rest.append(a, arg) catch oom();
             break;
+        }
+        if ((command == .takeover or command == .@"forward-exec") and fwd_passthrough) {
+            fwd_extra.append(a, x) catch oom();
+            continue;
         }
         if (command == .overlay and overlay_passthrough) {
             overlay_forward.append(a, x) catch oom();
@@ -10044,6 +11237,69 @@ fn runMain(init: std.process.Init) u8 {
                     g.json_out = true;
                 } else die("clean does not know '{s}'", .{x});
             },
+            .adopt, .takeover, .giveback => {
+                if (std.mem.eql(u8, x, "--dry-run")) {
+                    fwd.dry_run = true;
+                } else if (std.mem.eql(u8, x, "--explain")) {
+                    fwd.explain = true;
+                } else if (command != .takeover and std.mem.eql(u8, x, "--json")) {
+                    g.json_out = true;
+                } else if (command != .takeover and (std.mem.eql(u8, x, "--reason") or joined(x, "--reason") != null)) {
+                    if (fwd.reason != null) die("{s} takes one --reason", .{@tagName(command)});
+                    fwd.reason = if (joined(x, "--reason")) |v| v else value(args, &i, "--reason");
+                } else if (command != .giveback and (std.mem.eql(u8, x, "--end-condition") or joined(x, "--end-condition") != null)) {
+                    if (fwd.end_condition != null) die("{s} takes one --end-condition", .{@tagName(command)});
+                    fwd.end_condition = if (joined(x, "--end-condition")) |v| v else value(args, &i, "--end-condition");
+                } else if (command == .takeover and (std.mem.eql(u8, x, "--run-id") or joined(x, "--run-id") != null)) {
+                    if (fwd.run_id != null) die("takeover takes one --run-id", .{});
+                    fwd.run_id = if (joined(x, "--run-id")) |v| v else value(args, &i, "--run-id");
+                } else if (command != .takeover and (std.mem.eql(u8, x, "--target") or joined(x, "--target") != null)) {
+                    if (fwd.target != null) die("{s} takes one --target", .{@tagName(command)});
+                    fwd.target = if (joined(x, "--target")) |v| v else value(args, &i, "--target");
+                } else if (command == .adopt and std.mem.eql(u8, x, "--all-listed")) {
+                    fwd.all_listed = true;
+                } else if (command == .giveback and std.mem.eql(u8, x, "--expect-lib-change")) {
+                    fwd.expect_lib_change = true;
+                } else if (command == .takeover and std.mem.eql(u8, x, "--")) {
+                    fwd_passthrough = true;
+                } else if (x.len > 0 and x[0] == '-') {
+                    die("{s} does not know '{s}'", .{ @tagName(command), x });
+                } else if (command == .takeover) {
+                    if (fwd.easyconfig != null) die("takeover takes one EASYCONFIG.eb; got '{s}' after '{s}'", .{ x, fwd.easyconfig.? });
+                    fwd.easyconfig = x;
+                } else {
+                    if (!validForwardModule(x)) die("{s} takes NAME/VERSION; got '{s}'", .{ @tagName(command), x });
+                    if (fwd.module != null) die("{s} takes one NAME/VERSION", .{@tagName(command)});
+                    fwd.module = x;
+                }
+            },
+            .@"forward-map", .@"forward-exec" => {
+                if (std.mem.eql(u8, x, "--explain")) {
+                    fwd.explain = true;
+                } else if (std.mem.eql(u8, x, "--target") or joined(x, "--target") != null) {
+                    if (fwd.target != null) die("{s} takes one --target", .{@tagName(command)});
+                    fwd.target = if (joined(x, "--target")) |v| v else value(args, &i, "--target");
+                } else if (command == .@"forward-map" and std.mem.eql(u8, x, "--write")) {
+                    fwd.write = true;
+                } else if (command == .@"forward-map" and std.mem.eql(u8, x, "--json")) {
+                    g.json_out = true;
+                } else if (command == .@"forward-exec" and std.mem.eql(u8, x, "--dry-run")) {
+                    fwd.dry_run = true;
+                } else if (command == .@"forward-exec" and (std.mem.eql(u8, x, "--share") or joined(x, "--share") != null)) {
+                    if (fwd.share != null) die("forward-exec takes one --share", .{});
+                    fwd.share = if (joined(x, "--share")) |v| v else value(args, &i, "--share");
+                } else if (command == .@"forward-exec" and std.mem.eql(u8, x, "--no-share")) {
+                    fwd.no_share = true;
+                } else if (command == .@"forward-exec" and std.mem.eql(u8, x, "--")) {
+                    fwd_passthrough = true;
+                } else if (x.len > 0 and x[0] == '-') {
+                    die("{s} does not know '{s}'", .{ @tagName(command), x });
+                } else if (command == .@"forward-exec") {
+                    // The first word that is not an option starts the command.
+                    fwd_passthrough = true;
+                    fwd_extra.append(a, x) catch oom();
+                } else die("forward-map takes no argument; got '{s}'", .{x});
+            },
             .providers, .consumers => {
                 if (std.mem.eql(u8, x, "--json")) {
                     g.json_out = true;
@@ -10212,6 +11468,19 @@ fn runMain(init: std.process.Init) u8 {
             if (rest.items.len != 1) die("consumers takes one NAME/VERSION", .{});
             break :blk cmdConsumers(c, s, g, rest.items[0], prov);
         },
+        .adopt => cmdAdopt(c, s, g, fwd),
+        .giveback => cmdGiveback(c, s, g, fwd),
+        .takeover => blk: {
+            fwd.extra = fwd_extra.items;
+            break :blk cmdTakeover(c, s, g, fwd);
+        },
+        .@"forward-map" => cmdForwardMap(c, s, g, fwd),
+        .@"forward-exec" => blk: {
+            if (fwd.share != null and fwd.no_share) die("forward-exec takes --share KEY or --no-share, not both", .{});
+            fwd.extra = fwd_extra.items;
+            if (fwd.extra.len == 0) die("forward-exec takes a command: eb-local forward-exec [OPTION]... [--] COMMAND [ARGUMENT]...", .{});
+            break :blk cmdForwardExec(c, s, fwd);
+        },
         .restore => cmdRestore(c, s, rest.items, uninstall.dry_run),
         .list => blk: {
             if (list_missing and g.json_out) die("list takes --missing or --json, not both", .{});
@@ -10220,17 +11489,10 @@ fn runMain(init: std.process.Init) u8 {
         .doctor => cmdDoctor(c, s, g, .{ .strict = doctor_strict, .cvmfs = doctor_cvmfs, .parallel = doctor_parallel, .mpi = doctor_mpi, .profiling = doctor_profiling, .cpu_target = doctor_cpu_target, .workspace = doctor_workspace }),
         .submit => cmdSubmit(c, s, g, rest.items, submit),
         .closure => blk: {
-            const p = place(c, s);
-            break :blk closure.run(.{
-                .a = a,
-                .env = c.env,
-                .envp = c.envp,
-                .cwd = cwd,
-                .settings = s,
-                .prefix = p.prefix,
-                .is_project = p.project,
-                .tool_version = version,
-            }, rest.items);
+            const rc = closureCtx(c, s, cwd);
+            if (rest.items.len > 0 and std.mem.eql(u8, rest.items[0], "publish"))
+                break :blk cmdClosurePublish(c, s, rc, rest.items[1..]);
+            break :blk closure.run(rc, rest.items);
         },
         .eb, .leave, .profiles, .site, .@"rpath-wrappers", .check, .@"audit-isa", .@"lmod-cache", .modulerc, .overlay => unreachable,
     };
@@ -10256,6 +11518,9 @@ test {
     _ = rpath;
     _ = elfcheck;
     _ = extend;
+    _ = plan_check;
+    _ = forward_map;
+    _ = forward_exec;
     _ = lmodcache;
     _ = modulerc;
     _ = jsonout;
@@ -10331,6 +11596,17 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
         env.put("EB_LOCAL_RPATH_FILTER_ADD", fwd_filter.add) catch oom();
         exports.append(c.a, .{ "EB_LOCAL_RPATH_FILTER_ADD", fwd_filter.add }) catch oom();
     }
+    for (forward_policy_vars) |name| _ = env.swapRemove(name);
+    if (forwardPolicy(c, s, place(c, s))) |fp| for (fp.pairs()) |kv| {
+        env.put(kv[0], kv[1]) catch oom();
+        exports.append(c.a, kv) catch oom();
+    };
+    _ = env.swapRemove("EB_LOCAL_RUN_TOOL");
+    _ = env.swapRemove(extend.staged_rebuild_var);
+    _ = env.swapRemove("EB_LOCAL_PLAN_CHECK");
+    if (planCheckPath(c.a)) |exe| {
+        env.put("EB_LOCAL_PLAN_CHECK", exe) catch oom();
+    }
 
     if (env.get("EASYBUILD_SOURCEPATH") == null) {
         const install_root = env.get("EESSI_USER_INSTALL") orelse env.get("EESSI_PROJECT_INSTALL");
@@ -10344,6 +11620,171 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
         }
     }
     return .{ .env = env, .exports = exports.items };
+}
+
+fn closureCtx(c: Ctx, s: config.Settings, cwd: []const u8) closure.RunCtx {
+    const p = place(c, s);
+    return .{
+        .a = c.a,
+        .env = c.env,
+        .envp = c.envp,
+        .cwd = cwd,
+        .settings = s,
+        .prefix = p.prefix,
+        .is_project = p.project,
+        .tool_version = version,
+    };
+}
+
+/// How `closure publish` puts a module into a project.
+const PublishRoute = enum { promote, @"staged-rebuild" };
+
+/// The tree of the prefix that holds MODULE's modulefile, for `target` when given.
+fn publishSourceTree(a: Allocator, prefix: []const u8, module: []const u8, target: ?[]const u8) ?closure_plan.TreeRef {
+    const trees = closure_plan.discoverTrees(a, prefix) catch return null;
+    for (trees) |t| {
+        if (target) |want| if (!std.mem.eql(u8, t.target, want)) continue;
+        const mf = str(a, "{s}/modules/all/{s}.lua", .{ t.abs_root, module });
+        if (fsx.statAt(fsx.cwd, mf, true)) |st| {
+            if (st.isReg()) return t;
+        } else |_| {}
+    }
+    return null;
+}
+
+/// `eb-local closure publish MODULE --to PROJECT [-- RECIPE [eb options]]`:
+/// promote the verified build from the owned prefix when the project lacks
+/// MODULE for its CPU target, otherwise rebuild RECIPE beside the project's
+/// live tree with eb-staged-rebuild and exchange the trees.
+fn cmdClosurePublish(c: Ctx, s: config.Settings, rc: closure.RunCtx, args: []const []const u8) u8 {
+    const a = c.a;
+    const split = for (args, 0..) |x, i| {
+        if (std.mem.eql(u8, x, "--")) break i;
+    } else args.len;
+    const head = args[0..split];
+    const recipe_args: []const []const u8 = if (split < args.len) args[split + 1 ..] else &.{};
+
+    var module: ?[]const u8 = null;
+    var to_dir: ?[]const u8 = null;
+    var target: ?[]const u8 = null;
+    var json_out = false;
+    var promote_args: std.ArrayList([]const u8) = .empty;
+    var staged: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < head.len) : (i += 1) {
+        const x = head[i];
+        const value = struct {
+            fn get(list: []const []const u8, at: *usize, name: []const u8) ?[]const u8 {
+                const y = list[at.*];
+                if (std.mem.startsWith(u8, y, name) and y.len > name.len and y[name.len] == '=') return y[name.len + 1 ..];
+                if (!std.mem.eql(u8, y, name)) return null;
+                if (at.* + 1 >= list.len) die("closure publish: {s} needs a value", .{name});
+                at.* += 1;
+                return list[at.*];
+            }
+        }.get;
+        if (value(head, &i, "--to") orelse value(head, &i, "--project")) |v| {
+            to_dir = v;
+        } else if (value(head, &i, "--target")) |v| {
+            target = v;
+            promote_args.appendSlice(a, &.{ "--target", v }) catch oom();
+        } else if (value(head, &i, "--mode")) |v| {
+            promote_args.appendSlice(a, &.{ "--mode", v }) catch oom();
+        } else if (value(head, &i, "--staged")) |v| {
+            staged.append(a, v) catch oom();
+        } else if (std.mem.eql(u8, x, "--no-elfcheck")) {
+            promote_args.append(a, x) catch oom();
+        } else if (std.mem.eql(u8, x, "--json")) {
+            json_out = true;
+        } else if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "--help")) {
+            return closure.printActionUsage("publish");
+        } else if (x.len > 0 and x[0] == '-') {
+            die("closure publish: unknown option '{s}'", .{x});
+        } else if (module == null) {
+            module = x;
+        } else die("closure publish takes one MODULE; '{s}' is a second", .{x});
+    }
+    const mod = module orelse die("closure publish needs MODULE, such as eOn/3.7.1-foss-2026.1", .{});
+    const dst_raw = to_dir orelse die("closure publish needs --project / --to PROJECT_DIR", .{});
+    const dst = storage.canonical(a, dst_raw, c.cwd) catch oom();
+
+    const tree = publishSourceTree(a, rc.prefix, mod, target) orelse
+        die("closure publish: {s} is not installed under {s}{s}{s}; build it there first", .{ mod, rc.prefix, if (target != null) " for " else "", target orelse "" });
+    const live_mf = str(a, "{s}/{s}/modules/all/{s}.lua", .{ dst, tree.rel_root, mod });
+    const published = if (fsx.statAt(fsx.cwd, live_mf, true)) |st| st.isReg() else |_| false;
+
+    if (!published) {
+        var pargs: std.ArrayList([]const u8) = .empty;
+        pargs.appendSlice(a, &.{ "promote", mod, "--to", dst }) catch oom();
+        pargs.appendSlice(a, promote_args.items) catch oom();
+        if (json_out) pargs.append(a, "--json") catch oom();
+        return closure.run(rc, pargs.items);
+    }
+    if (recipe_args.len == 0)
+        die("closure publish: {s} is already published in {s}; give the recipe after -- to rebuild it there", .{ mod, dst });
+
+    // EESSI-extend's project install selects the tree; eb-local checks that
+    // the install path it sets is inside it before eb-staged-rebuild runs.
+    var env = c.env.clone(a) catch oom();
+    for ([_][]const u8{ "EESSI_USER_INSTALL", "EESSI_SITE_INSTALL", "EESSI_CVMFS_INSTALL" }) |v| _ = env.swapRemove(v);
+    env.put("EESSI_PROJECT_INSTALL", dst) catch oom();
+    if (target) |t| env.put("EESSI_SOFTWARE_SUBDIR_OVERRIDE", t) catch oom();
+    var pc = c;
+    pc.env = &env;
+    pc.envp = envpOf(a, &env);
+    refuseOutsideCvmfs(pc, s);
+    var ext = extendEnvironment(pc, s);
+    defer ext.deinit();
+    const sel = extend.select(&ext.env) catch |e| switch (e) {
+        error.TooMany => {
+            cli.err("{s}", .{extend.tooMany(a, &ext.env) catch oom()});
+            return 3;
+        },
+    };
+    extend.apply(&ext.env);
+    for (shell_startup) |name| _ = ext.env.swapRemove(name);
+    ext.env.put(extend.staged_rebuild_var, "1") catch oom();
+    var rebuild: std.ArrayList([]const u8) = .empty;
+    rebuild.appendSlice(a, staged.items) catch oom();
+    rebuild.append(a, "--") catch oom();
+    rebuild.appendSlice(a, recipe_args) catch oom();
+    const argv = extend.commandLine(a, sel, s.extend_module.value, rebuild.items) catch oom();
+    const status = stop(runAttached(a, argv, envpOf(a, &ext.env)));
+    if (status != 0) return status;
+    const live_tree = str(a, "{s}/{s}", .{ dst, tree.rel_root });
+    if (json_out) {
+        const Doc = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-publish",
+            route: []const u8,
+            module: []const u8,
+            tree: []const u8,
+        };
+        jsonout.emit(a, Doc{ .route = @tagName(PublishRoute.@"staged-rebuild"), .module = mod, .tree = live_tree });
+    } else cli.out("rebuilt {s} in {s} with eb-staged-rebuild\n", .{ mod, live_tree });
+    return 0;
+}
+
+test "closure publish finds the tree that holds the module, for the target asked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-publish-test.");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    for ([_][]const u8{ "x86_64/amd/zen2", "x86_64/amd/zen4" }) |t| {
+        const dir = str(a, "{s}/versions/2026.06/software/linux/{s}/modules/all/eOn", .{ root, t });
+        try common.atomic.makedirs(dir);
+        try common.atomic.makedirs(str(a, "{s}/versions/2026.06/software/linux/{s}/software", .{ root, t }));
+        if (std.mem.endsWith(u8, t, "zen2")) {
+            const fd = try sys.openat(fsx.cwd, str(a, "{s}/3.7.1-foss-2026.1.lua", .{dir}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+            sys.close(fd);
+        }
+    }
+    const found = publishSourceTree(a, root, "eOn/3.7.1-foss-2026.1", null).?;
+    try std.testing.expectEqualStrings("x86_64/amd/zen2", found.target);
+    try std.testing.expectEqualStrings("versions/2026.06/software/linux/x86_64/amd/zen2", found.rel_root);
+    try std.testing.expect(publishSourceTree(a, root, "eOn/3.7.1-foss-2026.1", "x86_64/amd/zen4") == null);
+    try std.testing.expect(publishSourceTree(a, root, "eOn/9.9", null) == null);
 }
 
 fn cmdExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
@@ -10385,9 +11826,10 @@ fn explainExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
     const name = extend.variable(sel.mode);
     const val = ext.env.get(name).?;
     out.print(a, "# {s}={s} selects a {s} install; the process umask is {s}.\n", .{ name, qSingleLine(a, val), @tagName(sel.mode), sel.umask }) catch oom();
-    if (ext.exports.len > 0) {
+    if (ext.exports.len > 0 or ext.env.get("EB_LOCAL_PLAN_CHECK") != null) {
         out.appendSlice(a, "# The script gets these environment variables:\n") catch oom();
         for (ext.exports) |kv| out.print(a, "export {s}={s}\n", .{ kv[0], q(a, kv[1]) }) catch oom();
+        if (ext.env.get("EB_LOCAL_PLAN_CHECK")) |exe| out.print(a, "export EB_LOCAL_PLAN_CHECK={s}\n", .{q(a, exe)}) catch oom();
     }
     out.appendSlice(a, "# It runs in a clean bash (no profile, no rc file):\n#  ") catch oom();
     for (argv[0..4]) |x| out.print(a, " {s}", .{x}) catch oom();

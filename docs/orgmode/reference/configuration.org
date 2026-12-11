@@ -118,8 +118,12 @@ The site settings, =storage.*=, =build.site_toolchains= and =build.node_types=, 
 | =doctor.cvmfs_parallel=      | an integer from 0 to 8                                | =0=                                        | How many tasks =doctor --cvmfs= uses for a metadata read. =0= reads none. =--cvmfs-parallel= overrides it. The check itself stays off unless =--cvmfs= or =--cvmfs-parallel= is given. |
 | =doctor.mpi_transports=      | an array of =ofi= and =ucx=                           | =(none)=                                   | Transports =doctor --mpi= runs a two-rank hello for, inside an allocation. Site setting. A build does not read it and does not set an MPI transport. |
 | =env.shadows=                | =ignore=, =warn= or =fail=                            | =warn=                                     | What =env=, =dev= and =doctor= do when the selected prefix has a module that hides a copy of the same =NAME/VERSION= in a lower layer (the project prefix, the site tree or the EESSI base). =ignore= checks nothing, =warn= prints one line on stderr for =env= and =dev= and one line per module in =doctor=, and =fail= also makes =env= and =dev= print nothing and exit 1. A later change adds shadow records and switches the default to =fail= for shadows without one. =env --strict= is unrelated: it checks the EESSI init file. |
+| =forwarders.names=           | an array of =NAME=, =NAME/VERSION-PREFIX= or =NAME/VERSION= | =(none)=                      | The modules a site keeps forwarded. A build checks that each listed module the base provides has a forwarder before a consumer binds to the base path; =doctor= and =providers= report the same. An entry is a module name, or a name and a version part: =OpenSSL/3= covers =OpenSSL/3=, =OpenSSL/3.5.1= and =OpenSSL/3-GCCcore-15.2.0=, and not =OpenSSL/30=; see the =[forwarders]= section below. |
+| =forwarders.missing=         | =ignore=, =warn= or =fail=                            | =warn=                                     | What a build does when it depends on a listed module that the base provides for its CPU target and that has no forwarder in the selected prefix or below it. =ignore= adds no check and no =eb -D= run, =warn= prints the list on stderr and builds, and =fail= prints it and stops with status 2 before =eb= builds. =doctor= reports nothing under =ignore=. |
+| =forwarders.hook=            | =off= or =env=                                        | =off=                                      | Whether =env= and =dev= load the loader hook. =env= makes their lines end with =export LD_AUDIT== and =export EB_LOCAL_FORWARD_MAP==, naming the hook and the table that =eb-local forward-map --write= puts in the selected prefix; without those files the lines set neither and a warning names the command. =off= sets nothing. =doctor= checks the hook under =env=. |
 | =clean.trash=                | =auto=, =rtrash= or =none=                            | =auto=                                     | What =clean= and =uninstall= do with what they remove: =rtrash= moves it to the trash, =none= removes nothing without =--delete=, and =auto= is =rtrash= when rtrash is on =PATH=, else =none=. |
 | =clean.logs_older_than_days= | an integer from 0 to 99999                            | =30=                                       | The age, in whole days, past which =clean= removes a log.                                                                              |
+| =tools.eb_staged_rebuild=    | an absolute path                                      | =(eb-staged-rebuild on PATH)=              | The eb-staged-rebuild program that =adopt=, =takeover= and =giveback= run. |
 | =nimvault.program=           | an absolute path                                      | =(nimvault on PATH)=                       | The nimvault program that reads =nimvault:= secrets.                                                                                    |
 | =nimvault.vault=             | an absolute path, or one starting =~/=                | =(nimvault finds it)=                      | The vault nimvault reads, passed as =--vault=.                                                                                          |
 | =storage.mode=               | =auto= or =local=                                     | =auto=                                     | Select =local= workstation workspaces explicitly; =auto= selects them only when =sbatch= and a nonempty =SLURM_*= context are both absent. Site setting. |
@@ -138,10 +142,32 @@ The site settings, =storage.*=, =build.site_toolchains= and =build.node_types=, 
 | =[eessi]=                    | a table of =EESSI_*= names and strings                | =(none)=                                   | Variables for the EESSI module and its EasyBuild hooks, which =env=, =dev= and a build export before EESSI loads.                      |
 | =[secrets]=                  | a table of names and sources                          | =(none)=                                   | Where each secret's value comes from: =env:VARIABLE=, =file:PATH= or =nimvault:ENTRY=.                                                   |
 
-Forwarders have no setting. A build and =eb-local eb= read the symbolic links below the selected prefix, and nothing turns the run-path filter or the refusal of a linked install directory off; see [[file:cli.org][the command reference]].
+A forwarder itself has no setting: a build and =eb-local eb= read the symbolic links below the selected prefix, and nothing turns the run-path filter or the refusal of a linked install directory off; see [[file:cli.org][the command reference]]. =[forwarders]= lists the names a site expects to be forwarded.
 
 A module name starts with a letter or digit, and holds letters, digits, =.=, =_=, =+=, =-= and single slashes, with no slash at the end and no part =..=.
 An unknown key, a value of the wrong type, a key set twice and a value a setting does not take are each refused, naming the file and the line.
+
+** [forwarders]
+#+begin_src toml
+[forwarders]
+names = ["GSL", "OpenSSL/3", "zlib/1.3.1"]   # NAME, NAME/VERSION-PREFIX or NAME/VERSION
+missing = "fail"                              # ignore, warn or fail; warn when unset
+#+end_src
+
+The table is read from the site file, the user file and a profile, and a later layer replaces =names= and =missing= as it replaces any setting.
+An entry is =NAME=, which covers every version of the module; =NAME/VERSION=, which covers that version; or =NAME/PREFIX=, which covers each version that starts with PREFIX followed by =.= or =-=.
+=OpenSSL/3= covers =OpenSSL/3=, =OpenSSL/3.5.1= and =OpenSSL/3-GCCcore-15.2.0=; it does not cover =OpenSSL/30=.
+A name matches exactly, with its case.
+An entry holds letters, digits, =.=, =_=, =+= and =-= in the name, and in the version part after one =/=; the version part does not end in =.= or =-=.
+A malformed entry is refused when the files are read, naming the file and the line.
+=EB_LOCAL_FORWARDERS_NAMES= and =EB_LOCAL_FORWARDERS_MISSING= override the two keys; the first takes blanks between the entries, and empty, it empties the list.
+
+=hook= is about the consumers a link does not reach: a program that gets a forwarded library through a base-built library, whose own run path names the base directory, and a plugin loaded after one that is bound to the base.
+With =hook = "env"=, the last lines of =eb-local env= and =eb-local dev= put the loader hook in =LD_AUDIT=, so the dynamic loader of every process started from that shell sends a load from the base directory of a forwarded module to the forwarder.
+The value replaces an =LD_AUDIT= the shell had.
+There is no setting that links the hook into what a build produces: EasyBuild has no option that adds a linker flag for every easyblock, and its run-path wrappers take a filter and a list of directories only. A program gets the hook at link time with =-Wl,--depaudit==, which =eb-local forward-map --explain= prints with the path.
+=EB_LOCAL_FORWARDERS_HOOK= overrides the key.
+See [[file:../howto/reach-every-consumer-of-a-forwarded-module.org][Reach every consumer of a forwarded module]].
 
 ** [eessi]
 

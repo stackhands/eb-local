@@ -40,8 +40,21 @@ The base, under =/cvmfs=, has hundreds of modules and is not scanned. Its consum
 
 A forwarder is, in a local layer, a module =NAME/VERSION= that the read-only base stack also provides, with =software/NAME/VERSION= as a symbolic link to another provider tree: the base tree, or a hidden generation, =software/NAME/.VERSION.ID= in the same tree, that holds a locally patched build.
 The module file =modules/all/NAME/VERSION.lua= names the local path as its root.
-Another tool creates a forwarder and retargets it; eb-local reads them.
+Another tool, =eb-staged-rebuild=, creates a forwarder and retargets it; eb-local reads them and wraps three of that tool's commands; see [[*Commands][Commands]].
 =providers= shows one as =forwarder -> TARGET=, with =base=, =generation= or =other= for where the target lies.
+
+** Commands
+
+=eb-staged-rebuild= owns the link, the hidden generations and their journal. eb-local owns what that tool cannot know: which layer is selected, which CPU target the shell works for, where the base repository is, which module an easyconfig installs, and which trees bind to the name. Three commands join the two:
+
+| Command                 | Runs                       | What eb-local adds                                                                        |
+|-------------------------+----------------------------+-------------------------------------------------------------------------------------------|
+| =eb-local adopt=        | =eb-staged-rebuild forward= | The software and module trees of the layer, the base tree and module file, the base root as the trusted root, and the refusals that need to look at the layer and the base. |
+| =eb-local takeover=     | =eb-staged-rebuild run=     | The module the easyconfig installs, the check that it is a forwarder, the coverage line, and the build environment. |
+| =eb-local giveback=     | =eb-staged-rebuild forward= | The base tree as the target, and the coverage line and recorded end condition before the switch. |
+
+The coverage line comes first because a switch changes only what loads through the link. Trees that bound to the base copy directly keep running the old library until they are rebuilt, and the line counts them.
+[[file:../howto/take-a-base-module-over.org][Take a base module over]] runs the three in order.
 
 ** Why the local path gets recorded
 
@@ -92,6 +105,38 @@ It does not determine consumers that load the library as a plugin of another pro
 =doctor= warns for each bypassing tree and names the base path it recorded.
 It also warns for a forwarder with a missing target, and for a target that is neither the base nor a generation of the same tree: whoever can write the target decides what every consumer runs.
 It warns for a module file that is missing or names another root, and for a name forwarded in one CPU target tree of a prefix and not in another that has installs.
+
+** Consumers the link does not reach
+
+A switch of the link reaches a consumer whose files name the local path.
+Three kinds of consumer name the base path instead: a tree counted as binding to the base copy directly, a base-built library that the consumer loads and that brings the forwarded library in by its own run path, and a program of the base stack.
+eb-local has two more levels for them, and neither edits a file of a consumer.
+
+- The loader hook is an audit library for the dynamic loader. In each process that loads it, a load from the base directory of a forwarded module goes to the forwarder, whatever object asked for it. =eb-local forward-map= writes the hook and its table, and =forwarders.hook= makes =env= and =dev= set the variables.
+- The mount runs one command in a namespace where the target of each forwarder sits over the base directory, so every way of opening the base path gets the forwarder's files: =eb-local forward-exec=.
+
+Neither reaches code that was linked statically or built from headers, and a process that is already running keeps the files it mapped.
+[[file:../howto/reach-every-consumer-of-a-forwarded-module.org][Reach every consumer of a forwarded module]] says which level covers what, with the manual equivalent of each.
+
+** Names a site forwards
+
+A forwarder helps the consumers built after it exists.
+A consumer built the day before a module is adopted as a forwarder recorded the base path, and so did one built for a CPU target where nobody made the forwarder.
+Those bind to the base path for good, and nothing at build time says so.
+The order is therefore: adopt each name for each CPU target first, then build what depends on it.
+
+=[forwarders] names= states the site's list, as =NAME=, =NAME/VERSION-PREFIX= or =NAME/VERSION=; see the [[file:../reference/configuration.org][configuration reference]] for how an entry matches.
+=missing= says what to do when the list and the stack disagree.
+
+- A build and =eb-local eb= run =eb -D= with the arguments of the build and read the plan. A module the plan marks as present, that the base provides for this CPU target, that an entry covers and that has no forwarder in the selected prefix or a layer below it for that target, is a missing forwarder. With =fail= the build stops with status 2 and lists each module with the reason: a consumer built now would record the base path and never follow a take over. With =warn= the list goes to stderr and the build proceeds. With =ignore=, or with no names, no extra =eb -D= run happens; when the guard against a linked install directory needs the plan, the two checks share one run.
+- =doctor= looks at each CPU-target tree of the prefix that has installs. It warns for a listed module the base provides, that a tree of the prefix binds to by path and that has no forwarder; it notes an entry that matches nothing the base provides for that target, because a misspelt entry switches the policy off for that name.
+- =providers= tags the base copy of a listed module that has no forwarder in the layers shown with =[listed, not forwarded]=.
+
+The check has limits.
+It cannot change consumers that exist: a tree built before the forwarder keeps the base path until it is rebuilt, and =doctor= and =consumers= name those trees.
+It reads the plan, so a dependency that the plan does not list, such as a library a build fetches or vendors, is not seen.
+It does not determine plugin consumers, as the coverage line says.
+A forwarder in a layer above the selected one does not count, because a build in the selected layer does not see it.
 
 * Limits
 

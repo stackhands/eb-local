@@ -1,0 +1,125 @@
+#+title: Take a base module over for a fix and give it back
+
+Use this when EESSI provides a module, a consumer in your prefix loads it, and you need a patched copy of it without rebuilding the consumer.
+The steps wrap =eb-staged-rebuild=, which has to be on =PATH= or named by =tools.eb_staged_rebuild=; [[file:../explanation/providers-consumers-shadows.org][Providers, consumers and shadows]] says what each tool does.
+
+The commands below ran against a fixture: a base tree with =demo/1=, an empty user prefix, a stand-in for EasyBuild that writes a complete install, and a consumer =app/1.0= linked against =demo/1=.
+The fixture sits under =/home/alice/fixture=; the paths, the user name and the generated run identifiers in the output are the fixture's, written in place of the ones that run printed.
+All commands use the CPU target =x86_64/amd/zen4=, which the shell's =EESSI_SOFTWARE_SUBDIR= names; =--target= selects another.
+
+1. Adopt the module, before anything is installed under its name:
+
+#+begin_src bash
+eb-local adopt demo/1 --reason 'use the base demo until the fix is built' --end-condition 'base 1.1 ships the fix'
+#+end_src
+
+#+begin_example
+eb-staged-rebuild: forward forward-20261210T230000Z: adopt of /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1
+eb-staged-rebuild: swapped all/demo/1.lua (rename)
+eb-staged-rebuild: published module /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/modules/all/demo/1.lua
+eb-staged-rebuild: forwarded /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1 -> /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1
+#+end_example
+
+   =software/demo/1= in the user prefix is now a link to the base tree. =--project DIR= selects a project prefix instead.
+   =adopt= refuses when the base lacks the module, when the prefix has a real directory under that name, and when the name is a forwarder already; =--dry-run= prints what the other tool would do.
+
+2. Build the consumers in the prefix. A build that loads =demo/1= records the path through the link, so a later switch reaches it. Here =app/1.0= was linked that way.
+
+3. Read the coverage line before a switch:
+
+#+begin_src bash
+eb-local consumers demo/1
+#+end_src
+
+#+begin_example
+demo/1 [user] active, 2026-12-10 23:08 /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1  forwarder -> /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1 (base)
+  bound by path (1)
+    user    app/1.0  rpath 1, needed 1  /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0  via: scan
+demo/1 [base] 2026-12-10 23:08 /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1
+  no consumers
+Consumers are counted in: /home/alice/fixture/prefix. The base is not scanned.
+Coverage of /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1: 1 load it through the forwarder, 0 bind to the base copy directly (a rebuild follows a switch), 0 follow the name only, 0 have it compiled in. Consumers that load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first; this scan does not determine them.
+#+end_example
+
+   The last line counts the trees that load the module through the forwarder, those that bind to the base copy directly and need a rebuild, those that follow the name only, and those that have it compiled in.
+
+4. Take it over with your recipe. =takeover= finds the module the easyconfig installs, checks that it is a forwarder, prints the coverage line again, builds into a hidden generation and swaps the link. =--workstation= selects this machine's local disk for the build; arguments after =--= go to =eb-staged-rebuild run=:
+
+#+begin_src bash
+eb-local --workstation takeover demo-1.eb --run-id fix --end-condition 'base 1.1 ships the fix' -- --backend installpath
+#+end_src
+
+#+begin_example
+Coverage of /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1: 1 load it through the forwarder, 0 bind to the base copy directly (a rebuild follows a switch), 0 follow the name only, 0 have it compiled in. Consumers that load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first; this scan does not determine them.
+eb-local: what this runs: eb-local takeover demo-1.eb --run-id fix --end-condition 'base 1.1 ships the fix' -- --backend installpath --explain
+eb-local: 1 forwarded module(s): EASYBUILD_RPATH_FILTER=/lib.*,/usr.*,/home/alice/fixture/cvmfs/software\.eessi\.io/versions/2026\.06/software/linux/x86_64/amd/zen4/software/demo/1/.*
+eb-local: installing into /home/alice/fixture/prefix (user)
+eb-local: target x86_64/amd/zen4, build space /home/alice/fixture/tmp/eb-local-1000/work/eb-local.XXXXXXXX
+eb-staged-rebuild: module preflight: eb --dry-run demo-1.eb --rebuild
+eb-staged-rebuild: run fix backend installpath generation /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/.eb-staged-rebuild/generations/fix
+eb-staged-rebuild: running eb --installpath-software=/home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/.eb-staged-rebuild/generations/fix/software --installpath-modules=/home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/.eb-staged-rebuild/generations/fix/modules demo-1.eb --rebuild
+eb-staged-rebuild: swapped all/demo/1.lua (link-retarget)
+eb-staged-rebuild: published module all/demo/1.lua
+eb-staged-rebuild: run fix published 1 module(s)
+
+eb-local: done. To use the modules in a new shell or job:
+  eval "$(eb-local env)"
+#+end_example
+
+   The link now leads to the generation, and the consumer loads the patched library without a rebuild:
+
+#+begin_src bash
+ls -lA /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo
+#+end_src
+
+#+begin_example
+total 8
+drwx------ 1 alice alice  92 Dec 10 17:08 .1.fix
+lrwxrwxrwx 1 alice alice 128 Dec 10 17:08 1 -> /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/.1.fix
+#+end_example
+
+#+begin_src bash
+cat /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1/PAYLOAD
+#+end_src
+
+#+begin_example
+payload-local
+#+end_example
+
+5. Give it back when the base carries the fix. =giveback= prints the coverage line, then points the link at the base tree:
+
+#+begin_src bash
+eb-local giveback demo/1 --reason 'the fix is upstream'
+#+end_src
+
+#+begin_example
+Coverage of /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1: 1 load it through the forwarder, 0 bind to the base copy directly (a rebuild follows a switch), 0 follow the name only, 0 have it compiled in. Consumers that load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first; this scan does not determine them.
+eb-staged-rebuild: warning: the libraries of /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1 are the bytes recorded when /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1 was taken over (record fix); the base stack does not hold a new library yet; pass --expect-lib-change to refuse such a give back
+eb-staged-rebuild: forward forward-20261210T230000Z-2: give back of /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1
+eb-staged-rebuild: end condition recorded for this take over: base 1.1 ships the fix
+eb-staged-rebuild: swapped all/demo/1.lua (rename-over)
+eb-staged-rebuild: published module /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/modules/all/demo/1.lua
+eb-staged-rebuild: forwarded /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1 -> /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1; the link pointed at /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/.1.fix
+#+end_example
+
+   =--expect-lib-change= makes =eb-staged-rebuild= refuse a give back when the base library has not changed, which is the case in this fixture.
+
+#+begin_src bash
+ls -lA /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo
+#+end_src
+
+#+begin_example
+total 8
+drwx------ 1 alice alice  92 Dec 10 17:08 .1.fix
+lrwxrwxrwx 1 alice alice 140 Dec 10 17:08 1 -> /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1
+#+end_example
+
+#+begin_src bash
+cat /home/alice/fixture/prefix/versions/2026.06/software/linux/x86_64/amd/zen4/software/demo/1/PAYLOAD
+#+end_src
+
+#+begin_example
+payload-base
+#+end_example
+
+The generation =.1.fix= stays until =eb-staged-rebuild gc= removes it.

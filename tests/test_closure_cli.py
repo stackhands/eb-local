@@ -521,6 +521,38 @@ class ClosureCliTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("world-writable", bad.stderr)
 
+    def test_publish_promotes_first_and_asks_for_the_recipe_to_replace(self):
+        make_module(self.src_prefix, "ToolP", "2.0")
+        proj = self.root / "pub"
+        proj.mkdir()
+        os.chmod(proj, 0o2770)
+
+        first = self.run_eb(["closure", "publish", "ToolP/2.0", "--to", str(proj), "--json"])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        doc = json.loads(first.stdout.strip())
+        self.assertEqual(doc["kind"], "closure-promote")
+        self.assertEqual(doc["imported"], ["ToolP/2.0"])
+        live = proj / "versions" / EESSI_VER / "software" / "linux" / TARGET / "modules/all/ToolP/2.0.lua"
+        self.assertTrue(live.exists())
+
+        # Published already: a replacement is a rebuild, which needs the recipe.
+        again = self.run_eb(["closure", "publish", "ToolP/2.0", "--to", str(proj)])
+        self.assertEqual(again.returncode, 2)
+        self.assertIn("already published", again.stderr)
+        self.assertIn("give the recipe after --", again.stderr)
+
+        # A module the prefix does not hold, or a target it was not built for, is named.
+        missing = self.run_eb(["closure", "publish", "NoSuch/1.0", "--to", str(proj)])
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("NoSuch/1.0 is not installed under", missing.stderr)
+        other = self.run_eb(["closure", "publish", "ToolP/2.0", "--to", str(proj), "--target", "aarch64/neoverse_v1"])
+        self.assertEqual(other.returncode, 2)
+        self.assertIn("for aarch64/neoverse_v1", other.stderr)
+
+        helped = self.run_eb(["closure", "publish", "--help"])
+        self.assertEqual(helped.returncode, 0)
+        self.assertIn("eb-staged-rebuild", helped.stdout)
+
     def test_three_graph_resolution_restricted_sources_and_no_flags(self):
         # 1. Graph 2 (easybuild/*.eb) dependency edge when Lua modulefile omits depends_on!
         make_module(self.src_prefix, "EbDep", "1.0-GCCcore-15.2.0")

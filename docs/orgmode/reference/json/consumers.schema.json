@@ -144,6 +144,10 @@
                 },
                 "record_stale": {
                   "type": "boolean"
+                },
+                "covered_by_hook": {
+                  "type": "boolean",
+                  "description": "True for a bypass consumer when an active loader hook sends its loads from the base copy to the forwarder."
                 }
               }
             }
@@ -212,12 +216,36 @@
           "compiled_in": {
             "type": "integer"
           },
+          "covered_by_hook": {
+            "type": "integer",
+            "description": "How many of bind_base_directly an active loader hook covers."
+          },
           "not_determined": {
             "type": "string"
           }
         },
         "additionalProperties": false
       }
+    },
+    "hook": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "The loader hook that is active for processes started from this shell, by LD_AUDIT or by forwarders.hook; null when none is.",
+      "required": [
+        "library",
+        "active_by"
+      ],
+      "properties": {
+        "library": {
+          "type": "string"
+        },
+        "active_by": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false
