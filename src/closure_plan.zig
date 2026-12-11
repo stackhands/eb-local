@@ -1198,8 +1198,10 @@ fn scanModuleElfGraph(
         if (st.isDir()) try stack.append(a, .{ .abs = sw_abs, .rel = "" });
     } else |_| {}
 
-    const own_lib = try std.fs.path.join(a, &.{ sw_abs, "lib" });
-    const own_lib64 = try std.fs.path.join(a, &.{ sw_abs, "lib64" });
+    const own_dirs = [_][]const u8{
+        try std.fs.path.join(a, &.{ sw_abs, "lib" }),
+        try std.fs.path.join(a, &.{ sw_abs, "lib64" }),
+    };
 
     while (stack.pop()) |dir| {
         const dfd = fsx.openDir(fsx.cwd, dir.abs, false) catch continue;
@@ -1222,19 +1224,19 @@ fn scanModuleElfGraph(
             _ = linux.lseek(rf.fd, 0, linux.SEEK.SET);
             const elf = elfcheck.parse(a, rf.fd) catch continue;
 
-            var search_dirs: std.ArrayList([]const u8) = .empty;
-            try search_dirs.append(a, own_lib);
-            try search_dirs.append(a, own_lib64);
-
             const origin = std.fs.path.dirname(c_abs) orelse sw_abs;
-            for ([_]?[]const u8{ elf.runpath, elf.rpath }) |rp_opt| {
-                const rp = rp_opt orelse continue;
-                const expanded = elfcheck.expandOrigin(a, rp, origin) catch rp;
-                var parts = std.mem.splitScalar(u8, expanded, ':');
-                while (parts.next()) |raw_p| {
+            const tokens = elfcheck.tokensFor(elf.bits, elf.machine);
+            // Every entry of both run paths is an edge. The search for a
+            // needed library takes DT_RPATH only when the file has no
+            // DT_RUNPATH, as the loader does.
+            var lists: [2]?[]const []const u8 = .{ null, null };
+            for ([_]?[]const u8{ elf.runpath, elf.rpath }, &lists) |rp, *list| {
+                const entries = (try elfcheck.runPathDirs(a, rp, origin, tokens)) orelse continue;
+                var dirs: std.ArrayList([]const u8) = .empty;
+                for (entries) |raw_p| {
                     const p = std.mem.trim(u8, raw_p, " \t");
                     if (p.len == 0) continue;
-                    try search_dirs.append(a, p);
+                    try dirs.append(a, p);
                     if (std.mem.startsWith(u8, p, prefix)) {
                         if (extractModuleFromSoftwarePath(a, p, prefix)) |dep_mod| {
                             if (!std.mem.eql(u8, dep_mod, mod_id) and inst_set.contains(dep_mod) and !dep_seen.contains(dep_mod)) {
@@ -1258,19 +1260,20 @@ fn scanModuleElfGraph(
                         }
                     }
                 }
+                list.* = dirs.items;
             }
 
             // Classify DT_NEEDED entries not satisfied by closure/EESSI/core ABI as host warnings.
+            // The module's own library directories stand in for the loader's defaults.
+            const paths: elfcheck.SearchPaths = .{ .runpath = lists[0], .rpath = lists[1], .defaults = &own_dirs };
             for (elf.needed) |soname| {
                 if (isCoreAbiSoname(soname)) continue;
-                var found = false;
-                for (search_dirs.items) |sd| {
-                    const cand = std.fs.path.join(a, &.{ sd, soname }) catch continue;
-                    if (fsx.statAt(fsx.cwd, cand, true)) |_| {
-                        found = true;
-                        break;
-                    } else |_| {}
-                }
+                const found = if (std.mem.indexOfScalar(u8, soname, '/') != null) blk: {
+                    // A name with a slash is a path the loader opens as it is.
+                    const path = try elfcheck.expandOrigin(a, soname, origin);
+                    _ = fsx.statAt(fsx.cwd, path, true) catch break :blk false;
+                    break :blk true;
+                } else elfcheck.resolveNeeded(soname, paths, .any) != null;
                 if (!found and !host_seen.contains(soname)) {
                     const s_dup = try a.dupe(u8, soname);
                     try host_seen.put(s_dup, {});
@@ -1928,4 +1931,63 @@ test "extractModuleFromSoftwarePath parses local software paths" {
     try std.testing.expect(extractModuleFromSoftwarePath(arena.allocator(), "/opt/vendor/lib", pfx) == null);
     try std.testing.expect(isCoreAbiSoname("libc.so.6"));
     try std.testing.expect(!isCoreAbiSoname("libcuda.so.1"));
+}
+
+test "the ELF graph takes a needed library from DT_RPATH only when the file has no DT_RUNPATH" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const top = try fsx.mkdtemp(a, "/tmp", "eb-local-elfgraph-");
+    defer fsx.deleteTree(a, fsx.cwd, top) catch {};
+    const prefix = try std.fs.path.join(a, &.{ top, "prefix" });
+    const old_dir = try std.fs.path.join(a, &.{ top, "ext/old" });
+    const new_dir = try std.fs.path.join(a, &.{ top, "ext/new" });
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ old_dir, "libonly.so.1" }), .{});
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ new_dir, "libfar.so.1" }), .{});
+    const needed = [_][]const u8{ "libonly.so.1", "libfar.so.1", "libc.so.6" };
+    const both = try std.fs.path.join(a, &.{ prefix, "software/app/1.0" });
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ both, "bin/app" }), .{ .needed = &needed, .rpath = old_dir, .runpath = new_dir });
+    const legacy = try std.fs.path.join(a, &.{ prefix, "software/legacy/1.0" });
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ legacy, "bin/app" }), .{
+        .needed = &needed,
+        .rpath = try std.fmt.allocPrint(a, "{s}:{s}", .{ old_dir, new_dir }),
+    });
+    var inst = std.StringHashMap(void).init(a);
+
+    // DT_RUNPATH present: the loader ignores DT_RPATH, so the library only
+    // DT_RPATH reaches is a host library. Both entries stay external paths.
+    const with = try scanModuleElfGraph(a, prefix, "/cvmfs/software.eessi.io", "app/1.0", both, &inst);
+    try std.testing.expectEqual(@as(usize, 1), with.host_libs.len);
+    try std.testing.expectEqualStrings("libonly.so.1", with.host_libs[0].soname);
+    try std.testing.expectEqualStrings("bin/app", with.host_libs[0].file);
+    try std.testing.expectEqual(@as(usize, 2), with.externals.len);
+    try std.testing.expectEqualStrings(new_dir, with.externals[0].path);
+    try std.testing.expectEqualStrings(old_dir, with.externals[1].path);
+
+    // DT_RPATH alone reaches both.
+    const without = try scanModuleElfGraph(a, prefix, "/cvmfs/software.eessi.io", "legacy/1.0", legacy, &inst);
+    try std.testing.expectEqual(@as(usize, 0), without.host_libs.len);
+    try std.testing.expectEqual(@as(usize, 2), without.externals.len);
+}
+
+test "the ELF graph opens a needed library named with a slash as a path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const top = try fsx.mkdtemp(a, "/tmp", "eb-local-elfgraph-");
+    defer fsx.deleteTree(a, fsx.cwd, top) catch {};
+    const prefix = try std.fs.path.join(a, &.{ top, "prefix" });
+    const sw = try std.fs.path.join(a, &.{ prefix, "software/app/1.0" });
+    const abs = try std.fs.path.join(a, &.{ top, "ext/libabs.so.1" });
+    const gone = try std.fs.path.join(a, &.{ top, "ext/libgone.so.1" });
+    try elfcheck.writeFixture(a, abs, .{});
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ sw, "priv/libpriv.so.1" }), .{});
+    const needed = [_][]const u8{ abs, "$ORIGIN/../priv/libpriv.so.1", gone };
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ sw, "bin/app" }), .{ .needed = &needed });
+    var inst = std.StringHashMap(void).init(a);
+
+    // The two paths that exist are satisfied; the one that does not is named.
+    const scan = try scanModuleElfGraph(a, prefix, "/cvmfs/software.eessi.io", "app/1.0", sw, &inst);
+    try std.testing.expectEqual(@as(usize, 1), scan.host_libs.len);
+    try std.testing.expectEqualStrings(gone, scan.host_libs[0].soname);
 }
