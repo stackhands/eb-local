@@ -23,6 +23,21 @@ A program with its run paths needs no =LD_LIBRARY_PATH=, and setting one can mix
 The wrappers record =RPATH=, not =RUNPATH=: =LD_LIBRARY_PATH= overrides =RUNPATH=, and the loader does not use a program's =RUNPATH= for the dependencies of its libraries.
 =eb-local check= reports a file with =RUNPATH= as a problem, as it does a library found only through =LD_LIBRARY_PATH=.
 
+* How eb-local reads a run path
+
+=check=, =providers=, =consumers= and =closure plan= read the loader, the needed libraries and both run paths of a file with one reader, =elfinfo= from zig-common.
+It reads ELF32 and ELF64 in either byte order and finds the dynamic section through the program headers, as the loader does.
+
+The search for a needed library uses the order of ld.so(8).
+The loader reads =DT_RPATH= when the file has no =DT_RUNPATH=, then =LD_LIBRARY_PATH=, then =DT_RUNPATH=, then its own directories.
+A file linked with both tags is searched through =DT_RUNPATH=, and its =DT_RPATH= does nothing.
+=DT_RPATH= also serves the libraries a file loads, and theirs in turn. =DT_RUNPATH= serves the file's direct needs and stops there.
+That is why two commands differ on purpose.
+=check= knows the shell and the loader, so it searches every list.
+=consumers= records what the files say, so it searches the run path the loader would read and nothing else.
+
+Each entry is expanded before the search: =$ORIGIN= to the directory of the file, =$LIB= to =lib64= or =lib= by the class of the file, =$PLATFORM= to the platform string of the machine.
+
 * Compilers without a wrapper
 
 =clang=, =clang++=, =flang=, =flang-new= and =ld.lld= find their linker themselves, so an =ld= wrapper never sees what they link.

@@ -31,15 +31,30 @@ The order is deterministic: bindings by path sorted by =root=, then bindings by 
 
 | Kind       | How it is found                                                                                        | Count                    |
 |------------+--------------------------------------------------------------------------------------------------------+--------------------------|
-| =rpath=    | A =DT_RPATH= or =DT_RUNPATH= entry of an ELF file, with =$ORIGIN= expanded, lies in the provider.     | ELF files                |
-| =needed=   | A =DT_NEEDED= entry is a path into the provider, or a library found in an =rpath= directory of the provider. | ELF files         |
+| =rpath=    | A =DT_RPATH= or =DT_RUNPATH= entry of an ELF file, with =$ORIGIN=, =$LIB= and =$PLATFORM= expanded, lies in the provider. | ELF files |
+| =needed=   | A =DT_NEEDED= entry is a path into the provider, or a library the loader would take from a run-path directory of the provider. | ELF files |
 | =interp=   | The =PT_INTERP= path lies in the provider.                                                             | ELF files                |
 | =module=   | The installation's module file loads the provider by name (=depends_on= or =load=).                    | 1                        |
 | =declared= | The archived easyconfig under =easybuild/*.eb= lists it in =dependencies= or =builddependencies=, and no module load and no path shows the link: static linking, header-only use or vendoring cannot be seen in the ELF files. | 1 |
 | =shebang=  | A script's interpreter path lies in the provider.                                                      | scripts                  |
 | =text=     | Another text file of up to 1 MiB, or a symbolic link, names a path in the provider.                    | files and links          |
 
-A directory of =rpath= counts whether or not a library is taken from it, as the loader consults it.
+A directory of =rpath= counts whether or not a library is taken from it.
+Both =DT_RPATH= and =DT_RUNPATH= count, also in a file that has both, where the loader ignores =DT_RPATH=.
+
+The search for a =needed= library follows ld.so(8).
+A file with =DT_RUNPATH= is searched through =DT_RUNPATH= alone.
+A file without it is searched through =DT_RPATH=.
+The first directory that holds the name ends the search, and the library counts for the provider that directory lies in, if any.
+=LD_LIBRARY_PATH= and the loader's own directories are left out: the record describes the files, not a shell.
+
+=$LIB= expands to =lib64= for a 64-bit file and to =lib= for a 32-bit one.
+=$PLATFORM= expands to the platform string of this machine when the file is built for it, and otherwise to =x86_64=, =aarch64= or =i686= by the machine of the file.
+For any other machine =$PLATFORM= stays as text.
+
+The scan reads ELF32 and ELF64 files in either byte order, through the program headers, so a file with no section headers reads the same.
+A file the reader cannot parse adds nothing to the record.
+A record or a cache entry written by an earlier version keeps its counts until the tree changes.
 The installation's own directory, and its =easybuild/= directory, are not scanned for paths.
 A path counts as a provider when it has the form =.../software/linux/TARGET/software/NAME/VERSION=.
 
