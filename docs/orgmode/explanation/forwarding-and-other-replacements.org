@@ -45,7 +45,7 @@ A path inside a binary file cannot grow, and each tool answers that differently.
 | Forwarder | Checked on the two files, when a tree takes over the name |
 
 =eb-staged-rebuild= compares the libraries of the tree the link leaves with those of the tree it goes to: the sonames, the exported symbols, the sizes of data symbols and the version definitions.
-A tree whose libraries lack an exported symbol, change the size of a data symbol or lack a version definition of the current provider's is refused. =eb-staged-rebuild forward --allow-abi-change= turns each refusal into a warning, and the journal keeps the override and the findings. [[https://eb-staged-rebuild.rgoswami.me/][eb-staged-rebuild]] documents the check and its =abi= command.
+A tree whose libraries lack an exported symbol, change the size of a data symbol or lack a version definition of the current provider's is refused. =eb-staged-rebuild forward --allow-abi-change= turns each refusal into a warning, and the journal keeps the override and the findings. [[https://stackhands.github.io/eb-staged-rebuild/][eb-staged-rebuild]] documents the check and its =abi= command.
 The check reads the dynamic symbol table, not debug information, so it sees less than [[https://sourceware.org/libabigail/manual/abidiff.html][=abidiff=]] does with DWARF: a changed structure layout behind an unchanged symbol passes it.
 
 * What a forwarder does not do
