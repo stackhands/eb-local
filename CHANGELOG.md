@@ -2,6 +2,14 @@
 
 <!-- towncrier release notes start -->
 
+## 3.11.2 (2026-12-11)
+
+### Fixes
+
+- `providers`, `consumers` and `closure plan` read no hidden directory under `software/linux` as a CPU target. After a take over, the run's generation under `.eb-staged-rebuild` was listed as a second target of the module.
+- `providers`, `consumers` and `doctor` put a site CernVM-FS repository built on EESSI, such as one the build bot fills with `EESSI_CVMFS_REPO_OVERRIDE`, in the `site` layer, and read its trees from `MODULEPATH`. Its modules were in the `other` layer, and its forwarders and consumers were not counted unless named with `--prefix`.
+
+
 ## 3.11.1 (2026-12-11)
 
 ### Fixes

@@ -71,7 +71,7 @@ const Allocator = std.mem.Allocator;
 
 const tool = "eb-local";
 /// The version `eb-local --version` prints, and the release it is.
-pub const version = "3.11.1";
+pub const version = "3.11.2";
 
 const usage_text =
     \\eb-local: install and build software on top of EESSI 2026.06, into a

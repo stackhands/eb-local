@@ -755,7 +755,7 @@ test "version line is unchanged" {
     const root = try work(&fx, "version");
     const got = try fx.runCallerEnv(root, &.{"--version"}, &.{});
     try expectCode("version", got, 0);
-    const version_prefix = "eb-local 3.11.1 (" ++ @tagName(builtin.cpu.arch) ++ "-linux-musl";
+    const version_prefix = "eb-local 3.11.2 (" ++ @tagName(builtin.cpu.arch) ++ "-linux-musl";
     if (!std.mem.startsWith(u8, got.stdout, version_prefix)) {
         std.debug.print("version stdout:\n{s}\n", .{got.stdout});
         return error.TestExpectedEqual;
