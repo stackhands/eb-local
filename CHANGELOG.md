@@ -2,6 +2,29 @@
 
 <!-- towncrier release notes start -->
 
+## 3.11.0 (2026-12-10)
+
+### Features
+
+- Added `eb-local adopt`, `eb-local takeover` and `eb-local giveback`, which run `eb-staged-rebuild` with the paths of the selected layer and CPU target, refuse the cases that would leave a forwarder or a directory in a state the other tool cannot repair, and print the consumers coverage line before a switch. The setting `tools.eb_staged_rebuild` names the program.
+- `[forwarders]` in the site, user or project file lists the names a site keeps forwarded: `names`, each `NAME`, `NAME/VERSION-PREFIX` (the prefix ends at a `.` or `-` of the version, so `OpenSSL/3` covers `OpenSSL/3.5.1` and not `OpenSSL/30`) or `NAME/VERSION`, and `missing`, `ignore`, `warn` (the default) or `fail`. `EB_LOCAL_FORWARDERS_NAMES` and `EB_LOCAL_FORWARDERS_MISSING` override them. A build and `eb-local eb` read the plan of one `eb -D` run, shared with the linked-install guard. With `warn` or `fail` they report each listed module that is already installed, that the base provides for the CPU target and that has no forwarder in the selected prefix or below it. A consumer built now would record the base path and never follow a take over. `fail` stops with status 2 before `eb` builds. With `ignore` or no names no `eb -D` run is added, and `--explain` shows the policy. `doctor` warns for a listed module a tree of the prefix binds to without a forwarder, and notes an entry that matches nothing in the base for a CPU target. `providers` tags the base copy of a listed module with no forwarder `[listed, not forwarded]`, and `--json` carries `forward_policy`.
+- `eb-local closure publish MODULE --to PROJECT [-- RECIPE [eb options]]` puts a module into a shared project in one call: it promotes the verified build from your prefix when the project lacks the module, and otherwise rebuilds the recipe beside the live tree with `eb-staged-rebuild` under EESSI-extend's project install, which exchanges the trees.
+- `eb-local forward-exec [--share KEY | --no-share] [--target TARGET] -- COMMAND...` runs a command in a user and mount namespace where, for each forwarder of the selected prefix that points away from the base, the target is mounted read-only over the base directory, so a program that names the base path gets the forwarder's files. It reads the links under `software/*/*` and nothing else, and loads no module. Commands started with one share key on a node join one namespace: the key is `slurm-$SLURM_JOB_ID` or `pmix-$PMIX_NAMESPACE` when `--share` does not give one, so the ranks of an MPI job keep their shared-memory transport. `--no-share` gives the command a namespace of its own and warns once under an MPI launcher. `--explain` and `--dry-run` print the mounts and the equivalent `bwrap` and `unshare` commands. It exits with status 125 and says so where the kernel or the site does not allow user namespaces.
+- `eb-local forward-map` prints the table of the loader hook: a line `BASE_DIR<TAB>FORWARDER_DIR` for each forwarder of the selected prefix whose module the base also provides. `--write` puts the table and the hook, `libeb-local-forward.so`, under `PREFIX/.eb-local/forward/ARCH/` and prints the two `export` lines; `--explain` prints the rows, the variables and the linker flag `-Wl,--depaudit=` and writes nothing; `--json` reports the same. The hook is an `LD_AUDIT` library with no libc: it sends a load from the base directory of a forwarded module to the forwarder, so a program that reaches the library through a base-built library follows the link as well. It reads the table named by `EB_LOCAL_FORWARD_MAP`, else `forward.map` beside itself, and rewrites nothing when the table is malformed or too large. `[forwarders] hook = "env"`, or `EB_LOCAL_FORWARDERS_HOOK=env`, makes `env` and `dev` export `LD_AUDIT` and `EB_LOCAL_FORWARD_MAP`; the default, `off`, sets neither. `doctor` reports a hook that is missing or that the loader refuses, a table that is stale, malformed or missing, and `LD_AUDIT` with an empty table. `consumers` marks a tree that binds to the base copy `[covered by the loader hook]` when a hook is active, and `--json` carries `covered_by_hook` and `hook`. `adopt` rewrites a table that exists.
+
+### Fixes
+
+- Relocation pads a path with slashes from zig-common, and a padded path stays valid when a tool collapses repeated slashes.
+
+### Documentation
+
+- A how-to, "Reach every consumer of a forwarded module", sets out the three levels, the link, the loader hook and the mount, with what each covers, the manual equivalent of each and the limits. The explanation of providers, consumers and shadows links to it.
+
+### Miscellaneous
+
+- The forwarder checks of a build and of `eb-local eb` run in Zig. The script keeps one `eb -D` run and calls the hidden `eb-local __plan-check` with the plan, so the rule that matches a `[forwarders] names` entry to a module has one implementation, `config.forwardMatches`. The plan parser handles the `SUBDIR | NAME/VERSION` module column that hierarchical naming prints, and CRLF line ends. The messages are unchanged.
+
+
 ## 3.10.0 (2026-12-10)
 
 ### Features
