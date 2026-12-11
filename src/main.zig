@@ -188,6 +188,12 @@ const usage_text =
     \\  eb-local giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
     \\                                       point the forwarder at the base tree again, after the same
     \\                                       coverage line and the end condition recorded with the take over
+    \\  eb-local rebind NAME/VERSION [--only NAME/VERSION]... [--target TARGET] [--dry-run] [--json]
+    \\                                       rewrite the trees of the selected layer that recorded the base
+    \\                                       directory of the forwarded NAME/VERSION, so that their files
+    \\                                       name the forwarder and follow its next switch with no rebuild;
+    \\                                       --only restricts it to the trees named, --dry-run counts the
+    \\                                       files and changes nothing
     \\  eb-local forward-map [--write] [--target TARGET] [--explain] [--json]
     \\                                       the table of the loader hook for the selected layer: a line
     \\                                       BASE_DIR<TAB>FORWARDER_DIR for each forwarder that stands in
@@ -656,7 +662,7 @@ fn environmentPrelude(c: Ctx, s: config.Settings, p: Place, pure: bool, setup: [
     }
     // Last, after every module is loaded: the loader hook is then in the
     // processes started from the shell, not in the ones that set it up.
-    add(a, &out, hookEnvLines(c, s, p));
+    add(a, &out, hookEnvLines(c, s, p, pure));
     return out.items;
 }
 
@@ -7618,9 +7624,35 @@ fn hookCovers(table: ?*const forward_map.Table, f: providers.Forwarder) bool {
     return false;
 }
 
+/// The value `LD_AUDIT` gets: the hook first, then each auditor the shell
+/// already named, in its order and without a second copy of the hook. The
+/// loader takes a colon-separated list and asks the auditors in that order.
+fn auditValue(a: Allocator, lib: []const u8, current: ?[]const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, lib) catch oom();
+    var it = std.mem.tokenizeScalar(u8, current orelse "", ':');
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry, lib)) continue;
+        out.append(a, ':') catch oom();
+        out.appendSlice(a, entry) catch oom();
+    }
+    return out.items;
+}
+
+test "auditValue puts the hook first and keeps the auditors the shell named" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("/p/hook.so", auditValue(a, "/p/hook.so", null));
+    try std.testing.expectEqualStrings("/p/hook.so", auditValue(a, "/p/hook.so", "/p/hook.so"));
+    try std.testing.expectEqualStrings("/p/hook.so:/opt/spindle.so", auditValue(a, "/p/hook.so", "/opt/spindle.so"));
+    try std.testing.expectEqualStrings("/p/hook.so:/a.so:/b.so", auditValue(a, "/p/hook.so", "/a.so:/p/hook.so::/b.so"));
+}
+
 /// The lines `env` and `dev` add when `forwarders.hook` is `env`, or "" with
-/// the reason on standard error.
-fn hookEnvLines(c: Ctx, s: config.Settings, p: Place) []const u8 {
+/// the reason on standard error. `pure` drops the auditors the shell named,
+/// as the lines before these unset `LD_AUDIT`.
+fn hookEnvLines(c: Ctx, s: config.Settings, p: Place, pure: bool) []const u8 {
     if (s.forwarders_hook.value != .env) return "";
     const a = c.a;
     const files = hookFiles(c, p);
@@ -7634,7 +7666,8 @@ fn hookEnvLines(c: Ctx, s: config.Settings, p: Place) []const u8 {
     } else if (h.stale) {
         warn("{s} is not what the forwarders of {s} make; the hook follows the table until this runs: {s}", .{ files.map, p.prefix, hook_write });
     }
-    return str(a, "export LD_AUDIT={s}\nexport {s}={s}\n", .{ q(a, files.lib), forward_map.env_name, q(a, files.map) });
+    const audit = auditValue(a, files.lib, if (pure) null else c.env.get("LD_AUDIT"));
+    return str(a, "export LD_AUDIT={s}\nexport {s}={s}\n", .{ q(a, audit), forward_map.env_name, q(a, files.map) });
 }
 
 /// Write the hook and the table of `plan`. The hook is replaced only when
@@ -7936,6 +7969,8 @@ const ForwardOpts = struct {
     share: ?[]const u8 = null,
     /// `forward-exec --no-share`.
     no_share: bool = false,
+    /// `rebind --only NAME/VERSION`, each a consumer tree to rewrite.
+    only: []const []const u8 = &.{},
     /// Arguments after `--`, for the other tool; the command of `forward-exec`.
     extra: []const []const u8 = &.{},
 };
@@ -8290,6 +8325,158 @@ fn adoptAllListed(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts, p: Plac
     }
     refreshForwardMap(c, p);
     return status;
+}
+
+// ---- rebind ---------------------------------------------------------------
+
+/// One tree `rebind` looked at.
+const RebindTreeJson = struct {
+    module: []const u8,
+    root: []const u8,
+    /// `rebound`, `would-rebind`, `refused` or `failed`.
+    state: []const u8,
+    elf_files: usize,
+    text_files: usize,
+    symlinks: usize,
+    pycache_files: usize,
+    /// Why a tree was refused or failed; null otherwise.
+    reason: ?[]const u8,
+};
+const RebindReport = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "rebind",
+    module: []const u8,
+    target: []const u8,
+    forwarder: []const u8,
+    base: []const u8,
+    dry_run: bool,
+    trees: []const RebindTreeJson,
+};
+
+/// The options of the relocation `rebind` runs. The `easybuild` directory of
+/// a tree holds the log and the recipe of its build, which say what the build
+/// did, and stays as it is; `consumers` does not read it for paths either.
+const rebind_relocate: common.relocate.Options = .{
+    .mode = .elf_safe,
+    .drop_stale_pycache = true,
+    .allow_equal_len_slash_pad = true,
+    .skip_names = &.{"easybuild"},
+};
+
+/// Rewrite the trees of the selected prefix that bind to the base copy of a
+/// forwarded module, so that they name the forwarder: in each file the base
+/// directory becomes the live path, as a build after the forwarder existed
+/// would have recorded it.
+fn cmdRebind(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
+    const a = c.a;
+    const p = place(c, s);
+    const module = o.module orelse die("rebind takes NAME/VERSION", .{});
+    const target = forwardTarget(c, o.target);
+    const fp = forwardPlace(c, p, target);
+    const st = providerStackFor(c, p, &.{}, target);
+    switch (liveState(c, st, fp, module)) {
+        .forwarder => {},
+        .missing => die("{s} [{s}] in {s} is not a forwarder: {s} does not exist; nothing was changed.", .{ module, target, fp.prefix, fp.live(a, module) }),
+        .directory, .other => die("{s} [{s}] in {s} is not a forwarder: {s} is a real directory; nothing was changed.", .{ module, target, fp.prefix, fp.live(a, module) }),
+    }
+    const fwds = providers.listForwarders(a, st, target);
+    var found: ?providers.Forwarder = null;
+    for (fwds) |f| if (f.layer == fp.layer and std.mem.eql(u8, f.module, module) and std.mem.eql(u8, f.target, target)) {
+        found = f;
+    };
+    const f = found orelse die("{s} [{s}] has no forwarder in {s}; nothing was changed.", .{ module, target, fp.prefix });
+    const base = f.base_root orelse die("the base stack has no {s} for {s}, so no tree can bind to a base copy of it; nothing was changed.", .{ module, target });
+
+    // The prefix lock, as a build and uninstall take it: the trees are listed
+    // and rewritten under it, so no build installs into one meanwhile.
+    var prefix_lock: ?sys.fd_t = if (o.dry_run) null else acquirePrefixLock(c, p.prefix);
+    defer {
+        if (prefix_lock) |fd| storage.clearLockHolder(fd);
+        storage.releaseLockAfterError(&prefix_lock);
+    }
+    var unwritable: std.ArrayList([]const u8) = .empty;
+    const installed = providers.loadInstalled(a, st, target, true, &unwritable);
+    warnUnwritable(unwritable.items);
+    for (o.only) |want| {
+        var seen = false;
+        for (installed) |inst| if (std.mem.eql(u8, inst.module, want)) {
+            seen = true;
+        };
+        if (!seen) die("--only {s}: no such tree is installed for {s} in the layers this invocation knows; nothing was changed.", .{ want, target });
+    }
+
+    var rows: std.ArrayList(RebindTreeJson) = .empty;
+    var out: std.ArrayList(u8) = .empty;
+    var elsewhere: usize = 0;
+    var bad: usize = 0;
+    for (installed) |inst| {
+        if (!providers.bypasses(inst, f)) continue;
+        if (o.only.len > 0) {
+            var picked = false;
+            for (o.only) |want| if (std.mem.eql(u8, inst.module, want)) {
+                picked = true;
+            };
+            if (!picked) continue;
+        }
+        if (inst.layer != fp.layer or !isBelow(inst.root, fp.prefix)) {
+            elsewhere += 1;
+            warn("{s} at {s} binds to the base copy and is not in {s}; select its prefix to rebind it.", .{ inst.module, inst.root, fp.prefix });
+            continue;
+        }
+        var why: []const u8 = "";
+        const scan = common.relocate.scanTree(a, inst.root, base, rebind_relocate, &why) catch {
+            bad += 1;
+            rows.append(a, .{ .module = inst.module, .root = inst.root, .state = "failed", .elf_files = 0, .text_files = 0, .symlinks = 0, .pycache_files = 0, .reason = why }) catch oom();
+            out.print(a, "{s}  {s}\n  failed: {s}\n", .{ inst.module, inst.root, why }) catch oom();
+            continue;
+        };
+        var row: RebindTreeJson = .{ .module = inst.module, .root = inst.root, .state = "would-rebind", .elf_files = scan.elf_files, .text_files = scan.text_files, .symlinks = scan.symlinks, .pycache_files = scan.pycache_files, .reason = null };
+        const counts = str(a, "{d} ELF file(s), {d} other binary file(s), {d} text file(s), {d} link(s), {d} bytecode file(s) dropped", .{ scan.elf_files, scan.binary_files - scan.elf_files, scan.text_files, scan.symlinks, scan.pycache_files });
+        if (scan.has_binary_prefix_refs and f.link.len > base.len) {
+            bad += 1;
+            row.state = "refused";
+            row.reason = str(a, "the forwarder path is {d} byte(s) longer than the base path, and a path inside a binary file can only be replaced by one that is no longer; the loader hook (eb-local forward-map --write) or a rebuild reaches this tree", .{f.link.len - base.len});
+            out.print(a, "{s}  {s}\n  refused: {s}\n", .{ inst.module, inst.root, row.reason.? }) catch oom();
+        } else if (o.dry_run) {
+            out.print(a, "{s}  {s}\n  would rewrite {s}\n", .{ inst.module, inst.root, counts }) catch oom();
+        } else {
+            common.relocate.relocateTree(a, inst.root, base, f.link, rebind_relocate, &why) catch {
+                bad += 1;
+                row.state = "failed";
+                row.reason = str(a, "{s}. Files rewritten before this one name the forwarder and the others still name the base copy; both load a complete library, and a second run goes on from here", .{why});
+                out.print(a, "{s}  {s}\n  failed: {s}\n", .{ inst.module, inst.root, row.reason.? }) catch oom();
+                rows.append(a, row) catch oom();
+                continue;
+            };
+            row.state = "rebound";
+            const root = providers.providerRoot(inst.root);
+            if (root) |r| _ = providers.writeRecord(a, st, providers.treeOfRoot(r), inst.module, inst.target);
+            out.print(a, "{s}  {s}\n  rewrote {s}\n", .{ inst.module, inst.root, counts }) catch oom();
+        }
+        rows.append(a, row) catch oom();
+    }
+    if (g.json_out) {
+        jsonout.emit(a, RebindReport{ .module = module, .target = target, .forwarder = f.link, .base = base, .dry_run = o.dry_run, .trees = rows.items });
+        return if (bad > 0) 1 else 0;
+    }
+    if (rows.items.len == 0) {
+        out.print(a, "eb-local: no tree of {s} binds to the base copy of {s} [{s}] directly{s}; nothing to rebind.\n", .{ fp.prefix, module, target, if (elsewhere > 0) " (trees of other prefixes do, see above)" else "" }) catch oom();
+    } else {
+        var done: usize = 0;
+        for (rows.items) |r| if (std.mem.eql(u8, r.state, "rebound") or std.mem.eql(u8, r.state, "would-rebind")) {
+            done += 1;
+        };
+        out.print(a, "eb-local: {s} {d} of {d} tree(s) that bound to {s}: they name {s}, and follow the next switch of the forwarder. A process that is already running keeps the files it mapped.\n", .{ if (o.dry_run) "would rebind" else "rebound", done, rows.items.len, base, f.link }) catch oom();
+    }
+    if (!emit(out.items)) return 1;
+    return if (bad > 0) 1 else 0;
+}
+
+/// `path` is `dir` or lies below it.
+fn isBelow(path: []const u8, dir: []const u8) bool {
+    const d = std.mem.trimEnd(u8, dir, "/");
+    if (!std.mem.startsWith(u8, path, d)) return false;
+    return path.len == d.len or path[d.len] == '/';
 }
 
 fn cmdGiveback(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
@@ -10622,7 +10809,7 @@ fn cmdRestore(c: Ctx, s: config.Settings, modules: []const []const u8, dry_run: 
 
 // ---- entry ----------------------------------------------------------------
 
-const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure, providers, consumers, adopt, takeover, giveback, @"forward-map", @"forward-exec" };
+const Command = enum { build, eb, env, dev, leave, clean, config, profiles, uninstall, restore, site, @"rpath-wrappers", check, @"audit-isa", list, doctor, @"lmod-cache", modulerc, overlay, submit, closure, providers, consumers, adopt, takeover, giveback, rebind, @"forward-map", @"forward-exec" };
 
 /// The command a word names, other than the default build.
 fn subcommand(word: []const u8) ?Command {
@@ -10795,6 +10982,7 @@ fn runMain(init: std.process.Init) u8 {
     var list_missing = false;
     var prov: ProvOpts = .{};
     var fwd: ForwardOpts = .{};
+    var rebind_only: std.ArrayList([]const u8) = .empty;
     var fwd_extra: std.ArrayList([]const u8) = .empty;
     var fwd_passthrough = false;
     var overlay_action: []const u8 = "";
@@ -11260,6 +11448,27 @@ fn runMain(init: std.process.Init) u8 {
                     fwd.module = x;
                 }
             },
+            .rebind => {
+                if (std.mem.eql(u8, x, "--dry-run")) {
+                    fwd.dry_run = true;
+                } else if (std.mem.eql(u8, x, "--json")) {
+                    g.json_out = true;
+                } else if (std.mem.eql(u8, x, "--target") or joined(x, "--target") != null) {
+                    if (fwd.target != null) die("rebind takes one --target", .{});
+                    fwd.target = if (joined(x, "--target")) |v| v else value(args, &i, "--target");
+                } else if (std.mem.eql(u8, x, "--only") or joined(x, "--only") != null) {
+                    const v = if (joined(x, "--only")) |j| j else value(args, &i, "--only");
+                    if (!validForwardModule(v)) die("--only takes NAME/VERSION; got '{s}'", .{v});
+                    rebind_only.append(a, v) catch oom();
+                    fwd.only = rebind_only.items;
+                } else if (x.len > 0 and x[0] == '-') {
+                    die("rebind does not know '{s}'", .{x});
+                } else {
+                    if (!validForwardModule(x)) die("rebind takes NAME/VERSION; got '{s}'", .{x});
+                    if (fwd.module != null) die("rebind takes one NAME/VERSION", .{});
+                    fwd.module = x;
+                }
+            },
             .@"forward-map", .@"forward-exec" => {
                 if (std.mem.eql(u8, x, "--explain")) {
                     fwd.explain = true;
@@ -11457,6 +11666,7 @@ fn runMain(init: std.process.Init) u8 {
         },
         .adopt => cmdAdopt(c, s, g, fwd),
         .giveback => cmdGiveback(c, s, g, fwd),
+        .rebind => cmdRebind(c, s, g, fwd),
         .takeover => blk: {
             fwd.extra = fwd_extra.items;
             break :blk cmdTakeover(c, s, g, fwd);

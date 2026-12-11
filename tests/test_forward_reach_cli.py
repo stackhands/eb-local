@@ -183,6 +183,15 @@ class HookSetting(HookFixture):
         self.assertIn(f"export LD_AUDIT={lib}\n", self.run_tool("env").stdout)
         self.assertEqual(self.run_tool("config", "--get=forwarders.hook").stdout, "env\n")
 
+    def test_env_keeps_the_audit_libraries_the_shell_named_after_the_hook(self):
+        self.write()
+        lib, _ = self.files()
+        other = "/opt/tools/lib/libspy.so"
+        for had, want in ((other, f"{lib}:{other}"), (f"{other}:{lib}", f"{lib}:{other}"), (str(lib), str(lib))):
+            run = self.run_tool("env", EB_LOCAL_FORWARDERS_HOOK="env", LD_AUDIT=had)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(f"export LD_AUDIT={want}\n", run.stdout)
+
     def test_env_without_the_files_sets_nothing_and_names_the_command(self):
         run = self.run_tool("env", EB_LOCAL_FORWARDERS_HOOK="env")
         self.assertEqual(run.returncode, 0, run.stderr)

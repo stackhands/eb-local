@@ -97,7 +97,7 @@ The lines =eb-local env= prints, in order:
 4. set each =[eessi]= variable;
 5. load the EESSI module; let eessi-arch-guard, when it is on =PATH=, move it to the CPU target the guard selects; and load the EESSI-extend module when the prefix exists;
 6. with =build.site_toolchains=, set =EESSI_SITE_TOP_LEVEL_TOOLCHAINS_<EESSI version>=, with =_= for each =.= of the version, to the toolchains as JSON: =[{"name": "intel", "version": "2026.1"}]=;
-7. with =forwarders.hook= =env= and the files of =eb-local forward-map --write= in the prefix, set =LD_AUDIT= to the loader hook, =<prefix>/.eb-local/forward/<architecture>/libeb-local-forward.so=, and =EB_LOCAL_FORWARD_MAP= to =forward.map= beside it. An =LD_AUDIT= the shell had is replaced.
+7. with =forwarders.hook= =env= and the files of =eb-local forward-map --write= in the prefix, set =LD_AUDIT= to the loader hook, =<prefix>/.eb-local/forward/<architecture>/libeb-local-forward.so=, and =EB_LOCAL_FORWARD_MAP= to =forward.map= beside it. The audit libraries the shell had in =LD_AUDIT= stay after the hook, separated by colons; with =--pure= the hook is set alone.
 
 The modules set variables of their own.
 

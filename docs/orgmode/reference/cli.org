@@ -28,6 +28,7 @@ eb-local [OPTION]... adopt NAME/VERSION [--reason TEXT] [--end-condition TEXT] [
 eb-local [OPTION]... adopt --all-listed [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
 eb-local [OPTION]... takeover EASYCONFIG.eb [--end-condition TEXT] [--run-id ID] [--dry-run] [--explain] [-- ARG...]
 eb-local [OPTION]... giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
+eb-local [OPTION]... rebind NAME/VERSION [--only NAME/VERSION]... [--target TARGET] [--dry-run] [--json]
 eb-local [OPTION]... forward-map [--write] [--target TARGET] [--explain] [--json]
 eb-local [OPTION]... forward-exec [--target TARGET] [--share KEY | --no-share] [--dry-run] [--explain] [--] COMMAND [ARGUMENT...]
 eb-local [OPTION]... doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
@@ -172,6 +173,12 @@ directory you own.
   eb-local giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
                                        point the forwarder at the base tree again, after the same
                                        coverage line and the end condition recorded with the take over
+  eb-local rebind NAME/VERSION [--only NAME/VERSION]... [--target TARGET] [--dry-run] [--json]
+                                       rewrite the trees of the selected layer that recorded the base
+                                       directory of the forwarded NAME/VERSION, so that their files
+                                       name the forwarder and follow its next switch with no rebuild;
+                                       --only restricts it to the trees named, --dry-run counts the
+                                       files and changes nothing
   eb-local forward-map [--write] [--target TARGET] [--explain] [--json]
                                        the table of the loader hook for the selected layer: a line
                                        BASE_DIR<TAB>FORWARDER_DIR for each forwarder that stands in
@@ -923,6 +930,23 @@ Point the forwarder of =NAME/VERSION= at the base tree again, with =eb-staged-re
 | =--dry-run=             | Pass =--dry-run= on.                                                                             |
 | =--explain=             | Print the command line. Run nothing.                                                             |
 | =--json=                | Pass =--json= on; the coverage and end-condition lines go to standard error.                     |
+
+** rebind
+
+Rewrite the trees of the selected layer (=--project DIR=, else the user prefix) that bind to the base copy of the forwarded =NAME/VERSION= directly: the trees =consumers= lists as =bypasses the forwarder=. In each file of such a tree the base directory of the module becomes the live path, =software/NAME/VERSION= in the layer, at a path component boundary. The tree then names what a build after the forwarder existed would have recorded, loads the library through the link, and follows a take over or a give back with no rebuild.
+
+A text file and a symbolic link take a path of any length. In an ELF file and any other binary file the string keeps its length: a shorter path is padded with =/= after its first one, which the kernel reads as one, so no offset in the file moves. When the live path is longer than the base path, a tree with the base path in a binary file is refused, and nothing in it changes; the loader hook of =forward-map= or a rebuild reaches such a tree. A file is replaced by a rename, with its mode, owner and times kept, and a read-only directory is opened for the rename and closed again. Python bytecode that names the base path is removed, and Python writes it again. The =easybuild= directory of a tree, with the log and the recipe of its build, is left as it is.
+
+The run holds the lock of the prefix, as a build and =uninstall= do, so no build installs into a tree while it is rewritten; =--dry-run= takes no lock. The binding record of each rewritten tree is written again, so =consumers= counts it as loading through the forwarder. A process that is already running keeps the files it mapped. It refuses when =NAME/VERSION= is not a forwarder in the layer, and when the base has no copy. A tree of another prefix that binds to the base copy is named on standard error and left alone.
+
+The status is 0 when every tree was rewritten or none needed it, 1 when a tree was refused or failed, and 2 for a usage error. A tree that fails part way keeps the files already rewritten: they name the forwarder, the rest name the base copy, both load a complete library, and a second run goes on.
+
+| Option                 | Meaning                                                                                              |
+|------------------------+------------------------------------------------------------------------------------------------------|
+| =--only NAME/VERSION=  | Rewrite this tree only; repeatable.                                                                  |
+| =--target TARGET=      | The CPU target.                                                                                      |
+| =--dry-run=            | Count the files of each tree that name the base directory. Change nothing.                           |
+| =--json=               | One line of JSON with =schema_version= 1 and =kind= =rebind=: =module=, =target=, =forwarder=, =base=, =dry_run= and =trees=, each with =module=, =root=, =state= (=rebound=, =would-rebind=, =refused= or =failed=), the file counts and =reason=. The schema is [[file:json/rebind.schema.json][rebind.schema.json]]. |
 
 ** forward-map
 
