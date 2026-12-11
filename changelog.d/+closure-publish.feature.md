@@ -1,0 +1,1 @@
+`eb-local closure publish MODULE --to PROJECT [-- RECIPE [eb options]]` puts a module into a shared project in one call: it promotes the verified build from your prefix when the project lacks the module, and otherwise rebuilds the recipe beside the live tree with `eb-staged-rebuild` under EESSI-extend's project install, which exchanges the trees.

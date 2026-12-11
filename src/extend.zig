@@ -313,10 +313,19 @@ const script_after_tail =
     \\  fi
     \\fi
     \\trap - INT
+    \\# eb-local closure publish replaces a published module: the same checked
+    \\# install path, with eb-staged-rebuild building beside the live tree.
+    \\if [ -n "${EB_LOCAL_STAGED_REBUILD-}" ]; then
+    \\  unset EB_LOCAL_STAGED_REBUILD
+    \\  exec eb-staged-rebuild run --software "$installpath/software" --modules "$installpath/modules" "$@"
+    \\fi
     \\exec eb "$@"
 ;
 
 const script_after = script_after_head ++ forwarder_guard ++ script_after_tail;
+
+/// Set by eb-local closure publish only; removed from the caller's environment.
+pub const staged_rebuild_var = "EB_LOCAL_STAGED_REBUILD";
 
 /// `$1` is the umask, `$2` is the mode, and the rest are eb's arguments.
 /// EESSI's init is not safe under `nounset`. The compat-layer `ld` goes on
@@ -994,4 +1003,34 @@ test "a trailing or repeated slash in an install variable matches Lmod's normali
     try r.env.put("EESSI_PROJECT_INSTALL", try std.fmt.allocPrint(a, "{s}//", .{proj}));
     try r.env.put("FAKE_INSTALLPATH", try std.fmt.allocPrint(a, "{s}/versions/2026.06/software/linux/x86_64/amd/zen4/", .{proj}));
     try ok(try r.launch(&.{}));
+}
+
+test "a staged rebuild runs eb-staged-rebuild on the checked project tree instead of eb" {
+    var r = try Run.init();
+    defer r.deinit();
+    try r.fake("2026.06", null);
+    try r.write("bin/eb-staged-rebuild",
+        \\#!/bin/sh
+        \\printf 'staged:'
+        \\printf ' %s' "$@"
+        \\printf '\n'
+        \\printf 'left:%s\n' "${EB_LOCAL_STAGED_REBUILD-unset}"
+        \\
+    , 0o755);
+    const a = r.arena.allocator();
+    const proj = try std.fs.path.join(a, &.{ r.root, "project" });
+    try r.env.put("EESSI_PROJECT_INSTALL", proj);
+    try r.env.put(staged_rebuild_var, "1");
+    const out = try r.launch(&.{ "--verify", "--", "eOn-3.7.1.eb", "--robot" });
+    try ok(out);
+    const tree = try std.fmt.allocPrint(a, "{s}/versions/2026.06/software/linux/x86_64/amd/zen4", .{proj});
+    const want = try std.fmt.allocPrint(a, "staged: run --software {s}/software --modules {s}/modules --verify -- eOn-3.7.1.eb --robot\n", .{ tree, tree });
+    try testing.expect(std.mem.indexOf(u8, out.stdout, want) != null);
+    try testing.expect(std.mem.indexOf(u8, out.stdout, "left:unset\n") != null);
+
+    // Without the variable the same launcher runs eb.
+    _ = r.env.swapRemove(staged_rebuild_var);
+    const plain = try r.launch(&.{});
+    try ok(plain);
+    try testing.expect(std.mem.indexOf(u8, plain.stdout, "staged:") == null);
 }
