@@ -164,7 +164,7 @@ A malformed entry is refused when the files are read, naming the file and the li
 
 =hook= is about the consumers a link does not reach: a program that gets a forwarded library through a base-built library, whose own run path names the base directory, and a plugin loaded after one that is bound to the base.
 With =hook = "env"=, the last lines of =eb-local env= and =eb-local dev= put the loader hook in =LD_AUDIT=, so the dynamic loader of every process started from that shell sends a load from the base directory of a forwarded module to the forwarder.
-The value replaces an =LD_AUDIT= the shell had.
+The hook goes first, and the audit libraries the shell had in =LD_AUDIT= stay after it, separated by colons; =dev --pure= sets the hook alone.
 There is no setting that links the hook into what a build produces: EasyBuild has no option that adds a linker flag for every easyblock, and its run-path wrappers take a filter and a list of directories only. A program gets the hook at link time with =-Wl,--depaudit==, which =eb-local forward-map --explain= prints with the path.
 =EB_LOCAL_FORWARDERS_HOOK= overrides the key.
 See [[file:../howto/reach-every-consumer-of-a-forwarded-module.org][Reach every consumer of a forwarded module]].

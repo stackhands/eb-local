@@ -1,0 +1,1 @@
+A closure import and `closure publish` rewrite a prefix that follows an option directly, as in `-L/prefix/lib` and `-I/prefix/include`, so the pkg-config files, libtool archives and `*-config` scripts of a relocated tree name the new prefix in their flags. zig-common 0.18.1 carries the fix.

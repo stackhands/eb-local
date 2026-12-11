@@ -3,15 +3,16 @@
 Use this when a forwarder points at your copy of a base module and some program still runs the base copy.
 [[file:take-a-base-module-over.org][Take a base module over]] sets the forwarder up; [[file:../explanation/providers-consumers-shadows.org][Providers, consumers and shadows]] says why a consumer can miss it.
 
-There are three levels, and each reaches what the one before it does not:
+There are four levels, and each reaches what the one before it does not:
 
 | Level       | What it changes                                                          | Reaches                                                                                      | Does not reach                                                    |
 |-------------+--------------------------------------------------------------------------+----------------------------------------------------------------------------------------------+-------------------------------------------------------------------|
 | Link        | =software/NAME/VERSION= in your prefix is a link                         | Consumers built in your prefix, whose run path names the local path                          | Anything that names the base path                                 |
+| Rebind      | The files of a tree of your prefix name the forwarder in place of the base directory | A tree of your prefix that recorded the base path, in every shell and job, with nothing set | A tree where the local path is longer than the base path; base-built libraries and programs |
 | Loader hook | An audit library in each process sends a load from the base directory to the forwarder | A tree that recorded the base path; a library that comes in through a base-built library; plugins | Programs that open the base path themselves; setuid programs      |
 | Mount       | In a namespace, the forwarder's target sits over the base directory      | Every open of the base path, by programs of the base stack too                               | Processes outside the namespace                                   |
 
-None of the three reaches code that was linked statically or built from the module's headers: that code is inside the consumer and a rebuild is the way to change it.
+None of the four reaches code that was linked statically or built from the module's headers: that code is inside the consumer and a rebuild is the way to change it.
 A process that is already running keeps the files it mapped.
 
 The commands below ran against a fixture under =/home/alice/fixture=: the base has =val/1.0= and =mid/1.0=, and =libmid.so.1= of the base has a run path into the base =val/1.0=.
@@ -55,7 +56,20 @@ The paths and the user name in the output are the fixture's, written in place of
    7fded7a6f000-7fded7a70000 r-xp 00001000 00:22 38560933                   /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0/lib/libval.so.1
    #+end_example
 
-2. Write the loader hook and its table into the prefix:
+2. Rewrite the trees of your prefix that recorded the base path. =tool/1.0= is one:
+
+   #+begin_src bash
+   eb-local rebind val/1.0 --dry-run
+   eb-local rebind val/1.0
+   #+end_src
+
+   =--dry-run= counts the files of each tree that name the base directory, and the second command rewrites them, each by a rename: the base directory becomes =software/val/1.0= of the prefix.
+   The tree then loads the library through the link in every shell and job, with nothing set, and follows the next take over or give back.
+   A path inside a binary file keeps its length, so a tree is refused when the local path is longer than the base path; the next level reaches it.
+   =app/1.0= is not touched: none of its files names =val/1.0=.
+   The steps below ran without this one, so their output still shows =tool/1.0= bound to the base copy, and what the other levels do for it.
+
+3. Write the loader hook and its table into the prefix:
 
    #+begin_src bash
    eb-local forward-map --write
@@ -72,7 +86,7 @@ The paths and the user name in the output are the fixture's, written in place of
    =eb-local forward-map= alone prints it, and =--write --explain= prints what would be written, the two variables and the linker flag, and writes nothing.
    =--target= restricts the table to one CPU target; =--project DIR= selects a project prefix.
 
-3. Run the program with the hook in =LD_AUDIT=. Without =EB_LOCAL_FORWARD_MAP= the hook reads =forward.map= beside itself:
+4. Run the program with the hook in =LD_AUDIT=. Without =EB_LOCAL_FORWARD_MAP= the hook reads =forward.map= beside itself:
 
    #+begin_src bash
    LD_AUDIT=/home/alice/fixture/user/.eb-local/forward/x86_64/libeb-local-forward.so /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
@@ -88,7 +102,7 @@ The paths and the user name in the output are the fixture's, written in place of
    The path goes through the link, so a later =takeover= or =giveback= needs no new table.
    A new forwarder does: =adopt= rewrites a table that exists, and =eb-local forward-map --write= does it by hand.
 
-4. To have every shell of the prefix set the variables, put this in the user, project or site file:
+5. To have every shell of the prefix set the variables, put this in the user, project or site file:
 
 #+begin_src toml
 [forwarders]
@@ -112,9 +126,9 @@ hook = "env"
    The loader hook covers the 1 that bind to the base copy directly: in a process that loads the hook, their loads from the base directory go to the forwarder and follow a switch without a rebuild.
    #+end_example
 
-   The default, =off=, sets nothing. An =LD_AUDIT= the shell had is replaced.
+   The default, =off=, sets nothing. An =LD_AUDIT= the shell had stays, after the hook: the loader takes a colon-separated list, so another audit library keeps working. =dev --pure= unsets the variable first and sets the hook alone.
 
-5. For a program that opens the base path itself, or a program of the base stack, use the mount:
+6. For a program that opens the base path itself, or a program of the base stack, use the mount:
 
    #+begin_src bash
    eb-local forward-exec --dry-run -- /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
@@ -145,7 +159,7 @@ hook = "env"
    A forwarder that points at the base needs no mount, and with none to make the command runs as it is.
    The mount is read-only, the command keeps its user, its directory and its environment, and its exit status is the command's.
 
-6. In a job, put =forward-exec= in front of each task:
+7. In a job, put =forward-exec= in front of each task:
 
 #+begin_src bash
 srun eb-local forward-exec -- app

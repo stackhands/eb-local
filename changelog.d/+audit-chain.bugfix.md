@@ -1,0 +1,1 @@
+With `forwarders.hook = "env"`, `eb-local env` and `eb-local dev` put the loader hook first in `LD_AUDIT` and keep the audit libraries the shell already named after it. They used to replace the value, which switched another audit library off.
