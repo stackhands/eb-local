@@ -156,6 +156,21 @@ srun eb-local forward-exec -- app
    =--share KEY= names the group, and =--no-share= gives a task a namespace of its own.
    Start-up reads the links under =software/*/*= of the prefix and nothing else: it loads no module and does not start EESSI.
 
+* Against a real EESSI stack
+
+The same three levels, with eb-local 3.11.1, on EESSI 2026.06 for =x86_64/amd/zen5=.
+The forwarder is =SQLite/3.51.1-GCCcore-15.2.0= in a user prefix, pointing at a copy of the base tree, and the program is the base =python3= of =Python/3.14.2-GCCcore-15.2.0=.
+That program starts through the compatibility layer's loader, =compat/linux/x86_64/lib64/ld-linux-x86-64.so.2= (glibc 2.43), and carries the base path of SQLite in its run path, so the link alone does not reach it.
+
+| Run                                  | =libsqlite3.so.3.51.1= mapped from                      |
+|--------------------------------------+---------------------------------------------------------|
+| no hook                              | the base tree                                           |
+| =LD_AUDIT= set to the hook           | the generation, through the forwarder                   |
+| hook, link pointed back at the base  | the base tree, with the same table                      |
+| =forward-exec=                       | the base path, with the generation's inode over it      |
+
+The hook loads under the compatibility layer's loader as under the host's, and the mount binds over a path below =/cvmfs=.
+
 * Which level for which program
 
 - A program built in your prefix: the link. Nothing to do.
