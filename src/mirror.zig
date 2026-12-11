@@ -901,11 +901,34 @@ fn writeText(path: [*:0]const u8, text: []const u8) linux.E {
 }
 
 /// A namespace step that failed, and the errno it failed with.
-const Failure = struct {
+pub const Failure = struct {
     step: []const u8,
     path: []const u8 = "",
     errno: linux.E,
+
+    /// The step that failed is the one that makes the user namespace: this
+    /// kernel or site does not let an unprivileged user create one.
+    pub fn namespaceRefused(f: Failure) bool {
+        return std.mem.eql(u8, f.step, "unshare") or std.mem.startsWith(u8, f.path, "/proc/self/");
+    }
 };
+
+/// One read-only bind mount: the tree at `source` over the directory `target`.
+pub const BindOver = struct { target: []const u8, source: []const u8 };
+
+/// Enter a user and mount namespace of this process's own and bind each
+/// `source` read-only over its `target`, a directory that exists. The root
+/// stays the host's, so every other path is what it was. Null when every
+/// mount is in place.
+pub fn enterBound(a: Allocator, binds: []const BindOver) ?Failure {
+    if (enterNamespace(a)) |f| return f;
+    for (binds) |b| {
+        const rc = linux.mount(cstr(a, b.source), cstr(a, b.target), null, linux.MS.BIND | linux.MS.REC, 0);
+        if (linux.errno(rc) != .SUCCESS) return fail("bind", b.target, linux.errno(rc));
+        if (remountTree(a, b.target)) |f| return f;
+    }
+    return null;
+}
 
 fn fail(step: []const u8, path: []const u8, e: linux.E) Failure {
     return .{ .step = step, .path = path, .errno = e };
@@ -1014,7 +1037,7 @@ fn enterNamespace(a: Allocator) ?Failure {
 
 fn report(f: Failure) u8 {
     err("exec: {s}{s}{s}: {s}", .{ f.step, if (f.path.len > 0) " " else "", f.path, sys.describeErrno(f.errno) });
-    if (std.mem.eql(u8, f.step, "unshare") or std.mem.startsWith(u8, f.path, "/proc/self/"))
+    if (f.namespaceRefused())
         err("exec: this kernel or site does not let an unprivileged user create a user namespace", .{});
     return status_failed;
 }

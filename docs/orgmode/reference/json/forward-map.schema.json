@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local forward-map --json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "prefix",
+    "target",
+    "hook",
+    "map",
+    "written",
+    "state",
+    "hook_present",
+    "hook_current",
+    "rows",
+    "skipped",
+    "environment",
+    "linker_flag",
+    "setting"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "kind": {
+      "const": "forward-map"
+    },
+    "prefix": {
+      "type": "string"
+    },
+    "target": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The CPU target the table is restricted to; null for every CPU-target tree of the prefix."
+    },
+    "hook": {
+      "type": "string",
+      "description": "Where --write puts the loader hook."
+    },
+    "map": {
+      "type": "string",
+      "description": "Where --write puts the table."
+    },
+    "written": {
+      "type": "boolean"
+    },
+    "state": {
+      "enum": [
+        "missing",
+        "current",
+        "stale",
+        "malformed"
+      ],
+      "description": "The table on disk against the forwarders on disk."
+    },
+    "hook_present": {
+      "type": "boolean"
+    },
+    "hook_current": {
+      "type": "boolean",
+      "description": "The hook on disk is the one this eb-local carries."
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "module",
+          "target",
+          "base",
+          "forwarder"
+        ],
+        "properties": {
+          "module": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "forwarder": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The forwarders left out of the table, each with the reason."
+    },
+    "environment": {
+      "type": "object",
+      "required": [
+        "LD_AUDIT",
+        "EB_LOCAL_FORWARD_MAP"
+      ],
+      "properties": {
+        "LD_AUDIT": {
+          "type": "string"
+        },
+        "EB_LOCAL_FORWARD_MAP": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "linker_flag": {
+      "type": "string"
+    },
+    "setting": {
+      "enum": [
+        "off",
+        "env"
+      ],
+      "description": "forwarders.hook."
+    }
+  },
+  "additionalProperties": false
+}

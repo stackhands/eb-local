@@ -28,6 +28,8 @@ eb-local [OPTION]... adopt NAME/VERSION [--reason TEXT] [--end-condition TEXT] [
 eb-local [OPTION]... adopt --all-listed [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
 eb-local [OPTION]... takeover EASYCONFIG.eb [--end-condition TEXT] [--run-id ID] [--dry-run] [--explain] [-- ARG...]
 eb-local [OPTION]... giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
+eb-local [OPTION]... forward-map [--write] [--target TARGET] [--explain] [--json]
+eb-local [OPTION]... forward-exec [--target TARGET] [--share KEY | --no-share] [--dry-run] [--explain] [--] COMMAND [ARGUMENT...]
 eb-local [OPTION]... doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
 eb-local lmod-cache --modulepath DIR[:DIR] --cache-dir DIR --timestamp FILE [--spider CMD] [--verify]
 eb-local lmod-cache --prefix DIR [--eessi-version VER] [--update-cmd CMD] [--dry-run]
@@ -170,6 +172,20 @@ directory you own.
   eb-local giveback NAME/VERSION [--reason TEXT] [--expect-lib-change] [--target TARGET] [--dry-run] [--explain] [--json]
                                        point the forwarder at the base tree again, after the same
                                        coverage line and the end condition recorded with the take over
+  eb-local forward-map [--write] [--target TARGET] [--explain] [--json]
+                                       the table of the loader hook for the selected layer: a line
+                                       BASE_DIR<TAB>FORWARDER_DIR for each forwarder that stands in
+                                       front of a base copy. With the hook in LD_AUDIT, a load that
+                                       a base-built library or plugin makes from the base directory
+                                       goes to the forwarder. --write puts the hook and the table in
+                                       the layer; --explain prints the variables and the linker flag
+  eb-local forward-exec [--target TARGET] [--share KEY | --no-share] [--dry-run] [--explain] [--] COMMAND [ARGUMENT...]
+                                       run COMMAND in a user and mount namespace where each forwarder
+                                       of the selected layer that points away from the base has its
+                                       target bound read-only over the base directory, so programs of
+                                       the base stack map it too. Tasks of one Slurm job or PMIx
+                                       namespace on a node share one namespace; --share names another
+                                       key. --dry-run and --explain print the bwrap and unshare lines
   eb-local doctor [--json] [--strict] [--workspace PATH] [--cvmfs] [--cvmfs-parallel N] [--mpi] [--profiling] [--cpu-target TARGET]
                                        what in this shell, node or configuration would
                                        stop a build or a module load; changes nothing;
@@ -826,6 +842,7 @@ The kinds are those of the [[file:bindings.org][bindings record]]. A tree has on
 A name binding counts for the active provider of the consumer's CPU target only.
 =bypasses the forwarder= holds a tree in the forwarder's CPU target, in its layer or one above, that binds by path to the base copy a forwarder covers and does not load it through the link. The first run-path directory that holds a soname decides which provider the file loads from, so a base entry after a link entry that holds the same soname is no bypass. A tree that names both and has no =needed= to tell them apart counts as following the link.
 When =NAME/VERSION= has a forwarder, the last line is a coverage summary: the number of trees that load it through the forwarder, that bind to the base copy directly (a rebuild follows a switch), that follow the name only, and that have it compiled in, and a fixed sentence that consumers which load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first and are not determined by the scan. A tree counts once.
+When a loader hook of the selected prefix is active (=LD_AUDIT= in the shell names it, or =forwarders.hook= is =env=) and its table has the row for the forwarder, each tree under =bypasses the forwarder= ends with =[covered by the loader hook]=, and a line after the coverage summary gives their number: in a process that loads the hook, their loads from the base directory go to the forwarder. See =forward-map=.
 Prefixes are read as for =providers=; trees without a record, or whose record is stale, are scanned and cached. Each line ends with =via:= and where the bindings came from, with =(record stale)= when a record no longer matches the tree.
 When =NAME/VERSION= has several providers and =--provider= is absent, each is reported in turn.
 A provider that bindings still name, and whose tree is gone, is reported as such.
@@ -836,7 +853,7 @@ A provider that bindings still name, and whose tree is gone, is reported as such
 | =--provider DIR=  | Report only this provider: its =.../software/NAME/VERSION= directory.                          |
 | =--kind KIND=     | Only consumers with a binding of that kind: =rpath=, =needed=, =interp=, =module=, =declared=, =shebang= or =text=. |
 | =--prefix DIR=    | Read another prefix, after the selected one. It repeats.                                        |
-| =--json=          | One line of JSON with =schema_version= 1 and =kind= =consumers=: for each provider its =root=, =layer=, =target=, =active=, =present=, =mtime=, =identity=, =forwarder= (as in =providers=) and the =consumers=, each with =group= (=bypass=, =path=, =name= or =built_in=), =label=, =kinds=, =source= (=file=, =cache= or =scan=) and =record_stale=; and =coverage=, one object for each forwarder with =link=, =target=, =through_forwarder=, =bind_base_directly=, =follow_name=, =compiled_in= and =not_determined=; see [[file:json/consumers.schema.json][consumers.schema.json]]. |
+| =--json=          | One line of JSON with =schema_version= 1 and =kind= =consumers=: for each provider its =root=, =layer=, =target=, =active=, =present=, =mtime=, =identity=, =forwarder= (as in =providers=) and the =consumers=, each with =group= (=bypass=, =path=, =name= or =built_in=), =label=, =kinds=, =source= (=file=, =cache= or =scan=) and =record_stale=; and =coverage=, one object for each forwarder with =link=, =target=, =through_forwarder=, =bind_base_directly=, =follow_name=, =compiled_in=, =covered_by_hook= and =not_determined=; and =hook=, null or the active loader hook with =library= and =active_by=. Each consumer also has =covered_by_hook=; see [[file:json/consumers.schema.json][consumers.schema.json]]. |
 
 Exit status is 0 with consumers or without. A usage error exits 2.
 
@@ -886,6 +903,37 @@ Point the forwarder of =NAME/VERSION= at the base tree again, with =eb-staged-re
 | =--explain=             | Print the command line. Run nothing.                                                             |
 | =--json=                | Pass =--json= on; the coverage and end-condition lines go to standard error.                     |
 
+** forward-map
+
+Print the table of the loader hook for the selected layer (=--project DIR=, else the user prefix): a line =BASE_DIR<TAB>FORWARDER_DIR= for each forwarder that stands in front of a base copy, after a header line and, with =--target=, a line that names the CPU target. Without =--target= the table covers every CPU-target tree of the prefix; no CPU detection runs. A forwarder whose name the base lacks, and one whose path holds a tab or a line break, is left out and named on standard error.
+
+The loader hook is an rtld-audit library, =libeb-local-forward.so=, that eb-local carries. In a process that loads it, each path the dynamic loader is about to try that lies at or below a =BASE_DIR= is tried below its =FORWARDER_DIR= instead, at a path component boundary. A library that a base-built library asks for through its own run path, and a plugin loaded after one bound to the base, then come from the forwarder, and follow the link when it is retargeted. The hook reads the table once per process, from the file =EB_LOCAL_FORWARD_MAP= names or, when that is unset, from =forward.map= in its own directory. A table that is missing, malformed, or past 256 rows or 65536 bytes is an empty table: the hook then changes no path. A set-user-ID program gets an empty table.
+
+=--write= puts the hook at =PREFIX/.eb-local/forward/ARCH/libeb-local-forward.so= and the table at =forward.map= beside it, each by a rename, and prints the two variables. =eb-local adopt= writes an existing table again after it adds a forwarder. =forwarders.hook = "env"= makes =eb-local env= and =eb-local dev= export the variables; see [[file:configuration.org][The configuration files]].
+
+| Option            | Meaning                                                                                                    |
+|-------------------+------------------------------------------------------------------------------------------------------------|
+| =--write=         | Write the hook and the table into the layer, and print how to load them.                                   |
+| =--target TARGET= | Restrict the table to one CPU target. The table records it, and =doctor= checks it for that target.         |
+| =--explain=       | Print the rows, the paths, the state of the files, =forwarders.hook=, the two =export= lines and the linker flag =-Wl,--depaudit==. Write nothing. |
+| =--json=          | One line of JSON with =schema_version= 1 and =kind= =forward-map=: =prefix=, =target=, =hook=, =map=, =written=, =state= (=missing=, =current=, =stale= or =malformed=), =hook_present=, =hook_current=, =rows=, =skipped=, =environment=, =linker_flag= and =setting=; see [[file:json/forward-map.schema.json][forward-map.schema.json]]. |
+
+** forward-exec
+
+Run =COMMAND= in a user and mount namespace where, for each forwarder of the selected layer that does not point at its base tree, the directory the link leads to is bound read-only over the base directory. Every process in the namespace then maps the target's files under the base path, programs of the base stack included. A forwarder that points at the base needs no mount, and with no mount to make the command runs as it is. Nothing on the host changes, and no privilege is needed beyond unprivileged user namespaces; where the kernel or the site refuses those, =forward-exec= says so and exits 125.
+
+It reads the configuration, lists the =software/*/*= links of the prefix and reads the module file of each forwarder; it loads no module and runs no EESSI script, so it can be the wrapper of each task: =srun eb-local forward-exec -- app=. A namespace made around =srun= does not reach the tasks.
+
+Processes in separate user namespaces cannot open each other's =/proc= files, and an MPI library then loses its shared-memory transport between the ranks of a node. So the tasks that start with one share key on one node use one namespace: the first makes it, and the others join it with setns(2) through any member that is still running. The key is =--share KEY=, else =slurm-= and =SLURM_JOB_ID=, else =pmix-= and =PMIX_NAMESPACE=; with none of them each call gets a namespace of its own. The state file is =KEY@NODE.ns= in =eb-local-forward= below =XDG_RUNTIME_DIR= when that directory exists, else in =/dev/shm/eb-local-forward-UID=, else below =TMPDIR=. It records the digest of the mounts, so a task that starts after a link was retargeted makes a new namespace. No process holds a namespace open: the kernel frees it with its last member, and a later call removes the state files whose members are gone.
+
+| Option            | Meaning                                                                                              |
+|-------------------+------------------------------------------------------------------------------------------------------|
+| =--target TARGET= | Mount for the forwarders of one CPU target only. The default is every CPU-target tree of the prefix. |
+| =--share KEY=     | The key under which tasks on one node share a namespace: letters, digits, =.=, =_= and =-=.          |
+| =--no-share=      | A namespace for this call alone. With an MPI launcher's variables set, it warns once.                |
+| =--dry-run=       | Print the mounts and the equivalent =bwrap= and =unshare= commands. Run nothing.                     |
+| =--explain=       | The same as =--dry-run=.                                                                             |
+
 ** doctor
 
 Print one line for each check of what would stop a build, =eb-local eb= or a module load, each starting =ok=, =info=, =warn= or =FAIL=, then a line that says whether anything stops a build.
@@ -895,6 +943,7 @@ With =--cpu-target TARGET=, it also reports whether this machine can present tha
 It reports the file-system type, whether the storage is node-local or shared, free bytes and inodes, a =noexec= mount, and whether the effective =XDG_CACHE_HOME= (or =$HOME/.cache= when unset) is inside the workspace.
 It names each module of the selected prefix that hides the same =NAME/VERSION= in a lower layer, with a =warn= line, and says when the lower copy is newer than the shadowing one; see =env.shadows=.
 It warns for each forwarder of the selected prefix whose target is missing, whose target is neither the base repository nor a generation of the same tree (whoever can write the target decides what every consumer runs), or whose module file is missing or names a root other than the live path; for a name forwarded in one CPU target tree of the prefix and not in another target tree that has installs; and for each installed tree that bypasses a forwarder, naming the base path it recorded.
+When =forwarders.hook= is =env=, or =LD_AUDIT= names the loader hook of the prefix, it warns when the hook is missing or the dynamic loader cannot load it (one run of =true= with the hook in =LD_AUDIT=), when its table is missing, malformed or stale against the forwarders on disk, and when =LD_AUDIT= loads the hook and the table is empty; a sound hook is an =ok= line with the number of rows. A hook that is written and that nothing loads is an =info= line.
 For each entry of =forwarders.names= and each CPU-target tree of the prefix that has installs, it warns when the base provides a matching module that a tree of the prefix binds to by path and that has no forwarder in the prefix or below it, and gives a =info= line for an entry that matches no module the base provides for that target, because a misspelt entry switches the policy off for that name. With =forwarders.missing= =ignore= it reports neither.
 The check does not create a build workspace and never starts a build.
 It names an entry of =PERL5LIB=, =PYTHONPATH=, =R_LIBS*=, =JULIA_LOAD_PATH=, =JULIA_DEPOT_PATH=, =NODE_PATH=, =CMAKE_PREFIX_PATH= or =PKG_CONFIG_PATH=, and a compiler-wrapper variable (=CC=, =CXX=, =FC=, =F77=, =F90=, =F95=, =CPP=, the =OMPI_=, =MPICH_= and =I_MPI_= forms, =RUSTC_WRAPPER=, =CARGO_BUILD_RUSTC_WRAPPER=, =RUSTC_WORKSPACE_WRAPPER=, =CARGO_TARGET_*_LINKER=, =R_MAKEVARS_USER=, =R_MAKEVARS_SITE=, =CCACHE_*=, =SCCACHE_*= and =CMAKE_*_COMPILER_LAUNCHER=), that resolves outside the approved prefixes. =RUSTFLAGS= and =CARGO_TARGET_*_RUSTFLAGS= are flag strings, not paths, so they are not named.

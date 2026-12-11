@@ -1,0 +1,252 @@
+#+title: Reach every consumer of a forwarded module
+
+Use this when a forwarder points at your copy of a base module and some program still runs the base copy.
+[[file:take-a-base-module-over.org][Take a base module over]] sets the forwarder up; [[file:../explanation/providers-consumers-shadows.org][Providers, consumers and shadows]] says why a consumer can miss it.
+
+There are three levels, and each reaches what the one before it does not:
+
+| Level       | What it changes                                                          | Reaches                                                                                      | Does not reach                                                    |
+|-------------+--------------------------------------------------------------------------+----------------------------------------------------------------------------------------------+-------------------------------------------------------------------|
+| Link        | =software/NAME/VERSION= in your prefix is a link                         | Consumers built in your prefix, whose run path names the local path                          | Anything that names the base path                                 |
+| Loader hook | An audit library in each process sends a load from the base directory to the forwarder | A tree that recorded the base path; a library that comes in through a base-built library; plugins | Programs that open the base path themselves; setuid programs      |
+| Mount       | In a namespace, the forwarder's target sits over the base directory      | Every open of the base path, by programs of the base stack too                               | Processes outside the namespace                                   |
+
+None of the three reaches code that was linked statically or built from the module's headers: that code is inside the consumer and a rebuild is the way to change it.
+A process that is already running keeps the files it mapped.
+
+The commands below ran against a fixture under =/home/alice/fixture=: the base has =val/1.0= and =mid/1.0=, and =libmid.so.1= of the base has a run path into the base =val/1.0=.
+The user prefix forwards =val/1.0= to a generation, =.1.0.g1=, and has =app/1.0=, whose program loads =libmid.so.1= and prints the value its =libval.so.1= returns: =1= from the base copy, =2= from the generation.
+=tool/1.0= in the prefix was built before the forwarder existed and recorded the base path.
+The paths and the user name in the output are the fixture's, written in place of the ones that run printed.
+
+* Before you start
+
+- A forwarder in the selected prefix: =eb-local forwarders= lists them.
+- For the loader hook: a glibc system. The hook is for dynamically linked programs.
+- For the mount: a kernel and a site that let an unprivileged user create a user namespace.
+
+* Steps
+
+1. See what the link leaves out:
+
+   #+begin_src bash
+   eb-local consumers val/1.0
+   #+end_src
+
+   #+begin_example
+   val/1.0 [user] active, 2026-12-10 23:48 /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0  forwarder -> /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/.1.0.g1 (generation)
+     no consumers
+   val/1.0 [base] 2026-12-10 23:48 /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0
+     bypasses the forwarder (1)
+       user    tool/1.0  rpath 1, needed 1  /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/tool/1.0  via: scan
+   Consumers are counted in: /home/alice/fixture/user. The base is not scanned.
+   Coverage of /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0: 0 load it through the forwarder, 1 bind to the base copy directly (a rebuild follows a switch), 0 follow the name only, 0 have it compiled in. Consumers that load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first; this scan does not determine them.
+   #+end_example
+
+   =tool/1.0= binds to the base copy directly.
+   =app/1.0= is not listed at all: no file of it names =val/1.0=. It gets the library through =libmid.so.1= of the base, and runs the base copy:
+
+   #+begin_src bash
+   /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
+   #+end_src
+
+   #+begin_example
+   val 1
+   7fded7a6f000-7fded7a70000 r-xp 00001000 00:22 38560933                   /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0/lib/libval.so.1
+   #+end_example
+
+2. Write the loader hook and its table into the prefix:
+
+   #+begin_src bash
+   eb-local forward-map --write
+   #+end_src
+
+   #+begin_example
+   eb-local: wrote the loader hook /home/alice/fixture/user/.eb-local/forward/x86_64/libeb-local-forward.so and its table of 1 row(s), /home/alice/fixture/user/.eb-local/forward/x86_64/forward.map.
+   eb-local: to load it in a shell or a job, set both variables, or set forwarders.hook to env and use eb-local env:
+     export LD_AUDIT=/home/alice/fixture/user/.eb-local/forward/x86_64/libeb-local-forward.so
+     export EB_LOCAL_FORWARD_MAP=/home/alice/fixture/user/.eb-local/forward/x86_64/forward.map
+   #+end_example
+
+   The table has one line for each forwarder whose module the base also has, the base directory, a tab and the forwarder.
+   =eb-local forward-map= alone prints it, and =--write --explain= prints what would be written, the two variables and the linker flag, and writes nothing.
+   =--target= restricts the table to one CPU target; =--project DIR= selects a project prefix.
+
+3. Run the program with the hook in =LD_AUDIT=. Without =EB_LOCAL_FORWARD_MAP= the hook reads =forward.map= beside itself:
+
+   #+begin_src bash
+   LD_AUDIT=/home/alice/fixture/user/.eb-local/forward/x86_64/libeb-local-forward.so /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
+   #+end_src
+
+   #+begin_example
+   val 2
+   7f167ae9b000-7f167ae9c000 r-xp 00001000 00:22 38560940                   /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/.1.0.g1/lib/libval.so.1
+   #+end_example
+
+   The loader asked for =libval.so.1= in the base directory, and the hook answered with the path through the forwarder.
+   The line keeps the name the loader was asked for; the inode before it, =38560940=, is the generation's file, where the first run had the base's, =38560933=.
+   The path goes through the link, so a later =takeover= or =giveback= needs no new table.
+   A new forwarder does: =adopt= rewrites a table that exists, and =eb-local forward-map --write= does it by hand.
+
+4. To have every shell of the prefix set the variables, put this in the user, project or site file:
+
+#+begin_src toml
+[forwarders]
+hook = "env"
+#+end_src
+
+   =eval "$(eb-local env)"= and =eval "$(eb-local dev)"= then end with the two =export= lines, and =consumers= counts what the hook covers:
+
+   #+begin_src bash
+   eb-local consumers val/1.0
+   #+end_src
+
+   #+begin_example
+   val/1.0 [user] active, 2026-12-10 23:48 /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0  forwarder -> /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/.1.0.g1 (generation)
+     no consumers
+   val/1.0 [base] 2026-12-10 23:48 /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0
+     bypasses the forwarder (1)
+       user    tool/1.0  rpath 1, needed 1  /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/tool/1.0  via: cache  [covered by the loader hook]
+   Consumers are counted in: /home/alice/fixture/user. The base is not scanned.
+   Coverage of /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0: 0 load it through the forwarder, 1 bind to the base copy directly (a rebuild follows a switch), 0 follow the name only, 0 have it compiled in. Consumers that load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first; this scan does not determine them.
+   The loader hook covers the 1 that bind to the base copy directly: in a process that loads the hook, their loads from the base directory go to the forwarder and follow a switch without a rebuild.
+   #+end_example
+
+   The default, =off=, sets nothing. An =LD_AUDIT= the shell had is replaced.
+
+5. For a program that opens the base path itself, or a program of the base stack, use the mount:
+
+   #+begin_src bash
+   eb-local forward-exec --dry-run -- /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
+   #+end_src
+
+   #+begin_example
+   # eb-local forward-exec --dry-run: what it would run. Nothing was run.
+   # 1 forwarder(s) of /home/alice/fixture/user, for every CPU target, point away from the base. Each target is bound read-only over the base directory, in a user and mount namespace:
+   # val/1.0 [x86_64/amd/zen4]: /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/.1.0.g1 over /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0
+   # This task gets a namespace of its own: no share key (--share KEY, SLURM_JOB_ID or PMIX_NAMESPACE).
+   # The same mounts with bubblewrap, a namespace per call:
+   bwrap --dev-bind / / --ro-bind /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/.1.0.g1 /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0 -- /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
+   # The same with util-linux, a namespace per call; the mounts stay writable where the target is:
+   unshare --user --map-root-user --mount sh -c 'mount --bind "$1" "$2" && shift 2 && exec "$@"' sh /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/.1.0.g1 /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0 /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
+   #+end_example
+
+   Without =--dry-run= the command runs in the namespace:
+
+   #+begin_src bash
+   eb-local forward-exec -- /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
+   #+end_src
+
+   #+begin_example
+   val 2
+   7f6362ab7000-7f6362ab8000 r-xp 00001000 00:22 38560940                   /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0/lib/libval.so.1
+   #+end_example
+
+   A forwarder that points at the base needs no mount, and with none to make the command runs as it is.
+   The mount is read-only, the command keeps its user, its directory and its environment, and its exit status is the command's.
+
+6. In a job, put =forward-exec= in front of each task:
+
+#+begin_src bash
+srun eb-local forward-exec -- app
+#+end_src
+
+   The tasks of one job on a node join one namespace.
+   The first task makes it; the others find it through a state file, =slurm-JOBID@NODE.ns=, in =$XDG_RUNTIME_DIR/eb-local-forward= or, without that directory, =/dev/shm/eb-local-forward-UID=.
+   =--share KEY= names the group, and =--no-share= gives a task a namespace of its own.
+   Start-up reads the links under =software/*/*= of the prefix and nothing else: it loads no module and does not start EESSI.
+
+* Which level for which program
+
+- A program built in your prefix: the link. Nothing to do.
+- A program of your prefix that reaches the library through a base-built library, a Python extension or another plugin: the loader hook.
+- An MPI program: the loader hook. It needs no namespace, so the ranks of a node keep their shared-memory transport whatever starts them.
+- A program of the base stack, or one that opens files of the module by the base path, such as data files or helper programs: the mount.
+
+The mount and MPI: processes in separate user namespaces may not open each other's files under =/proc/PID=, and the shared-memory transport of an MPI library does that between the ranks of a node.
+With a namespace for each rank, UCX refuses the transport with =mm_posix.c: UCX ERROR open(file_name=/proc/PID/fd/N) failed: Permission denied=.
+=forward-exec= puts the ranks it starts under one key in one namespace, which is why the key defaults to the job.
+A rank started outside =forward-exec=, or under another key, is in another namespace and has the limit.
+=--no-share= warns once when the environment is an MPI launcher's.
+
+* The same by hand
+
+Each level is ordinary Linux, and eb-local is not needed to use it.
+
+- The link: =ln -s TARGET PREFIX/.../software/NAME/VERSION=, with a module file of that name. =eb-local adopt= does both and keeps a record.
+- The loader hook, in the environment: the two lines =forward-map --write= prints.
+
+#+begin_src bash
+export LD_AUDIT=/home/alice/fixture/user/.eb-local/forward/x86_64/libeb-local-forward.so
+export EB_LOCAL_FORWARD_MAP=/home/alice/fixture/user/.eb-local/forward/x86_64/forward.map
+#+end_src
+
+  =EB_LOCAL_FORWARD_MAP= is optional: without it the hook reads =forward.map= beside itself.
+- The loader hook, linked into one program: add =-Wl,--depaudit=/home/alice/fixture/user/.eb-local/forward/x86_64/libeb-local-forward.so= to the link of the executable. The program then loads the hook with no variable set.
+  eb-local has no setting that adds the flag to every build: EasyBuild has no option that passes a linker flag to every easyblock.
+- The mount, with =bwrap= or =unshare=, as =forward-exec --dry-run= prints them:
+
+  #+begin_src bash
+  bwrap --dev-bind / / --ro-bind /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/.1.0.g1 /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0 -- /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
+  #+end_src
+
+  #+begin_example
+  val 2
+  7fb5c6dc3000-7fb5c6dc4000 r-xp 00001000 00:22 38560940                   /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0/lib/libval.so.1
+  #+end_example
+
+  #+begin_src bash
+  unshare --user --map-root-user --mount sh -c 'mount --bind "$1" "$2" && shift 2 && exec "$@"' sh /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/.1.0.g1 /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0 /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
+  #+end_src
+
+  #+begin_example
+  val 2
+  7f398a5fb000-7f398a5fc000 r-xp 00001000 00:22 38560940                   /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0/lib/libval.so.1
+  #+end_example
+
+  Each run of either makes a namespace of its own.
+
+* Check that it worked
+
+#+begin_src bash
+eb-local doctor | grep 'loader hook'
+#+end_src
+
+#+begin_example
+ok   the loader hook /home/alice/fixture/user/.eb-local/forward/x86_64/libeb-local-forward.so has a current table of 1 row(s) (forwarders.hook = env [environment EB_LOCAL_FORWARDERS_HOOK])
+#+end_example
+
+=doctor= checks the hook when =forwarders.hook= is =env= or =LD_AUDIT= names it.
+To see which file a running process mapped, read its maps:
+
+#+begin_src bash
+grep libval /proc/PID/maps
+#+end_src
+
+The path shown is the one the object asked for; the device and inode before it are those of the file that was mapped.
+
+* If it fails
+
+- =doctor= warns that the loader hook, or its table, is missing: run =eb-local forward-map --write=. Until then =env= and =dev= set neither variable.
+- =doctor= warns that =forward.map= is stale: a forwarder was added or removed by hand. Run =eb-local forward-map --write=.
+- =doctor= warns that the loader hook cannot be loaded: the line carries the loader's message. A program still starts, because the loader skips an audit library it cannot load.
+- A program runs the base copy with the hook set. The hook reads its table once, when the process starts; it rewrites nothing when the table is malformed, has more than 256 lines or 64 KiB, or names a path longer than 4096 bytes. =doctor= reports each. A setuid program ignores =LD_AUDIT= with a path in it, and so does a process whose environment was cleared: the hook is per process tree.
+- =forward-exec= exits with status 125 and says that the kernel or the site does not let an unprivileged user create a user namespace. Use the loader hook, or ask the site.
+- An MPI program started through =forward-exec= reports that a shared-memory transport is refused: its ranks are in more than one namespace. Start every rank through =forward-exec= with one key, or use the loader hook.
+- A task that outlives the member list: a state file records the process ids of its members, and a later task joins through one that is still alive. When the recorded processes have all exited and only their children remain, a later task makes a new namespace.
+
+* Limits
+
+- Static and header-only use is not covered by any level.
+- A running process keeps what it mapped; the hook and the mount act when a process loads a library or opens a file.
+- The hook is ignored for setuid programs and is per process tree: a process started with a cleared environment does not load it.
+- The mount is per namespace and per Slurm task: a process outside the namespace, such as a daemon or a task started without =forward-exec=, sees the base.
+- With a glibc older than 2.35, any audit library makes the loader route lazily bound calls between objects through its profiling path, which costs time on each call. From 2.35 the loader does that for audit libraries with call hooks only, and this one has none.
+- The hook rewrites loads of shared objects by the dynamic loader. A program that opens a data file under the base path gets the base file; the mount covers that.
+
+* Related
+
+- [[file:take-a-base-module-over.org][Take a base module over for a fix and give it back]]
+- [[file:see-what-binds-to-a-module.org][See what binds to a module before you remove or replace it]]
+- [[file:../reference/cli.org][The eb-local command]]: =forward-map= and =forward-exec=
+- [[file:../reference/configuration.org][The configuration files]]: =forwarders.hook=

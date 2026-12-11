@@ -106,6 +106,18 @@ It does not determine consumers that load the library as a plugin of another pro
 It also warns for a forwarder with a missing target, and for a target that is neither the base nor a generation of the same tree: whoever can write the target decides what every consumer runs.
 It warns for a module file that is missing or names another root, and for a name forwarded in one CPU target tree of a prefix and not in another that has installs.
 
+** Consumers the link does not reach
+
+A switch of the link reaches a consumer whose files name the local path.
+Three kinds of consumer name the base path instead: a tree counted as binding to the base copy directly, a base-built library that the consumer loads and that brings the forwarded library in by its own run path, and a program of the base stack.
+eb-local has two more levels for them, and neither edits a file of a consumer.
+
+- The loader hook is an audit library for the dynamic loader. In each process that loads it, a load from the base directory of a forwarded module goes to the forwarder, whatever object asked for it. =eb-local forward-map= writes the hook and its table, and =forwarders.hook= makes =env= and =dev= set the variables.
+- The mount runs one command in a namespace where the target of each forwarder sits over the base directory, so every way of opening the base path gets the forwarder's files: =eb-local forward-exec=.
+
+Neither reaches code that was linked statically or built from headers, and a process that is already running keeps the files it mapped.
+[[file:../howto/reach-every-consumer-of-a-forwarded-module.org][Reach every consumer of a forwarded module]] says which level covers what, with the manual equivalent of each.
+
 ** Names a site forwards
 
 A forwarder helps the consumers built after it exists.

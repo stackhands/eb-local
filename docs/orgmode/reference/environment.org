@@ -30,6 +30,7 @@ An empty variable is ignored, unless the table says what it does.
 | =EB_LOCAL_ENV_SHADOWS=                | =env.shadows=: =ignore=, =warn= or =fail=                                |
 | =EB_LOCAL_FORWARDERS_NAMES=           | =forwarders.names=, with blanks between the entries; empty, it empties it |
 | =EB_LOCAL_FORWARDERS_MISSING=         | =forwarders.missing=: =ignore=, =warn= or =fail=                          |
+| =EB_LOCAL_FORWARDERS_HOOK=            | =forwarders.hook=: =off= or =env=                                         |
 | =EB_LOCAL_TOOLS_EB_STAGED_REBUILD=    | =tools.eb_staged_rebuild=, an absolute path; empty, it is ignored         |
 | =EB_LOCAL_CLEAN_TRASH=                | =clean.trash=                                                            |
 | =EB_LOCAL_TRASH=                      | =clean.trash=, the 1.x name; =EB_LOCAL_CLEAN_TRASH= wins over it         |
@@ -76,6 +77,8 @@ The site settings, =storage.*=, =build.site_toolchains= and =build.node_types=, 
 | =LMOD_PKG=, =LMOD_CMD=, =MODULESHOME=, =MODULEPATH=                                       | Checked by =doctor= and the emitted shell snippets to locate Lmod initialization and verify loaded module trees.                              |
 | =CVMFS_HTTP_PROXY=                                                                        | Read by =doctor --cvmfs= as the active HTTP proxy override over =/etc/cvmfs= configuration files.                                             |
 | =LD_LIBRARY_PATH=, =LD_PRELOAD=, =LD_AUDIT=                                               | A build does not pass them on, and warns; =dev= warns about =LD_LIBRARY_PATH=; =check= looks in =LD_LIBRARY_PATH= as the loader does.         |
+| =EB_LOCAL_FORWARD_MAP=                                                                    | Read by the loader hook, not by eb-local: the table the hook uses in place of =forward.map= beside it. =consumers= and =doctor= read it to name the table an active hook has. See =forward-map= in [[file:cli.org][The eb-local command]]. |
+| =XDG_RUNTIME_DIR=, =TMPDIR=, =SLURM_JOB_ID=, =PMIX_NAMESPACE=                             | =forward-exec=: where the state file of a shared namespace is kept, and the share key when =--share= does not give one.                       |
 | =PATH=                                                                                    | Where eb-local finds bash, rtrash, nimvault, sbatch and eessi-arch-guard, and the compilers =rpath-wrappers= wraps.                           |
 
 =eb-local eb= also supplies configured =[eessi]= variables and
@@ -93,7 +96,8 @@ The lines =eb-local env= prints, in order:
 3. set =EESSI_USER_INSTALL= to the prefix, or =EESSI_PROJECT_INSTALL= to the project directory;
 4. set each =[eessi]= variable;
 5. load the EESSI module; let eessi-arch-guard, when it is on =PATH=, move it to the CPU target the guard selects; and load the EESSI-extend module when the prefix exists;
-6. with =build.site_toolchains=, set =EESSI_SITE_TOP_LEVEL_TOOLCHAINS_<EESSI version>=, with =_= for each =.= of the version, to the toolchains as JSON: =[{"name": "intel", "version": "2026.1"}]=.
+6. with =build.site_toolchains=, set =EESSI_SITE_TOP_LEVEL_TOOLCHAINS_<EESSI version>=, with =_= for each =.= of the version, to the toolchains as JSON: =[{"name": "intel", "version": "2026.1"}]=;
+7. with =forwarders.hook= =env= and the files of =eb-local forward-map --write= in the prefix, set =LD_AUDIT= to the loader hook, =<prefix>/.eb-local/forward/<architecture>/libeb-local-forward.so=, and =EB_LOCAL_FORWARD_MAP= to =forward.map= beside it. An =LD_AUDIT= the shell had is replaced.
 
 The modules set variables of their own.
 
