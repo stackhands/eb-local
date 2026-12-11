@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local rebind --json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "module",
+    "target",
+    "forwarder",
+    "base",
+    "dry_run",
+    "trees"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "kind": {
+      "const": "rebind"
+    },
+    "module": {
+      "type": "string",
+      "description": "The forwarded module, NAME/VERSION."
+    },
+    "target": {
+      "type": "string",
+      "description": "The CPU target."
+    },
+    "forwarder": {
+      "type": "string",
+      "description": "The live path, software/NAME/VERSION in the selected layer; the path the trees name afterwards."
+    },
+    "base": {
+      "type": "string",
+      "description": "The base directory the trees named before."
+    },
+    "dry_run": {
+      "type": "boolean"
+    },
+    "trees": {
+      "type": "array",
+      "description": "The trees of the selected layer that bound to the base copy directly.",
+      "items": {
+        "type": "object",
+        "required": [
+          "module",
+          "root",
+          "state",
+          "elf_files",
+          "text_files",
+          "symlinks",
+          "pycache_files",
+          "reason"
+        ],
+        "properties": {
+          "module": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "rebound",
+              "would-rebind",
+              "refused",
+              "failed"
+            ]
+          },
+          "elf_files": {
+            "type": "integer",
+            "description": "ELF files that named the base directory."
+          },
+          "text_files": {
+            "type": "integer"
+          },
+          "symlinks": {
+            "type": "integer"
+          },
+          "pycache_files": {
+            "type": "integer",
+            "description": "Python bytecode files that named it; they are removed, and Python writes them again."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the tree was refused or failed."
+          }
+        }
+      }
+    }
+  }
+}

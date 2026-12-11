@@ -110,7 +110,9 @@ It warns for a module file that is missing or names another root, and for a name
 
 A switch of the link reaches a consumer whose files name the local path.
 Three kinds of consumer name the base path instead: a tree counted as binding to the base copy directly, a base-built library that the consumer loads and that brings the forwarded library in by its own run path, and a program of the base stack.
-eb-local has two more levels for them, and neither edits a file of a consumer.
+eb-local has three more levels for them.
+
+- =eb-local rebind= rewrites a tree of your layer that recorded the base path, so that its files name the forwarder. It is the one level that edits a consumer, and the one whose effect needs nothing set in the shell or the job afterwards. A path inside a binary file keeps its length, so it works when the local path is no longer than the base path.
 
 - The loader hook is an audit library for the dynamic loader. In each process that loads it, a load from the base directory of a forwarded module goes to the forwarder, whatever object asked for it. =eb-local forward-map= writes the hook and its table, and =forwarders.hook= makes =env= and =dev= set the variables.
 - The mount runs one command in a namespace where the target of each forwarder sits over the base directory, so every way of opening the base path gets the forwarder's files: =eb-local forward-exec=.
@@ -140,7 +142,7 @@ A forwarder in a layer above the selected one does not count, because a build in
 
 * Limits
 
-A change of active provider never edits a consumer. This change reports; it does not rebind or rebuild anything.
+A change of active provider never edits a consumer, and nothing is rebuilt. =eb-local rebind= is the one command that rewrites the paths a tree recorded, and only for the trees of your layer that bind to the base copy of a module you forward.
 The record cannot show a dependency that left no trace in the files, which is why =declared= exists as its own kind.
 
 See [[file:../howto/see-what-binds-to-a-module.org][See what binds to a module before you remove or replace it]] for the commands in use.
