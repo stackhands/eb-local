@@ -2,6 +2,18 @@
 
 <!-- towncrier release notes start -->
 
+## 3.12.0 (2026-12-11)
+
+### Features
+
+- `eb-local rebind NAME/VERSION` rewrites the trees of the selected layer that recorded the base directory of a forwarded module, so that their files name the forwarder. A tree built before the forwarder existed then loads the library through the link and follows a take over or a give back with no rebuild. A path inside a binary file keeps its length; a tree where the local path is longer is refused and left as it was.
+
+### Fixes
+
+- A closure import and `closure publish` rewrite a prefix that follows an option directly, as in `-L/prefix/lib` and `-I/prefix/include`, so the pkg-config files, libtool archives and `*-config` scripts of a relocated tree name the new prefix in their flags. zig-common 0.18.1 carries the fix.
+- With `forwarders.hook = "env"`, `eb-local env` and `eb-local dev` put the loader hook first in `LD_AUDIT` and keep the audit libraries the shell already named after it. They used to replace the value, which switched another audit library off.
+
+
 ## 3.11.2 (2026-12-11)
 
 ### Fixes
