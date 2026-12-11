@@ -142,6 +142,26 @@ const actions = [_]Action{
         ,
     },
     .{
+        .name = "publish",
+        .synopsis = "MODULE --project|--to PROJECT_DIR [options] [-- RECIPE [eb options]]",
+        .options =
+        \\  --project DIR, --to DIR   shared project directory (required)
+        \\  --target CPU              publish the module of this CPU target
+        \\  --mode MODE               promote with auto, rewrite, or rebuild
+        \\  --no-elfcheck             skip the ELF audit after relocation
+        \\  --staged OPTION           pass OPTION to eb-staged-rebuild run; repeats
+        \\  --json                    print one line of JSON
+        \\  -h, --help                print this help
+        \\
+        \\When PROJECT_DIR does not have MODULE for its CPU target, the
+        \\verified build in your prefix is promoted into it, as promote
+        \\does. When it has, RECIPE is rebuilt beside the live tree with
+        \\eb-staged-rebuild under EESSI-extend's project install, and the
+        \\trees are exchanged; running jobs keep the files they hold open.
+        \\
+        ,
+    },
+    .{
         .name = "list",
         .synopsis = "[options]",
         .options =
@@ -211,7 +231,7 @@ fn isHelp(x: []const u8) bool {
 }
 
 /// Print the help of one action to stdout; the exit code of `ACTION --help`.
-fn printActionUsage(name: []const u8) u8 {
+pub fn printActionUsage(name: []const u8) u8 {
     inline for (actions) |act| {
         if (std.mem.eql(u8, act.name, name)) {
             _ = sys.writeAll(1, comptime actionUsage(act)) catch return status_failed;
@@ -350,7 +370,7 @@ pub fn run(rc: RunCtx, args: []const []const u8) u8 {
     if (std.mem.eql(u8, action, "sign")) return cmdSign(rc, rest);
     if (std.mem.eql(u8, action, "exec") or std.mem.eql(u8, action, "view")) return cmdExec(rc, action, rest);
 
-    err("unknown action '{s}' (expected plan, have, export, verify, import, promote, list, sign, exec, or view)", .{action});
+    err("unknown action '{s}' (expected plan, have, export, verify, import, promote, publish, list, sign, exec, or view)", .{action});
     return status_refused;
 }
 

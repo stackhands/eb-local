@@ -26,6 +26,21 @@ eb-local closure promote MyApp/2.0-GCCcore-15.2.0 --project /projects/team/eessi
 =promote= acquires a group-aware =flock= lock on the project tree, relocates prefixes safely, verifies relocated ELF binaries with =elfcheck=, commits software trees before modulefiles with group-writable permissions, invalidates stale Lmod spider caches, and writes a receipt under =/projects/team/eessi/.eb-local/closures/=.
 Pass =--dry-run= to inspect the plan without writing anything, or =--force= to atomically swap an existing installation with =renameat2(RENAME_EXCHANGE)=.
 
+* Publish, and later replace, a module in a shared project tree
+
+=closure publish= does the first promotion and every replacement after it with one command:
+
+#+begin_src sh
+eb-local closure publish MyApp/2.0-GCCcore-15.2.0 --project /projects/team/eessi \
+  --staged --verify -- MyApp-2.0-GCCcore-15.2.0.eb --robot
+#+end_src
+
+When the project tree has no =MyApp/2.0-GCCcore-15.2.0= for the CPU target your prefix built it for, =publish= promotes the verified build from your prefix, as =promote= does, and prints what =promote= prints.
+When it has, =publish= rebuilds the recipe after =--= beside the live tree with =eb-staged-rebuild=, under EESSI-extend's project install of =/projects/team/eessi=, and the trees are exchanged; running jobs keep the files they hold open, and new jobs load the new build.
+Each =--staged OPTION= is passed to =eb-staged-rebuild run=, such as =--verify=, =--build-dir DIR= or =--ledger-config FILE=; =eb-staged-rebuild= must be on =PATH=.
+Without a recipe after =--=, a module the project already has is refused, with nothing changed.
+With =--json=, the first publication prints the =closure-promote= document and a replacement prints ={"schema_version":1,"kind":"closure-publish","route":"staged-rebuild","module":...,"tree":...}=.
+
 * Export, sign, and transfer to another cluster or air-gapped host
 
 1. Export a deterministic compressed archive and sign it with an Ed25519 SSH key:

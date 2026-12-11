@@ -10922,17 +10922,10 @@ fn runMain(init: std.process.Init) u8 {
         .doctor => cmdDoctor(c, s, g, .{ .strict = doctor_strict, .cvmfs = doctor_cvmfs, .parallel = doctor_parallel, .mpi = doctor_mpi, .profiling = doctor_profiling, .cpu_target = doctor_cpu_target, .workspace = doctor_workspace }),
         .submit => cmdSubmit(c, s, g, rest.items, submit),
         .closure => blk: {
-            const p = place(c, s);
-            break :blk closure.run(.{
-                .a = a,
-                .env = c.env,
-                .envp = c.envp,
-                .cwd = cwd,
-                .settings = s,
-                .prefix = p.prefix,
-                .is_project = p.project,
-                .tool_version = version,
-            }, rest.items);
+            const rc = closureCtx(c, s, cwd);
+            if (rest.items.len > 0 and std.mem.eql(u8, rest.items[0], "publish"))
+                break :blk cmdClosurePublish(c, s, rc, rest.items[1..]);
+            break :blk closure.run(rc, rest.items);
         },
         .eb, .leave, .profiles, .site, .@"rpath-wrappers", .check, .@"audit-isa", .@"lmod-cache", .modulerc, .overlay => unreachable,
     };
@@ -11040,6 +11033,7 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
         exports.append(c.a, kv) catch oom();
     };
     _ = env.swapRemove("EB_LOCAL_RUN_TOOL");
+    _ = env.swapRemove(extend.staged_rebuild_var);
     _ = env.swapRemove("EB_LOCAL_PLAN_CHECK");
     if (planCheckPath(c.a)) |exe| {
         env.put("EB_LOCAL_PLAN_CHECK", exe) catch oom();
@@ -11057,6 +11051,171 @@ fn extendEnvironment(c: Ctx, s: config.Settings) ExtendEnv {
         }
     }
     return .{ .env = env, .exports = exports.items };
+}
+
+fn closureCtx(c: Ctx, s: config.Settings, cwd: []const u8) closure.RunCtx {
+    const p = place(c, s);
+    return .{
+        .a = c.a,
+        .env = c.env,
+        .envp = c.envp,
+        .cwd = cwd,
+        .settings = s,
+        .prefix = p.prefix,
+        .is_project = p.project,
+        .tool_version = version,
+    };
+}
+
+/// How `closure publish` puts a module into a project.
+const PublishRoute = enum { promote, @"staged-rebuild" };
+
+/// The tree of the prefix that holds MODULE's modulefile, for `target` when given.
+fn publishSourceTree(a: Allocator, prefix: []const u8, module: []const u8, target: ?[]const u8) ?closure_plan.TreeRef {
+    const trees = closure_plan.discoverTrees(a, prefix) catch return null;
+    for (trees) |t| {
+        if (target) |want| if (!std.mem.eql(u8, t.target, want)) continue;
+        const mf = str(a, "{s}/modules/all/{s}.lua", .{ t.abs_root, module });
+        if (fsx.statAt(fsx.cwd, mf, true)) |st| {
+            if (st.isReg()) return t;
+        } else |_| {}
+    }
+    return null;
+}
+
+/// `eb-local closure publish MODULE --to PROJECT [-- RECIPE [eb options]]`:
+/// promote the verified build from the owned prefix when the project lacks
+/// MODULE for its CPU target, otherwise rebuild RECIPE beside the project's
+/// live tree with eb-staged-rebuild and exchange the trees.
+fn cmdClosurePublish(c: Ctx, s: config.Settings, rc: closure.RunCtx, args: []const []const u8) u8 {
+    const a = c.a;
+    const split = for (args, 0..) |x, i| {
+        if (std.mem.eql(u8, x, "--")) break i;
+    } else args.len;
+    const head = args[0..split];
+    const recipe_args: []const []const u8 = if (split < args.len) args[split + 1 ..] else &.{};
+
+    var module: ?[]const u8 = null;
+    var to_dir: ?[]const u8 = null;
+    var target: ?[]const u8 = null;
+    var json_out = false;
+    var promote_args: std.ArrayList([]const u8) = .empty;
+    var staged: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < head.len) : (i += 1) {
+        const x = head[i];
+        const value = struct {
+            fn get(list: []const []const u8, at: *usize, name: []const u8) ?[]const u8 {
+                const y = list[at.*];
+                if (std.mem.startsWith(u8, y, name) and y.len > name.len and y[name.len] == '=') return y[name.len + 1 ..];
+                if (!std.mem.eql(u8, y, name)) return null;
+                if (at.* + 1 >= list.len) die("closure publish: {s} needs a value", .{name});
+                at.* += 1;
+                return list[at.*];
+            }
+        }.get;
+        if (value(head, &i, "--to") orelse value(head, &i, "--project")) |v| {
+            to_dir = v;
+        } else if (value(head, &i, "--target")) |v| {
+            target = v;
+            promote_args.appendSlice(a, &.{ "--target", v }) catch oom();
+        } else if (value(head, &i, "--mode")) |v| {
+            promote_args.appendSlice(a, &.{ "--mode", v }) catch oom();
+        } else if (value(head, &i, "--staged")) |v| {
+            staged.append(a, v) catch oom();
+        } else if (std.mem.eql(u8, x, "--no-elfcheck")) {
+            promote_args.append(a, x) catch oom();
+        } else if (std.mem.eql(u8, x, "--json")) {
+            json_out = true;
+        } else if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "--help")) {
+            return closure.printActionUsage("publish");
+        } else if (x.len > 0 and x[0] == '-') {
+            die("closure publish: unknown option '{s}'", .{x});
+        } else if (module == null) {
+            module = x;
+        } else die("closure publish takes one MODULE; '{s}' is a second", .{x});
+    }
+    const mod = module orelse die("closure publish needs MODULE, such as eOn/3.7.1-foss-2026.1", .{});
+    const dst_raw = to_dir orelse die("closure publish needs --project / --to PROJECT_DIR", .{});
+    const dst = storage.canonical(a, dst_raw, c.cwd) catch oom();
+
+    const tree = publishSourceTree(a, rc.prefix, mod, target) orelse
+        die("closure publish: {s} is not installed under {s}{s}{s}; build it there first", .{ mod, rc.prefix, if (target != null) " for " else "", target orelse "" });
+    const live_mf = str(a, "{s}/{s}/modules/all/{s}.lua", .{ dst, tree.rel_root, mod });
+    const published = if (fsx.statAt(fsx.cwd, live_mf, true)) |st| st.isReg() else |_| false;
+
+    if (!published) {
+        var pargs: std.ArrayList([]const u8) = .empty;
+        pargs.appendSlice(a, &.{ "promote", mod, "--to", dst }) catch oom();
+        pargs.appendSlice(a, promote_args.items) catch oom();
+        if (json_out) pargs.append(a, "--json") catch oom();
+        return closure.run(rc, pargs.items);
+    }
+    if (recipe_args.len == 0)
+        die("closure publish: {s} is already published in {s}; give the recipe after -- to rebuild it there", .{ mod, dst });
+
+    // EESSI-extend's project install selects the tree; eb-local checks that
+    // the install path it sets is inside it before eb-staged-rebuild runs.
+    var env = c.env.clone(a) catch oom();
+    for ([_][]const u8{ "EESSI_USER_INSTALL", "EESSI_SITE_INSTALL", "EESSI_CVMFS_INSTALL" }) |v| _ = env.swapRemove(v);
+    env.put("EESSI_PROJECT_INSTALL", dst) catch oom();
+    if (target) |t| env.put("EESSI_SOFTWARE_SUBDIR_OVERRIDE", t) catch oom();
+    var pc = c;
+    pc.env = &env;
+    pc.envp = envpOf(a, &env);
+    refuseOutsideCvmfs(pc, s);
+    var ext = extendEnvironment(pc, s);
+    defer ext.deinit();
+    const sel = extend.select(&ext.env) catch |e| switch (e) {
+        error.TooMany => {
+            cli.err("{s}", .{extend.tooMany(a, &ext.env) catch oom()});
+            return 3;
+        },
+    };
+    extend.apply(&ext.env);
+    for (shell_startup) |name| _ = ext.env.swapRemove(name);
+    ext.env.put(extend.staged_rebuild_var, "1") catch oom();
+    var rebuild: std.ArrayList([]const u8) = .empty;
+    rebuild.appendSlice(a, staged.items) catch oom();
+    rebuild.append(a, "--") catch oom();
+    rebuild.appendSlice(a, recipe_args) catch oom();
+    const argv = extend.commandLine(a, sel, s.extend_module.value, rebuild.items) catch oom();
+    const status = stop(runAttached(a, argv, envpOf(a, &ext.env)));
+    if (status != 0) return status;
+    const live_tree = str(a, "{s}/{s}", .{ dst, tree.rel_root });
+    if (json_out) {
+        const Doc = struct {
+            schema_version: u32 = jsonout.schema_version,
+            kind: []const u8 = "closure-publish",
+            route: []const u8,
+            module: []const u8,
+            tree: []const u8,
+        };
+        jsonout.emit(a, Doc{ .route = @tagName(PublishRoute.@"staged-rebuild"), .module = mod, .tree = live_tree });
+    } else cli.out("rebuilt {s} in {s} with eb-staged-rebuild\n", .{ mod, live_tree });
+    return 0;
+}
+
+test "closure publish finds the tree that holds the module, for the target asked" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-publish-test.");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    for ([_][]const u8{ "x86_64/amd/zen2", "x86_64/amd/zen4" }) |t| {
+        const dir = str(a, "{s}/versions/2026.06/software/linux/{s}/modules/all/eOn", .{ root, t });
+        try common.atomic.makedirs(dir);
+        try common.atomic.makedirs(str(a, "{s}/versions/2026.06/software/linux/{s}/software", .{ root, t }));
+        if (std.mem.endsWith(u8, t, "zen2")) {
+            const fd = try sys.openat(fsx.cwd, str(a, "{s}/3.7.1-foss-2026.1.lua", .{dir}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+            sys.close(fd);
+        }
+    }
+    const found = publishSourceTree(a, root, "eOn/3.7.1-foss-2026.1", null).?;
+    try std.testing.expectEqualStrings("x86_64/amd/zen2", found.target);
+    try std.testing.expectEqualStrings("versions/2026.06/software/linux/x86_64/amd/zen2", found.rel_root);
+    try std.testing.expect(publishSourceTree(a, root, "eOn/3.7.1-foss-2026.1", "x86_64/amd/zen4") == null);
+    try std.testing.expect(publishSourceTree(a, root, "eOn/9.9", null) == null);
 }
 
 fn cmdExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
