@@ -1,0 +1,60 @@
+#+title: Forwarders beside grafts, splices and overrides
+
+Replacing a shared library under programs that are already built is a problem every software stack has, and four of them document an answer.
+This page sets the forwarder beside those answers: what each one changes, what it needs the two paths to have in common, and who decides that the two libraries are compatible.
+Each statement about another tool is from its own documentation or source, linked where it is made.
+[[file:providers-consumers-shadows.org][Providers, consumers and shadows]] explains the forwarder itself.
+
+* What each mechanism changes
+
+| Mechanism | What changes | The dependents |
+|-----------+--------------+----------------|
+| [[https://guix.gnu.org/manual/devel/en/html_node/Security-Updates.html][Guix graft]] | A =replacement= field on the package | Each installed dependent is rewritten to refer to the replacement, recursively |
+| [[https://github.com/NixOS/nixpkgs/blob/master/pkgs/build-support/replace-dependencies.nix][Nixpkgs =replaceDependencies=]] | A list of old and new dependencies | Each dependent is copied with the store path replaced in its files |
+| [[https://spack.readthedocs.io/en/latest/build_settings.html#splicing][Spack splice]] | A =concretizer: splice= entry, or =can_splice= in a package | A copy of each dependent is installed with binaries, text and links changed; it keeps a =build_spec= that names the original |
+| [[https://www.eessi.io/docs/site_specific_config/host_injections/][EESSI =host_injections=]] | A directory the site controls, through a variant symbolic link | A dependent loads from it when its run path, or the loader's trusted directories, already name that directory |
+| Forwarder | One symbolic link in your prefix, =software/NAME/VERSION= | A dependent that names the link follows it; =rebind=, the loader hook and =forward-exec= reach the ones that do not |
+
+The first three make a new copy of every dependent, so the cost of a replacement grows with what depends on it, and the old and new copies exist side by side.
+The EESSI override and the forwarder change one name and leave the dependents where they are; they differ in when the dependent has to learn the name.
+The EESSI override for MPI works for software whose build put the override directory in its run path, through EasyBuild's =--rpath-override-dirs= ([[https://www.eessi.io/docs/blog/2025/11/14/EESSI-on-Cray-Slingshot/][EESSI on Cray Slingshot]]).
+A forwarder is made after the dependents were built, which is why it has levels of reach.
+
+EasyBuild itself documents no way to replace a dependency under installed software: [[https://docs.easybuild.io/version-specific/eb-help/][=--rebuild= and =--force=]] build it again.
+
+* What the two paths must have in common
+
+A path inside a binary file cannot grow, and each tool answers that differently.
+
+- Guix: "the length of the name and version of the graft and that of the package it replaces ... must be equal", because "grafting works by patching files, including binary files, directly".
+- Nixpkgs: "each old dependency and the corresponding new dependency MUST have the same-length name"; a pair that differs is refused.
+- Spack relocates a prefix into a copy of the tree and replaces the run path and the interpreter of each ELF file in place.
+- A forwarder needs nothing of the kind for a dependent that already names the link, for the loader hook, or for =forward-exec=: none of them edits a file of the dependent.
+- =eb-local rebind= edits files, so it meets the same limit. A shorter live path is padded with =/=. A longer one gets a run path relative to the file, =$ORIGIN= and the way to the forwarder in the same software directory, which is a few components whatever the prefix is. It refuses a tree that holds the base path anywhere else in a binary file, and changes nothing in it.
+
+=$ORIGIN= has one rule =rebind= keeps to. In a set-user-ID or set-group-ID program the loader ignores a run path entry with =$ORIGIN= unless the path is rooted in a trusted directory ([[https://github.com/bminor/glibc/blob/master/elf/dl-load.c][=elf/dl-load.c=]]), so =rebind= refuses such a file.
+
+* Who decides the libraries are compatible
+
+| Mechanism | The compatibility of old and new |
+|-----------+----------------------------------|
+| Guix graft | The manual requires "the same SONAME" and that the two "be binary-compatible"; nothing checks it |
+| Nixpkgs =replaceDependencies= | The two "ideally should have close-to-identical directory layout"; nothing checks it |
+| Spack splice | Declared: by the user for an explicit splice ("Spack will not warn you"), by the package's =can_splice= for an automatic one |
+| EESSI override | The site provides "an ABI compatible host MPI" |
+| Forwarder | Checked on the two files, when a tree takes over the name |
+
+=eb-staged-rebuild= compares the libraries of the tree the link leaves with those of the tree it goes to: the sonames, the exported symbols, the sizes of data symbols and the version definitions.
+A tree whose libraries lack an exported symbol, change the size of a data symbol or lack a version definition of the current provider's is refused. =eb-staged-rebuild forward --allow-abi-change= turns each refusal into a warning, and the journal keeps the override and the findings. [[https://eb-staged-rebuild.rgoswami.me/][eb-staged-rebuild]] documents the check and its =abi= command.
+The check reads the dynamic symbol table, not debug information, so it sees less than [[https://sourceware.org/libabigail/manual/abidiff.html][=abidiff=]] does with DWARF: a changed structure layout behind an unchanged symbol passes it.
+
+* What a forwarder does not do
+
+- It serves one prefix. A graft or a splice is part of the package set, and everyone who installs from it gets the replacement; a forwarder is a link in a project or user prefix, and another prefix adopts the name for itself.
+- It does not make a new, separately named copy of each dependent. There is one set of dependents, and what they load depends on where the link points; =eb-local consumers= says which of them follow it, and the journal of =eb-staged-rebuild= says where it pointed and when.
+- The loader hook and =forward-exec= reach a process only when it is started with them. =rebind= is the level that needs nothing set, and it edits only trees of your own prefix.
+
+* Undo
+
+A Guix graft is switched off for one command with =--no-grafts=, and a Nix or Spack replacement is undone by installing without it.
+A forwarder is given back with =eb-local giveback=, which points the link at the base tree again; the dependents, rebound or not, follow, because they name the link.
