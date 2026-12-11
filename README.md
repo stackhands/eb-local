@@ -144,6 +144,8 @@ The [stackhands lesson](https://supersurf.rgoswami.me/stackhands/) runs `eb-loca
 - [A user request: GROMACS with PLUMED](https://supersurf.rgoswami.me/stackhands/08-user-request-gromacs-plumed.html)
 - [Building for a CPU you are not on](https://supersurf.rgoswami.me/stackhands/09-building-for-another-cpu.html)
 - [From scratch: adding eOn and a variant to an EESSI stack](https://supersurf.rgoswami.me/stackhands/07-from-scratch-eon.html)
+- [No cluster: the same stack on your own Linux machine](https://supersurf.rgoswami.me/stackhands/10-on-your-own-machine.html)
+- [Fix a base module locally, then give it back](https://supersurf.rgoswami.me/stackhands/11-fix-a-base-module-and-give-it-back.html)
 
 <!-- stackhands:begin -->
 ## Part of stackhands
