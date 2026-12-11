@@ -18,7 +18,7 @@ jobs:
           version: 0.17.1
       - run: zig build -Dtest-ops=true
       - run: shellcheck eb-local
-      - run: sudo apt-get update && sudo apt-get install -y zsh locales && sudo locale-gen tr_TR.UTF-8
+      - run: sudo apt-get update && sudo NEEDRESTART_SUSPEND=1 apt-get install -y zsh locales && sudo locale-gen tr_TR.UTF-8
       - run: python3 -m unittest discover -s tests -v
       # A site's own names and paths belong in the site's own repository;
       # release notes may name what a release removed. Each name keeps one
