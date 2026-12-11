@@ -1,1 +1,0 @@
-Added `eb-local adopt`, `eb-local takeover` and `eb-local giveback`, which run `eb-staged-rebuild` with the paths of the selected layer and CPU target, refuse the cases that would leave a forwarder or a directory in a state the other tool cannot repair, and print the consumers coverage line before a switch. The setting `tools.eb_staged_rebuild` names the program.
