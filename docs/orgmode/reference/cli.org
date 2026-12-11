@@ -718,6 +718,23 @@ A problem is a line of its own, after =problem:=, below the line it concerns:
 | =LIBRARY is found only through LD_LIBRARY_PATH=                                                                  | The same, but a directory in =LD_LIBRARY_PATH= holds it.                                    |
 | =LIBRARY comes from the host, not from EESSI=                                                                    | EESSI is loaded, and the library resolves outside it.                                       |
 
+=check= reads ELF32 and ELF64 files in either byte order.
+The search for a library named without a slash follows ld.so(8):
+
+1. =DT_RPATH= of the file, when the file has no =DT_RUNPATH=.
+2. With =--recursive=, =DT_RPATH= of the files that led to this one, nearest first, when the file has no =DT_RUNPATH=.
+3. =LD_LIBRARY_PATH=. A library found here and nowhere else is a problem.
+4. =DT_RUNPATH= of the file.
+5. The directories of the loader: those its =ld.so.conf= names, then =lib64=, =usr/lib64=, =lib= and =usr/lib= under its root.
+
+In every entry =$ORIGIN= expands to the directory of the file, =$LIB= to =lib64= for a 64-bit file and =lib= for a 32-bit one, and =$PLATFORM= to the platform string of this machine when the file is built for it, else to =x86_64=, =aarch64= or =i686= by the machine of the file.
+The =RPATH= and =RUNPATH= lines print the strings as the file holds them.
+A library named with a slash is a path: =check= expands =$ORIGIN= in it and looks nowhere else.
+
+A file with a =PT_INTERP= header of size 0, which a split debug file keeps, is read as a file with no loader.
+A file whose =EI_VERSION= is not 1 is not a supported ELF file.
+A needed library or a run path in a file with no =DT_STRTAB= is damage, and =check= exits 2 for it.
+
 By default, =check= follows only the libraries the file names directly; =--recursive= follows resolved =DT_NEEDED= shared libraries transitively and audits each unique resolved library once.
 
 =--module NAME/VERSION=, =--dev= and =--prefix DIR= audit every ELF file in place of the files named on the line.
@@ -1096,7 +1113,7 @@ Global options (=--project DIR=, =--profile NAME=, =--config FILE=) may appear e
 
 | Subcommand | Meaning |
 |------------+---------|
-| =plan= | Resolve transitive local dependencies across all three graphs (Lua modulefiles, =easybuild/*.eb= records via =eb-stack stack order --installed --hashes-out --easystack-out= when on =PATH=, and ELF =DT_RUNPATH=/=DT_RPATH=/=DT_NEEDED= scans), separate base EESSI references, classify external paths and host library warnings, scan prefix references and restricted packages, and report what =export= would bundle (covering CPU targets, =accel/= trees, and =dev/= prefixes). Accepts =--target CPU=, =--have FILE=, =--include-sources=, =--no-sources=, =--include-logs=, =--no-logs=, and =--json=. |
+| =plan= | Resolve transitive local dependencies across all three graphs (Lua modulefiles, =easybuild/*.eb= records via =eb-stack stack order --installed --hashes-out --easystack-out= when on =PATH=, and ELF =DT_RUNPATH=/=DT_RPATH=/=DT_NEEDED= scans), separate base EESSI references, classify external paths and host library warnings (a needed library that neither the run path the loader reads for the file, =DT_RUNPATH= or else =DT_RPATH=, nor the module's own =lib= and =lib64= holds), scan prefix references and restricted packages, and report what =export= would bundle (covering CPU targets, =accel/= trees, and =dev/= prefixes). Accepts =--target CPU=, =--have FILE=, =--include-sources=, =--no-sources=, =--include-logs=, =--no-logs=, and =--json=. |
 | =have= | Emit a deterministic JSON inventory of installed modules and their SHA-256 tree digests for delta transfers. Accepts =--target CPU=, =--output FILE= (=-o=), and =--json=. |
 | =export= | Produce a deterministic PAX tar archive (=.tar.zst=, =.tar.gz=, or =.tar=) with =closure-manifest.json= as entry 0 (recording entry SHA-256 digests, modes, and =prefix_offsets=, plus =closure-easystack.yaml= when =eb-stack= ordered the build). Excludes EasyBuild build logs unless =--include-logs= is passed (in which case configured secrets, tokens, URL credentials, and PEM private keys are redacted before hashing). Refuses restricted packages (=license_file=, =manual_download=, =download_instructions=, or site lists) unless a valid signed =--grant FILE= is supplied, and omits sources whose easyconfig lacks =source_urls= unless overridden. Accepts =-o= / =--output PATH=, =--format= (=zst=, =gz=, =tar=), =--target CPU=, =--have FILE=, =--include-sources=, =--no-sources=, =--include-logs=, =--no-logs=, =--grant FILE=, =--sign KEY=, =--ledger-proof FILE=, and =--json=. |
 | =verify= | Decompress and validate an archive's structure, entry SHA-256 digests, =closure_id=, optional =--expect sha256:ID=, optional OpenSSH =SSHSIG= Ed25519 signature (=--sig FILE=, =--allowed-signers FILE=), and optional =eb-stack= RFC 9162 Merkle ledger inclusion proof (=--ledger-proof FILE=, =--ledger-pubkey FILE=); or pass =--installed [CLOSURE_ID]= (or omit the archive path) to recheck already-imported closures under =<prefix>/.eb-local/closures/=. Accepts =--json=. |

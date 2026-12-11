@@ -577,18 +577,21 @@ fn normalized(a: Allocator, p: []const u8) ?[]const u8 {
 fn elfRefs(acc: *const Acc, fs: *FileSet, elf: elfcheck.Elf, file_abs: []const u8) void {
     const a = fs.a;
     const origin = std.fs.path.dirname(file_abs) orelse "/";
-    var dirs: std.ArrayList([]const u8) = .empty;
-    for ([_]?[]const u8{ elf.runpath, elf.rpath }) |rp_opt| {
-        const rp = rp_opt orelse continue;
-        const expanded = elfcheck.expandOrigin(a, rp, origin) catch continue;
-        var parts = std.mem.splitScalar(u8, expanded, ':');
-        while (parts.next()) |raw| {
+    const tokens = elfcheck.tokensFor(elf.bits, elf.machine);
+    // Both run paths name their providers. The search for a needed library
+    // takes DT_RPATH only when the file has no DT_RUNPATH, as the loader does.
+    var lists: [2]?[]const []const u8 = .{ null, null };
+    for ([_]?[]const u8{ elf.runpath, elf.rpath }, &lists) |rp, *list| {
+        const entries = (elfcheck.runPathDirs(a, rp, origin, tokens) catch continue) orelse continue;
+        var dirs: std.ArrayList([]const u8) = .empty;
+        for (entries) |raw| {
             const p = std.mem.trim(u8, raw, " \t");
             if (p.len == 0 or p[0] != '/') continue;
             const norm = normalized(a, p) orelse continue;
             if (providerRoot(norm)) |r| fs.add(acc, r.path, .rpath);
             dirs.append(a, norm) catch {};
         }
+        list.* = dirs.items;
     }
     if (elf.interp) |ip| if (normalized(a, ip)) |norm| {
         if (providerRoot(norm)) |r| fs.add(acc, r.path, .interp);
@@ -604,13 +607,8 @@ fn elfRefs(acc: *const Acc, fs: *FileSet, elf: elfcheck.Elf, file_abs: []const u
         // The loader takes the soname from the first run-path directory that
         // holds it, so that directory alone names the provider. A directory
         // outside every provider that holds it ends the search unattributed.
-        for (dirs.items) |d| {
-            const cand = std.fs.path.join(a, &.{ d, so }) catch continue;
-            if (fsx.statAt(fsx.cwd, cand, true)) |_| {
-                if (providerRoot(d)) |r| fs.add(acc, r.path, .needed);
-                break;
-            } else |_| {}
-        }
+        const hit = elfcheck.resolveNeeded(so, .{ .runpath = lists[0], .rpath = lists[1] }, .any) orelse continue;
+        if (providerRoot(hit.dir)) |r| fs.add(acc, r.path, .needed);
     }
 }
 
@@ -1413,4 +1411,77 @@ test "moduleRootOf reads the local root of a module file" {
     try std.testing.expectEqualStrings("/q", moduleRootOf("  root='/q'\n").?);
     try std.testing.expect(moduleRootOf("local rooted = \"/p\"\n") == null);
     try std.testing.expect(moduleRootOf("-- none\n") == null);
+}
+
+fn testKind(binds: []const Bind, module: []const u8, kind: Kind) u32 {
+    for (binds) |b| if (b.root != null and std.mem.eql(u8, b.module, module)) return bindKind(b, kind);
+    return 0;
+}
+
+test "scanTree attributes a needed library through DT_RPATH only when the file has no DT_RUNPATH" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const top = try fsx.mkdtemp(a, "/tmp", "eb-local-providers-");
+    defer fsx.deleteTree(a, fsx.cwd, top) catch {};
+    const tree = try std.fs.path.join(a, &.{ top, "versions/2026.06/software/linux/x86_64/amd/zen4" });
+    const old_lib = try std.fs.path.join(a, &.{ tree, "software/zold/1.0/lib" });
+    const new_lib = try std.fs.path.join(a, &.{ tree, "software/znew/2.0/lib" });
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ old_lib, "libonly.so.1" }), .{});
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ old_lib, "libboth.so.1" }), .{});
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ new_lib, "libboth.so.1" }), .{});
+    const needed = [_][]const u8{ "libonly.so.1", "libboth.so.1" };
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ tree, "software/app/1.0/bin/app" }), .{
+        .needed = &needed,
+        .rpath = old_lib,
+        .runpath = new_lib,
+    });
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ tree, "software/legacy/1.0/bin/app" }), .{
+        .needed = &needed,
+        .rpath = try std.fmt.allocPrint(a, "{s}:{s}", .{ old_lib, new_lib }),
+    });
+    const st: Stack = .{ .repo = top, .sources = &.{} };
+
+    // DT_RUNPATH present: the loader ignores DT_RPATH, so nothing loads from
+    // the tree only DT_RPATH names. Both entries still count as run paths.
+    const with = scanTree(a, st, tree, "app/1.0");
+    try std.testing.expectEqual(@as(u32, 1), testKind(with, "zold/1.0", .rpath));
+    try std.testing.expectEqual(@as(u32, 1), testKind(with, "znew/2.0", .rpath));
+    try std.testing.expectEqual(@as(u32, 0), testKind(with, "zold/1.0", .needed));
+    try std.testing.expectEqual(@as(u32, 1), testKind(with, "znew/2.0", .needed));
+
+    // DT_RPATH alone: its first directory that holds the name provides it.
+    const without = scanTree(a, st, tree, "legacy/1.0");
+    try std.testing.expectEqual(@as(u32, 1), testKind(without, "zold/1.0", .needed));
+    try std.testing.expectEqual(@as(u32, 0), testKind(without, "znew/2.0", .needed));
+    try std.testing.expectEqual(@as(u32, 1), testKind(without, "znew/2.0", .rpath));
+}
+
+test "scanTree expands $LIB in a run path by the class of the file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const top = try fsx.mkdtemp(a, "/tmp", "eb-local-providers-");
+    defer fsx.deleteTree(a, fsx.cwd, top) catch {};
+    const tree = try std.fs.path.join(a, &.{ top, "versions/2026.06/software/linux/x86_64/amd/zen4" });
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ tree, "software/ztok/1.0/lib64/libtok.so.1" }), .{});
+    const needed = [_][]const u8{"libtok.so.1"};
+    const runpath = "$ORIGIN/../../../ztok/1.0/$LIB";
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ tree, "software/wide/1.0/bin/app" }), .{ .needed = &needed, .runpath = runpath });
+    try elfcheck.writeFixture(a, try std.fs.path.join(a, &.{ tree, "software/narrow/1.0/bin/app" }), .{
+        .wide = false,
+        .machine = 3,
+        .needed = &needed,
+        .runpath = runpath,
+    });
+    const st: Stack = .{ .repo = top, .sources = &.{} };
+
+    // A 64-bit file searches lib64, which holds the library.
+    const wide = scanTree(a, st, tree, "wide/1.0");
+    try std.testing.expectEqual(@as(u32, 1), testKind(wide, "ztok/1.0", .rpath));
+    try std.testing.expectEqual(@as(u32, 1), testKind(wide, "ztok/1.0", .needed));
+    // A 32-bit file searches lib, which does not.
+    const narrow = scanTree(a, st, tree, "narrow/1.0");
+    try std.testing.expectEqual(@as(u32, 1), testKind(narrow, "ztok/1.0", .rpath));
+    try std.testing.expectEqual(@as(u32, 0), testKind(narrow, "ztok/1.0", .needed));
 }

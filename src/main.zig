@@ -2829,33 +2829,24 @@ const Check = struct {
     }
 };
 
-/// Where the loader looks for a library named without a slash, in its order.
-const Search = struct {
-    dirs: std.ArrayList([]const u8) = .empty,
-    /// Which list each directory came from, for the report.
-    whence: std.ArrayList([]const u8) = .empty,
+/// A needed library found for `check`: its path and the list that gave it.
+const NeededHit = struct { path: []const u8, why: []const u8 };
 
-    const Hit = struct { path: []const u8, why: []const u8 };
+/// The name `check` prints for a list of the loader's search.
+fn searchLabel(source: elfcheck.Source) []const u8 {
+    return switch (source) {
+        .rpath, .inherited_rpath => "RPATH",
+        .ld_library_path => "LD_LIBRARY_PATH",
+        .runpath => "RUNPATH",
+        .default => "the loader's directories",
+    };
+}
 
-    /// The first directory holding `name`, skipping LD_LIBRARY_PATH unless
-    /// `env` is set.
-    fn find(sr: Search, a: Allocator, name: []const u8, env: bool) ?Hit {
-        for (sr.dirs.items, sr.whence.items) |d, why| {
-            if (!env and std.mem.eql(u8, why, "LD_LIBRARY_PATH")) continue;
-            const p = std.fs.path.join(a, &.{ d, name }) catch oom();
-            if (isFile(p)) return .{ .path = p, .why = why };
-        }
-        return null;
-    }
-
-    fn add(sr: *Search, a: Allocator, list: ?[]const u8, origin: []const u8, why: []const u8) void {
-        var it = std.mem.splitScalar(u8, list orelse return, ':');
-        while (it.next()) |d| if (d.len > 0) {
-            sr.dirs.append(a, elfcheck.expandOrigin(a, d, origin) catch oom()) catch oom();
-            sr.whence.append(a, why) catch oom();
-        };
-    }
-};
+/// The first regular file named `name` in `paths`, in the order of the loader.
+fn findNeeded(a: Allocator, name: []const u8, paths: elfcheck.SearchPaths) ?NeededHit {
+    const hit = elfcheck.resolveNeeded(name, paths, .regular) orelse return null;
+    return .{ .path = std.fs.path.join(a, &.{ hit.dir, name }) catch oom(), .why = searchLabel(hit.source) };
+}
 
 fn isFile(path: []const u8) bool {
     const st = fsx.statAt(fsx.cwd, path, true) catch return false;
@@ -3031,14 +3022,15 @@ fn reportElf(
         return;
     }
 
-    var sr: Search = .{};
-    if (elf.runpath == null) sr.add(a, elf.rpath, origin, "RPATH");
-    sr.add(a, c.env.get("LD_LIBRARY_PATH"), origin, "LD_LIBRARY_PATH");
-    sr.add(a, elf.runpath, origin, "RUNPATH");
+    // The loader reads DT_RPATH only when the object has no DT_RUNPATH, then
+    // LD_LIBRARY_PATH, then DT_RUNPATH.
+    const tokens = elfcheck.tokensFor(elf.bits, elf.machine);
+    const own_runpath = elfcheck.runPathDirs(a, elf.runpath, origin, tokens) catch oom();
+    const own_rpath = if (own_runpath == null) elfcheck.runPathDirs(a, elf.rpath, origin, tokens) catch oom() else null;
+    const env_dirs = (elfcheck.runPathDirs(a, c.env.get("LD_LIBRARY_PATH"), origin, tokens) catch oom()) orelse &.{};
 
     var seen_targets: std.ArrayList([]const u8) = .empty;
-    for (sr.dirs.items, sr.whence.items) |d, why| {
-        if (std.mem.eql(u8, why, "the loader's directories")) continue;
+    for ([_][]const []const u8{ own_rpath orelse &.{}, env_dirs, own_runpath orelse &.{} }) |list| for (list) |d| {
         const t = elfcheck.targetOf(d) orelse continue;
         const want = target orelse continue;
         if (std.mem.eql(u8, t, want)) continue;
@@ -3049,29 +3041,15 @@ fn reportElf(
             showHeader(&shown, path, machine);
             k.problem(a, "run paths into the {s} software tree; this shell is {s}: build it again on this node type", .{ t, want });
         }
-    }
+    };
 
-    // Inherited DT_RPATH from loading executables applies after this object's
-    // own DT_RPATH when this object has no DT_RUNPATH, matching ld.so scope.
+    // DT_RPATH of the objects that loaded this one is searched after its own
+    // DT_RPATH and before LD_LIBRARY_PATH, and only when this object has no
+    // DT_RUNPATH. What this object passes down is its own DT_RPATH, when the
+    // loader reads it, then what it inherited.
     var child_rpath_list: std.ArrayList([]const u8) = .empty;
-    if (elf.runpath == null) {
-        for (sr.dirs.items, sr.whence.items) |d, why| {
-            if (std.mem.eql(u8, why, "RPATH")) child_rpath_list.append(a, d) catch oom();
-        }
-        // ld.so reads the loaders' DT_RPATH right after the object's own and
-        // before LD_LIBRARY_PATH, so they go in at that place, not at the end:
-        // a library both lists hold is then found where the loader finds it.
-        var at: usize = 0;
-        while (at < sr.whence.items.len and std.mem.eql(u8, sr.whence.items[at], "RPATH")) at += 1;
-        for (inherited_rpath) |d| {
-            sr.dirs.insert(a, at, d) catch oom();
-            sr.whence.insert(a, at, "RPATH") catch oom();
-            at += 1;
-            child_rpath_list.append(a, d) catch oom();
-        }
-    } else {
-        for (inherited_rpath) |d| child_rpath_list.append(a, d) catch oom();
-    }
+    if (own_rpath) |list| child_rpath_list.appendSlice(a, list) catch oom();
+    child_rpath_list.appendSlice(a, inherited_rpath) catch oom();
 
     // The loader's own directories: <root>/lib64 and the rest, where
     // <root> is the compatibility layer for its loader, / for the host's.
@@ -3084,10 +3062,14 @@ fn reportElf(
     else
         eprefix;
     const root = effective_loader_root orelse "/";
-    for (loaderDirs(a, root)) |d| {
-        sr.dirs.append(a, d) catch oom();
-        sr.whence.append(a, "the loader's directories") catch oom();
-    }
+    const clean_paths: elfcheck.SearchPaths = .{
+        .rpath = own_rpath,
+        .runpath = own_runpath,
+        .inherited_rpath = if (own_runpath == null) inherited_rpath else &.{},
+        .defaults = loaderDirs(a, root),
+    };
+    var env_paths = clean_paths;
+    env_paths.ld_library_path = env_dirs;
 
     for (elf.needed) |n| {
         if (std.mem.indexOfScalar(u8, n, '/') != null) {
@@ -3106,8 +3088,8 @@ fn reportElf(
         }
         // The job may run without this shell's LD_LIBRARY_PATH, so the
         // pick without it is the one that counts.
-        const clean = sr.find(a, n, false);
-        const with = sr.find(a, n, true);
+        const clean = findNeeded(a, n, clean_paths);
+        const with = findNeeded(a, n, env_paths);
         const h = clean orelse {
             showHeader(&shown, path, machine);
             if (with) |w| {

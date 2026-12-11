@@ -16,6 +16,7 @@ const build_options = @import("build_options");
 const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
+const elfinfo = common.elfinfo;
 const cli = common.cli;
 const proc = common.proc;
 const Allocator = std.mem.Allocator;
@@ -879,47 +880,21 @@ fn pathExists(path: []const u8) bool {
     return if (fsx.statAt(fsx.cwd, path, false)) |_| true else |_| false;
 }
 
-fn readFull(fd: linux.fd_t, buf: []u8, offset: u64) bool {
-    var done: usize = 0;
-    while (done < buf.len) {
-        const n = linux.pread(fd, buf[done..].ptr, buf.len - done, @intCast(offset + done));
-        if (linux.errno(n) != .SUCCESS or n == 0) return false;
-        done += n;
-    }
-    return true;
-}
-
-/// `PT_INTERP` of an ELF64 file, read while `path` still resolves on the
-/// host. A static file and a file that is not ELF64 little-endian have no
-/// interpreter.
+/// `PT_INTERP` of an ELF file of either class and byte order, read through
+/// `elfinfo` while `path` still resolves on the host. A static file, a file
+/// that is not ELF and a loader path that is not absolute or does not fit
+/// `buf` give null. The slice points at `buf`.
 fn readInterpreter(path: []const u8, buf: []u8) ?[]const u8 {
     if (path.len == 0 or path[0] != '/') return null;
     const fd = sys.openat(fsx.cwd, path, .{}, 0) catch return null;
     defer sys.close(fd);
-    var hdr: [64]u8 = undefined;
-    if (!readFull(fd, &hdr, 0)) return null;
-    if (!std.mem.eql(u8, hdr[0..4], "\x7fELF") or hdr[4] != 2 or hdr[5] != 1) return null;
-    const phoff = std.mem.readInt(u64, hdr[32..40], .little);
-    const phentsize = std.mem.readInt(u16, hdr[54..56], .little);
-    const phnum = std.mem.readInt(u16, hdr[56..58], .little);
-    if (phentsize < 56 or phentsize > 64 or phnum > 128) return null;
-    var ph: [64]u8 = undefined;
-    var i: u16 = 0;
-    while (i < phnum) : (i += 1) {
-        const off = phoff + @as(u64, phentsize) * i;
-        if (!readFull(fd, ph[0..phentsize], off)) return null;
-        if (std.mem.readInt(u32, ph[0..4], .little) != 3) continue;
-        const poff = std.mem.readInt(u64, ph[8..16], .little);
-        const filesz = std.mem.readInt(u64, ph[32..40], .little);
-        if (filesz < 2 or filesz > buf.len) return null;
-        const n: usize = @intCast(filesz);
-        if (!readFull(fd, buf[0..n], poff)) return null;
-        if (buf[n - 1] != 0) return null;
-        const interp = buf[0 .. n - 1];
-        if (interp.len == 0 or interp[0] != '/') return null;
-        return interp;
-    }
-    return null;
+    const mapped = elfinfo.mapFile(std.heap.page_allocator, fd, std.math.maxInt(usize)) catch return null;
+    defer mapped.deinit();
+    const img = elfinfo.Image.parse(mapped.bytes) catch return null;
+    const interp = (img.interpreter() catch return null) orelse return null;
+    if (interp.len == 0 or interp[0] != '/' or interp.len >= buf.len) return null;
+    @memcpy(buf[0..interp.len], interp);
+    return buf[0..interp.len];
 }
 
 /// `mount_setattr`'s attribute block. `attr_set` carries `MOUNT_ATTR_RDONLY`.
@@ -5846,4 +5821,39 @@ test "the guest scripts check every detector and refuse" {
     try testing.expect(std.mem.indexOf(u8, verify_script, "-mcpu=native") != null);
     try testing.expect(std.mem.indexOf(u8, verify_script, "vendor_id") != null);
     try testing.expect(std.mem.indexOf(u8, guest_init, "/dev/fd") != null);
+}
+
+test "readInterpreter reads the loader of either class and byte order" {
+    const elfcheck = @import("elfcheck.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try fsx.mkdtemp(a, "/tmp", "eb-local-interp-");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    var buf: [sys.path_max]u8 = undefined;
+    const Case = struct { name: []const u8, wide: bool, endian: std.builtin.Endian };
+    for ([_]Case{
+        .{ .name = "elf64-le", .wide = true, .endian = .little },
+        .{ .name = "elf64-be", .wide = true, .endian = .big },
+        .{ .name = "elf32-le", .wide = false, .endian = .little },
+        .{ .name = "elf32-be", .wide = false, .endian = .big },
+    }) |case| {
+        const path = try std.fs.path.join(a, &.{ dir, case.name });
+        try elfcheck.writeFixture(a, path, .{ .wide = case.wide, .endian = case.endian, .interp = "/lib/ld-fix.so.2" });
+        try testing.expectEqualStrings("/lib/ld-fix.so.2", readInterpreter(path, &buf).?);
+    }
+    // No PT_INTERP, a relative loader, a loader longer than the buffer, a
+    // file that is not ELF and a relative path all give null.
+    const static = try std.fs.path.join(a, &.{ dir, "static" });
+    try elfcheck.writeFixture(a, static, .{});
+    try testing.expect(readInterpreter(static, &buf) == null);
+    const relative = try std.fs.path.join(a, &.{ dir, "relative" });
+    try elfcheck.writeFixture(a, relative, .{ .interp = "lib/ld-fix.so.2" });
+    try testing.expect(readInterpreter(relative, &buf) == null);
+    var small: [8]u8 = undefined;
+    try testing.expect(readInterpreter(try std.fs.path.join(a, &.{ dir, "elf64-le" }), &small) == null);
+    const text = try std.fs.path.join(a, &.{ dir, "text" });
+    try writeFile(text, "#!/bin/sh\nexit 0\n", 0o644);
+    try testing.expect(readInterpreter(text, &buf) == null);
+    try testing.expect(readInterpreter("elf64-le", &buf) == null);
 }

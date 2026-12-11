@@ -1825,12 +1825,21 @@ class StaticCheck(unittest.TestCase):
         struct.pack_into("<Q", buf, 128 + 24, 2**64 - 1 - 8)
         struct.pack_into("<Q", buf, 128 + 32, 32)
         struct.pack_into("<Q", buf, 128 + 56, 24)
+        buf[6] = 1
         path = self.root / "hostile"
         path.write_bytes(buf)
         got = self.check("--static", str(path))
         self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
         self.assertIn("cannot read", got.stderr)
         self.assertIn("Damaged", got.stderr)
+
+        # The same bytes with EI_VERSION 0 are refused before any arithmetic.
+        buf[6] = 0
+        path.write_bytes(buf)
+        got = self.check("--static", str(path))
+        self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
+        self.assertIn("is not a supported ELF file", got.stderr)
+        self.assertNotIn("Damaged", got.stderr)
 
     def test_more_than_4096_sections_are_read(self):
         path = self.root / "many-sections"
@@ -1851,11 +1860,20 @@ class StaticCheck(unittest.TestCase):
         struct.pack_into("<Q", buf, 40, 64)
         struct.pack_into("<H", buf, 58, 64)
         struct.pack_into("<H", buf, 60, 0)
+        buf[6] = 1
         path = self.root / "shnum0"
         path.write_bytes(buf)
         got = self.check("--static", str(path))
         self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
         self.assertIn("Damaged", got.stderr)
+
+        # The same bytes with EI_VERSION 0 are not a supported ELF file.
+        buf[6] = 0
+        path.write_bytes(buf)
+        got = self.check("--static", str(path))
+        self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
+        self.assertIn("is not a supported ELF file", got.stderr)
+        self.assertNotIn("Damaged", got.stderr)
 
 
 def write_many_sections(path, count):
