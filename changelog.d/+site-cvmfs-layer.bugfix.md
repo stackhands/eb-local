@@ -1,0 +1,1 @@
+`providers`, `consumers` and `doctor` put a site CernVM-FS repository built on EESSI, such as one the build bot fills with `EESSI_CVMFS_REPO_OVERRIDE`, in the `site` layer, and read its trees from `MODULEPATH`. Its modules were in the `other` layer, and its forwarders and consumers were not counted unless named with `--prefix`.

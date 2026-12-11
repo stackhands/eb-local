@@ -169,7 +169,35 @@ pub fn layerOf(st: Stack, path: []const u8) Layer {
     if (std.mem.indexOf(u8, path, "/host_injections/") != null) return .site;
     for (st.sources) |s| if (storage.under(path, s.path)) return s.layer;
     if (storage.under(path, st.repo)) return .base;
+    // A CernVM-FS repository laid out as EESSI that is not the base is one a
+    // site builds on it, as the build bot does with EESSI_CVMFS_REPO_OVERRIDE.
+    if (cvmfsVersionsRepo(path) != null) return .site;
     return .other;
+}
+
+/// The root `/cvmfs/NAME` of a path in a CernVM-FS repository laid out as
+/// EESSI, `/cvmfs/NAME/versions/...`; null for any other path.
+pub fn cvmfsVersionsRepo(path: []const u8) ?[]const u8 {
+    const pre = "/cvmfs/";
+    if (!std.mem.startsWith(u8, path, pre)) return null;
+    const slash = std.mem.indexOfScalarPos(u8, path, pre.len, '/') orelse return null;
+    if (slash == pre.len) return null;
+    if (!std.mem.startsWith(u8, path[slash..], "/versions/")) return null;
+    return path[0..slash];
+}
+
+/// The target tree of a `MODULEPATH` entry `TREE/modules/all` when TREE is a
+/// `.../software/linux/TARGET` tree of a CernVM-FS repository laid out as
+/// EESSI other than `repo`: a site repository whose modules the shell sees.
+pub fn siteCvmfsTree(dir: []const u8, repo: []const u8) ?[]const u8 {
+    const d = std.mem.trimEnd(u8, dir, "/");
+    const suffix = "/modules/all";
+    if (!std.mem.endsWith(u8, d, suffix)) return null;
+    const tree = d[0 .. d.len - suffix.len];
+    const root = cvmfsVersionsRepo(tree) orelse return null;
+    if (storage.under(tree, repo) or std.mem.eql(u8, root, std.mem.trimEnd(u8, repo, "/"))) return null;
+    if (std.mem.indexOf(u8, tree, "/software/linux/") == null) return null;
+    return tree;
 }
 
 // ---- forwarders -----------------------------------------------------------
@@ -1372,6 +1400,28 @@ pub fn formatTime(a: Allocator, secs: i64) []const u8 {
         ds.getHoursIntoDay(),
         ds.getMinutesIntoHour(),
     }) catch "unknown";
+}
+
+test "layerOf puts a site CernVM-FS repository laid out as EESSI in the site layer" {
+    const st: Stack = .{ .repo = "/cvmfs/software.eessi.io", .sources = &.{} };
+    const t = "/versions/2026.06/software/linux/x86_64/amd/zen5/software/SQLite/3.51.1-GCCcore-15.2.0";
+    try std.testing.expectEqual(Layer.base, layerOf(st, "/cvmfs/software.eessi.io" ++ t));
+    try std.testing.expectEqual(Layer.site, layerOf(st, "/cvmfs/software.surf.nl" ++ t));
+    try std.testing.expectEqual(Layer.site, layerOf(st, "/cvmfs/software.eessi.io/host_injections/2026.06/software/linux/x86_64/amd/zen5/software/X/1"));
+    try std.testing.expectEqual(Layer.other, layerOf(st, "/cvmfs/data.example.org/reference/x"));
+    try std.testing.expectEqual(Layer.other, layerOf(st, "/opt/apps" ++ t));
+}
+
+test "siteCvmfsTree keeps MODULEPATH trees of other EESSI-shaped repositories" {
+    const repo = "/cvmfs/software.eessi.io";
+    const tree = "/cvmfs/software.surf.nl/versions/2026.06/software/linux/x86_64/amd/zen5";
+    try std.testing.expectEqualStrings(tree, siteCvmfsTree(tree ++ "/modules/all", repo).?);
+    try std.testing.expectEqualStrings(tree, siteCvmfsTree(tree ++ "/modules/all/", repo).?);
+    try std.testing.expect(siteCvmfsTree("/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen5/modules/all", repo) == null);
+    try std.testing.expect(siteCvmfsTree("/cvmfs/software.eessi.io/host_injections/2026.06/software/linux/x86_64/amd/zen5/modules/all", repo) == null);
+    try std.testing.expect(siteCvmfsTree("/cvmfs/software.eessi.io/versions/2026.06/init/modules", repo) == null);
+    try std.testing.expect(siteCvmfsTree("/cvmfs/software.surf.nl/versions/2026.06/init/modules", repo) == null);
+    try std.testing.expect(siteCvmfsTree("/home/u/eessi/versions/2026.06/software/linux/x86_64/amd/zen5/modules/all", repo) == null);
 }
 
 test "providerRoot finds NAME/VERSION below a target tree" {

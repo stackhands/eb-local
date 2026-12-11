@@ -827,7 +827,7 @@ The shape is in [[file:json/list.schema.json][list.schema.json]].
 
 ** providers
 
-Print, for each module, every provider across the layers on =MODULEPATH=, highest layer first: a user prefix, a project prefix, other prefixes named with =--prefix=, the site tree named by =EESSI_SITE_SOFTWARE_PATH=, and the EESSI base for the CPU target.
+Print, for each module, every provider across the layers on =MODULEPATH=, highest layer first: a user prefix, a project prefix, other prefixes named with =--prefix=, the site tree named by =EESSI_SITE_SOFTWARE_PATH=, the trees of a site CernVM-FS repository laid out as EESSI (=/cvmfs/NAME/versions/...=, other than the base) that =MODULEPATH= holds, and the EESSI base for the CPU target.
 A provider is one installed tree of a =NAME/VERSION= in one layer, for one CPU target.
 The first provider of a module for a target is the active one, marked =*=: Lmod loads it.
 Each line has the layer, the modification time of the module file, the number of consumers, and the provider directory.

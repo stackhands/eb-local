@@ -7120,13 +7120,18 @@ fn providerStackFor(c: Ctx, p: Place, extra: []const []const u8, target: ?[]cons
     if (nonEmpty(c.env.get("EESSI_USER_INSTALL"))) |v| add(c, &sources, v, .user, false);
     if (nonEmpty(c.env.get("EESSI_PROJECT_INSTALL"))) |v| add(c, &sources, v, .project, false);
     if (nonEmpty(c.env.get("EESSI_SITE_SOFTWARE_PATH"))) |v| add(c, &sources, v, .site, true);
+    // A site CernVM-FS repository built on EESSI joins the stack through the
+    // trees of it the shell has on MODULEPATH.
+    const repo = cvmfs.repository(c.env).path;
+    var mp = std.mem.tokenizeScalar(u8, c.env.get("MODULEPATH") orelse "", ':');
+    while (mp.next()) |d| if (providers.siteCvmfsTree(d, repo)) |t| add(c, &sources, t, .site, true);
     std.mem.sort(providers.Source, sources.items, {}, sourceRank);
     var bases: std.ArrayList(providers.BaseTarget) = .empty;
     const ver = nonEmpty(c.env.get("EESSI_VERSION"));
     if (ver) |v| if (nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR"))) |t| bases.append(a, .{ .version = v, .target = std.mem.trimEnd(u8, t, "/") }) catch oom();
     if (target) |t| if (std.mem.indexOfScalar(u8, t, '/') != null)
         bases.append(a, .{ .version = ver orelse providers.default_eessi_version, .target = std.mem.trimEnd(u8, t, "/") }) catch oom();
-    return .{ .repo = cvmfs.repository(c.env).path, .sources = sources.items, .extra_bases = bases.items };
+    return .{ .repo = repo, .sources = sources.items, .extra_bases = bases.items };
 }
 
 fn warnUnwritable(dirs: []const []const u8) void {
