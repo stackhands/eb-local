@@ -103,18 +103,53 @@ class Rebind(RebindFixture):
                              [("app/1.0", state, 1, 1)])
         self.assertEqual(self.json("rebind", "zlib/1.3.1")["trees"], [])
 
-    def test_a_forwarder_path_longer_than_the_base_path_is_refused_for_a_binary(self):
+    def long_prefix(self):
+        """A user prefix whose paths are longer than the base paths, with the forwarder and a consumer."""
         long_user = self.root / ("u" * 40)
         long_user.mkdir()
-        forward(long_user, "zlib", "1.3.1", self.base)
-        app = self.consumer(long_user, "app")
+        live = forward(long_user, "zlib", "1.3.1", self.base)
+        return long_user, live, self.consumer(long_user, "app")
+
+    def test_a_longer_forwarder_path_gets_a_run_path_relative_to_the_file(self):
+        long_user, live, app = self.long_prefix()
+        self.assertGreater(len(str(live)), len(str(self.base)))
+        size = (app / "lib" / "libapp.so").stat().st_size
+        doc = self.json("rebind", "zlib/1.3.1", "--dry-run", EB_LOCAL_PREFIX=str(long_user))
+        self.assertEqual([(t["state"], t["run_path"]) for t in doc["trees"]], [("would-rebind", "origin")])
+        run = self.run_tool("rebind", "zlib/1.3.1", EB_LOCAL_PREFIX=str(long_user))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("relative to each file ($ORIGIN)", run.stdout)
+        data = (app / "lib" / "libapp.so").read_bytes()
+        self.assertEqual(len(data), size, "the file keeps its size")
+        self.assertNotIn(str(self.base).encode(), data)
+        self.assertIn(b"$ORIGIN/../../../zlib/1.3.1/lib\0", slashes(data))
+        self.assertEqual((app / "lib" / "pkgconfig" / "app.pc").read_text(), f"Libs: -L{live}/lib -lz\n")
+        again = self.run_tool("rebind", "zlib/1.3.1", EB_LOCAL_PREFIX=str(long_user))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("nothing to rebind", again.stdout)
+
+    def test_a_longer_path_is_refused_when_a_binary_names_the_base_outside_a_run_path(self):
+        long_user, _, app = self.long_prefix()
+        (app / "share").mkdir()
+        (app / "share" / "table.bin").write_bytes(b"\0\1" + str(self.base).encode() + b"/share\0")
         before = (app / "lib" / "libapp.so").read_bytes()
         run = self.run_tool("rebind", "zlib/1.3.1", EB_LOCAL_PREFIX=str(long_user))
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertIn("refused: the forwarder path is", run.stdout)
+        self.assertIn("binary and not ELF", run.stdout)
         self.assertIn("eb-local forward-map --write", run.stdout)
         self.assertEqual((app / "lib" / "libapp.so").read_bytes(), before)
         self.assertEqual((app / "lib" / "pkgconfig" / "app.pc").read_text(), f"Libs: -L{self.base}/lib -lz\n")
+
+    def test_a_longer_path_is_refused_when_an_elf_file_names_the_base_in_its_data(self):
+        long_user, _, app = self.long_prefix()
+        lib = app / "lib" / "libapp.so"
+        lib.write_bytes(lib.read_bytes() + b"\0" + str(self.base).encode() + b"/share/data\0")
+        before = lib.read_bytes()
+        run = self.run_tool("rebind", "zlib/1.3.1", EB_LOCAL_PREFIX=str(long_user))
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("outside its run path", run.stdout)
+        self.assertEqual(lib.read_bytes(), before)
 
     def test_a_tree_of_another_prefix_is_named_and_left_alone(self):
         forward(self.project, "zlib", "1.3.1", self.base)
@@ -158,6 +193,7 @@ class Mapped(Fixture):
             self.skipTest(reason)
         self.src = self.root / "src"
         self.src.mkdir()
+        self.place_user()
         self.val_base = self.provider("val", "1.0")
         self.val_gen = generation(self.user, "val", "1.0", "g1")
         self.v1 = self.library(self.val_base, 1)
@@ -170,6 +206,9 @@ class Mapped(Fixture):
         self.live = forward(self.user, "val", "1.0", self.val_gen)
         self.id1 = mapped_identity(self.v1)
         self.id2 = mapped_identity(self.v2)
+
+    def place_user(self):
+        """The prefix of the class; a subclass moves it."""
 
     def cc(self, *args):
         run = subprocess.run([CC, *map(str, args)], capture_output=True, text=True)
@@ -210,6 +249,23 @@ class Mapped(Fixture):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.tool.parent.stat().st_mode & 0o777, 0o555)
         self.assertEqual(self.tool.stat().st_mode & 0o777, 0o555)
+        self.assertEqual(self.run_tool_program(), (2, self.id2))
+
+
+
+class MappedLongPrefix(Mapped):
+    """The same program in a prefix whose paths are longer than the base paths."""
+
+    def place_user(self):
+        self.user = self.root / ("u" * 60)
+        self.user.mkdir()
+        self.env["EB_LOCAL_PREFIX"] = str(self.user)
+
+    def test_the_run_path_is_relative_to_the_program(self):
+        self.assertGreater(len(str(self.live)), len(str(self.val_base)))
+        run = self.run_tool("rebind", "val/1.0")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn(b"$ORIGIN/../../../val/1.0/lib\0", slashes(self.tool.read_bytes()))
         self.assertEqual(self.run_tool_program(), (2, self.id2))
 
 

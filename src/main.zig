@@ -51,6 +51,8 @@ pub const plan_check = @import("plan_check.zig");
 pub const mirror = @import("mirror.zig");
 /// The rewrite table of the loader hook, which `forward-map` writes.
 pub const forward_map = @import("forward_map.zig");
+/// The run path of an ELF file led to a forwarder relative to the file, for `rebind`.
+pub const rebind_origin = @import("rebind_origin.zig");
 /// `eb-local forward-exec`: a command with forwarder targets over the base directories.
 pub const forward_exec = @import("forward_exec.zig");
 /// Deterministic PAX tar + gzip/zstd codec for `eb-local closure`.
@@ -8339,6 +8341,11 @@ const RebindTreeJson = struct {
     text_files: usize,
     symlinks: usize,
     pycache_files: usize,
+    /// How the run paths of the ELF files name the forwarder: `absolute`, or
+    /// `origin` when the live path is longer than the base path and each
+    /// entry is `$ORIGIN` and a relative path. Null for a tree with no ELF
+    /// file that names the base directory, and for one that was refused.
+    run_path: ?[]const u8,
     /// Why a tree was refused or failed; null otherwise.
     reason: ?[]const u8,
 };
@@ -8362,6 +8369,82 @@ const rebind_relocate: common.relocate.Options = .{
     .allow_equal_len_slash_pad = true,
     .skip_names = &.{"easybuild"},
 };
+
+/// One ELF file of a tree and the bytes it gets.
+const OriginFile = struct { path: []const u8, bytes: []const u8 };
+
+/// The ELF files below `root` that name `base`, each with its run path led
+/// to `link` relative to the file. Null, with the reason in `why`, when a
+/// file cannot take that: `rebind` then changes nothing in the tree. The
+/// walk leaves out what the relocation leaves out: a directory named
+/// `easybuild` and Python bytecode.
+fn originPlan(a: Allocator, root: []const u8, base: []const u8, link: []const u8, why: *[]const u8) ?[]const OriginFile {
+    var out: std.ArrayList(OriginFile) = .empty;
+    var stack: std.ArrayList([]const u8) = .empty;
+    stack.append(a, root) catch oom();
+    while (stack.pop()) |dir| {
+        const dfd = fsx.openDir(fsx.cwd, dir, false) catch |e| {
+            why.* = str(a, "cannot open {s} ({s})", .{ dir, sys.describe(e) });
+            return null;
+        };
+        defer sys.close(dfd);
+        var it = fsx.DirIter.init(a, dfd) catch oom();
+        while (it.next() catch null) |e| {
+            const abs = std.fs.path.join(a, &.{ dir, e.name }) catch oom();
+            const st = fsx.statAt(dfd, e.name, false) catch continue;
+            if (st.isDir()) {
+                if (!std.mem.eql(u8, e.name, "easybuild")) stack.append(a, abs) catch oom();
+                continue;
+            }
+            if (!st.isReg() or st.size < 4 or common.relocate.isPycachePath(e.name)) continue;
+            const rf = fsx.openRegular(dfd, e.name, false) catch continue;
+            defer sys.close(rf.fd);
+            const data = fsx.readAll(a, rf.fd, rebind_relocate.max_bytes) catch |err| {
+                why.* = str(a, "cannot read {s} ({s})", .{ abs, @errorName(err) });
+                return null;
+            };
+            if (std.mem.indexOf(u8, data, base) == null or std.mem.indexOfScalar(u8, data, 0) == null) continue;
+            if (st.mode & 0o6000 != 0) {
+                why.* = str(a, "{s} is set-user-ID or set-group-ID, and the loader ignores $ORIGIN in such a program", .{abs});
+                return null;
+            }
+            var file_why: []const u8 = "";
+            const bytes = rebind_origin.originRunPath(a, data, dir, base, link, &file_why) catch |err| switch (err) {
+                error.OutOfMemory => oom(),
+                error.Refused => {
+                    why.* = str(a, "{s}: {s}", .{ abs, file_why });
+                    return null;
+                },
+            } orelse continue;
+            out.append(a, .{ .path = abs, .bytes = bytes }) catch oom();
+        }
+    }
+    return out.items;
+}
+
+/// Replace `file.path` by its new bytes, by a rename, with the owner, mode
+/// and ACLs of the file kept. A read-only directory is opened for the
+/// rename and closed again.
+fn writeOriginFile(a: Allocator, file: OriginFile, why: *[]const u8) bool {
+    const dir = std.fs.path.dirname(file.path) orelse return false;
+    const dstat = fsx.statAt(fsx.cwd, dir, false) catch |e| {
+        why.* = str(a, "cannot read {s} ({s})", .{ dir, sys.describe(e) });
+        return false;
+    };
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zdir = sys.z(&zb, dir) catch return false;
+    const sealed = dstat.perm() & 0o200 == 0;
+    if (sealed) _ = linux.fchmodat(linux.AT.FDCWD, zdir.ptr, @intCast(dstat.perm() | 0o200));
+    defer if (sealed) {
+        _ = linux.fchmodat(linux.AT.FDCWD, zdir.ptr, @intCast(dstat.perm()));
+    };
+    var w: common.atomic.Why = .{};
+    common.atomic.atomicWrite(a, file.path, file.bytes, .{}, &w) catch {
+        why.* = str(a, "cannot replace {s}: {s}", .{ file.path, w.msg });
+        return false;
+    };
+    return true;
+}
 
 /// Rewrite the trees of the selected prefix that bind to the base copy of a
 /// forwarded module, so that they name the forwarder: in each file the base
@@ -8426,20 +8509,51 @@ fn cmdRebind(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
         var why: []const u8 = "";
         const scan = common.relocate.scanTree(a, inst.root, base, rebind_relocate, &why) catch {
             bad += 1;
-            rows.append(a, .{ .module = inst.module, .root = inst.root, .state = "failed", .elf_files = 0, .text_files = 0, .symlinks = 0, .pycache_files = 0, .reason = why }) catch oom();
+            rows.append(a, .{ .module = inst.module, .root = inst.root, .state = "failed", .elf_files = 0, .text_files = 0, .symlinks = 0, .pycache_files = 0, .run_path = null, .reason = why }) catch oom();
             out.print(a, "{s}  {s}\n  failed: {s}\n", .{ inst.module, inst.root, why }) catch oom();
             continue;
         };
-        var row: RebindTreeJson = .{ .module = inst.module, .root = inst.root, .state = "would-rebind", .elf_files = scan.elf_files, .text_files = scan.text_files, .symlinks = scan.symlinks, .pycache_files = scan.pycache_files, .reason = null };
-        const counts = str(a, "{d} ELF file(s), {d} other binary file(s), {d} text file(s), {d} link(s), {d} bytecode file(s) dropped", .{ scan.elf_files, scan.binary_files - scan.elf_files, scan.text_files, scan.symlinks, scan.pycache_files });
+        var row: RebindTreeJson = .{ .module = inst.module, .root = inst.root, .state = "would-rebind", .elf_files = scan.elf_files, .text_files = scan.text_files, .symlinks = scan.symlinks, .pycache_files = scan.pycache_files, .run_path = if (scan.elf_files > 0) "absolute" else null, .reason = null };
+        // A path inside a binary file keeps its length. When the live path is
+        // longer than the base path, the run path of each ELF file gets
+        // entries relative to the file; anything else in a binary is refused.
+        var origin_files: []const OriginFile = &.{};
+        var origin_why: ?[]const u8 = null;
         if (scan.has_binary_prefix_refs and f.link.len > base.len) {
+            if (scan.binary_files != scan.elf_files) {
+                origin_why = str(a, "the forwarder path is {d} byte(s) longer than the base path, and a file that is binary and not ELF names the base path", .{f.link.len - base.len});
+            } else {
+                var plan_why: []const u8 = "";
+                if (originPlan(a, inst.root, base, f.link, &plan_why)) |files| {
+                    origin_files = files;
+                    row.run_path = "origin";
+                } else origin_why = str(a, "the forwarder path is {d} byte(s) longer than the base path, and a run path relative to the file does not serve: {s}", .{ f.link.len - base.len, plan_why });
+            }
+        }
+        const how: []const u8 = if (origin_files.len > 0) "; the run paths name the forwarder relative to each file ($ORIGIN), as its path is longer than the base path" else "";
+        const counts = str(a, "{d} ELF file(s), {d} other binary file(s), {d} text file(s), {d} link(s), {d} bytecode file(s) dropped", .{ scan.elf_files, scan.binary_files - scan.elf_files, scan.text_files, scan.symlinks, scan.pycache_files });
+        if (origin_why) |reason| {
             bad += 1;
             row.state = "refused";
-            row.reason = str(a, "the forwarder path is {d} byte(s) longer than the base path, and a path inside a binary file can only be replaced by one that is no longer; the loader hook (eb-local forward-map --write) or a rebuild reaches this tree", .{f.link.len - base.len});
+            row.run_path = null;
+            row.reason = str(a, "{s}; the loader hook (eb-local forward-map --write) or a rebuild reaches this tree", .{reason});
             out.print(a, "{s}  {s}\n  refused: {s}\n", .{ inst.module, inst.root, row.reason.? }) catch oom();
         } else if (o.dry_run) {
-            out.print(a, "{s}  {s}\n  would rewrite {s}\n", .{ inst.module, inst.root, counts }) catch oom();
+            out.print(a, "{s}  {s}\n  would rewrite {s}{s}\n", .{ inst.module, inst.root, counts, how }) catch oom();
         } else {
+            var wrote = true;
+            for (origin_files) |file| if (!writeOriginFile(a, file, &why)) {
+                wrote = false;
+                break;
+            };
+            if (!wrote) {
+                bad += 1;
+                row.state = "failed";
+                row.reason = str(a, "{s}. Files rewritten before this one name the forwarder and the others still name the base copy; both load a complete library, and a second run goes on from here", .{why});
+                out.print(a, "{s}  {s}\n  failed: {s}\n", .{ inst.module, inst.root, row.reason.? }) catch oom();
+                rows.append(a, row) catch oom();
+                continue;
+            }
             common.relocate.relocateTree(a, inst.root, base, f.link, rebind_relocate, &why) catch {
                 bad += 1;
                 row.state = "failed";
@@ -8451,7 +8565,7 @@ fn cmdRebind(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
             row.state = "rebound";
             const root = providers.providerRoot(inst.root);
             if (root) |r| _ = providers.writeRecord(a, st, providers.treeOfRoot(r), inst.module, inst.target);
-            out.print(a, "{s}  {s}\n  rewrote {s}\n", .{ inst.module, inst.root, counts }) catch oom();
+            out.print(a, "{s}  {s}\n  rewrote {s}{s}\n", .{ inst.module, inst.root, counts, how }) catch oom();
         }
         rows.append(a, row) catch oom();
     }
@@ -11718,6 +11832,7 @@ test {
     _ = plan_check;
     _ = forward_map;
     _ = forward_exec;
+    _ = rebind_origin;
     _ = lmodcache;
     _ = modulerc;
     _ = jsonout;
