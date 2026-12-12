@@ -83,6 +83,7 @@ EasyBuild prepares an install directory by cleaning it through the path.
 When =software/NAME/VERSION= is a link to a writable tree, =eb --rebuild NAME= empties the tree behind it: the base copy of a hand-made target, or the generation that is the working build.
 A link one level up, =software/NAME=, sends the whole install into the tree it points to.
 A build whose install path holds a link at either level therefore asks =eb -D= what the run would install, and stops with status 2 when the install directory of a listed name is a link or is reached through a linked =software/NAME=.
+When =eb -D= itself fails, there is no plan to read, and the build stops with status 2 as well: run =eb -D= with the same arguments to see why.
 Rebuild a forwarded name with the staged-rebuild tool.
 There is no option to build through the link.
 

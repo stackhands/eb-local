@@ -459,6 +459,41 @@ class LinkedInstallGuard(Build):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.calls()[0][0], "-D")
 
+    def failing_plan(self):
+        """An eb whose `-D` run prints part of a plan and ends with status 1."""
+        double = EB_DOUBLE.replace("    sys.exit(0)\n", "    sys.exit(1)\n")
+        self.assertNotEqual(double, EB_DOUBLE)
+        (self.root / "ebdouble.py").write_text(double)
+
+    def test_a_plan_eb_cannot_make_stops_the_build_when_a_link_is_present(self):
+        self.forwarded()
+        self.failing_plan()
+        for plan in (PLAN_BUILT, ""):
+            run = self.build(plan=plan)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self.assertIsNone(self.ran())
+            self.assertIn("eb -D could not make the plan of this run", run.stderr)
+            self.assertIn("nothing was built", run.stderr)
+        self.assertEqual([c[0] for c in self.calls()], ["-D", "-D"])
+        self.assertEqual(list((self.base / "lib").iterdir()), [])
+
+    def test_a_plan_eb_cannot_make_stops_the_build_for_a_link_at_the_name_level(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        name = tree(self.prefix) / "software" / "zlib"
+        name.parent.mkdir(parents=True, exist_ok=True)
+        name.symlink_to(elsewhere)
+        self.failing_plan()
+        run = self.build(plan=PLAN_UNBUILT)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIsNone(self.ran())
+
+    def test_a_plan_eb_cannot_make_is_not_asked_for_without_a_link(self):
+        self.failing_plan()
+        run = self.build(plan=PLAN_UNBUILT)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.calls(), [["recipe.eb"]])
+
     def test_the_guard_is_in_the_explained_script(self):
         run = self.build(["--explain", "recipe.eb"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
