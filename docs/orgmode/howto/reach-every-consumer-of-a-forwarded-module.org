@@ -128,6 +128,17 @@ hook = "env"
 
    The default, =off=, sets nothing. An =LD_AUDIT= the shell had stays, after the hook: the loader takes a colon-separated list, so another audit library keeps working. =dev --pure= unsets the variable first and sets the hook alone.
 
+   =env= and =dev= name a hook only when nobody else can change what it does.
+   The loader runs the hook inside every process started from the shell, and the table says where those processes load libraries from, so whoever can replace either runs code as you.
+   The lines are added when all of this holds, and otherwise a warning on standard error says which part does not and no =LD_AUDIT= is set:
+
+   - The hook has the bytes of the hook this eb-local carries.
+   - You or root own the hook, =forward.map=, their directory and every directory above it up to =/=.
+   - None of them is writable by group or others. A directory with the sticky bit, such as =/tmp=, is accepted.
+   - None of them is a symbolic link.
+
+   A project prefix is written by its group, so it does not meet the rule and =forwarders.hook= sets nothing there; use the mount of the next step, which names no file of the prefix in your environment.
+
 6. For a program that opens the base path itself, or a program of the base stack, use the mount:
 
    #+begin_src bash
@@ -242,6 +253,8 @@ The path shown is the one the object asked for; the device and inode before it a
 * If it fails
 
 - =doctor= warns that the loader hook, or its table, is missing: run =eb-local forward-map --write=. Until then =env= and =dev= set neither variable.
+- =env= or =dev= warns that the lines set no =LD_AUDIT=, and =doctor= warns that =eb-local env and eb-local dev set no LD_AUDIT=: the hook fails the rule of step 5, and the line names the file or directory. When the hook is not the one this eb-local carries, run =eb-local forward-map --write=. When a file or directory is writable by group or others, =chmod go-w= it if the prefix is yours alone; in a prefix a group shares, use =forward-exec=.
+- =doctor= warns that =LD_AUDIT loads a loader hook that someone else can replace=: the shell names a hook that fails the same rule. Unset =LD_AUDIT=.
 - =doctor= warns that =forward.map= is stale: a forwarder was added or removed by hand. Run =eb-local forward-map --write=.
 - =doctor= warns that the loader hook cannot be loaded: the line carries the loader's message. A program still starts, because the loader skips an audit library it cannot load.
 - A program runs the base copy with the hook set. The hook reads its table once, when the process starts; it rewrites nothing when the table is malformed, has more than 256 lines or 64 KiB, or names a path longer than 4096 bytes. =doctor= reports each. A setuid program ignores =LD_AUDIT= with a path in it, and so does a process whose environment was cleared: the hook is per process tree.
@@ -254,6 +267,7 @@ The path shown is the one the object asked for; the device and inode before it a
 - Static and header-only use is not covered by any level.
 - A running process keeps what it mapped; the hook and the mount act when a process loads a library or opens a file.
 - The hook is ignored for setuid programs and is per process tree: a process started with a cleared environment does not load it.
+- =forwarders.hook= sets nothing for a prefix that a group or others can write to, a project prefix included. =LD_AUDIT= set by hand, and =-Wl,--depaudit==, get no such check: name a hook there only when you trust everyone who can write to it, to its table and to the directories above them.
 - The mount is per namespace and per Slurm task: a process outside the namespace, such as a daemon or a task started without =forward-exec=, sees the base.
 - With a glibc older than 2.35, any audit library makes the loader route lazily bound calls between objects through its profiling path, which costs time on each call. From 2.35 the loader does that for audit libraries with call hooks only, and this one has none.
 - The hook rewrites loads of shared objects by the dynamic loader. A program that opens a data file under the base path gets the base file; the mount covers that.

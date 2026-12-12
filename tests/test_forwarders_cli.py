@@ -263,8 +263,9 @@ with (root / "eb-calls.log").open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 if "-D" in sys.argv[1:]:
     plan = root / "plan.txt"
-    if plan.exists():
-        sys.stdout.write(plan.read_text())
+    # Without a plan of the test's own, the plan of a run that installs the
+    # recipe and touches no other module, as eb prints one for every build.
+    sys.stdout.write(plan.read_text() if plan.exists() else " * [ ] /ec/recipe.eb (module: recipe/1.0)\n")
     sys.exit(0)
 (root / "eb-run.json").write_text(json.dumps({
     "filter": os.environ.get("EASYBUILD_RPATH_FILTER"),
@@ -432,6 +433,78 @@ class LinkedInstallGuard(Build):
         plan = " * [ ] /ec/other-1.0.eb (module: other/1.0)\n"
         run = self.build(plan=plan)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_a_link_at_the_name_level_stops_the_build(self):
+        elsewhere = self.root / "elsewhere"
+        (elsewhere / "1.3.1").mkdir(parents=True)
+        (elsewhere / "1.3.1" / "kept").write_text("kept\n")
+        name = tree(self.prefix) / "software" / "zlib"
+        name.parent.mkdir(parents=True, exist_ok=True)
+        name.symlink_to(elsewhere)
+        for args, plan in ((["recipe.eb"], PLAN_UNBUILT), (["recipe.eb", "--rebuild"], PLAN_REBUILT), (["--force", "recipe.eb"], PLAN_FORCED)):
+            run = self.build(args, plan=plan)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self.assertIsNone(self.ran())
+            self.assertIn(f"{name} is a symbolic link", run.stderr)
+            self.assertIn("nothing was built", run.stderr)
+        self.assertEqual((elsewhere / "1.3.1" / "kept").read_text(), "kept\n")
+        self.assertEqual(self.calls()[0][0], "-D")
+
+    def test_a_link_at_the_name_level_of_another_name_passes(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        name = tree(self.prefix) / "software" / "other"
+        name.parent.mkdir(parents=True, exist_ok=True)
+        name.symlink_to(elsewhere)
+        run = self.build(plan=PLAN_UNBUILT)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.calls()[0][0], "-D")
+
+    def failing_plan(self):
+        """An eb whose `-D` run prints part of a plan and ends with status 1."""
+        double = EB_DOUBLE.replace("    sys.exit(0)\n", "    sys.exit(1)\n")
+        self.assertNotEqual(double, EB_DOUBLE)
+        (self.root / "ebdouble.py").write_text(double)
+
+    def test_a_plan_eb_cannot_make_stops_the_build_when_a_link_is_present(self):
+        self.forwarded()
+        self.failing_plan()
+        for plan in (PLAN_BUILT, ""):
+            run = self.build(plan=plan)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self.assertIsNone(self.ran())
+            self.assertIn("eb -D could not make the plan of this run", run.stderr)
+            self.assertIn("nothing was built", run.stderr)
+        self.assertEqual([c[0] for c in self.calls()], ["-D", "-D"])
+        self.assertEqual(list((self.base / "lib").iterdir()), [])
+
+    def test_a_plan_eb_cannot_make_stops_the_build_for_a_link_at_the_name_level(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        name = tree(self.prefix) / "software" / "zlib"
+        name.parent.mkdir(parents=True, exist_ok=True)
+        name.symlink_to(elsewhere)
+        self.failing_plan()
+        run = self.build(plan=PLAN_UNBUILT)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIsNone(self.ran())
+
+    def test_a_plan_that_names_no_module_stops_the_build_when_a_link_is_present(self):
+        self.forwarded()
+        for plan in ("", "== Temporary log file in case of crash /tmp/eb.log\nDry run: printing build status of easyconfigs and dependencies\n"):
+            run = self.build(plan=plan)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self.assertIsNone(self.ran())
+            self.assertIn("eb -D printed a plan that names no module", run.stderr)
+            self.assertIn("nothing was built", run.stderr)
+        self.assertEqual([c[0] for c in self.calls()], ["-D", "-D"])
+        self.assertEqual(list((self.base / "lib").iterdir()), [])
+
+    def test_a_plan_eb_cannot_make_is_not_asked_for_without_a_link(self):
+        self.failing_plan()
+        run = self.build(plan=PLAN_UNBUILT)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.calls(), [["recipe.eb"]])
 
     def test_the_guard_is_in_the_explained_script(self):
         run = self.build(["--explain", "recipe.eb"])

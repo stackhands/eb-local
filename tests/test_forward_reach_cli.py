@@ -212,6 +212,148 @@ class HookSetting(HookFixture):
         self.assertIn("EB_LOCAL_FORWARDERS_HOOK is off or env", run.stderr)
 
 
+class HookTrust(HookFixture):
+    """`env` names a hook only when nobody but the caller and root can replace
+    it, its table or a directory above them."""
+
+    def setUp(self):
+        super().setUp()
+        self.write()
+        self.lib, self.table = self.files()
+        # The directories of a test are removed whatever mode a test left.
+        self.addCleanup(lambda: [d.chmod(0o700) for d in (self.user, *self.lib.parents[:3]) if d.is_dir() and not d.is_symlink()])
+
+    def env_lines(self, **extra):
+        run = self.run_tool("env", EB_LOCAL_FORWARDERS_HOOK="env", **extra)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run
+
+    def assert_exported(self):
+        self.assertIn(f"export LD_AUDIT={self.lib}\nexport EB_LOCAL_FORWARD_MAP={self.table}\n", self.env_lines().stdout)
+
+    def assert_refused(self, *needles):
+        run = self.env_lines()
+        self.assertNotIn("LD_AUDIT=", run.stdout)
+        self.assertNotIn("EB_LOCAL_FORWARD_MAP", run.stdout)
+        self.assertIn("so the lines set no LD_AUDIT", run.stderr)
+        for needle in needles:
+            self.assertIn(needle, run.stderr)
+        return run
+
+    def test_the_hook_of_a_prefix_only_the_caller_writes_is_exported(self):
+        self.assertEqual(self.lib.parent.stat().st_mode & 0o022, 0)
+        self.assertEqual(self.lib.stat().st_mode & 0o022, 0)
+        self.assertEqual(self.table.stat().st_mode & 0o022, 0)
+        self.assert_exported()
+        self.assertEqual(self.doctor("set no LD_AUDIT", EB_LOCAL_FORWARDERS_HOOK="env"), [])
+
+    def test_a_replaced_hook_is_not_exported(self):
+        # The same size, the same mode, the same owner: one byte differs.
+        raw = bytearray(self.lib.read_bytes())
+        raw[-1] ^= 0x01
+        self.lib.write_bytes(bytes(raw))
+        self.assert_refused(f"{self.lib} is not the hook this eb-local carries", "eb-local forward-map --write")
+        found = self.doctor("set no LD_AUDIT", EB_LOCAL_FORWARDERS_HOOK="env")
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0].startswith("warn"), found[0])
+        self.assertIn("is not the hook this eb-local carries", found[0])
+        # Writing it again restores the export.
+        self.write()
+        self.assert_exported()
+
+    def test_a_hook_replaced_through_a_rename_is_not_exported(self):
+        other = self.lib.with_name("other.so")
+        other.write_bytes(b"\x7fELF" + b"\0" * 64)
+        other.chmod(0o755)
+        other.replace(self.lib)
+        self.assert_refused("is not the hook this eb-local carries")
+
+    def test_a_group_writable_hook_directory_is_not_exported(self):
+        for mode in (0o775, 0o757, 0o2775):
+            with self.subTest(mode=oct(mode)):
+                self.lib.parent.chmod(mode)
+                run = self.assert_refused(f"{self.lib.parent} is writable by group or others", "forward-exec")
+                self.assertNotIn("forward-map --write", run.stderr)
+                found = self.doctor("set no LD_AUDIT", EB_LOCAL_FORWARDERS_HOOK="env")
+                self.assertEqual(len(found), 1, found)
+                self.assertTrue(found[0].startswith("warn"), found[0])
+                self.assertIn("is writable by group or others", found[0])
+                self.assertEqual(self.doctor("a current table of", EB_LOCAL_FORWARDERS_HOOK="env")[0][:2], "ok")
+        self.lib.parent.chmod(0o700)
+        self.assert_exported()
+
+    def test_a_group_writable_directory_above_the_hook_is_not_exported(self):
+        for above in (self.lib.parents[1], self.lib.parents[2], self.user):
+            with self.subTest(directory=above.name):
+                was = above.stat().st_mode & 0o7777
+                above.chmod(0o775)
+                self.assert_refused(f"{above} is writable by group or others")
+                above.chmod(was)
+        self.assert_exported()
+
+    def test_a_group_writable_hook_or_table_is_not_exported(self):
+        for path in (self.lib, self.table):
+            with self.subTest(file=path.name):
+                was = path.stat().st_mode & 0o7777
+                path.chmod(was | 0o020)
+                self.assert_refused(f"{path} is writable by group or others")
+                path.chmod(was | 0o002)
+                self.assert_refused(f"{path} is writable by group or others")
+                path.chmod(was)
+        self.assert_exported()
+
+    def test_a_hook_or_a_table_that_is_a_symbolic_link_is_not_exported(self):
+        for path in (self.lib, self.table):
+            with self.subTest(file=path.name):
+                real = path.with_name(path.name + ".real")
+                path.rename(real)
+                path.symlink_to(real)
+                self.assert_refused(str(path), "is not a regular file that can be read")
+                path.unlink()
+                real.rename(path)
+        self.assert_exported()
+
+    def test_consumers_counts_no_cover_from_a_hook_env_does_not_name(self):
+        install(self.user, "app", "1.0", elfs={"lib/libapp.so": elf(runpath=f"{self.base}/lib", needed=["libz.so.1"])})
+        self.assertEqual(self.consumers("zlib/1.3.1", EB_LOCAL_FORWARDERS_HOOK="env")["coverage"][0]["covered_by_hook"], 1)
+        self.lib.parent.chmod(0o775)
+        refused = self.consumers("zlib/1.3.1", EB_LOCAL_FORWARDERS_HOOK="env")
+        self.assertIsNone(refused["hook"])
+        self.assertEqual(refused["coverage"][0]["covered_by_hook"], 0)
+        # A shell that names the hook by hand loads it, whatever env would do.
+        self.assertEqual(self.consumers("zlib/1.3.1", LD_AUDIT=str(self.lib))["coverage"][0]["covered_by_hook"], 1)
+
+    def test_doctor_names_a_hook_in_ld_audit_that_someone_else_can_replace(self):
+        self.lib.parent.chmod(0o775)
+        found = self.doctor("someone else can replace", LD_AUDIT=str(self.lib))
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0].startswith("warn"), found[0])
+        self.assertIn("Unset LD_AUDIT", found[0])
+        self.lib.parent.chmod(0o700)
+        self.assertEqual(self.doctor("someone else can replace", LD_AUDIT=str(self.lib)), [])
+
+    def test_the_hook_of_a_project_prefix_is_written_and_not_exported(self):
+        forward(self.project, "zlib", "1.3.1", self.base)
+        run = self.run_tool("--project", self.project, "forward-map", "--write", EB_LOCAL_FORWARDERS_HOOK="env")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        found = sorted((self.project / ".eb-local" / "forward").glob(f"*/{LIB}"))
+        self.assertEqual(len(found), 1, found)
+        self.assertNotEqual(found[0].parent.stat().st_mode & 0o020, 0, "a project directory is group-writable")
+        self.assertIn("eb-local env and eb-local dev set no LD_AUDIT", run.stdout)
+        self.assertIn(f"{found[0].parent} is writable by group or others", run.stdout)
+        self.assertNotIn("export LD_AUDIT and", run.stdout)
+        explain = self.run_tool("--project", self.project, "forward-map", "--explain", EB_LOCAL_FORWARDERS_HOOK="env")
+        self.assertEqual(explain.returncode, 0, explain.stderr)
+        self.assertIn("eb-local env and eb-local dev set neither variable", explain.stdout)
+        self.assertIn("is writable by group or others", explain.stdout)
+
+    def test_write_says_env_exports_the_hook_of_a_user_prefix(self):
+        run = self.write(EB_LOCAL_FORWARDERS_HOOK="env")
+        self.assertIn("eb-local env and eb-local dev export LD_AUDIT and EB_LOCAL_FORWARD_MAP", run.stdout)
+        explain = self.run_tool("forward-map", "--explain", EB_LOCAL_FORWARDERS_HOOK="env")
+        self.assertIn("eb-local env and eb-local dev export the two variables below", explain.stdout)
+
+
 class Doctor(HookFixture):
     def test_nothing_written_and_nothing_asked_is_no_line(self):
         self.assertEqual(self.doctor("loader hook"), [])

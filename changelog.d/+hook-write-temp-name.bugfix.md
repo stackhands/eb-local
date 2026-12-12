@@ -1,0 +1,1 @@
+A second writer of the hook directory cannot stop `eb-local forward-map --write` by creating `.forward.map.new` or `.libeb-local-forward.so.new` first: the hook and the table are written through a temporary name with a random part.

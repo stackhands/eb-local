@@ -7,16 +7,22 @@
 #
 # EasyBuild prepares an install directory by cleaning it through the path, so
 # one that is a symbolic link would have the tree behind it emptied. When the
-# install path holds a link, eb's own plan names what the run would install,
-# and a plan that names a linked directory stops the run. The site's forwarded
+# install path holds a link, at software/NAME/VERSION or at software/NAME,
+# eb's own plan names what the run would install, and a plan that names a
+# directory that is a link, or that a linked software/NAME leads to, stops the
+# run. The site's forwarded
 # names (EB_LOCAL_FWDCHECK_*, set when forwarders.names has entries and
 # forwarders.missing is not ignore) read the same plan. One `eb -D` run serves
-# both checks, and a plan-only run installs nothing and passes. A plan that eb
-# cannot make is an empty plan: the run goes on and eb reports its own error.
+# both checks, and a plan-only run installs nothing and passes. When the
+# install path holds a link and `eb -D` fails, or ends well with a plan that
+# names no module, the run stops: nothing then says the run stays out of the
+# link. When `eb -D` fails and only the forwarded names ask for the plan, the
+# plan is empty, the run goes on and eb reports its own error; that rule warns
+# about a later take over and guards no tree.
 # A take over (EB_LOCAL_RUN_TOOL names the program that runs in place of eb)
 # builds into a hidden generation and swaps the link itself, so it makes no plan.
 eb_local_linked=
-for eb_local_dir in "$installpath"/software/*/*; do
+for eb_local_dir in "$installpath"/software/* "$installpath"/software/*/*; do
     if [ -L "$eb_local_dir" ]; then
         eb_local_linked=1
         break
@@ -42,7 +48,22 @@ if [ -z "${EB_LOCAL_RUN_TOOL:-}" ] && { [ -n "$eb_local_linked" ] || [ -n "$eb_l
         esac
     done
     if [ -z "$eb_local_plan_only" ]; then
-        eb_local_plan=$(eb -D "$@" 2>/dev/null) || eb_local_plan=
+        eb_local_plan=$(eb -D "$@" 2>/dev/null) || {
+            if [ -n "$eb_local_linked" ]; then
+                echo "eb-local: eb -D could not make the plan of this run, and $installpath/software holds a symbolic link, so nothing says the run stays out of the tree behind it. Run eb -D with the same arguments to see its error; nothing was built." >&2
+                exit 2
+            fi
+            eb_local_plan=
+        }
+        if [ -n "$eb_local_linked" ]; then
+            case $eb_local_plan in
+                *' * ['*) ;;
+                *)
+                    echo "eb-local: eb -D printed a plan that names no module, and $installpath/software holds a symbolic link, so nothing says the run stays out of the tree behind it. Run eb -D with the same arguments to see what it prints; nothing was built." >&2
+                    exit 2
+                    ;;
+            esac
+        fi
         eb_local_status=0
         eb_local_out=$(printf '%s\n' "$eb_local_plan" | "$EB_LOCAL_PLAN_CHECK" __plan-check \
             --installpath "$installpath" \

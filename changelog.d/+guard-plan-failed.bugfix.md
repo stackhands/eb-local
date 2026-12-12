@@ -1,0 +1,1 @@
+A build and `eb-local eb` stop with status 2 when the install path holds a symbolic link and `eb -D` cannot make the plan of the run, in place of going on without the check. Where only `[forwarders] names` asks for the plan, a failed `eb -D` still lets the run go on.

@@ -1,0 +1,1 @@
+A build and `eb-local eb` stop with status 2 when the install path holds a symbolic link and `eb -D` ends with status 0 and a plan that names no module: an empty plan cannot be checked, so it does not pass the linked install guard.

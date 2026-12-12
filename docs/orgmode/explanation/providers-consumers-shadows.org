@@ -81,7 +81,9 @@ A =--rpath-filter= on the command line overrides the environment, and a build sa
 
 EasyBuild prepares an install directory by cleaning it through the path.
 When =software/NAME/VERSION= is a link to a writable tree, =eb --rebuild NAME= empties the tree behind it: the base copy of a hand-made target, or the generation that is the working build.
-A build whose install path holds a link therefore asks =eb -D= what the run would install, and stops with status 2 when a listed name is a link.
+A link one level up, =software/NAME=, sends the whole install into the tree it points to.
+A build whose install path holds a link at either level therefore asks =eb -D= what the run would install, and stops with status 2 when the install directory of a listed name is a link or is reached through a linked =software/NAME=.
+When =eb -D= itself fails, or prints a plan that names no module, there is no plan to read, and the build stops with status 2 as well: run =eb -D= with the same arguments to see why.
 Rebuild a forwarded name with the staged-rebuild tool.
 There is no option to build through the link.
 
@@ -115,6 +117,7 @@ eb-local has three more levels for them.
 - =eb-local rebind= rewrites a tree of your layer that recorded the base path, so that its files name the forwarder. It is the one level that edits a consumer, and the one whose effect needs nothing set in the shell or the job afterwards. A path inside a binary file keeps its length. When the local path is longer than the base path, a run path names the forwarder relative to the file that holds it, with =$ORIGIN=; a tree that holds the base path elsewhere in a binary file is refused.
 
 - The loader hook is an audit library for the dynamic loader. In each process that loads it, a load from the base directory of a forwarded module goes to the forwarder, whatever object asked for it. =eb-local forward-map= writes the hook and its table, and =forwarders.hook= makes =env= and =dev= set the variables.
+  The loader runs an audit library inside every process of the shell, and the table decides which file each load opens, so write access to the hook, to the table or to a directory above them is the ability to run code as whoever loads the hook. =env= and =dev= therefore name a hook only when it has the bytes of the hook eb-local carries, when the caller or root owns it, its table and every directory from theirs up to =/=, when none of those is writable by group or others (a sticky directory excepted) and when none is a symbolic link. A project prefix, which its group writes, never passes, and the mount is the level for it.
 - The mount runs one command in a namespace where the target of each forwarder sits over the base directory, so every way of opening the base path gets the forwarder's files: =eb-local forward-exec=.
 
 Neither reaches code that was linked statically or built from headers, and a process that is already running keeps the files it mapped.
