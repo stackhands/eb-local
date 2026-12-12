@@ -896,6 +896,77 @@ class ClosureCliTests(unittest.TestCase):
         js = self.run_eb(["closure", "verify", "--installed", "--json"], prefix=dst)
         self.assertEqual(json.loads(js.stdout.strip())["error_code"], "UnsafeReceiptField")
 
+    def with_symlink_member(self, arc, name, path, target):
+        """A copy of the plain tar `arc` in which the member `path` is a
+        symbolic link to `target`, with the manifest row and the closure_id
+        such an archive has; returns the copy and that id."""
+        raw = arc.read_bytes()
+        with tarfile.open(arc) as tf:
+            member = tf.getmember(path)
+        end = member.offset_data + (member.size + 511) // 512 * 512
+        link = tarfile.TarInfo(path)
+        link.type = tarfile.SYMTYPE
+        link.linkname = target
+        link.mode = 0o777
+        staged = self.root / f"{name}.members"
+        staged.write_bytes(raw[:member.offset] + link.tobuf(tarfile.PAX_FORMAT) + raw[end:])
+        ids = []
+
+        def edit(m):
+            row = next(e for e in m["entries"] if e["path"] == path)
+            row.update(kind="symlink", mode=0o777, size=0, linkname=target, prefix_offsets=[],
+                       sha256=hashlib.sha256(target.encode()).hexdigest())
+            h = hashlib.sha256(b"eb-local-closure-v1\n")
+            for e in m["entries"]:
+                line = f"{e['kind']}\t{e['mode']:o}\t{e['size']}\t{e['path']}\t{e['sha256']}"
+                if e.get("linkname"):
+                    line += "\t" + e["linkname"]
+                h.update(line.encode() + b"\n")
+            m["closure_id"] = h.hexdigest()
+            ids.append(m["closure_id"])
+
+        return self.edited_manifest(staged, name, edit), ids[0]
+
+    def test_import_copies_no_file_through_a_module_file_that_is_a_symlink(self):
+        make_module(self.src_prefix, "LinkMod", "1.0")
+        arc, cid = self.export_plain_tar("LinkMod/1.0", "linkmod.tar")
+        secret = self.root / "id_private"
+        secret.write_text("PRIVATE KEY\n")
+        secret.chmod(0o600)
+        rel_tree = f"versions/{EESSI_VER}/software/linux/{TARGET}"
+        mf = f"{rel_tree}/modules/all/LinkMod/1.0.lua"
+        bad, bad_id = self.with_symlink_member(arc, "linked.tar", mf, str(secret))
+        self.assertNotEqual(bad_id, cid)
+        # The archive is consistent with its own manifest: only import objects.
+        ver = self.run_eb(["closure", "verify", str(bad), "--expect", f"sha256:{bad_id}"])
+        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+        for extra in ([], ["--dry-run"], ["--mode", "rewrite"]):
+            dst = self.root / ("dst" + "".join(extra).replace("-", ""))
+            dst.mkdir()
+            imp = self.run_eb(["closure", "import", str(bad), "--expect", f"sha256:{bad_id}", *extra], prefix=dst)
+            self.assertEqual(imp.returncode, 1, imp.stdout + imp.stderr)
+            self.assertIn(f"import: the module file {mf} of LinkMod/1.0 is not a regular file in the archive", imp.stderr)
+            self.assertIn("ModuleFileNotRegular", imp.stderr)
+            self.assertFalse((dst / mf).exists())
+            self.assertFalse((dst / rel_tree).exists())
+            self.assertFalse((dst / ".eb-local").exists())
+
+    def test_import_refuses_an_installation_that_is_a_symlink(self):
+        make_module(self.src_prefix, "LinkTree", "1.0")
+        arc, _ = self.export_plain_tar("LinkTree/1.0", "linktree.tar")
+        outside = self.root / "outside"
+        outside.mkdir()
+        rel_tree = f"versions/{EESSI_VER}/software/linux/{TARGET}"
+        sw = f"{rel_tree}/software/LinkTree/1.0"
+        bad, bad_id = self.with_symlink_member(arc, "linkedtree.tar", sw, str(outside))
+        dst = self.root / "dst"
+        dst.mkdir()
+        imp = self.run_eb(["closure", "import", str(bad), "--expect", f"sha256:{bad_id}"], prefix=dst)
+        self.assertEqual(imp.returncode, 1, imp.stdout + imp.stderr)
+        self.assertIn(f"import: the installation {sw} of LinkTree/1.0 is not a directory in the archive", imp.stderr)
+        self.assertFalse((dst / rel_tree).exists())
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_closure_exec_userns_when_available(self):
         probe = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True)
         if probe.returncode != 0:

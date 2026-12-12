@@ -1951,6 +1951,31 @@ fn auditStagedElfs(a: Allocator, stage_root: []const u8, source_prefix: []const 
     return checked;
 }
 
+/// Read the regular file `rel` below the stage directory open as
+/// `stage_fd`. Every component is opened relative to the one before it with
+/// `O_NOFOLLOW`, so the bytes come from a file of the stage directory and
+/// never from the target of a symbolic link an archive planted in it.
+fn readStagedFile(a: Allocator, stage_fd: sys.fd_t, rel: []const u8, limit: usize) ![]u8 {
+    try closure_tar.validateArchivePath(rel);
+    var cur = stage_fd;
+    var owned = false;
+    defer if (owned) sys.close(cur);
+    var base = rel;
+    if (std.mem.lastIndexOfScalar(u8, rel, '/')) |slash| {
+        base = rel[slash + 1 ..];
+        var it = std.mem.splitScalar(u8, rel[0..slash], '/');
+        while (it.next()) |seg| {
+            const next = try fsx.openDir(cur, seg, false);
+            if (owned) sys.close(cur);
+            cur = next;
+            owned = true;
+        }
+    }
+    const f = try fsx.openRegular(cur, base, false);
+    defer sys.close(f.fd);
+    return try fsx.readAll(a, f.fd, limit);
+}
+
 const ImportOutcome = struct {
     closure_id: []const u8,
     dest_prefix: []const u8,
@@ -2102,6 +2127,31 @@ fn performImport(
         try imported_names.append(a, m.id);
     }
 
+    // Import copies the bytes of each staged module file into the prefix, so
+    // the archive must carry that file as a regular file. A symbolic link
+    // there, which may point anywhere, would have import copy a file of the
+    // caller's into a tree the whole group reads.
+    if (!std.mem.eql(u8, effective_mode, "rebuild")) {
+        var kinds = std.StringHashMap(closure_tar.Kind).init(a);
+        defer kinds.deinit();
+        for (verified.entries[1..]) |e| try kinds.put(e.path, e.kind);
+        for (to_import.items) |m| {
+            const mf_rel = try std.fmt.allocPrint(a, "{s}/modules/all/{s}/{s}.lua", .{ m.rel_tree, m.name, m.version });
+            const mf_kind = kinds.get(mf_rel);
+            if (mf_kind == null or mf_kind.? != .file) {
+                err("import: the module file {s} of {s} is not a regular file in the archive", .{ mf_rel, m.id });
+                return error.ModuleFileNotRegular;
+            }
+            const sw_rel = try std.fmt.allocPrint(a, "{s}/software/{s}/{s}", .{ m.rel_tree, m.name, m.version });
+            if (kinds.get(sw_rel)) |sw_kind| {
+                if (sw_kind != .dir) {
+                    err("import: the installation {s} of {s} is not a directory in the archive", .{ sw_rel, m.id });
+                    return error.SoftwareTreeNotDirectory;
+                }
+            }
+        }
+    }
+
     if (dry_run) {
         return .{
             .closure_id = manifest.closure_id,
@@ -2138,6 +2188,9 @@ fn performImport(
     // Extract payload entries (skip entry 0 manifest) into same-filesystem stage dir.
     const stage_dir = try fsx.mkdtemp(a, staging_parent, "import-");
     defer fsx.deleteTree(a, fsx.cwd, stage_dir) catch {};
+
+    const stage_fd = try fsx.openDir(fsx.cwd, stage_dir, false);
+    defer sys.close(stage_fd);
 
     try closure_tar.extractEntries(a, stage_dir, verified.entries[1..]);
 
@@ -2309,11 +2362,11 @@ fn performImport(
 
         // 2. Commit modulefiles under modules/all/<name>/<ver>.lua (makes modules visible).
         for (to_import.items) |m| {
-            const src_mf = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ stage_dir, m.rel_tree, m.name, m.version });
+            const mf_rel = try std.fmt.allocPrint(a, "{s}/modules/all/{s}/{s}.lua", .{ m.rel_tree, m.name, m.version });
             const dst_mf_parent = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}", .{ dest_prefix, m.rel_tree, m.name });
             const dst_mf = try std.fmt.allocPrint(a, "{s}/{s}.lua", .{ dst_mf_parent, m.version });
             try atomic.makedirs(dst_mf_parent);
-            const mf_bytes = try readFileAll(a, src_mf, 16 * 1024 * 1024);
+            const mf_bytes = try readStagedFile(a, stage_fd, mf_rel, 16 * 1024 * 1024);
             try writeAtomicFile(a, dst_mf, mf_bytes, if (use_group_lock) @as(u32, 0o664) else 0o644);
             if (use_group_lock) ensureGroupPerms(a, dst_mf, dest_st.gid);
             try committed_mf.append(a, dst_mf);
@@ -2342,13 +2395,12 @@ fn performImport(
                 _ = linux.unlinkat(linux.AT.FDCWD, zlp.ptr, 0);
                 _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, target_str)).ptr, linux.AT.FDCWD, zlp.ptr });
             } else if (e.kind == .file and std.mem.endsWith(u8, e.path, "/modules/all/.modulerc.lua")) {
-                const src_mrc = try std.fs.path.join(a, &.{ stage_dir, e.path });
                 const dst_mrc = try std.fs.path.join(a, &.{ dest_prefix, e.path });
                 if (fsx.statAt(fsx.cwd, dst_mrc, false)) |_| {
                     // Preserve existing destination .modulerc.lua rather than clobbering site defaults.
                 } else |_| {
                     if (std.fs.path.dirname(dst_mrc)) |p| try atomic.makedirs(p);
-                    const mrc_bytes = try readFileAll(a, src_mrc, 4 * 1024 * 1024);
+                    const mrc_bytes = try readStagedFile(a, stage_fd, e.path, 4 * 1024 * 1024);
                     try writeAtomicFile(a, dst_mrc, mrc_bytes, if (use_group_lock) @as(u32, 0o664) else 0o644);
                 }
             }
