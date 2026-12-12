@@ -66,6 +66,7 @@ eb-local closure verify myapp-2.0.tar.zst \
 #+end_src
 
 Verification runs in pure Zig (zero external =ssh-keygen= or =zstd= subprocesses needed on the receiver).
+With or without a trust option it checks the checksums the archive carries and every entry against the manifest, so a file damaged in transit fails with status 1; without one, an intact archive ends with =sig=unsigned= and status 0.
 If an =eb-stack= RFC 9162 Merkle ledger proof accompanies the archive (=myapp-2.0.tar.zst.ledger-proof.json= or =--ledger-proof FILE=), pass =--ledger-pubkey FILE= (or set =closure.ledger_pubkeys=) to verify the signed tree head and inclusion proof as well.
 
 3. Import into the destination prefix (passing either =--expect sha256:ID= for unsigned archives or =--allowed-signers= / =--ledger-pubkey= for signed archives):

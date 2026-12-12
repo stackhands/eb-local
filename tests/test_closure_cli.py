@@ -689,6 +689,68 @@ class ClosureCliTests(unittest.TestCase):
             self.assertEqual(ver2.returncode, 0, ver2.stderr)
             self.assertEqual(json.loads(ver2.stdout.strip())["signer"], "ci@site.example")
 
+    def flipped(self, arc, offset, name):
+        """A copy of `arc` with one bit of the byte at `offset` flipped."""
+        raw = bytearray(arc.read_bytes())
+        raw[offset] ^= 0x01
+        out = self.root / name
+        out.write_bytes(bytes(raw))
+        return out
+
+    def assert_verify_fails(self, arc, code):
+        js = self.run_eb(["closure", "verify", str(arc), "--json"])
+        self.assertEqual(js.returncode, 1, js.stdout + js.stderr)
+        doc = json.loads(js.stdout.strip())
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["error_code"], code)
+        text = self.run_eb(["closure", "verify", str(arc)])
+        self.assertEqual(text.returncode, 1, text.stdout + text.stderr)
+        self.assertNotIn("OK", text.stdout)
+        self.assertIn(f"FAILED for {arc} ({code})", text.stderr)
+
+    def test_verify_without_a_trust_option_checks_the_gzip_trailer(self):
+        make_module(self.src_prefix, "GzMod", "1.0")
+        arc = self.root / "gzmod.tar.gz"
+        exp = self.run_eb(["closure", "export", "GzMod/1.0", "-o", str(arc), "--json"])
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        ok = self.run_eb(["closure", "verify", str(arc)])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("sig=unsigned", ok.stdout)
+        # The last eight bytes are the CRC-32 and the length of the content.
+        for offset in (-1, -4, -5, -8):
+            self.assert_verify_fails(self.flipped(arc, offset, f"gz{-offset}.tar.gz"), "ChecksumMismatch")
+
+    def test_verify_without_a_trust_option_checks_the_end_of_a_plain_tar(self):
+        make_module(self.src_prefix, "TarMod", "1.0")
+        arc = self.root / "tarmod.tar"
+        exp = self.run_eb(["closure", "export", "TarMod/1.0", "-o", str(arc), "--format", "tar", "--json"])
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        ok = self.run_eb(["closure", "verify", str(arc)])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("sig=unsigned", ok.stdout)
+        self.assert_verify_fails(self.flipped(arc, -1, "end.tar"), "InvalidArchive")
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd required for .tar.zst test")
+    def test_verify_without_a_trust_option_checks_the_zstd_content_checksum(self):
+        make_module(self.src_prefix, "ZstMod", "1.0")
+        arc = self.root / "zstmod.tar.zst"
+        exp = self.run_eb(["closure", "export", "ZstMod/1.0", "-o", str(arc), "--json"])
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        ok = self.run_eb(["closure", "verify", str(arc)])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("sig=unsigned", ok.stdout)
+        # The last four bytes are the content checksum of the frame.
+        for offset in (-1, -4):
+            bad = self.flipped(arc, offset, f"zst{-offset}.tar.zst")
+            self.assertNotEqual(subprocess.run(["zstd", "-t", "-q", str(bad)], capture_output=True).returncode, 0)
+            self.assert_verify_fails(bad, "ChecksumMismatch")
+        # An import with the closure_id, which the flip leaves alone, is refused too.
+        closure_id = json.loads(exp.stdout.strip())["closure_id"]
+        dst = self.root / "dst"
+        dst.mkdir()
+        imp = self.run_eb(["closure", "import", str(bad), "--expect", f"sha256:{closure_id}"], prefix=dst)
+        self.assertNotEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+
     def test_closure_exec_userns_when_available(self):
         probe = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True)
         if probe.returncode != 0:

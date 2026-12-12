@@ -31,6 +31,8 @@ pub const Error = error{
     TooLarge,
     CompressionFailed,
     DecompressionFailed,
+    /// The decompressed bytes do not match the checksum the container carries.
+    ChecksumMismatch,
     IoFailed,
 } || Allocator.Error;
 
@@ -363,7 +365,9 @@ pub fn parseTar(a: Allocator, tar_bytes: []const u8, limits: Limits) Error![]Ent
         const hdr: *const [512]u8 = @ptrCast(tar_bytes[pos .. pos + 512].ptr);
         pos += 512;
         if (isZeroBlock(hdr)) {
-            // End-of-archive markers (ignore remaining zero padding).
+            // End-of-archive marker. What follows is zero padding and nothing
+            // else: no byte of an archive is outside what the reader checks.
+            if (!std.mem.allEqual(u8, tar_bytes[pos..], 0)) return error.InvalidArchive;
             break;
         }
         try verifyChecksum(hdr);
@@ -479,35 +483,125 @@ pub fn compressGzip(a: Allocator, raw: []const u8) Error![]u8 {
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
-/// Decompress RFC 1952 gzip in pure Zig with bounded output size.
+/// Decompress RFC 1952 gzip in pure Zig with bounded output size. The CRC-32
+/// and the length in the trailer are compared with the bytes that came out;
+/// `std.compress.flate` reads them and leaves the comparison to its caller.
 pub fn decompressGzip(a: Allocator, gz: []const u8, max_bytes: usize) Error![]u8 {
     var in = std.Io.Reader.fixed(gz);
     const win = try a.alloc(u8, std.compress.flate.max_window_len);
     defer a.free(win);
     var dec = std.compress.flate.Decompress.init(&in, .gzip, win);
-    return readBounded(a, &dec.reader, max_bytes) catch |e| switch (e) {
+    const out = readBounded(a, &dec.reader, max_bytes) catch |e| switch (e) {
         error.TooLarge => return error.TooLarge,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.DecompressionFailed,
     };
+    errdefer a.free(out);
+    switch (dec.container_metadata) {
+        .gzip => |trailer| {
+            if (trailer.crc != std.hash.Crc32.hash(out)) return error.ChecksumMismatch;
+            if (trailer.count != @as(u32, @truncate(out.len))) return error.ChecksumMismatch;
+        },
+        else => return error.DecompressionFailed,
+    }
+    return out;
 }
 
-/// Decompress zstd in pure Zig with bounded output size.
+/// One frame of a zstd stream: where it ends, and what it says of its content.
+const ZstdFrame = struct {
+    /// Offset in the stream of the byte after the frame.
+    end: usize,
+    /// A skippable frame, which holds no content.
+    skippable: bool = false,
+    /// The low 32 bits of XXH64 of the content, when the frame carries them.
+    checksum: ?u32 = null,
+};
+
+/// The extent of the zstd frame that starts at `start` (RFC 8878, 3.1.1 and
+/// 3.1.2), read from the frame header and the block headers without decoding
+/// a block.
+fn zstdFrame(zst: []const u8, start: usize) Error!ZstdFrame {
+    const rest = zst[start..];
+    if (rest.len < 8) return error.DecompressionFailed;
+    const magic = std.mem.readInt(u32, rest[0..4], .little);
+    if ((magic & 0xFFFFFFF0) == 0x184D2A50) {
+        const size: usize = std.mem.readInt(u32, rest[4..8], .little);
+        if (size > rest.len - 8) return error.DecompressionFailed;
+        return .{ .end = start + 8 + size, .skippable = true };
+    }
+    if (magic != 0xFD2FB528) return error.DecompressionFailed;
+    const descriptor = rest[4];
+    const single_segment = (descriptor & 0x20) != 0;
+    const has_checksum = (descriptor & 0x04) != 0;
+    const window_len: usize = if (single_segment) 0 else 1;
+    const dictionary_len: usize = switch (descriptor & 0x03) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        else => 4,
+    };
+    const content_size_len: usize = switch (descriptor >> 6) {
+        0 => if (single_segment) 1 else 0,
+        1 => 2,
+        2 => 4,
+        else => 8,
+    };
+    var pos: usize = 5 + window_len + dictionary_len + content_size_len;
+    while (true) {
+        if (pos > rest.len or rest.len - pos < 3) return error.DecompressionFailed;
+        const head: u32 = @as(u32, rest[pos]) | (@as(u32, rest[pos + 1]) << 8) | (@as(u32, rest[pos + 2]) << 16);
+        pos += 3;
+        const block_size: usize = head >> 3;
+        // A raw or a compressed block holds `block_size` bytes; a run-length
+        // block holds the one byte it repeats.
+        const body: usize = switch ((head >> 1) & 3) {
+            0, 2 => block_size,
+            1 => 1,
+            else => return error.DecompressionFailed,
+        };
+        if (body > rest.len - pos) return error.DecompressionFailed;
+        pos += body;
+        if ((head & 1) != 0) break;
+    }
+    if (!has_checksum) return .{ .end = start + pos };
+    if (rest.len - pos < 4) return error.DecompressionFailed;
+    const checksum = std.mem.readInt(u32, rest[pos..][0..4], .little);
+    return .{ .end = start + pos + 4, .checksum = checksum };
+}
+
+/// Decompress zstd in pure Zig with bounded output size. Each frame is decoded
+/// on its own and its content checksum, when it carries one, is compared with
+/// XXH64 of the bytes that came out; `std.compress.zstd` reads that field and
+/// does not check it. Bytes that are no frame fail.
 pub fn decompressZstd(a: Allocator, zst: []const u8, max_bytes: usize) Error![]u8 {
-    var in = std.Io.Reader.fixed(zst);
     const win = try a.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
     defer a.free(win);
-    var dec = std.compress.zstd.Decompress.init(&in, win, .{});
-    return readBounded(a, &dec.reader, max_bytes) catch |e| switch (e) {
-        error.TooLarge => return error.TooLarge,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.DecompressionFailed,
-    };
-}
-
-fn readBounded(a: Allocator, reader: *std.Io.Reader, max_bytes: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
+    var pos: usize = 0;
+    while (pos < zst.len) {
+        const frame = try zstdFrame(zst, pos);
+        const bytes = zst[pos..frame.end];
+        pos = frame.end;
+        if (frame.skippable) continue;
+        const from = out.items.len;
+        var in = std.Io.Reader.fixed(bytes);
+        var dec = std.compress.zstd.Decompress.init(&in, win, .{});
+        appendBounded(a, &out, &dec.reader, max_bytes) catch |e| switch (e) {
+            error.TooLarge => return error.TooLarge,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.DecompressionFailed,
+        };
+        if (frame.checksum) |want| {
+            const got: u32 = @truncate(std.hash.XxHash64.hash(0, out.items[from..]));
+            if (got != want) return error.ChecksumMismatch;
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// Append what `reader` yields to `out`, which never grows past `max_bytes`.
+fn appendBounded(a: Allocator, out: *std.ArrayList(u8), reader: *std.Io.Reader, max_bytes: usize) !void {
     var chunk: [32 * 1024]u8 = undefined;
     while (true) {
         const n = reader.readSliceShort(&chunk) catch return error.DecompressionFailed;
@@ -515,6 +609,12 @@ fn readBounded(a: Allocator, reader: *std.Io.Reader, max_bytes: usize) ![]u8 {
         if (out.items.len + n > max_bytes) return error.TooLarge;
         try out.appendSlice(a, chunk[0..n]);
     }
+}
+
+fn readBounded(a: Allocator, reader: *std.Io.Reader, max_bytes: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try appendBounded(a, &out, reader, max_bytes);
     return out.toOwnedSlice(a);
 }
 
@@ -726,6 +826,78 @@ test "tar parser refuses Tar-Slip, symlink escape, and duplicate entries" {
     // Negative / overflowing GNU base-256 sizes are refused.
     const neg_raw = [12]u8{ 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     try std.testing.expectError(error.InvalidArchive, parseOctal(&neg_raw));
+}
+
+/// A zstd frame of one raw block that holds `data`, with its content checksum.
+fn rawZstdFrame(a: Allocator, data: *const [1024]u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    // Magic; descriptor: 2-byte content size, single segment, checksum; the
+    // content size less 256; one last raw block of 1024 bytes.
+    try out.appendSlice(a, &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x64, 0x00, 0x03, 0x01, 0x20, 0x00 });
+    try out.appendSlice(a, data);
+    var sum: [4]u8 = undefined;
+    std.mem.writeInt(u32, &sum, @truncate(std.hash.XxHash64.hash(0, data)), .little);
+    try out.appendSlice(a, &sum);
+    return out.toOwnedSlice(a);
+}
+
+test "a zstd frame is held to its content checksum" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var data: [1024]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i * 7);
+    const frame = try rawZstdFrame(a, &data);
+    try std.testing.expectEqual(Format.zst, detectFormat(frame));
+    try std.testing.expectEqualSlices(u8, &data, try decompressZstd(a, frame, 1 << 20));
+    const whole = try zstdFrame(frame, 0);
+    try std.testing.expectEqual(frame.len, whole.end);
+    try std.testing.expect(whole.checksum != null);
+
+    // A flipped byte of the checksum, and one of the content.
+    for ([_]usize{ frame.len - 1, frame.len - 4, frame.len - 5, 10 }) |at| {
+        const bad = try a.dupe(u8, frame);
+        bad[at] ^= 0x01;
+        try std.testing.expectError(error.ChecksumMismatch, decompressZstd(a, bad, 1 << 20));
+    }
+    // A cut frame, and bytes after the last frame.
+    try std.testing.expectError(error.DecompressionFailed, decompressZstd(a, frame[0 .. frame.len - 1], 1 << 20));
+    const trailing = try std.mem.concat(a, u8, &.{ frame, "x" });
+    try std.testing.expectError(error.DecompressionFailed, decompressZstd(a, trailing, 1 << 20));
+    // Two frames, after a skippable one, are their contents in order.
+    const skippable = [_]u8{ 0x50, 0x2a, 0x4d, 0x18, 0x02, 0x00, 0x00, 0x00, 0xaa, 0xbb };
+    const two = try std.mem.concat(a, u8, &.{ &skippable, frame, frame });
+    const both = try decompressZstd(a, two, 1 << 20);
+    try std.testing.expectEqual(@as(usize, 2048), both.len);
+    try std.testing.expectEqualSlices(u8, &data, both[1024..]);
+    try std.testing.expectError(error.TooLarge, decompressZstd(a, two, 2047));
+}
+
+test "gzip is held to the CRC-32 and the length in its trailer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var raw: [900]u8 = undefined;
+    for (&raw, 0..) |*b, i| b.* = @truncate(i % 13);
+    const gz = try compressGzip(a, &raw);
+    try std.testing.expectEqualSlices(u8, &raw, try decompressGzip(a, gz, 1 << 20));
+    for ([_]usize{ gz.len - 1, gz.len - 4, gz.len - 5, gz.len - 8 }) |at| {
+        const bad = try a.dupe(u8, gz);
+        bad[at] ^= 0x01;
+        try std.testing.expectError(error.ChecksumMismatch, decompressGzip(a, bad, 1 << 20));
+    }
+}
+
+test "bytes after the end-of-archive marker of a tar are zero" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entries = [_]Entry{.{ .path = "closure-manifest.json", .kind = .file, .mode = 0o644, .data = "{}\n" }};
+    const tar = try writeDeterministicTar(a, &entries);
+    try std.testing.expectEqual(@as(usize, 1), (try parseTar(a, tar, .{})).len);
+    const bad = try a.dupe(u8, tar);
+    bad[bad.len - 1] ^= 0x01;
+    try std.testing.expectError(error.InvalidArchive, parseTar(a, bad, .{}));
 }
 
 test "fuzz parseTar never panics on arbitrary bytes" {
