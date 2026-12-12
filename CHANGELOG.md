@@ -2,6 +2,18 @@
 
 <!-- towncrier release notes start -->
 
+## 3.14.0 (2026-12-12)
+
+### Features
+
+- `eb-local --cpu-target TARGET --audit-allow FILE` adds the packages FILE lists to the instruction audit's list of packages with run-time dispatch, so a build of software that selects wider instructions after a CPU check passes the audit without `--no-audit`. `eb-local audit-isa` takes the same file as `--also-allow FILE`.
+
+### Documentation
+
+- The closure reference says that the manifest records `created_at`, so two exports of an unchanged module share a `closure_id` and differ in the checksum of the archive file.
+- The page that sets forwarders beside grafts, splices and overrides has a measured section: one library replaced under 10, 100 and 1000 built dependents with `rebind`, with `patchelf` and `sed` by hand, and with Nixpkgs `replaceDependencies`. `tests/site/replace-under-dependents.sh` reproduces it.
+
+
 ## 3.13.0 (2026-12-11)
 
 ### Features
