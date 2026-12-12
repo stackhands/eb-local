@@ -518,6 +518,110 @@ fn computeClosureId(entries: []const ManifestEntry) [64]u8 {
     return std.fmt.bytesToHex(out, .lower);
 }
 
+/// The manifest or receipt field a path check refused, and the rule it broke.
+const BadField = struct {
+    name: []const u8 = "",
+    rule: []const u8 = "",
+};
+
+const rule_rel = "must be a relative path with no empty, '.' or '..' component";
+const rule_component = "must be one path component that starts with neither '.' nor '-'";
+const rule_abs = "must be an absolute, normalised path below '/'";
+const rule_abs_any = "must be an absolute path";
+const rule_id = "must be NAME/VERSION of the same entry";
+
+/// True for a relative path that stays below the directory it is joined to:
+/// not empty, not absolute, no empty, `.` or `..` component, no trailing
+/// slash and no control character.
+fn safeRelPath(p: []const u8) bool {
+    closure_tar.validateArchivePath(p) catch return false;
+    return true;
+}
+
+/// True for one path component a module name or version may be. `closure
+/// plan` lists no name and no version that starts with a dot, so a leading
+/// dot is refused with `.` and `..`; a leading dash is refused because the
+/// value is also passed to programs as part of an argument.
+fn safeComponent(s: []const u8) bool {
+    if (s.len == 0 or s[0] == '.' or s[0] == '-') return false;
+    for (s) |c| {
+        if (c == '/' or c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// True for an absolute path in normal form that is not `/` itself.
+fn safeAbsPath(p: []const u8) bool {
+    if (p.len < 2 or p[0] != '/') return false;
+    return safeRelPath(p[1..]);
+}
+
+fn badField(a: Allocator, bad: *BadField, rule: []const u8, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, UnsafeManifestField } {
+    bad.* = .{ .name = std.fmt.allocPrint(a, fmt, args) catch return error.OutOfMemory, .rule = rule };
+    return error.UnsafeManifestField;
+}
+
+/// Check a `NAME/VERSION` module id: two safe components around one slash.
+fn safeModuleId(id: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, id, '/') orelse return false;
+    return safeComponent(id[0..slash]) and safeComponent(id[slash + 1 ..]);
+}
+
+/// Check every manifest field that a command joins into a filesystem path.
+/// `closure_id` covers the payload entries only, so these fields are not
+/// bound by `--expect sha256:CLOSURE_ID` and are held to a form that cannot
+/// leave the directory they are joined to. On refusal `bad` names the field.
+fn checkManifestPaths(a: Allocator, m: Manifest, bad: *BadField) error{ OutOfMemory, UnsafeManifestField }!void {
+    if (!safeAbsPath(m.source_prefix)) return badField(a, bad, rule_abs, "source_prefix", .{});
+    if (m.easystack_path) |es| {
+        if (!safeRelPath(es)) return badField(a, bad, rule_rel, "easystack_path", .{});
+    }
+    for (m.trees, 0..) |t, i| {
+        if (!safeRelPath(t.rel_root)) return badField(a, bad, rule_rel, "trees[{d}].rel_root", .{i});
+    }
+    for (m.modules, 0..) |mod, i| {
+        if (!safeComponent(mod.name)) return badField(a, bad, rule_component, "modules[{d}].name", .{i});
+        if (!safeComponent(mod.version)) return badField(a, bad, rule_component, "modules[{d}].version", .{i});
+        if (!safeRelPath(mod.rel_tree)) return badField(a, bad, rule_rel, "modules[{d}].rel_tree", .{i});
+        const id_ok = mod.id.len == mod.name.len + 1 + mod.version.len and
+            std.mem.startsWith(u8, mod.id, mod.name) and
+            mod.id[mod.name.len] == '/' and
+            std.mem.endsWith(u8, mod.id, mod.version);
+        if (!id_ok) return badField(a, bad, rule_id, "modules[{d}].id", .{i});
+    }
+    for (m.delta_required, 0..) |req, i| {
+        if (!safeModuleId(req.module)) return badField(a, bad, rule_id, "delta_required[{d}].module", .{i});
+        if (req.rel_tree.len > 0) {
+            if (!safeRelPath(req.rel_tree)) return badField(a, bad, rule_rel, "delta_required[{d}].rel_tree", .{i});
+        } else {
+            if (!safeComponent(req.eessi_version)) return badField(a, bad, rule_component, "delta_required[{d}].eessi_version", .{i});
+            if (!safeRelPath(req.target)) return badField(a, bad, rule_rel, "delta_required[{d}].target", .{i});
+        }
+    }
+    for (m.external_deps, 0..) |ext, i| {
+        // A run path entry is recorded as the ELF file spells it, so it is
+        // held to being absolute, not to a normal form; import only asks
+        // whether it exists.
+        var ext_ok = ext.path.len > 0 and ext.path[0] == '/';
+        for (ext.path) |c| {
+            if (c < 0x20 or c == 0x7f) ext_ok = false;
+        }
+        if (!ext_ok) return badField(a, bad, rule_abs_any, "external_deps[{d}].path", .{i});
+    }
+}
+
+/// True when every field of a receipt that `closure verify --installed`
+/// joins into a path has the form `checkManifestPaths` asks of a manifest.
+fn receiptPathsSafe(rec: Receipt) bool {
+    for (rec.trees) |t| {
+        if (!safeRelPath(t.rel_root)) return false;
+    }
+    for (rec.modules) |id| {
+        if (!safeModuleId(id)) return false;
+    }
+    return true;
+}
+
 fn entryKindStr(k: closure_tar.Kind) []const u8 {
     return switch (k) {
         .file => "file",
@@ -1073,6 +1177,12 @@ fn performExport(
         .sources = included_sources.items,
         .entries = m_entries.items,
     };
+    // An archive every reader would refuse is not written.
+    var bad_field: BadField = .{};
+    checkManifestPaths(a, manifest, &bad_field) catch |e| {
+        if (e == error.UnsafeManifestField) err("export: manifest field {s} {s}", .{ bad_field.name, bad_field.rule });
+        return e;
+    };
 
     var m_buf: std.Io.Writer.Allocating = .init(a);
     try std.json.Stringify.value(manifest, .{ .whitespace = .indent_2 }, &m_buf.writer);
@@ -1306,6 +1416,12 @@ fn verifyArchiveFile(
     if (manifest.schema_version != 1 or !std.mem.eql(u8, manifest.kind, "eb-local-closure-manifest")) {
         return error.InvalidManifest;
     }
+    // Path fields are checked before any command joins one into a path.
+    var bad: BadField = .{};
+    checkManifestPaths(a, manifest, &bad) catch |e| {
+        if (e == error.UnsafeManifestField) err("manifest field {s} {s}", .{ bad.name, bad.rule });
+        return e;
+    };
 
     // Verify exact 1:1 correspondence and SHA-256 of every archived entry.
     const payload_entries = entries[1..];
@@ -1429,6 +1545,9 @@ fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) 
     const a = rc.a;
     const dir = std.fs.path.join(a, &.{ rc.prefix, ".eb-local", "closures" }) catch return oom();
     var receipts: std.ArrayList(Receipt) = .empty;
+    // A receipt whose tree or module names could leave the prefix is not read
+    // further, and the verification fails on it.
+    var unsafe_receipt: ?[]const u8 = null;
     if (fsx.openDir(fsx.cwd, dir, false)) |dfd| {
         defer sys.close(dfd);
         var it = fsx.DirIter.init(a, dfd) catch return oom();
@@ -1443,9 +1562,30 @@ fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) 
                 const clean = if (fid.len > 7 and std.ascii.eqlIgnoreCase(fid[0..7], "sha256:")) fid[7..] else fid;
                 if (!std.mem.startsWith(u8, rec.closure_id, clean)) continue;
             }
+            if (!receiptPathsSafe(rec)) {
+                unsafe_receipt = a.dupe(u8, e.name) catch return oom();
+                continue;
+            }
             receipts.append(a, rec) catch return oom();
         }
     } else |_| {}
+
+    if (unsafe_receipt) |name| {
+        if (json_flag) {
+            const FailDoc = struct {
+                schema_version: u32 = jsonout.schema_version,
+                kind: []const u8 = "closure-verify",
+                ok: bool = false,
+                archive: []const u8,
+                installed: bool = true,
+                error_code: []const u8,
+            };
+            jsonout.emit(a, FailDoc{ .archive = filter_id orelse rc.prefix, .error_code = "UnsafeReceiptField" });
+        } else {
+            err("verify: receipt {s}/{s} names a tree or module that is not a path below the prefix", .{ dir, name });
+        }
+        return status_failed;
+    }
 
     if (receipts.items.len == 0) {
         const err_code = "NoMatchingReceipt";
@@ -2831,4 +2971,91 @@ test "findPrefixOffsets locates non-overlapping prefix occurrences" {
     try std.testing.expectEqual(@as(usize, 2), offs.len);
     try std.testing.expectEqual(@as(u64, 3), offs[0]);
     try std.testing.expectEqual(@as(u64, 18), offs[1]);
+}
+
+test "checkManifestPaths names the field that could leave the prefix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mod: ManifestModule = .{
+        .name = "App",
+        .version = "1.0",
+        .id = "App/1.0",
+        .eessi_version = "2026.06",
+        .target = "x86_64/amd/zen4",
+        .rel_tree = "versions/2026.06/software/linux/x86_64/amd/zen4",
+        .tree_sha256 = "",
+        .size_bytes = 0,
+        .file_count = 0,
+        .has_binary_prefix_refs = false,
+        .elf_files = 0,
+        .text_files = 0,
+        .pycache_files = 0,
+        .symlinks = 0,
+        .max_shebang_len = 0,
+    };
+    const good: Manifest = .{
+        .closure_id = "",
+        .created_at = "",
+        .tool_version = "",
+        .source_prefix = "/home/user/eessi",
+        .format = "tar",
+        .easystack_path = "easystack/closure.yml",
+        .trees = &.{.{ .eessi_version = "2026.06", .target = "x86_64/amd/zen4", .rel_root = mod.rel_tree }},
+        .modules = &.{mod},
+    };
+    var bad: BadField = .{};
+    try checkManifestPaths(a, good, &bad);
+
+    var m = good;
+    var edited = mod;
+    edited.name = "../../../../home/victim/.config";
+    m.modules = &.{edited};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("modules[0].name", bad.name);
+
+    edited = mod;
+    edited.version = ".hidden";
+    m.modules = &.{edited};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("modules[0].version", bad.name);
+
+    edited = mod;
+    edited.rel_tree = "versions/../..";
+    m.modules = &.{edited};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("modules[0].rel_tree", bad.name);
+
+    edited = mod;
+    edited.id = "Other/1.0";
+    m.modules = &.{edited};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("modules[0].id", bad.name);
+
+    m = good;
+    m.trees = &.{.{ .eessi_version = "2026.06", .target = "t", .rel_root = "/etc" }};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("trees[0].rel_root", bad.name);
+
+    for ([_][]const u8{ "relative/prefix", "/", "/home/../etc", "/home//user", "/home/user/", "" }) |sp| {
+        m = good;
+        m.source_prefix = sp;
+        try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+        try std.testing.expectEqualStrings("source_prefix", bad.name);
+    }
+
+    m = good;
+    m.easystack_path = "../outside.yml";
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("easystack_path", bad.name);
+
+    m = good;
+    m.delta_required = &.{.{ .eessi_version = "..", .target = "t", .module = "A/1", .tree_sha256 = "" }};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("delta_required[0].eessi_version", bad.name);
+
+    m = good;
+    m.external_deps = &.{.{ .module = "A/1", .file = "bin/a", .path = "opt/lib" }};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("external_deps[0].path", bad.name);
 }
