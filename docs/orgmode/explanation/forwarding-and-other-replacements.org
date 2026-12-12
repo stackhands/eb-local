@@ -61,7 +61,8 @@ For Nix, Guix and Spack that includes evaluating or concretizing the package set
 ** All five mechanisms, on a virtual machine
 
 An 8-core x86-64 KVM guest with Ubuntu 24.04 and an ext4 disk, with eb-local 3.14.0, patchelf 0.18.0, Nix 2.36.0 with nixpkgs 27.05pre1139721, Guix 1.5.0 at commit 230aa37 and Spack 1.2.2.
-The figures are medians of three runs, except Spack's, which are one run for each N, each in a new install tree.
+The figures are medians of three runs.
+Spack's are from a second machine of the same kind, each run in a new install tree, and its figure for 1000 is one run; the one run for 1000 on the first machine took 129.22 s.
 
 | Method | 10 | 100 | 1000 | Copies of dependents made |
 |--------+----+-----+------+---------------------------|
@@ -69,15 +70,15 @@ The figures are medians of three runs, except Spack's, which are one run for eac
 | =patchelf --set-rpath= and =sed=, by hand | 0.04 s | 0.30 s | 2.70 s | none |
 | Nixpkgs =replaceDependencies= | 1.83 s | 3.94 s | 27.06 s | one for each dependent |
 | Guix graft | 1.71 s | 7.04 s | 53.67 s | one for each dependent |
-| Spack splice | 12.19 s | 19.68 s | 129.22 s | one for each dependent |
+| Spack splice | 10.83 s | 18.29 s | 124.27 s | one for each dependent |
 | The link, each later switch | 0.003 s | 0.003 s | 0.003 s | none |
 
-For 1000 dependents =rebind= took a tenth of the time of =replaceDependencies=, a twentieth of the graft and a forty-seventh of the splice.
+For 1000 dependents =rebind= took a tenth of the time of =replaceDependencies=, a twentieth of the graft and about a forty-sixth of the splice.
 The three package managers each make a new copy of every dependent: a store path in Nix and Guix, a prefix in Spack.
-The copies of Nix and Guix hold the same two files as the original, 16 MB for 1000 dependents; a Spack prefix also carries its =.spack= metadata, 11 files and 43 MB for the same 1000.
+The copies of Nix and Guix hold the same two files as the original, 16 MB for 1000 dependents; a Spack prefix also carries its =.spack= metadata, 11 files and 42 MB for the same 1000.
 
 Spack's time is its concretizer.
-Concretizing the same specs with nothing to install took 11.63 s, 19.69 s and 120.17 s, so the rewiring of the prefixes is the small remainder, and it is within the noise: an earlier run of 1000 in a shared tree took 153.43 s where concretization alone took 153.56 s.
+Concretizing the same specs with nothing to install took 11.31 s, 16.59 s and 101.84 s, so the rewiring of the prefixes is the small remainder, and for 10 dependents it is within the noise: the splice took less time than concretization alone in two of the three runs.
 The Guix span holds the evaluation of the package file and the computing of 1000 derivations as well as the grafts, and the Nix span the evaluation of its expression.
 No mechanism compiled a dependent again.
 
@@ -133,6 +134,7 @@ In each run the link was pointed back at the base copy afterwards, and all N pro
 Each prints one line of CSV for each run.
 The first prints the file system of =WORKDIR= in its first line.
 Give the Spack script one N for each =WORKDIR=: it keeps its install tree, and a dependent spliced for a smaller N is not spliced again for a larger one.
+It makes =WORKDIR= absolute before it sets =SPACK_USER_CONFIG_PATH=: Spack resolves a relative value against its own =etc/spack=, reads no splice from there, and installs nothing new while it reports success.
 
 * What a forwarder does not do
 
