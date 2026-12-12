@@ -7718,14 +7718,19 @@ fn writeHookFiles(c: Ctx, p: Place, files: HookFiles, plan: MapPlan) void {
     _ = linux.syscall1(.umask, buildUmask(p));
     common.atomic.makedirs(files.dir) catch |e| die("cannot make {s} ({s})", .{ files.dir, storage.describeError(e) });
     const current = if (readLimit(a, files.lib, 8 << 20)) |bytes| std.mem.eql(u8, bytes, forward_hook_so) else false;
-    for ([_]struct { path: []const u8, data: []const u8, mode: u32, skip: bool }{
-        .{ .path = files.lib, .data = forward_hook_so, .mode = 0o755, .skip = current },
-        .{ .path = files.map, .data = plan.text, .mode = 0o644, .skip = false },
+    // Each file goes through a temporary name with a random part, made with
+    // O_EXCL: a name another writer of the directory can predict lets that
+    // writer hold the place and stop every later write.
+    const dir = fsx.openDir(fsx.cwd, files.dir, false) catch |e| die("cannot open {s} ({s})", .{ files.dir, storage.describeError(e) });
+    defer sys.close(dir);
+    for ([_]struct { path: []const u8, name: []const u8, data: []const u8, mode: u32, skip: bool }{
+        .{ .path = files.lib, .name = hook_lib_name, .data = forward_hook_so, .mode = 0o755, .skip = current },
+        .{ .path = files.map, .name = forward_map.file_name, .data = plan.text, .mode = 0o644, .skip = false },
     }) |w| {
         if (w.skip) continue;
         var why: common.atomic.Why = .{};
         defer why.deinit(a);
-        common.atomic.atomicWrite(a, w.path, w.data, .{ .mode = w.mode }, &why) catch |e|
+        common.atomic.atomicWriteAtWhy(a, dir, w.name, w.data, w.mode, &why) catch |e|
             die("cannot write {s}: {s}", .{ w.path, if (why.msg.len > 0) why.msg else storage.describeError(e) });
     }
 }
