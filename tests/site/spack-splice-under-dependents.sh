@@ -11,6 +11,9 @@ shift
 SIZES=("$@")
 [ "${#SIZES[@]}" -gt 0 ] || SIZES=(10 100)
 mkdir -p "$W"
+# Spack resolves a relative SPACK_USER_CONFIG_PATH against its own etc/spack,
+# not against the working directory, and then never reads the splice below.
+W=$(cd "$W" && pwd -P)
 now() { date +%s.%N; }
 el() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.3f", b-a}'; }
 [ -d "$W/spack" ] || git clone -q --depth 1 --branch v1.2.2 https://github.com/spack/spack "$W/spack"

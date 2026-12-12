@@ -1,0 +1,1 @@
+`tests/site/spack-splice-under-dependents.sh` makes its work directory absolute. With a relative one Spack read its configuration from another place, the splice was never configured, and the script reported a run that replaced nothing. The Spack figures of the forwarding comparison are now medians of three runs for 10 and 100 dependents.
