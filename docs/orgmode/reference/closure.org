@@ -59,7 +59,8 @@ All keys live under =[closure]= in =config.toml= (see [[file:configuration.org][
 * Receipts and locks
 
 - Imported closures write an atomic JSON receipt to =<prefix>/.eb-local/closures/<closure_id>.json=.
-- Staging happens under =<prefix>/.eb-local/staging/= on the same filesystem so directory moves and =renameat2(RENAME_EXCHANGE)= swaps are atomic.
+- Staging happens under =<prefix>/.eb-local/staging/= on the same filesystem so directory moves and =renameat2(RENAME_EXCHANGE)= swaps are atomic. =import= and =promote= make that directory with mode 0700 and use it only when the caller owns it and neither its group nor others can write it. Otherwise, as for a second member of a project or a =staging= directory an earlier release left group-writable, they stage in a fresh 0700 =staging-UID-RANDOM= beside it and remove that afterwards. The stage directory is reached through a descriptor on that private directory (=/proc/self/fd/N=), not through =.eb-local=, which the group of a project can write: renaming =staging= or putting a link in its place while an import runs changes nothing the import reads, moves or relocates. Error messages name staged files below =/proc/self/fd/N= for that reason.
+- =import --mode rebuild= moves nothing out of the stage directory and gives =eb= the recipe and the sources by path, so it stages in =$TMPDIR= (=/tmp= when unset) as =eb-local-import.RANDOM=. That directory must be one the caller owns and nobody else writes, or have the sticky bit; otherwise the import fails with =StagingNotPrivate=. Before each =eb= run the path is compared with the directory the archive was extracted into, and a difference fails with =StageDirectoryReplaced=.
 - User prefixes lock with =RootLock=; shared project directories (setgid or =--project= / =promote --to=) lock with =GroupLock=.
 
 * Exit codes

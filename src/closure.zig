@@ -1951,6 +1951,88 @@ fn auditStagedElfs(a: Allocator, stage_root: []const u8, source_prefix: []const 
     return checked;
 }
 
+/// The directory an import makes its stage directory in.
+const Staging = struct {
+    /// Open on that directory for as long as the import runs.
+    fd: sys.fd_t,
+    /// The path the import uses for it. For a prefix it is `/proc/self/fd/N`
+    /// of `fd`, which names the directory `fd` is open on whatever happens
+    /// to the names above it.
+    path: []const u8,
+    /// The directory to remove afterwards, when this import made it.
+    made: ?[]const u8 = null,
+
+    fn close(self: Staging) void {
+        sys.close(self.fd);
+        if (self.made) |p| sys.unlinkat(fsx.cwd, p, linux.AT.REMOVEDIR) catch {};
+    }
+};
+
+/// True when `fd` is a directory the caller owns that neither its group nor
+/// others can write: nobody else can rename, remove or add a name in it.
+fn ownedAndPrivate(fd: sys.fd_t) bool {
+    const st = fsx.fstat(fd) catch return false;
+    return st.isDir() and st.uid == linux.getuid() and st.mode & 0o022 == 0;
+}
+
+/// Open the directory under `meta_dir` (`<prefix>/.eb-local`) that holds the
+/// stage directories of the caller. It is `staging`, made 0700, when the
+/// caller owns it and nobody else can write it. A `staging` of another
+/// member of the project, or one its group can write, is left alone and a
+/// fresh 0700 `staging-UID-RANDOM` beside it is used for this import and
+/// removed after it. A stage directory in a directory others write can be
+/// renamed away and replaced between two steps of the import.
+fn openStaging(a: Allocator, meta_dir: []const u8) !Staging {
+    const shared = try std.fs.path.join(a, &.{ meta_dir, "staging" });
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(linux.AT.FDCWD, (try sys.z(&zb, shared)).ptr, 0o700);
+    if (fsx.openDir(fsx.cwd, shared, false)) |fd| {
+        if (ownedAndPrivate(fd)) {
+            errdefer sys.close(fd);
+            return .{ .fd = fd, .path = try std.fmt.allocPrint(a, "/proc/self/fd/{d}", .{fd}) };
+        }
+        sys.close(fd);
+    } else |_| {}
+    const own = try fsx.mkdtemp(a, meta_dir, try std.fmt.allocPrint(a, "staging-{d}-", .{linux.getuid()}));
+    errdefer sys.unlinkat(fsx.cwd, own, linux.AT.REMOVEDIR) catch {};
+    const fd = try fsx.openDir(fsx.cwd, own, false);
+    errdefer sys.close(fd);
+    if (!ownedAndPrivate(fd)) {
+        err("import: {s} is not a directory only the caller can write", .{own});
+        return error.StagingNotPrivate;
+    }
+    return .{ .fd = fd, .path = try std.fmt.allocPrint(a, "/proc/self/fd/{d}", .{fd}), .made = own };
+}
+
+/// Open `tmp` for the stage directory of a rebuild. `eb` reads the recipe
+/// and the sources by path for as long as it runs, so the directory that
+/// holds the stage directory must keep others from renaming it: the caller
+/// owns it and nobody else writes it, or it is sticky, as `/tmp` is.
+fn openRebuildStaging(a: Allocator, tmp: []const u8) !Staging {
+    _ = a;
+    const fd = fsx.openDir(fsx.cwd, tmp, true) catch |e| {
+        err("import --mode rebuild: cannot open the temporary directory {s}: {s}", .{ tmp, sys.describe(e) });
+        return e;
+    };
+    errdefer sys.close(fd);
+    const st = try fsx.fstat(fd);
+    if (!ownedAndPrivate(fd) and st.mode & 0o1000 == 0) {
+        err("import --mode rebuild: {s} is writable by others and not sticky; set TMPDIR to a directory only you can write", .{tmp});
+        return error.StagingNotPrivate;
+    }
+    return .{ .fd = fd, .path = tmp };
+}
+
+/// Fail unless `path` still names the directory open as `fd`.
+fn stageUnchanged(fd: sys.fd_t, path: []const u8) !void {
+    const held = try fsx.fstat(fd);
+    const named: ?fsx.Stat = fsx.statAt(fsx.cwd, path, false) catch null;
+    if (named == null or named.?.dev != held.dev or named.?.ino != held.ino) {
+        err("import: the stage directory {s} was replaced while the import ran", .{path});
+        return error.StageDirectoryReplaced;
+    }
+}
+
 /// Read the regular file `rel` below the stage directory open as
 /// `stage_fd`. Every component is opened relative to the one before it with
 /// `O_NOFOLLOW`, so the bytes come from a file of the stage directory and
@@ -2163,11 +2245,9 @@ fn performImport(
         };
     }
 
-    // Ensure `<dest>/.eb-local/{staging,closures}` exist and acquire lock.
+    // Ensure `<dest>/.eb-local/closures` exists and acquire lock.
     const meta_dir = try std.fs.path.join(a, &.{ dest_prefix, ".eb-local" });
-    const staging_parent = try std.fs.path.join(a, &.{ meta_dir, "staging" });
     const closures_dir = try std.fs.path.join(a, &.{ meta_dir, "closures" });
-    try atomic.makedirs(staging_parent);
     try atomic.makedirs(closures_dir);
 
     const dest_st = try fsx.statAt(fsx.cwd, dest_prefix, true);
@@ -2185,14 +2265,27 @@ fn performImport(
         if (user_lock) |ul| ul.release() catch {};
     }
 
-    // Extract payload entries (skip entry 0 manifest) into same-filesystem stage dir.
-    const stage_dir = try fsx.mkdtemp(a, staging_parent, "import-");
+    // Extract payload entries (skip entry 0 manifest) into a stage directory
+    // nobody else can rename or replace. `.eb-local` of a project is
+    // writable by its group, so the stage directory is made in a directory
+    // only the caller writes, and reached through a descriptor on that
+    // directory, never through `.eb-local` again. A rebuild hands paths to
+    // `eb`, which cannot use a descriptor of this process, and moves nothing
+    // out of the stage directory, so it stages under TMPDIR.
+    const rebuild = std.mem.eql(u8, effective_mode, "rebuild");
+    const staging = if (rebuild)
+        try openRebuildStaging(a, nonEmpty(rc.env.get("TMPDIR")) orelse "/tmp")
+    else
+        try openStaging(a, meta_dir);
+    defer staging.close();
+
+    const stage_dir = try fsx.mkdtemp(a, staging.path, if (rebuild) "eb-local-import." else "import-");
     defer fsx.deleteTree(a, fsx.cwd, stage_dir) catch {};
 
     const stage_fd = try fsx.openDir(fsx.cwd, stage_dir, false);
     defer sys.close(stage_fd);
 
-    try closure_tar.extractEntries(a, stage_dir, verified.entries[1..]);
+    try closure_tar.extractEntriesAt(a, stage_fd, verified.entries[1..]);
 
     var relocated_files: usize = 0;
     var pycache_removed: usize = 0;
@@ -2218,6 +2311,7 @@ fn performImport(
                         try std.fmt.allocPrint(a, "--sourcepath={s}", .{staged_sources}),
                     });
                     if (force) try argv.append(a, "--force");
+                    try stageUnchanged(stage_fd, stage_dir);
                     const r = try proc.run(a, eb_exe, argv.items, rc.envp, .{
                         .stdout_limit = 4 * 1024 * 1024,
                         .stderr_limit = 4 * 1024 * 1024,
@@ -2256,6 +2350,7 @@ fn performImport(
                     try std.fmt.allocPrint(a, "--sourcepath={s}", .{staged_sources}),
                 });
                 if (force) try argv.append(a, "--force");
+                try stageUnchanged(stage_fd, stage_dir);
                 const r = try proc.run(a, eb_exe, argv.items, rc.envp, .{
                     .stdout_limit = 4 * 1024 * 1024,
                     .stderr_limit = 4 * 1024 * 1024,
@@ -2376,14 +2471,13 @@ fn performImport(
         // (reading relocated symlink targets from stage_dir rather than pre-relocation archive entries).
         for (verified.entries[1..]) |e| {
             if (e.kind == .symlink and std.mem.indexOf(u8, e.path, "/modules/") != null and std.mem.indexOf(u8, e.path, "/modules/all/") == null) {
-                const src_link = try std.fs.path.join(a, &.{ stage_dir, e.path });
                 const dst_link = try std.fs.path.join(a, &.{ dest_prefix, e.path });
                 if (std.fs.path.dirname(dst_link)) |p| try atomic.makedirs(p);
                 var zsl: [sys.path_max:0]u8 = undefined;
                 var lbuf: [sys.path_max]u8 = undefined;
                 const target_str = blk: {
-                    if (sys.z(&zsl, src_link)) |zs| {
-                        if (sys.call(linux.readlinkat, .{ linux.AT.FDCWD, zs.ptr, &lbuf, lbuf.len })) |n| {
+                    if (sys.z(&zsl, e.path)) |zs| {
+                        if (sys.call(linux.readlinkat, .{ stage_fd, zs.ptr, &lbuf, lbuf.len })) |n| {
                             break :blk lbuf[0..n];
                         } else |_| {}
                     } else |_| {}

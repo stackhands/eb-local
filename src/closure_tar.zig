@@ -677,7 +677,14 @@ fn ensureSubdir(root_fd: sys.fd_t, rel_dir: []const u8) Error!struct { fd: sys.f
 pub fn extractEntries(a: Allocator, dest_dir: []const u8, entries: []const Entry) Error!void {
     const root_fd = fsx.openDir(fsx.cwd, dest_dir, false) catch return error.IoFailed;
     defer sys.close(root_fd);
+    return extractEntriesAt(a, root_fd, entries);
+}
 
+/// `extractEntries` into the directory open as `root_fd`, which the caller
+/// keeps open: every entry is made relative to that descriptor, so the
+/// tree lands in the directory the caller holds whatever its path names
+/// by then.
+pub fn extractEntriesAt(a: Allocator, root_fd: sys.fd_t, entries: []const Entry) Error!void {
     const DirMode = struct { path: []const u8, mode: u32 };
     var deferred_dir_modes: std.ArrayList(DirMode) = .empty;
     defer deferred_dir_modes.deinit(a);

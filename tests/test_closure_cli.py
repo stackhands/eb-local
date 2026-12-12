@@ -967,6 +967,105 @@ class ClosureCliTests(unittest.TestCase):
         self.assertFalse((dst / rel_tree).exists())
         self.assertEqual(list(outside.iterdir()), [])
 
+    def staging_names(self, prefix):
+        return sorted(p.name for p in (prefix / ".eb-local").iterdir() if p.name.startswith("staging"))
+
+    def test_import_stages_in_a_directory_only_the_caller_writes(self):
+        make_module(self.src_prefix, "StageMod", "1.0")
+        arc, cid = self.export_plain_tar("StageMod/1.0", "stagemod.tar")
+        expect = ["--expect", f"sha256:{cid}"]
+        mf = Path("versions") / EESSI_VER / "software" / "linux" / TARGET / "modules/all/StageMod/1.0.lua"
+
+        # A new prefix gets a staging directory of mode 0700, empty afterwards.
+        fresh = self.root / "fresh"
+        fresh.mkdir()
+        imp = self.run_eb(["closure", "import", str(arc), *expect], prefix=fresh)
+        self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+        staging = fresh / ".eb-local" / "staging"
+        self.assertEqual(stat.S_IMODE(staging.stat().st_mode) & 0o077, 0)
+        self.assertEqual(list(staging.iterdir()), [])
+        self.assertEqual(self.staging_names(fresh), ["staging"])
+        self.assertTrue((fresh / mf).is_file())
+
+        # A staging directory the group writes is left as it is and not used.
+        shared = self.root / "shared"
+        (shared / ".eb-local" / "staging").mkdir(parents=True)
+        (shared / ".eb-local" / "staging").chmod(0o2775)
+        imp = self.run_eb(["closure", "import", str(arc), *expect], prefix=shared)
+        self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+        self.assertEqual(stat.S_IMODE((shared / ".eb-local" / "staging").stat().st_mode), 0o2775)
+        self.assertEqual(list((shared / ".eb-local" / "staging").iterdir()), [])
+        self.assertEqual(self.staging_names(shared), ["staging"])
+        self.assertTrue((shared / mf).is_file())
+
+        # A staging name that is a link to another directory is not followed.
+        linked = self.root / "linked"
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (linked / ".eb-local").mkdir(parents=True)
+        (linked / ".eb-local" / "staging").symlink_to(elsewhere)
+        imp = self.run_eb(["closure", "import", str(arc), *expect], prefix=linked)
+        self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertTrue((linked / ".eb-local" / "staging").is_symlink())
+        self.assertEqual(self.staging_names(linked), ["staging"])
+        self.assertTrue((linked / mf).is_file())
+
+        # promote stages the same way in the project directory.
+        proj = self.root / "proj"
+        proj.mkdir()
+        os.chmod(proj, 0o2770)
+        pro = self.run_eb(["closure", "promote", "StageMod/1.0", "--to", str(proj)])
+        self.assertEqual(pro.returncode, 0, pro.stdout + pro.stderr)
+        self.assertEqual(stat.S_IMODE((proj / ".eb-local" / "staging").stat().st_mode) & 0o077, 0)
+        self.assertEqual(list((proj / ".eb-local" / "staging").iterdir()), [])
+        self.assertTrue((proj / mf).is_file())
+
+    def test_a_rebuild_stages_where_nobody_else_can_rename_the_recipe(self):
+        make_module(self.src_prefix, "RebuildMod", "1.0")
+        arc, cid = self.export_plain_tar("RebuildMod/1.0", "rebuildmod.tar")
+        bindir = self.root / "ebbin"
+        bindir.mkdir()
+        log = self.root / "eb-args.json"
+        eb = bindir / "eb"
+        eb.write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            args = sys.argv[1:]
+            paths = [a.split("=", 1)[1] if a.startswith("--") and "=" in a else a for a in args if a != "--force"]
+            json.dump({{"args": args, "present": [os.path.exists(p) for p in paths[:1]]}}, open({str(log)!r}, "w"))
+        """))
+        eb.chmod(0o755)
+        path = f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+        command = ["closure", "import", str(arc), "--expect", f"sha256:{cid}", "--mode", "rebuild"]
+
+        # A temporary directory others can write, without the sticky bit, is refused.
+        loose = self.root / "loose-tmp"
+        loose.mkdir()
+        loose.chmod(0o777)
+        dst = self.root / "dst"
+        dst.mkdir()
+        bad = self.run_eb(command, prefix=dst, extra_env={"PATH": path, "TMPDIR": str(loose)})
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn(f"import --mode rebuild: {loose} is writable by others and not sticky", bad.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual(list(loose.iterdir()), [])
+
+        # A sticky one, as /tmp is, holds the stage directory; nothing is staged under the prefix.
+        loose.chmod(0o1777)
+        run = self.run_eb(command, prefix=dst, extra_env={"PATH": path, "TMPDIR": str(loose)})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        seen = json.loads(log.read_text())
+        self.assertEqual(seen["present"], [True])
+        staged = [a for a in seen["args"] if str(loose) in a]
+        self.assertGreaterEqual(len(staged), 2, seen["args"])
+        for arg in seen["args"]:
+            if "sourcepath" in arg or arg.endswith(".eb") or "easystack" in arg:
+                self.assertIn(f"{loose}/eb-local-import.", arg)
+            self.assertNotIn("/.eb-local/", arg)
+        self.assertEqual(list(loose.iterdir()), [])
+        self.assertEqual(self.staging_names(dst), [])
+
     def test_closure_exec_userns_when_available(self):
         probe = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True)
         if probe.returncode != 0:
