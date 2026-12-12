@@ -53,6 +53,7 @@ for N in 10 100 1000; do
   for rep in 1 2 3; do
     fixture "$N" "$F"
     s=$(now); ebl rebind val/1.0 > "$F/rebind.out" 2>&1; rc=$?; e=$(now)
+    [ "$rc" -eq 0 ] || head -5 "$F/rebind.out" >&2
     bytes=$(find "$T/software" -path '*/tool*' -type f \( -name tool -o -name tool.pc \) -printf '%s\n' | awk '{s+=$1} END{print s}')
     echo "eb-local rebind (rc $rc),$N,$rep,$(el "$s" "$e"),$(loads2 "$N"),$((2*N)),$bytes,0"
     s=$(now); ln -sfn "$B/software/val/1.0" "$T/software/val/1.0.tmp" && mv -T "$T/software/val/1.0.tmp" "$T/software/val/1.0"; e=$(now)
