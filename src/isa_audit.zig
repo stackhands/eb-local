@@ -727,6 +727,8 @@ pub const Options = struct {
     target: []const u8,
     json: bool = false,
     allow: ?[]const u8 = null,
+    /// `--also-allow FILE`: entries added to the list in force.
+    also_allow: ?[]const u8 = null,
     objdump: ?[]const u8 = null,
 };
 
@@ -751,7 +753,11 @@ pub fn run(a: Allocator, o: Options, path_env: []const u8, tmpdir: []const u8, e
         readFile(a, p, 1 << 20) orelse cli.die("eb-local", "cannot read the allow list {s}", .{p})
     else
         default_allow;
-    const allow = parseAllow(a, db, allow_text) catch oom();
+    const also_text = if (o.also_allow) |p|
+        readFile(a, p, 1 << 20) orelse cli.die("eb-local", "cannot read the allow list {s}", .{p})
+    else
+        "";
+    const allow = parseAllow(a, db, std.mem.concat(a, u8, &.{ allow_text, "\n", also_text }) catch oom()) catch oom();
 
     const root = fsx.absPath(a, o.path) catch |e| switch (e) {
         error.OutOfMemory => oom(),

@@ -1,0 +1,1 @@
+`eb-local --cpu-target TARGET --audit-allow FILE` adds the packages FILE lists to the instruction audit's list of packages with run-time dispatch, so a build of software that selects wider instructions after a CPU check passes the audit without `--no-audit`. `eb-local audit-isa` takes the same file as `--also-allow FILE`.

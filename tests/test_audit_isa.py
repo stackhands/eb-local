@@ -195,6 +195,22 @@ class AuditIsaCli(unittest.TestCase):
         self.assertIn("dispatch: rtm x1", got.stdout)
         got = run_audit([str(prefix), *argv, "--allow", str(allow)], self.root)
         self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        # --also-allow adds to the list in force, where --allow replaces it.
+        got = run_audit([str(other), *argv, "--also-allow", str(allow)], self.root)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("dispatch: rtm x1", got.stdout)
+        got = run_audit([str(prefix), *argv, "--also-allow", str(allow)], self.root)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("dispatch: rtm x1", got.stdout)
+        empty = self.root / "empty.txt"
+        empty.write_text("")
+        got = run_audit([str(other), *argv, "--allow", str(empty), "--also-allow", str(allow)], self.root)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        got = run_audit([str(prefix), *argv, "--allow", str(empty), "--also-allow", str(allow)], self.root)
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        got = run_audit([str(other), *argv, "--also-allow", str(self.root / "nope")], self.root)
+        self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
+        self.assertIn("cannot read the allow list", got.stderr)
 
     def test_json_follows_the_schema(self):
         prefix = self.tree("Demo", 62)
