@@ -158,6 +158,9 @@ const actions = [_]Action{
         \\does. When it has, RECIPE is rebuilt beside the live tree with
         \\eb-staged-rebuild under EESSI-extend's project install, and the
         \\trees are exchanged; running jobs keep the files they hold open.
+        \\The rebuild gets eb's --umask that gives the published tree's
+        \\access to group and others, unless the eb options set --umask
+        \\or --staged names a --prepare program.
         \\
         ,
     },

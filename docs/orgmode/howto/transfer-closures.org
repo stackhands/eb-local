@@ -38,6 +38,9 @@ eb-local closure publish MyApp/2.0-GCCcore-15.2.0 --project /projects/team/eessi
 When the project tree has no =MyApp/2.0-GCCcore-15.2.0= for the CPU target your prefix built it for, =publish= promotes the verified build from your prefix, as =promote= does, and prints what =promote= prints.
 When it has, =publish= rebuilds the recipe after =--= beside the live tree with =eb-staged-rebuild=, under EESSI-extend's project install of =/projects/team/eessi=, and the trees are exchanged; running jobs keep the files they hold open, and new jobs load the new build.
 Each =--staged OPTION= is passed to =eb-staged-rebuild run=, such as =--verify=, =--build-dir DIR= or =--ledger-config FILE=; =eb-staged-rebuild= must be on =PATH=.
+The rebuild keeps the access the published installation has: =publish= reads the mode of its directory and gives =eb= the =--umask= that produces the same access for group and others, =027= for a tree that is =2550=, and says so on standard error.
+EESSI-extend's project install would otherwise build with umask =002=, readable by everyone, and =eb-staged-rebuild --verify= refuses a stage that changes what group and others may do.
+An =--umask= among the eb options after =--=, or a =--staged --prepare= program, is left in charge instead.
 Without a recipe after =--=, a module the project already has is refused, with nothing changed.
 With =--json=, the first publication prints the =closure-promote= document and a replacement prints ={"schema_version":1,"kind":"closure-publish","route":"staged-rebuild","module":...,"tree":...}=.
 

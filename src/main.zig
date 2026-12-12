@@ -12093,6 +12093,19 @@ fn cmdClosurePublish(c: Ctx, s: config.Settings, rc: closure.RunCtx, args: []con
     rebuild.appendSlice(a, staged.items) catch oom();
     rebuild.append(a, "--") catch oom();
     rebuild.appendSlice(a, recipe_args) catch oom();
+    // The project install's own umask would give the rebuilt tree that
+    // mode's access, whatever the published tree has; eb-staged-rebuild
+    // refuses a stage that changes what group and others may do.
+    if (!namesUmask(recipe_args) and !namesPrepare(staged.items)) {
+        const live_install = str(a, "{s}/{s}/software/{s}", .{ dst, tree.rel_root, mod });
+        if (fsx.statAt(fsx.cwd, live_install, true)) |st| {
+            if (st.isDir()) {
+                const digits = umaskLike(st.perm());
+                rebuild.append(a, str(a, "--umask={s}", .{digits[0..]})) catch oom();
+                cli.err("eb-local: closure publish: the rebuild uses --umask={s}, the access of {s}\n", .{ digits[0..], live_install });
+            }
+        } else |_| {}
+    }
     const argv = extend.commandLine(a, sel, s.extend_module.value, rebuild.items) catch oom();
     const status = stop(runAttached(a, argv, envpOf(a, &ext.env)));
     if (status != 0) return status;
@@ -12108,6 +12121,39 @@ fn cmdClosurePublish(c: Ctx, s: config.Settings, rc: closure.RunCtx, args: []con
         jsonout.emit(a, Doc{ .route = @tagName(PublishRoute.@"staged-rebuild"), .module = mod, .tree = live_tree });
     } else cli.out("rebuilt {s} in {s} with eb-staged-rebuild\n", .{ mod, live_tree });
     return 0;
+}
+
+/// The umask under which a new directory gets the group and other access
+/// `mode` has: its owner digit is 0, since the owner builds.
+fn umaskLike(mode: u32) [3]u8 {
+    const m = ~mode & 0o077;
+    return .{ '0', '0' + @as(u8, @intCast((m >> 3) & 7)), '0' + @as(u8, @intCast(m & 7)) };
+}
+
+/// Whether the eb options already set EasyBuild's umask.
+fn namesUmask(eb_args: []const []const u8) bool {
+    for (eb_args) |word| if (std.mem.eql(u8, word, "--umask") or std.mem.startsWith(u8, word, "--umask=")) return true;
+    return false;
+}
+
+/// Whether the eb-staged-rebuild options name a program that sets the stage's access.
+fn namesPrepare(staged: []const []const u8) bool {
+    for (staged) |word| if (std.mem.eql(u8, word, "--prepare") or std.mem.startsWith(u8, word, "--prepare=")) return true;
+    return false;
+}
+
+test "a rebuild takes the umask that gives the published tree's access" {
+    try std.testing.expectEqualStrings("027", &umaskLike(0o2550));
+    try std.testing.expectEqualStrings("022", &umaskLike(0o2555));
+    try std.testing.expectEqualStrings("022", &umaskLike(0o755));
+    try std.testing.expectEqualStrings("002", &umaskLike(0o2775));
+    try std.testing.expectEqualStrings("077", &umaskLike(0o700));
+    try std.testing.expect(namesUmask(&.{ "x.eb", "--umask=002" }));
+    try std.testing.expect(namesUmask(&.{ "x.eb", "--umask", "002" }));
+    try std.testing.expect(!namesUmask(&.{ "x.eb", "--robot=/r" }));
+    try std.testing.expect(namesPrepare(&.{ "--verify", "--prepare", "/p" }));
+    try std.testing.expect(namesPrepare(&.{"--prepare=/p"}));
+    try std.testing.expect(!namesPrepare(&.{ "--verify", "--build-dir", "/b" }));
 }
 
 test "closure publish finds the tree that holds the module, for the target asked" {
