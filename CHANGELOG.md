@@ -2,6 +2,18 @@
 
 <!-- towncrier release notes start -->
 
+## 3.14.2 (2026-12-12)
+
+### Fixes
+
+- A forwarder whose link names its generation, or the base copy, by a path through a symbolic link to the mount is recognised. A tree known as `/data/fs1/p` with a link written as `/scratch/p/software/val/.1.0.g1` was taken for a link to somewhere else, and `eb-local rebind` refused with "the base stack has no val/1.0".
+
+### Documentation
+
+- The comparison of forwarding with other replacement mechanisms adds a third host: `eb-local rebind`, the by-hand loop and the link switch on a cluster's GPFS and on its node-local disk. `tests/site/replace-under-dependents.sh` runs where Nix is not installed and leaves the Nixpkgs rows out.
+- The comparison of forwarding with other replacement mechanisms now measures all five on one host: `eb-local rebind`, `patchelf` and `sed` by hand, Nixpkgs `replaceDependencies`, a Guix graft and a Spack splice, for 10, 100 and 1000 dependents. `tests/site/` gains the Guix and Spack scripts.
+
+
 ## 3.14.1 (2026-12-12)
 
 ### Fixes
