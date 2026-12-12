@@ -277,8 +277,8 @@ fn realOf(a: Allocator, path: []const u8) ?[]const u8 {
 /// `target` in the spelling of the tree or of the repository when it names a
 /// place in one of them by another path, such as one through a symbolic link
 /// to the mount; `target` itself otherwise. A link written as
-/// /scratch/p/software/val/.1.0.g1 in a tree known as /gpfs/s1/p is the
-/// generation /gpfs/s1/p/software/val/.1.0.g1.
+/// /scratch/p/software/val/.1.0.g1 in a tree known as /data/fs1/p is the
+/// generation /data/fs1/p/software/val/.1.0.g1.
 fn spelledAs(a: Allocator, target: []const u8, own_dir: []const u8, repo: []const u8) []const u8 {
     const parent = std.fs.path.dirname(target) orelse return target;
     if (std.mem.eql(u8, parent, own_dir) or storage.under(target, repo)) return target;
