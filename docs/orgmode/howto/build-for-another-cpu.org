@@ -61,6 +61,31 @@ Each directory the build installed has =easybuild/eb-local-build-mode.json=:
 =isa_audit= is =skipped= with =--no-audit=.
 The audit, =eb-local audit-isa DIR --target TARGET=, looks for instructions the target does not have; a failure fails the run and the installed tree stays for inspection.
 
+* When the software selects its instructions at run time
+Some software carries code for wider instruction sets than the target and picks a version after a CPU check when it starts: Highway's dynamic dispatch, GCC's =target_clones=, and Rust crates that test =is_x86_feature_detected!= all do this.
+The audit reads which instructions a file holds, so it reports that code as violations and the build fails:
+
+#+begin_example
+violation: avx512f x22931 in .../software/eOn/3.7.1-foss-2026.1/lib/libeonclib.so, first at 0x466e8a: vbroadcastsd zmm2,QWORD PTR [rip+0x6675dc]
+eb-local: the ISA audit of .../software/eOn/3.7.1-foss-2026.1 for x86_64/amd/zen2 failed
+#+end_example
+
+Before allowing it, find the function each first address lies in and confirm that a CPU check selects it.
+=nm -C --defined-only -n FILE= lists the symbols by address; here =0x466e8a= lies in =eonc::pbc::N_AVX3::wrapMinimumImage=, one of Highway's per-target copies.
+Then name the package and the features in a file, with the reason, and give it to the build:
+
+#+begin_src text
+# dispatch-allow.txt
+eOn avx512f,avx512dq,avx512bw,avx512vl,vpclmulqdq,fma4  # Highway dynamic dispatch, GCC target_clones, Rust multiversioned kernels
+#+end_src
+
+#+begin_src bash
+eb-local --cpu-target zen2 --audit-allow dispatch-allow.txt eOn-3.7.1-foss-2026.1.eb
+#+end_src
+
+The audit then prints those findings as =dispatch= and passes; a feature the file does not list, or the same feature in another package, still fails it.
+The entries add to the list eb-local ships. =--no-audit= skips the audit for every package the build installs, so prefer the file.
+
 * When a build refuses
 
 | Message | Meaning |

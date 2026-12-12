@@ -89,7 +89,7 @@ const usage_text =
     \\                                       build that easyconfig with debug symbols and frame
     \\                                       pointers (perf) or unoptimised (debug), as a module
     \\                                       whose version ends in -perf or -debug
-    \\  eb-local --cpu-target TARGET [--mask auto|cpuid|kvm|tcg] [--mask-allow-archspec-mismatch] [--no-audit] <easyconfig> [eb options]
+    \\  eb-local --cpu-target TARGET [--mask auto|cpuid|kvm|tcg] [--mask-allow-archspec-mismatch] [--no-audit | --audit-allow FILE] <easyconfig> [eb options]
     \\                                       build for another CPU target on this machine: TARGET is
     \\                                       an EESSI subdirectory (x86_64/amd/zen4) or its last
     \\                                       component (zen4). The build sees that CPU through the
@@ -97,6 +97,8 @@ const usage_text =
     \\                                       detection, archspec, gcc and CPUID do not all name the
     \\                                       target, and audits the installed binaries for
     \\                                       instructions the target lacks
+    \\                                       (--audit-allow FILE adds packages with run-time
+    \\                                       dispatch to that audit's list)
     \\  eb-local eb [--] [eb options]        load EESSI-extend and run eb; configured prefix, no Slurm job.
     \\                                       At most one of EESSI_USER_INSTALL, EESSI_PROJECT_INSTALL,
     \\                                       EESSI_SITE_INSTALL, EESSI_CVMFS_INSTALL may be set, and a
@@ -141,13 +143,13 @@ const usage_text =
     \\                                       the same for every ELF file in those installations,
     \\                                       the dev tree, or DIR; a file that is not ELF is skipped.
     \\                                       --quiet prints a file only when it has a problem
-    \\  eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--objdump PATH]
+    \\  eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--also-allow FILE] [--objdump PATH]
     \\                                       every instruction under PATH that needs a CPU feature
     \\                                       TARGET, an EESSI subdirectory such as x86_64/amd/zen3
     \\                                       or aarch64/neoverse_n1, lacks, per ELF file, with counts;
     \\                                       exit 1 when there is one. --allow FILE replaces the list
-    \\                                       of packages with run-time dispatch; --objdump names the
-    \\                                       disassembler
+    \\                                       of packages with run-time dispatch and --also-allow FILE
+    \\                                       adds to it; --objdump names the disassembler
     \\  eb-local submit [--on NAME,...] [--print] <easyconfig> [eb options]
     \\                                       one batch job per node type the site file lists
     \\                                       in build.node_types, each building the recipe for
@@ -873,6 +875,8 @@ const Global = struct {
     mask: cpumask.Mode = .auto,
     /// `--no-audit`: skip the instruction audit after a `--cpu-target` build.
     no_audit: bool = false,
+    /// `--audit-allow FILE`: packages with run-time dispatch, added to the audit's own list.
+    audit_allow: ?[]const u8 = null,
     /// `--mask-allow-archspec-mismatch`: the kvm and tcg routes accept an archspec name that differs from the target's.
     mask_allow_archspec: bool = false,
     /// `env --strict`: refuse to print load lines when the EESSI init path is absent.
@@ -6166,7 +6170,10 @@ fn maskAfterBuild(c: Ctx, g: Global, plan: MaskPlan, prefix: []const u8, started
         var audit: []const u8 = "skipped";
         if (!g.no_audit) {
             say("eb-local: auditing {s} for instructions {s} lacks", .{ dir, plan.subdir });
-            const rc = switch (runAttached(a, &.{ self_exe, "audit-isa", dir, "--target", plan.subdir }, c.envp)) {
+            var argv: std.ArrayList([]const u8) = .empty;
+            argv.appendSlice(a, &.{ self_exe, "audit-isa", dir, "--target", plan.subdir }) catch oom();
+            if (g.audit_allow) |f| argv.appendSlice(a, &.{ "--also-allow", f }) catch oom();
+            const rc = switch (runAttached(a, argv.items, c.envp)) {
                 .exit => |code| code,
                 .signal, .unreaped => 1,
             };
@@ -6282,7 +6289,11 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
         }
         out.print(a, "export EESSI_SOFTWARE_SUBDIR_OVERRIDE={s}\n", .{q(a, m.subdir)}) catch oom();
         out.print(a, "export EB_LOCAL_CPU_TARGET={s}\n", .{q(a, m.subdir)}) catch oom();
-        if (!g.no_audit) out.print(a, "# After a successful build: eb-local audit-isa DIR --target {s}, for each installed directory.\n", .{m.subdir}) catch oom();
+        if (!g.no_audit) {
+            out.print(a, "# After a successful build: eb-local audit-isa DIR --target {s}", .{m.subdir}) catch oom();
+            if (g.audit_allow) |f| out.print(a, " --also-allow {s}", .{q(a, f)}) catch oom();
+            out.appendSlice(a, ", for each installed directory.\n") catch oom();
+        }
         out.appendSlice(a, "# Each installed directory gets easybuild/eb-local-build-mode.json: route, profile, host CPU, kernel, eb-local version, audit result.\n") catch oom();
     }
     out.print(a, "umask {o:0>3}\n", .{buildUmask(p)}) catch oom();
@@ -9729,6 +9740,7 @@ fn maskOptionWords(a: Allocator, g: Global) []const []const u8 {
     if (g.mask != .auto) out.appendSlice(a, &.{ "--mask", @tagName(g.mask) }) catch oom();
     if (g.mask_allow_archspec) out.append(a, "--mask-allow-archspec-mismatch") catch oom();
     if (g.no_audit) out.append(a, "--no-audit") catch oom();
+    if (g.audit_allow) |f| out.appendSlice(a, &.{ "--audit-allow", qSingleLine(a, f) }) catch oom();
     return out.items;
 }
 
@@ -11073,6 +11085,7 @@ fn runMain(init: std.process.Init) u8 {
     var check_modules: std.ArrayList([]const u8) = .empty;
     var audit_target: ?[]const u8 = null;
     var audit_allow: ?[]const u8 = null;
+    var audit_also_allow: ?[]const u8 = null;
     var audit_objdump: ?[]const u8 = null;
     var as_env = false;
     var config_get: ?[]const u8 = null;
@@ -11200,6 +11213,17 @@ fn runMain(init: std.process.Init) u8 {
             g.mask_allow_archspec = true;
         } else if (std.mem.eql(u8, x, "--no-audit") and command == .build and rest.items.len == 0) {
             g.no_audit = true;
+        } else if ((std.mem.eql(u8, x, "--audit-allow") or joined(x, "--audit-allow") != null) and command == .build and rest.items.len == 0) {
+            if (g.audit_allow != null) die("--audit-allow is given once", .{});
+            const v = if (joined(x, "--audit-allow")) |j| j else value(args, &i, "--audit-allow");
+            // The audit runs after the build, from whatever directory that leaves; the list is read now.
+            const abs = fsx.absPath(a, v) catch |e| switch (e) {
+                error.OutOfMemory => oom(),
+                else => |se| die("--audit-allow: cannot resolve {s} ({s})", .{ v, sys.describe(se) }),
+            };
+            const fh = fsx.openRegular(fsx.cwd, abs, true) catch |e| die("--audit-allow: cannot read {s} ({s})", .{ abs, sys.describe(e) });
+            sys.close(fh.fd);
+            g.audit_allow = abs;
         } else if (command == .build and rest.items.len == 0 and subcommand(x) != null) {
             // Global options may come first: eb-local --profile gpu dev.
             command = subcommand(x).?;
@@ -11258,6 +11282,12 @@ fn runMain(init: std.process.Init) u8 {
                 } else if (joined(x, "--allow")) |v| {
                     if (audit_allow != null) die("audit-isa takes one --allow", .{});
                     audit_allow = v;
+                } else if (std.mem.eql(u8, x, "--also-allow")) {
+                    if (audit_also_allow != null) die("audit-isa takes one --also-allow", .{});
+                    audit_also_allow = value(args, &i, "--also-allow");
+                } else if (joined(x, "--also-allow")) |v| {
+                    if (audit_also_allow != null) die("audit-isa takes one --also-allow", .{});
+                    audit_also_allow = v;
                 } else if (std.mem.eql(u8, x, "--objdump")) {
                     if (audit_objdump != null) die("audit-isa takes one --objdump", .{});
                     audit_objdump = value(args, &i, "--objdump");
@@ -11680,8 +11710,10 @@ fn runMain(init: std.process.Init) u8 {
         die("--cpu-target goes with a recipe or with submit, not with {s}; doctor takes it after the word doctor", .{@tagName(command)});
     // The route, the archspec exception and the audit belong to a masked
     // build; without a target the build would be native and unaudited.
-    if (g.cpu_target == null and (g.mask != .auto or g.mask_allow_archspec or g.no_audit))
-        die("--mask, --mask-allow-archspec-mismatch and --no-audit go with --cpu-target TARGET", .{});
+    if (g.cpu_target == null and (g.mask != .auto or g.mask_allow_archspec or g.no_audit or g.audit_allow != null))
+        die("--mask, --mask-allow-archspec-mismatch, --no-audit and --audit-allow go with --cpu-target TARGET", .{});
+    if (g.no_audit and g.audit_allow != null)
+        die("--audit-allow names packages for the audit that --no-audit skips; give one of them", .{});
     // The cache is a pair of files. It does not read the site file.
     if (command == .@"lmod-cache") return lmodcache.run(init.io, a, c.env, cache);
     if (command == .overlay) {
@@ -11732,6 +11764,7 @@ fn runMain(init: std.process.Init) u8 {
             .target = want,
             .json = g.json_out,
             .allow = audit_allow,
+            .also_allow = audit_also_allow,
             .objdump = audit_objdump,
         }, c.env.get("PATH") orelse "", nonEmpty(c.env.get("TMPDIR")) orelse "/tmp", c.envp);
     }
