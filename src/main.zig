@@ -12132,13 +12132,13 @@ fn umaskLike(mode: u32) [3]u8 {
 
 /// Whether the eb options already set EasyBuild's umask.
 fn namesUmask(eb_args: []const []const u8) bool {
-    for (eb_args) |x| if (std.mem.eql(u8, x, "--umask") or std.mem.startsWith(u8, x, "--umask=")) return true;
+    for (eb_args) |word| if (std.mem.eql(u8, word, "--umask") or std.mem.startsWith(u8, word, "--umask=")) return true;
     return false;
 }
 
 /// Whether the eb-staged-rebuild options name a program that sets the stage's access.
 fn namesPrepare(staged: []const []const u8) bool {
-    for (staged) |x| if (std.mem.eql(u8, x, "--prepare") or std.mem.startsWith(u8, x, "--prepare=")) return true;
+    for (staged) |word| if (std.mem.eql(u8, word, "--prepare") or std.mem.startsWith(u8, word, "--prepare=")) return true;
     return false;
 }
 
