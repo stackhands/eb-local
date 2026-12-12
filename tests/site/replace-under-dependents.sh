@@ -5,7 +5,7 @@
 #
 #   replace-under-dependents.sh EB_LOCAL WORKDIR
 #
-# Needs cc, patchelf, and nix with <nixpkgs>. WORKDIR is created and holds the
+# Needs cc and patchelf; with nix and <nixpkgs> it also measures Nixpkgs. WORKDIR is created and holds the
 # trees; replace-under-dependents.nix is read from beside this script.
 set -u
 EBL=$1
@@ -42,7 +42,10 @@ fixture() { # N DIR -> trees built against the base copy
 }
 ebl() { env -i PATH=/usr/bin:/bin HOME="$F" TMPDIR="$F/tmp" EB_LOCAL_CONFIG="$F/site.toml" EB_LOCAL_PREFIX="$F/projects/alice-materials-prefix" EESSI_CVMFS_REPO="$REPO" EESSI_VERSION=2026.06 EESSI_SOFTWARE_SUBDIR=x86_64/amd/zen4 "$EBL" "$@"; }
 loads2() { local ok=0; for i in $(seq 1 "$1"); do [ "$(env -i "$T/software/tool$i/1.0/bin/tool")" = "val 2" ] && ok=$((ok+1)); done; echo $ok; }
-echo "host: $(uname -m), $(nproc) cpus; $($EBL --version); $(patchelf --version); nix $(nix --version | awk '{print $3}'); nixpkgs $(nix-instantiate --eval -E '(import <nixpkgs> {}).lib.version' | tr -d '"')"
+NIX=; command -v nix-build >/dev/null 2>&1 && NIX=1
+nixv="no nix; its rows are left out"
+[ -n "$NIX" ] && nixv="nix $(nix --version | awk '{print $3}'); nixpkgs $(nix-instantiate --eval -E '(import <nixpkgs> {}).lib.version' | tr -d '"')"
+echo "host: $(uname -m), $(nproc) cpus; $($EBL --version); $(patchelf --version); $nixv; $(stat -f -c %T "$W") file system"
 echo "method,N,rep,seconds,dependents_that_load_the_replacement,files_written,bytes_written,new_copies_of_dependents"
 SALT=$(date +%s)
 for N in 10 100 1000; do
@@ -50,6 +53,7 @@ for N in 10 100 1000; do
   for rep in 1 2 3; do
     fixture "$N" "$F"
     s=$(now); ebl rebind val/1.0 > "$F/rebind.out" 2>&1; rc=$?; e=$(now)
+    [ "$rc" -eq 0 ] || head -5 "$F/rebind.out" >&2
     bytes=$(find "$T/software" -path '*/tool*' -type f \( -name tool -o -name tool.pc \) -printf '%s\n' | awk '{s+=$1} END{print s}')
     echo "eb-local rebind (rc $rc),$N,$rep,$(el "$s" "$e"),$(loads2 "$N"),$((2*N)),$bytes,0"
     s=$(now); ln -sfn "$B/software/val/1.0" "$T/software/val/1.0.tmp" && mv -T "$T/software/val/1.0.tmp" "$T/software/val/1.0"; e=$(now)
@@ -63,6 +67,7 @@ for N in 10 100 1000; do
     done
     e=$(now)
     echo "patchelf and sed by hand,$N,$rep,$(el "$s" "$e"),$(loads2 "$N"),$((2*N)),$bytes,0"
+    [ -n "$NIX" ] || continue
     A=(--arg n "$N" --argstr salt "$SALT-$N-$rep")
     nix-build "$HERE/replace-under-dependents.nix" "${A[@]}" -A orig -o "$W/orig-$N" -j 8 > "$W/nix-orig-$N.log" 2>&1
     nix-build "$HERE/replace-under-dependents.nix" "${A[@]}" -A new -o "$W/new-$N" -j 8 >> "$W/nix-orig-$N.log" 2>&1
