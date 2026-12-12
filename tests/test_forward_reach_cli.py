@@ -223,16 +223,16 @@ class HookTrust(HookFixture):
         # The directories of a test are removed whatever mode a test left.
         self.addCleanup(lambda: [d.chmod(0o700) for d in (self.user, *self.lib.parents[:3]) if d.is_dir() and not d.is_symlink()])
 
-    def env(self, **extra):
+    def env_lines(self, **extra):
         run = self.run_tool("env", EB_LOCAL_FORWARDERS_HOOK="env", **extra)
         self.assertEqual(run.returncode, 0, run.stderr)
         return run
 
     def assert_exported(self):
-        self.assertIn(f"export LD_AUDIT={self.lib}\nexport EB_LOCAL_FORWARD_MAP={self.table}\n", self.env().stdout)
+        self.assertIn(f"export LD_AUDIT={self.lib}\nexport EB_LOCAL_FORWARD_MAP={self.table}\n", self.env_lines().stdout)
 
     def assert_refused(self, *needles):
-        run = self.env()
+        run = self.env_lines()
         self.assertNotIn("LD_AUDIT=", run.stdout)
         self.assertNotIn("EB_LOCAL_FORWARD_MAP", run.stdout)
         self.assertIn("so the lines set no LD_AUDIT", run.stderr)
