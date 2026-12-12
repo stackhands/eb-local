@@ -123,11 +123,28 @@ class CpuTargetCli(unittest.TestCase):
                 self.assertIn(f"--cpu-target goes with a recipe or with submit, not with {command[0]}", r.stderr)
 
     def test_route_options_need_a_target(self):
-        for options in (["--mask", "tcg"], ["--no-audit"], ["--mask-allow-archspec-mismatch"]):
+        allow = self.root / "allow.txt"
+        allow.write_text("Demo avx512f  # reason\n")
+        for options in (["--mask", "tcg"], ["--no-audit"], ["--mask-allow-archspec-mismatch"], ["--audit-allow", str(allow)]):
             with self.subTest(options=options):
                 r = self.run_cli(*options, "--explain", "x.eb")
                 self.assertEqual(r.returncode, 2, r.stdout)
                 self.assertIn("go with --cpu-target TARGET", r.stderr)
+
+    def test_audit_allow_is_checked_before_anything_runs(self):
+        allow = self.root / "allow.txt"
+        allow.write_text("Demo avx512f  # reason\n")
+        cases = [
+            (["--audit-allow"], "--audit-allow needs a value"),
+            (["--audit-allow", str(self.root / "nope"), "--explain", "x.eb"], "--audit-allow: cannot read"),
+            (["--audit-allow", str(allow), "--audit-allow", str(allow), "--explain", "x.eb"], "--audit-allow is given once"),
+            (["--no-audit", "--audit-allow", str(allow), "--explain", "x.eb"], "give one of them"),
+        ]
+        for options, message in cases:
+            with self.subTest(options=options):
+                r = self.run_cli("--cpu-target", "zen4", *options)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn(message, r.stderr)
 
     def test_the_word_build_is_not_passed_to_easybuild(self):
         r = self.run_cli("build", "x.eb")

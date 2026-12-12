@@ -10,7 +10,7 @@ The repository's shell shim delegates every command to this Zig program.
 eb-local [OPTION]... <easyconfig> [eb options]
 eb-local [OPTION]... --explain <easyconfig> [eb options]
 eb-local [OPTION]... --variant perf|debug <easyconfig> [eb options]
-eb-local [OPTION]... --cpu-target TARGET [--mask auto|cpuid|kvm|tcg] [--mask-allow-archspec-mismatch] [--no-audit] <easyconfig> [eb options]
+eb-local [OPTION]... --cpu-target TARGET [--mask auto|cpuid|kvm|tcg] [--mask-allow-archspec-mismatch] [--no-audit | --audit-allow FILE] <easyconfig> [eb options]
 eb-local eb [--] [eb options]
 eb-local --explain eb [--] [eb options]
 eb-local [OPTION]... env [--strict] [--json]
@@ -19,7 +19,7 @@ eb-local [OPTION]... leave
 eb-local rpath-wrappers [--for FAMILY | --unwrapped]
 eb-local check [--static] [--recursive] [--quiet] [--json] FILE...
 eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--recursive] [--quiet] [--json]
-eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--objdump PATH]
+eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--also-allow FILE] [--objdump PATH]
 eb-local [OPTION]... submit [--on NAME,...] [--print] <easyconfig> [eb options]
 eb-local [OPTION]... list [--json | --missing] [NAME[/VERSION]...]
 eb-local [OPTION]... providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
@@ -72,7 +72,7 @@ directory you own.
                                        build that easyconfig with debug symbols and frame
                                        pointers (perf) or unoptimised (debug), as a module
                                        whose version ends in -perf or -debug
-  eb-local --cpu-target TARGET [--mask auto|cpuid|kvm|tcg] [--mask-allow-archspec-mismatch] [--no-audit] <easyconfig> [eb options]
+  eb-local --cpu-target TARGET [--mask auto|cpuid|kvm|tcg] [--mask-allow-archspec-mismatch] [--no-audit | --audit-allow FILE] <easyconfig> [eb options]
                                        build for another CPU target on this machine: TARGET is
                                        an EESSI subdirectory (x86_64/amd/zen4) or its last
                                        component (zen4). The build sees that CPU through the
@@ -80,6 +80,8 @@ directory you own.
                                        detection, archspec, gcc and CPUID do not all name the
                                        target, and audits the installed binaries for
                                        instructions the target lacks
+                                       (--audit-allow FILE adds packages with run-time
+                                       dispatch to that audit's list)
   eb-local eb [--] [eb options]        load EESSI-extend and run eb; configured prefix, no Slurm job.
                                        At most one of EESSI_USER_INSTALL, EESSI_PROJECT_INSTALL,
                                        EESSI_SITE_INSTALL, EESSI_CVMFS_INSTALL may be set, and a
@@ -124,13 +126,13 @@ directory you own.
                                        the same for every ELF file in those installations,
                                        the dev tree, or DIR; a file that is not ELF is skipped.
                                        --quiet prints a file only when it has a problem
-  eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--objdump PATH]
+  eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--also-allow FILE] [--objdump PATH]
                                        every instruction under PATH that needs a CPU feature
                                        TARGET, an EESSI subdirectory such as x86_64/amd/zen3
                                        or aarch64/neoverse_n1, lacks, per ELF file, with counts;
                                        exit 1 when there is one. --allow FILE replaces the list
-                                       of packages with run-time dispatch; --objdump names the
-                                       disassembler
+                                       of packages with run-time dispatch and --also-allow FILE
+                                       adds to it; --objdump names the disassembler
   eb-local submit [--on NAME,...] [--print] <easyconfig> [eb options]
                                        one batch job per node type the site file lists
                                        in build.node_types, each building the recipe for
@@ -342,9 +344,10 @@ After =eb=, every word goes to =eb= except =-h= and =--help=; after =eb --=, eve
 | =--explain=            | Before an easyconfig, or before =eb=: print what would run, and create and run nothing.                                                                                        |
 | =--variant NAME=       | Before an easyconfig: build it as the =perf= or =debug= variant, described in the =--variant= section below. Before =submit=: =submit= keeps the option and puts it on the batch command. Another command refuses it. |
 | =--cpu-target TARGET= | Before an easyconfig: build for the CPU target TARGET on this machine, described in the =--cpu-target= section below. Before =submit=: =submit= keeps it. Another command refuses it with status 2; =doctor= takes its own =--cpu-target= after the word =doctor=. |
-| =--mask ROUTE=         | With =--cpu-target=: =auto=, =cpuid=, =kvm= or =tcg=. Without =--cpu-target=, this option, =--mask-allow-archspec-mismatch= and =--no-audit= are refused with status 2. |
+| =--mask ROUTE=         | With =--cpu-target=: =auto=, =cpuid=, =kvm= or =tcg=. Without =--cpu-target=, this option, =--mask-allow-archspec-mismatch=, =--no-audit= and =--audit-allow= are refused with status 2. |
 | =--mask-allow-archspec-mismatch= | With =--cpu-target= on the kvm or tcg route: accept an archspec name that differs from the target. archspec reports =aarch64= under qemu-user for lack of =evtstrm=, so an aarch64 =--mask tcg= build needs it. |
 | =--no-audit=           | With =--cpu-target=: skip the instruction audit after the build. |
+| =--audit-allow FILE=   | With =--cpu-target=: add the packages FILE lists to the audit's list of packages with run-time dispatch, in the format of =audit-isa --allow=. FILE is read before the build starts; a FILE that cannot be read, or the option together with =--no-audit=, ends with status 2. |
 | =-h=, =--help=, =help= | Print the usage on stdout and exit 0.                                                                                                                                          |
 | =--version=            | Print the version line on stdout and exit 0.                                                                                                                                   |
 | =--json=                | On =list=, =check=, =doctor=, =modulerc=, =clean=, =config=, =profiles=, and =site list=: print one line of JSON with =schema_version= 1 on stdout instead of the text report. Not with =config --env= or =config --get=. |
@@ -463,10 +466,11 @@ Before =eb= starts, in the mask, the build checks and refuses to go on unless ea
 | CPUID vendor, faulting | a probe run in the mask |
 
 After a successful build, =eb-local audit-isa DIR --target TARGET= runs on each directory the build installed, and a non-zero result fails the run; =--no-audit= skips it, and is required in an eb-local that has no =audit-isa=.
+=--audit-allow FILE= passes FILE to that audit as =--also-allow=, for a package whose own code selects wider instructions at run time.
 Each installed directory gets =easybuild/eb-local-build-mode.json=, with =cpu_target=, =route=, =profile=, =host_cpu=, =kernel=, =eb_local_version= and =isa_audit= (=pass=, =fail= or =skipped=).
 
 =--explain= shows the route and the variables it sets, =EB_LOCAL_CPU_TARGET= and =EESSI_SOFTWARE_SUBDIR_OVERRIDE=.
-The =sbatch= lines of =submit=, and the replay hints, carry =--cpu-target=, =--mask=, =--mask-allow-archspec-mismatch= and =--no-audit=.
+The =sbatch= lines of =submit=, and the replay hints, carry =--cpu-target=, =--mask=, =--mask-allow-archspec-mismatch=, =--no-audit= and =--audit-allow= with the absolute path of its file.
 =eb-local doctor --cpu-target TARGET= reports whether CPUID faulting works here, whether =/dev/kvm= and the Quick Emulator (QEMU) binaries exist, and which route =auto= would take.
 When =auto= would take the =kvm= route and =qemu-system-x86_64= (=qemu-system-aarch64= on an Arm host) is neither on =PATH= nor in =EB_LOCAL_QEMU_DIR=, the last line is a =warn= that names the missing program, because =__vm-run= refuses without it.
 
@@ -785,6 +789,7 @@ eb-local audit-isa: 139682 instruction(s) beyond x86_64/amd/zen3 in 1 file(s)
 | =--target=       | The CPU target to audit against. Required.                                                                                        |
 | =--json=         | One line of JSON with =schema_version= 1 and =kind= =audit-isa=. The shape is in [[file:json/audit-isa.schema.json][audit-isa.schema.json]]. |
 | =--allow FILE=   | Replace the list of packages with run-time dispatch. One =PACKAGE feature[,feature...]= per line; =#= starts a comment.          |
+| =--also-allow FILE= | Add the entries of FILE, in the same format, to the list in force: the default one, or the one =--allow= names.               |
 | =--objdump PATH= | The disassembler, a name on =PATH= or a path. Without it, the first candidate for the file's architecture that reads it.          |
 
 Each instruction's mnemonic, encoding (legacy, VEX, EVEX or XOP) and the widest vector register it names select the CPU features it needs from a table generated from the iced-x86 instruction database.
@@ -796,7 +801,7 @@ A feature the tables cannot judge, and a vector mnemonic they do not list, are p
 
 Code that selects its instruction set at run time holds wider instructions behind a CPU check.
 A violation on a listed feature in a file under =/software/PACKAGE/= is printed as =dispatch=, counted apart, and does not fail the audit.
-The default list, from audits of EESSI trees, names TBB and libomp (RTM, WAITPKG), FFmpeg and x264 (FMA4, XOP), zlib's zlib-ng kernels (AVX-512), OpenSSL, libfabric's DSA provider, NumPy's dispatch kernels and others; =--allow= replaces it.
+The default list, from audits of EESSI trees, names TBB and libomp (RTM, WAITPKG), FFmpeg and x264 (FMA4, XOP), zlib's zlib-ng kernels (AVX-512), OpenSSL, libfabric's DSA provider, NumPy's dispatch kernels and others; =--allow= replaces it and =--also-allow= adds to it.
 
 The audit reads which instructions the file holds, not the vector length an SVE program runs with.
 It decodes executable sections linearly, so data inside one can show as an instruction.
