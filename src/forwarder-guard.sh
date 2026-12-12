@@ -7,8 +7,10 @@
 #
 # EasyBuild prepares an install directory by cleaning it through the path, so
 # one that is a symbolic link would have the tree behind it emptied. When the
-# install path holds a link, eb's own plan names what the run would install,
-# and a plan that names a linked directory stops the run. The site's forwarded
+# install path holds a link, at software/NAME/VERSION or at software/NAME,
+# eb's own plan names what the run would install, and a plan that names a
+# directory that is a link, or that a linked software/NAME leads to, stops the
+# run. The site's forwarded
 # names (EB_LOCAL_FWDCHECK_*, set when forwarders.names has entries and
 # forwarders.missing is not ignore) read the same plan. One `eb -D` run serves
 # both checks, and a plan-only run installs nothing and passes. A plan that eb
@@ -16,7 +18,7 @@
 # A take over (EB_LOCAL_RUN_TOOL names the program that runs in place of eb)
 # builds into a hidden generation and swaps the link itself, so it makes no plan.
 eb_local_linked=
-for eb_local_dir in "$installpath"/software/*/*; do
+for eb_local_dir in "$installpath"/software/* "$installpath"/software/*/*; do
     if [ -L "$eb_local_dir" ]; then
         eb_local_linked=1
         break

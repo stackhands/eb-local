@@ -433,6 +433,32 @@ class LinkedInstallGuard(Build):
         run = self.build(plan=plan)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_a_link_at_the_name_level_stops_the_build(self):
+        elsewhere = self.root / "elsewhere"
+        (elsewhere / "1.3.1").mkdir(parents=True)
+        (elsewhere / "1.3.1" / "kept").write_text("kept\n")
+        name = tree(self.prefix) / "software" / "zlib"
+        name.parent.mkdir(parents=True, exist_ok=True)
+        name.symlink_to(elsewhere)
+        for args, plan in ((["recipe.eb"], PLAN_UNBUILT), (["recipe.eb", "--rebuild"], PLAN_REBUILT), (["--force", "recipe.eb"], PLAN_FORCED)):
+            run = self.build(args, plan=plan)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self.assertIsNone(self.ran())
+            self.assertIn(f"{name} is a symbolic link", run.stderr)
+            self.assertIn("nothing was built", run.stderr)
+        self.assertEqual((elsewhere / "1.3.1" / "kept").read_text(), "kept\n")
+        self.assertEqual(self.calls()[0][0], "-D")
+
+    def test_a_link_at_the_name_level_of_another_name_passes(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        name = tree(self.prefix) / "software" / "other"
+        name.parent.mkdir(parents=True, exist_ok=True)
+        name.symlink_to(elsewhere)
+        run = self.build(plan=PLAN_UNBUILT)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.calls()[0][0], "-D")
+
     def test_the_guard_is_in_the_explained_script(self):
         run = self.build(["--explain", "recipe.eb"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
