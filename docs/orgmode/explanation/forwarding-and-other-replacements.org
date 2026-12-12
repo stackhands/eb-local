@@ -48,6 +48,35 @@ A path inside a binary file cannot grow, and each tool answers that differently.
 A tree whose libraries lack an exported symbol, change the size of a data symbol or lack a version definition of the current provider's is refused. =eb-staged-rebuild forward --allow-abi-change= turns each refusal into a warning, and the journal keeps the override and the findings. [[https://stackhands.github.io/eb-staged-rebuild/][eb-staged-rebuild]] documents the check and its =abi= command.
 The check reads the dynamic symbol table, not debug information, so it sees less than [[https://sourceware.org/libabigail/manual/abidiff.html][=abidiff=]] does with DWARF: a changed structure layout behind an unchanged symbol passes it.
 
+* Measured: one library under 10, 100 and 1000 dependents
+
+=tests/site/replace-under-dependents.sh= builds a library =val= in two versions and N programs linked against the first, each with a pkg-config file that names it, and then makes every program load the second version in three ways.
+The programs are small, 16 kB each, so the figures are the cost of the mechanism and not of reading large files.
+Each figure is the median of three runs on one 8-core x86-64 host with a local disk, with eb-local 3.13.0, patchelf 0.19.2, and Nix 2.35.4 with nixpkgs 26.11pre1020805.
+In every run, every program loaded the replacement afterwards.
+
+| Method | 10 | 100 | 1000 | Copies of dependents made |
+|--------+----+-----+------+---------------------------|
+| =eb-local rebind=, once | 0.05 s | 0.35 s | 3.03 s | none |
+| =patchelf --set-rpath= and =sed=, by hand | 0.02 s | 0.11 s | 1.17 s | none |
+| Nixpkgs =replaceDependencies= | 0.82 s | 1.80 s | 16.24 s | one for each dependent |
+| The link, each later switch | 0.001 s | 0.001 s | 0.001 s | none |
+
+The by-hand loop is the fastest way to rewrite the files, by a factor near three.
+=rebind= spends the difference on what the loop leaves out: it holds the lock of the prefix, replaces each file by a rename after an =fsync=, so a crash leaves each file whole, and writes the binding record =consumers= reads.
+A system-call count for 300 dependents has 1500 =fsync= and 1200 =renameat= calls, and they are about a third of the time spent in system calls.
+Its cost grows in proportion to the number of trees, about 3 ms each.
+
+=replaceDependencies= copies every dependent into a new store path, so it wrote the same number of files and bytes as the other two and took five times as long as =rebind= for 100 and 1000 dependents; the replacement library was built before the clock started.
+What it buys is that the old and the new dependents exist side by side, each under its own name.
+
+The last row is the reason for a forwarder.
+The first three rows are paid for each replacement in the other mechanisms, and once in this one: after a rebind, or for dependents built against the link, a replacement is a change of one symbolic link, whatever N is.
+In each run the link was pointed back at the base copy afterwards, and all N programs loaded the first version again with no file rewritten.
+
+Run it with =tests/site/replace-under-dependents.sh EB_LOCAL WORKDIR=; it prints one line of CSV for each run and needs =cc=, =patchelf= and =nix= with =<nixpkgs>=.
+Guix and Spack were not measured: neither is installed on that host.
+
 * What a forwarder does not do
 
 - It serves one prefix. A graft or a splice is part of the package set, and everyone who installs from it gets the replacement; a forwarder is a link in a project or user prefix, and another prefix adopts the name for itself.
