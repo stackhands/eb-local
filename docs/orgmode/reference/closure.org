@@ -10,6 +10,7 @@ Every closure archive is a deterministic PAX =tar= stream optionally compressed 
 - All remaining entries are sorted lexicographically by archive path with normalized metadata (=uid=0=, =gid=0=, =mtime=0=, =uname=""=, =gname=""=, setuid/setgid/sticky bits stripped).
 - Paths or link targets longer than 100 bytes use PAX =x= extended headers (=path== / =linkpath==).
 - =closure_id= is the lowercase hex SHA-256 over the canonical table of payload entry kinds, modes, sizes, paths, and digests, and each regular-file entry also records its =prefix_offsets= where =source_prefix= appears.
+- The manifest records =created_at=, the time of the export. Two exports of an unchanged module therefore have the same =closure_id= and the same payload entries, and differ in the manifest and in the SHA-256 of the archive file. Compare =closure_id= to ask whether two archives carry the same closure; pin the archive SHA-256 (=--expect=) to accept one particular file.
 - Extraction rejects absolute paths, =..= components, NUL bytes, control characters, duplicate paths, special device/FIFO entries, and symlinks or hardlinks escaping the extraction root, walking parent directories with =O_NOFOLLOW=.
 
 * Trust gate and signatures
