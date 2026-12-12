@@ -1,0 +1,1 @@
+A build and `eb-local eb` stop with status 2 when `software/NAME` of a module the run would install is a symbolic link, as they do for a linked `software/NAME/VERSION`: `eb-local __plan-check` reads each directory from `software/` down to the install directory, and the build script makes the plan when a link sits at either level.

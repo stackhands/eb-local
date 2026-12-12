@@ -6,10 +6,11 @@
 //! run installs, `x` for one already installed, `R` for `--rebuild` and `F`
 //! for `--force`. Two rules read it.
 //!
-//! - An install directory that is a symbolic link must not be installed into.
-//!   EasyBuild cleans an install directory through the path, which empties the
-//!   tree behind a link. A plan that names a linked directory with any marker
-//!   but `x` stops the run.
+//! - An install directory that is a symbolic link, or that is reached through
+//!   one below `software/`, must not be installed into. EasyBuild cleans an
+//!   install directory through the path, which empties the tree behind a link,
+//!   and a linked `software/NAME` sends the whole install into another tree. A
+//!   plan that names such a directory with any marker but `x` stops the run.
 //! - A module that `[forwarders] names` lists, that the base provides for the
 //!   CPU target and that the plan marks `x`, with no forwarder or install in
 //!   the prefix or the trees below it, would bind a consumer to the base path
@@ -156,7 +157,8 @@ pub const Options = struct {
 pub const Verdict = struct {
     refuse: bool = false,
     text: []const u8 = "",
-    /// The linked install directory that stopped the run; empty for any other verdict.
+    /// The link that stopped the run: the install directory, or the directory
+    /// above it that is one. Empty for any other verdict.
     linked: []const u8 = "",
 };
 
@@ -177,13 +179,26 @@ fn covered(a: Allocator, trees: []const []const u8, module: []const u8, probe: P
     return false;
 }
 
-/// Decide a plan. A linked install directory refuses first. Then the names
-/// rule collects each listed module the base provides that has no forwarder.
+/// The first symbolic link on the way from `software/` down to the install
+/// directory of `module`: `software/NAME`, then `software/NAME/VERSION`, one
+/// lstat per component. Null when every component names itself.
+pub fn linkedComponent(a: Allocator, installpath: []const u8, module: []const u8, probe: Probe) Allocator.Error!?[]const u8 {
+    var end: usize = 0;
+    while (end < module.len) {
+        end = std.mem.indexOfScalarPos(u8, module, end + 1, '/') orelse module.len;
+        const at = try std.fmt.allocPrint(a, "{s}/software/{s}", .{ installpath, module[0..end] });
+        if (probe.is_link(probe.ctx, at)) return at;
+    }
+    return null;
+}
+
+/// Decide a plan. An install directory that is a link, or that a link above
+/// it leads to, refuses first. Then the names rule collects each listed module
+/// the base provides that has no forwarder.
 pub fn decide(a: Allocator, o: Options, entries: []const Entry, probe: Probe) Allocator.Error!Verdict {
     for (entries) |e| {
         if (!e.mark.writes()) continue;
-        const install = try std.fmt.allocPrint(a, "{s}/software/{s}", .{ o.installpath, e.module });
-        if (probe.is_link(probe.ctx, install)) return .{ .refuse = true, .text = try linkedMessage(a, install), .linked = install };
+        if (try linkedComponent(a, o.installpath, e.module, probe)) |link| return .{ .refuse = true, .text = try linkedMessage(a, link), .linked = link };
     }
     if (o.names.len == 0 or o.target.len == 0 or o.eessi_version.len == 0) return .{};
     var names: std.ArrayList([]const u8) = .empty;
@@ -422,6 +437,26 @@ test "a hierarchical column reaches the linked directory" {
     const fake: Fake = .{ .links = &.{"/p/software/zlib/1.3.1"} };
     const v = try decide(a, .{ .installpath = "/p" }, try parse(a, " * [ ] /ec/z.eb (module: Core | zlib/1.3.1)\n"), fake.probe());
     try testing.expect(v.refuse);
+}
+
+test "a link at the NAME level refuses, and names the link" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fake: Fake = .{ .links = &.{"/p/software/zlib"} };
+    const o: Options = .{ .installpath = "/p" };
+    for ([_][]const u8{ " ", "R", "F" }) |mark| {
+        const line = try std.fmt.allocPrint(a, " * [{s}] /ec/z.eb (module: zlib/1.3.1)\n", .{mark});
+        const v = try decide(a, o, try parse(a, line), fake.probe());
+        try testing.expect(v.refuse);
+        try testing.expectEqualStrings("/p/software/zlib", v.linked);
+        try testing.expect(std.mem.startsWith(u8, v.text, "eb-local: /p/software/zlib is a symbolic link, and this run would install into it."));
+    }
+    // A name the run leaves alone, and another name, pass.
+    try testing.expect(!(try decide(a, o, try parse(a, " * [x] /ec/z.eb (module: zlib/1.3.1)\n"), fake.probe())).refuse);
+    try testing.expect(!(try decide(a, o, try parse(a, " * [ ] /ec/z.eb (module: zlibng/1.3.1)\n"), fake.probe())).refuse);
+    try testing.expect((try linkedComponent(a, "/p", "zlibng/1.3.1", fake.probe())) == null);
+    try testing.expect((try linkedComponent(a, "/p", "", fake.probe())) == null);
 }
 
 const base_zlib = "/repo/versions/2026.06/software/linux/x86_64/amd/zen4/software/zlib/1.3.1";
