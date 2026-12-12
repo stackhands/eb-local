@@ -263,8 +263,9 @@ with (root / "eb-calls.log").open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 if "-D" in sys.argv[1:]:
     plan = root / "plan.txt"
-    if plan.exists():
-        sys.stdout.write(plan.read_text())
+    # Without a plan of the test's own, the plan of a run that installs the
+    # recipe and touches no other module, as eb prints one for every build.
+    sys.stdout.write(plan.read_text() if plan.exists() else " * [ ] /ec/recipe.eb (module: recipe/1.0)\n")
     sys.exit(0)
 (root / "eb-run.json").write_text(json.dumps({
     "filter": os.environ.get("EASYBUILD_RPATH_FILTER"),
@@ -487,6 +488,17 @@ class LinkedInstallGuard(Build):
         run = self.build(plan=PLAN_UNBUILT)
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertIsNone(self.ran())
+
+    def test_a_plan_that_names_no_module_stops_the_build_when_a_link_is_present(self):
+        self.forwarded()
+        for plan in ("", "== Temporary log file in case of crash /tmp/eb.log\nDry run: printing build status of easyconfigs and dependencies\n"):
+            run = self.build(plan=plan)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self.assertIsNone(self.ran())
+            self.assertIn("eb -D printed a plan that names no module", run.stderr)
+            self.assertIn("nothing was built", run.stderr)
+        self.assertEqual([c[0] for c in self.calls()], ["-D", "-D"])
+        self.assertEqual(list((self.base / "lib").iterdir()), [])
 
     def test_a_plan_eb_cannot_make_is_not_asked_for_without_a_link(self):
         self.failing_plan()

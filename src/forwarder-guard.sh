@@ -13,12 +13,12 @@
 # run. The site's forwarded
 # names (EB_LOCAL_FWDCHECK_*, set when forwarders.names has entries and
 # forwarders.missing is not ignore) read the same plan. One `eb -D` run serves
-# both checks, and a plan-only run installs nothing and passes. When `eb -D`
-# fails and the install path holds a link, the run stops: without a plan
-# nothing says the run stays out of the link. When it fails and only the
-# forwarded names ask for the plan, the plan is empty, the run goes on and eb
-# reports its own error; that rule warns about a later take over and guards
-# no tree.
+# both checks, and a plan-only run installs nothing and passes. When the
+# install path holds a link and `eb -D` fails, or ends well with a plan that
+# names no module, the run stops: nothing then says the run stays out of the
+# link. When `eb -D` fails and only the forwarded names ask for the plan, the
+# plan is empty, the run goes on and eb reports its own error; that rule warns
+# about a later take over and guards no tree.
 # A take over (EB_LOCAL_RUN_TOOL names the program that runs in place of eb)
 # builds into a hidden generation and swaps the link itself, so it makes no plan.
 eb_local_linked=
@@ -55,6 +55,15 @@ if [ -z "${EB_LOCAL_RUN_TOOL:-}" ] && { [ -n "$eb_local_linked" ] || [ -n "$eb_l
             fi
             eb_local_plan=
         }
+        if [ -n "$eb_local_linked" ]; then
+            case $eb_local_plan in
+                *' * ['*) ;;
+                *)
+                    echo "eb-local: eb -D printed a plan that names no module, and $installpath/software holds a symbolic link, so nothing says the run stays out of the tree behind it. Run eb -D with the same arguments to see what it prints; nothing was built." >&2
+                    exit 2
+                    ;;
+            esac
+        fi
         eb_local_status=0
         eb_local_out=$(printf '%s\n' "$eb_local_plan" | "$EB_LOCAL_PLAN_CHECK" __plan-check \
             --installpath "$installpath" \
