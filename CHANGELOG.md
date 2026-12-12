@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.13.0 (2026-12-11)
+
+### Features
+
+- `eb-local rebind` rewrites a tree when the forwarder path is longer than the base path: the run path of each ELF file names the forwarder relative to the file, with `$ORIGIN`, at the length the run path had. Such a tree was refused before. The JSON gains `run_path` for each tree. A tree with the base path elsewhere in a binary file is still refused and left as it was.
+
+
 ## 3.12.0 (2026-12-11)
 
 ### Features
