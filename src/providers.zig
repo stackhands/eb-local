@@ -268,6 +268,31 @@ fn moduleRootOf(text: []const u8) ?[]const u8 {
     return null;
 }
 
+fn realOf(a: Allocator, path: []const u8) ?[]const u8 {
+    var buf: [sys.path_max]u8 = undefined;
+    const real = fsx.realpath(fsx.cwd, path, &buf) catch return null;
+    return a.dupe(u8, real) catch null;
+}
+
+/// `target` in the spelling of the tree or of the repository when it names a
+/// place in one of them by another path, such as one through a symbolic link
+/// to the mount; `target` itself otherwise. A link written as
+/// /scratch/p/software/val/.1.0.g1 in a tree known as /data/fs1/p is the
+/// generation /data/fs1/p/software/val/.1.0.g1.
+fn spelledAs(a: Allocator, target: []const u8, own_dir: []const u8, repo: []const u8) []const u8 {
+    const parent = std.fs.path.dirname(target) orelse return target;
+    if (std.mem.eql(u8, parent, own_dir) or storage.under(target, repo)) return target;
+    const real_parent = realOf(a, parent) orelse return target;
+    if (realOf(a, own_dir)) |real_own| {
+        if (std.mem.eql(u8, real_parent, real_own))
+            return std.fs.path.join(a, &.{ own_dir, std.fs.path.basename(target) }) catch target;
+    }
+    const real_repo = realOf(a, repo) orelse return target;
+    const real_target = std.fs.path.join(a, &.{ real_parent, std.fs.path.basename(target) }) catch return target;
+    if (!storage.under(real_target, real_repo)) return target;
+    return std.fmt.allocPrint(a, "{s}{s}", .{ repo, real_target[real_repo.len..] }) catch target;
+}
+
 fn readLinkText(a: Allocator, abs: []const u8) ?[]const u8 {
     var zb: [sys.path_max:0]u8 = undefined;
     var buf: [sys.path_max]u8 = undefined;
@@ -287,12 +312,13 @@ pub fn forwarderAt(a: Allocator, st: Stack, tree_root: []const u8, target: []con
     const text = readLinkText(a, link) orelse return null;
     const dir = std.fs.path.dirname(link) orelse "/";
     const full = if (text[0] == '/') text else (std.fs.path.join(a, &.{ dir, text }) catch return null);
-    const resolved = normalized(a, full) orelse full;
+    const lexical = normalized(a, full) orelse full;
 
     const slash = std.mem.indexOfScalar(u8, module, '/') orelse return null;
     const gen_prefix = std.fmt.allocPrint(a, ".{s}.", .{module[slash + 1 ..]}) catch return null;
-    const parent = std.fs.path.dirname(resolved) orelse "";
     const own_dir = std.fs.path.join(a, &.{ tree_root, "software", module[0..slash] }) catch return null;
+    const resolved = spelledAs(a, lexical, own_dir, st.repo);
+    const parent = std.fs.path.dirname(resolved) orelse "";
     const kind: TargetKind = if (storage.under(resolved, st.repo))
         .base
     else if (std.mem.eql(u8, parent, own_dir) and std.mem.startsWith(u8, std.fs.path.basename(resolved), gen_prefix))
@@ -1422,6 +1448,37 @@ test "siteCvmfsTree keeps MODULEPATH trees of other EESSI-shaped repositories" {
     try std.testing.expect(siteCvmfsTree("/cvmfs/software.eessi.io/versions/2026.06/init/modules", repo) == null);
     try std.testing.expect(siteCvmfsTree("/cvmfs/software.example.org/versions/2026.06/init/modules", repo) == null);
     try std.testing.expect(siteCvmfsTree("/home/u/eessi/versions/2026.06/software/linux/x86_64/amd/zen5/modules/all", repo) == null);
+}
+
+test "a forwarder written through a link to the mount is still the tree's generation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/forwarder-alias-test-{d}", .{ cwd, linux.getpid() });
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const tree = try std.fmt.allocPrint(a, "{s}/real/prefix", .{root});
+    const repo = try std.fmt.allocPrint(a, "{s}/real/repo", .{root});
+    const own = try std.fmt.allocPrint(a, "{s}/software/val", .{tree});
+    try common.atomic.makedirs(try std.fmt.allocPrint(a, "{s}/.1.0.g1", .{own}));
+    try common.atomic.makedirs(try std.fmt.allocPrint(a, "{s}/versions/2026.06/software/linux/x86_64/generic/software/val/1.0", .{repo}));
+    var zt: [sys.path_max:0]u8 = undefined;
+    var zl: [sys.path_max:0]u8 = undefined;
+    _ = linux.symlinkat((try sys.z(&zt, try std.fmt.allocPrint(a, "{s}/real", .{root}))).ptr, linux.AT.FDCWD, (try sys.z(&zl, try std.fmt.allocPrint(a, "{s}/alias", .{root}))).ptr);
+
+    const by_alias = try std.fmt.allocPrint(a, "{s}/alias/prefix/software/val/.1.0.g1", .{root});
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/.1.0.g1", .{own}), spelledAs(a, by_alias, own, repo));
+    const base_by_alias = try std.fmt.allocPrint(a, "{s}/alias/repo/versions/2026.06/software/linux/x86_64/generic/software/val/1.0", .{root});
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/versions/2026.06/software/linux/x86_64/generic/software/val/1.0", .{repo}), spelledAs(a, base_by_alias, own, repo));
+    // A place in neither keeps its spelling, and so does a path that does not exist.
+    const elsewhere = try std.fmt.allocPrint(a, "{s}/alias/other/val", .{root});
+    try std.testing.expectEqualStrings(elsewhere, spelledAs(a, elsewhere, own, repo));
+
+    _ = linux.symlinkat((try sys.z(&zt, by_alias)).ptr, linux.AT.FDCWD, (try sys.z(&zl, try std.fmt.allocPrint(a, "{s}/1.0", .{own}))).ptr);
+    const f = forwarderAt(a, .{ .repo = repo, .sources = &.{} }, tree, "x86_64/generic", "2026.06", .user, "val/1.0") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(TargetKind.generation, f.target_kind);
+    try std.testing.expect(f.base_root != null);
 }
 
 test "providerRoot finds NAME/VERSION below a target tree" {
