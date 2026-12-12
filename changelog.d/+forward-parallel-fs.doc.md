@@ -1,1 +1,0 @@
-The comparison of forwarding with other replacement mechanisms adds a third host: `eb-local rebind`, the by-hand loop and the link switch on a cluster's GPFS and on its node-local disk. `tests/site/replace-under-dependents.sh` runs where Nix is not installed and leaves the Nixpkgs rows out.
