@@ -1,0 +1,1 @@
+The page that sets forwarders beside grafts, splices and overrides has a measured section: one library replaced under 10, 100 and 1000 built dependents with `rebind`, with `patchelf` and `sed` by hand, and with Nixpkgs `replaceDependencies`. `tests/site/replace-under-dependents.sh` reproduces it.
