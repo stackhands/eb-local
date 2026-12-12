@@ -118,7 +118,7 @@ A system-call count for 300 dependents on the workstation has 1500 =fsync= and 1
 =replaceDependencies=, the graft and the splice wrote as many bytes as the other two or more, into new places, and took from five to seventy times as long as =rebind= for 100 and 1000 dependents.
 What they buy is that the old and the new dependents exist side by side, each under its own name, and that the package set records the replacement.
 
-The last row of each table is the reason for a forwarder.
+The link row of each table is the reason for a forwarder.
 The other rows are paid for each replacement in the other mechanisms, and once in this one: after a rebind, or for dependents built against the link, a replacement is a change of one symbolic link, whatever N is.
 In each run the link was pointed back at the base copy afterwards, and all N programs loaded the first version again with no file rewritten.
 
