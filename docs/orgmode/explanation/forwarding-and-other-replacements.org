@@ -50,10 +50,40 @@ The check reads the dynamic symbol table, not debug information, so it sees less
 
 * Measured: one library under 10, 100 and 1000 dependents
 
-=tests/site/replace-under-dependents.sh= builds a library =val= in two versions and N programs linked against the first, each with a pkg-config file that names it, and then makes every program load the second version in three ways.
+=tests/site/replace-under-dependents.sh= builds a library =val= in two versions and N programs linked against the first, each with a pkg-config file that names it, and then makes every program load the second version with =eb-local rebind=, with =patchelf= and =sed= by hand, and with Nixpkgs =replaceDependencies=.
+=tests/site/spack-splice-under-dependents.sh= and =tests/site/guix-graft-under-dependents.sh= do the same with a Spack splice and a Guix graft.
 The programs are small, 16 kB each, so the figures are the cost of the mechanism and not of reading large files.
-Each figure is the median of three runs on one 8-core x86-64 host with a local disk, with eb-local 3.13.0, patchelf 0.19.2, and Nix 2.35.4 with nixpkgs 26.11pre1020805.
-In every run, every program loaded the replacement afterwards.
+In every run, on both hosts, every program loaded the replacement afterwards.
+
+Each span is what a person waits for after asking for the replacement.
+For Nix, Guix and Spack that includes evaluating or concretizing the package set, and for Nix and Guix a round trip to the build daemon; the replacement library is built before the clock starts in all five.
+
+** All five mechanisms, on a virtual machine
+
+An 8-core x86-64 KVM guest with Ubuntu 24.04 and an ext4 disk, with eb-local 3.14.0, patchelf 0.18.0, Nix 2.36.0 with nixpkgs 27.05pre1139721, Guix 1.5.0 at commit 230aa37 and Spack 1.2.2.
+The figures are medians of three runs, except Spack's, which are one run for each N, each in a new install tree.
+
+| Method | 10 | 100 | 1000 | Copies of dependents made |
+|--------+----+-----+------+---------------------------|
+| =eb-local rebind=, once | 0.03 s | 0.28 s | 2.73 s | none |
+| =patchelf --set-rpath= and =sed=, by hand | 0.04 s | 0.30 s | 2.70 s | none |
+| Nixpkgs =replaceDependencies= | 1.83 s | 3.94 s | 27.06 s | one for each dependent |
+| Guix graft | 1.71 s | 7.04 s | 53.67 s | one for each dependent |
+| Spack splice | 12.19 s | 19.68 s | 129.22 s | one for each dependent |
+| The link, each later switch | 0.003 s | 0.003 s | 0.003 s | none |
+
+For 1000 dependents =rebind= took a tenth of the time of =replaceDependencies=, a twentieth of the graft and a forty-seventh of the splice.
+The three package managers each make a new copy of every dependent: a store path in Nix and Guix, a prefix in Spack.
+The copies of Nix and Guix hold the same two files as the original, 16 MB for 1000 dependents; a Spack prefix also carries its =.spack= metadata, 11 files and 43 MB for the same 1000.
+
+Spack's time is its concretizer.
+Concretizing the same specs with nothing to install took 11.63 s, 19.69 s and 120.17 s, so the rewiring of the prefixes is the small remainder, and it is within the noise: an earlier run of 1000 in a shared tree took 153.43 s where concretization alone took 153.56 s.
+The Guix span holds the evaluation of the package file and the computing of 1000 derivations as well as the grafts, and the Nix span the evaluation of its expression.
+No mechanism compiled a dependent again.
+
+** Three mechanisms, on a workstation
+
+An 8-core x86-64 host with a local disk, with eb-local 3.13.0, patchelf 0.19.2, and Nix 2.35.4 with nixpkgs 26.11pre1020805; medians of three runs.
 
 | Method | 10 | 100 | 1000 | Copies of dependents made |
 |--------+----+-----+------+---------------------------|
@@ -62,20 +92,30 @@ In every run, every program loaded the replacement afterwards.
 | Nixpkgs =replaceDependencies= | 0.82 s | 1.80 s | 16.24 s | one for each dependent |
 | The link, each later switch | 0.001 s | 0.001 s | 0.001 s | none |
 
-The by-hand loop is the fastest way to rewrite the files, by a factor near three.
-=rebind= spends the difference on what the loop leaves out: it holds the lock of the prefix, replaces each file by a rename after an =fsync=, so a crash leaves each file whole, and writes the binding record =consumers= reads.
-A system-call count for 300 dependents has 1500 =fsync= and 1200 =renameat= calls, and they are about a third of the time spent in system calls.
-Its cost grows in proportion to the number of trees, about 3 ms each.
+** What the figures say
 
-=replaceDependencies= copies every dependent into a new store path, so it wrote the same number of files and bytes as the other two and took five times as long as =rebind= for 100 and 1000 dependents; the replacement library was built before the clock started.
-What it buys is that the old and the new dependents exist side by side, each under its own name.
+=rebind= costs about 3 ms for each tree on both hosts, in proportion to their number.
+The by-hand loop was faster by a factor near three on the workstation and took the same time on the virtual machine; the two hosts were not compared further.
+What =rebind= does and the loop leaves out is the same on both: it holds the lock of the prefix, replaces each file by a rename after an =fsync=, so a crash leaves each file whole, and writes the binding record =consumers= reads.
+A system-call count for 300 dependents on the workstation has 1500 =fsync= and 1200 =renameat= calls, and they are about a third of the time spent in system calls.
 
-The last row is the reason for a forwarder.
-The first three rows are paid for each replacement in the other mechanisms, and once in this one: after a rebind, or for dependents built against the link, a replacement is a change of one symbolic link, whatever N is.
+=replaceDependencies=, the graft and the splice wrote as many bytes as the other two or more, into new places, and took from five to seventy times as long as =rebind= for 100 and 1000 dependents.
+What they buy is that the old and the new dependents exist side by side, each under its own name, and that the package set records the replacement.
+
+The last row of each table is the reason for a forwarder.
+The other rows are paid for each replacement in the other mechanisms, and once in this one: after a rebind, or for dependents built against the link, a replacement is a change of one symbolic link, whatever N is.
 In each run the link was pointed back at the base copy afterwards, and all N programs loaded the first version again with no file rewritten.
 
-Run it with =tests/site/replace-under-dependents.sh EB_LOCAL WORKDIR=; it prints one line of CSV for each run and needs =cc=, =patchelf= and =nix= with =<nixpkgs>=.
-Guix and Spack were not measured: neither is installed on that host.
+** Running them
+
+| Script | Arguments | Needs |
+|--------+-----------+-------|
+| =tests/site/replace-under-dependents.sh= | =EB_LOCAL WORKDIR= | =cc=, =patchelf=, and =nix= with =<nixpkgs>= |
+| =tests/site/guix-graft-under-dependents.sh= | =WORKDIR [N...]= | =guix= with its daemon running; reads =guix-bench.scm= beside it |
+| =tests/site/spack-splice-under-dependents.sh= | =WORKDIR N= | =git= and a compiler; clones Spack 1.2.2 into =WORKDIR= |
+
+Each prints one line of CSV for each run.
+Give the Spack script one N for each =WORKDIR=: it keeps its install tree, and a dependent spliced for a smaller N is not spliced again for a larger one.
 
 * What a forwarder does not do
 

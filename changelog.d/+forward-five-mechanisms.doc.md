@@ -1,0 +1,1 @@
+The comparison of forwarding with other replacement mechanisms now measures all five on one host: `eb-local rebind`, `patchelf` and `sed` by hand, Nixpkgs `replaceDependencies`, a Guix graft and a Spack splice, for 10, 100 and 1000 dependents. `tests/site/` gains the Guix and Spack scripts.
