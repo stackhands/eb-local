@@ -51,6 +51,8 @@ pub const plan_check = @import("plan_check.zig");
 pub const mirror = @import("mirror.zig");
 /// The rewrite table of the loader hook, which `forward-map` writes.
 pub const forward_map = @import("forward_map.zig");
+/// Whether `env` and `dev` may name the loader hook of a prefix in `LD_AUDIT`.
+pub const hook_trust = @import("hook_trust.zig");
 /// The run path of an ELF file led to a forwarder relative to the file, for `rebind`.
 pub const rebind_origin = @import("rebind_origin.zig");
 /// `eb-local forward-exec`: a command with forwarder targets over the base directories.
@@ -7600,6 +7602,22 @@ fn hookState(c: Ctx, st: providers.Stack, files: HookFiles) HookState {
     return h;
 }
 
+/// Why `env` and `dev` do not name the hook of this prefix in `LD_AUDIT`, or
+/// null when it meets the rule of `hook_trust`.
+fn hookRefusal(c: Ctx, files: HookFiles) ?hook_trust.Refusal {
+    return hook_trust.refusal(c.a, files.dir, files.lib, files.map, forward_hook_so, callerUid(c));
+}
+
+const hook_rule = "eb-local env and eb-local dev name a hook in LD_AUDIT only where you or root own the hook, its table and every directory above them and no one else can write to any of them, because the loader runs the hook in every process of the shell";
+
+/// What to do about a refusal.
+fn hookRemedy(r: hook_trust.Refusal) []const u8 {
+    return switch (r.kind) {
+        .content => "Write the hook again with: " ++ hook_write,
+        .access => hook_rule ++ ". A prefix that a group writes to cannot meet that; there, eb-local forward-exec reaches the same consumers",
+    };
+}
+
 /// Why processes started from here load the hook of this prefix: `LD_AUDIT`
 /// names it, or `forwarders.hook` makes `env` and `dev` export it. Null when
 /// neither holds.
@@ -7619,8 +7637,11 @@ fn hookActiveBy(c: Ctx, s: config.Settings, files: HookFiles) ?[]const u8 {
 fn activeHookTable(c: Ctx, s: config.Settings, p: Place) ?*const forward_map.Table {
     const a = c.a;
     const files = hookFiles(c, p);
-    _ = hookActiveBy(c, s, files) orelse return null;
+    const by = hookActiveBy(c, s, files) orelse return null;
     if (!isFile(files.lib)) return null;
+    // The setting loads a hook only through `env` and `dev`, which name none
+    // that fails the rule.
+    if (!std.mem.startsWith(u8, by, "LD_AUDIT") and hookRefusal(c, files) != null) return null;
     const path = nonEmpty(c.env.get(forward_map.env_name)) orelse files.map;
     const text = readLimit(a, path, forward_map.max_bytes + 1) orelse return null;
     const table = a.create(forward_map.Table) catch oom();
@@ -7663,8 +7684,9 @@ test "auditValue puts the hook first and keeps the auditors the shell named" {
 }
 
 /// The lines `env` and `dev` add when `forwarders.hook` is `env`, or "" with
-/// the reason on standard error. `pure` drops the auditors the shell named,
-/// as the lines before these unset `LD_AUDIT`.
+/// the reason on standard error: a file is missing, or the hook fails the
+/// rule of `hook_trust`. `pure` drops the auditors the shell named, as the
+/// lines before these unset `LD_AUDIT`.
 fn hookEnvLines(c: Ctx, s: config.Settings, p: Place, pure: bool) []const u8 {
     if (s.forwarders_hook.value != .env) return "";
     const a = c.a;
@@ -7672,6 +7694,10 @@ fn hookEnvLines(c: Ctx, s: config.Settings, p: Place, pure: bool) []const u8 {
     const h = hookState(c, layerStack(c, p), files);
     if (!h.lib_present or h.map_text == null) {
         warn("forwarders.hook is env [{s}] and {s} is missing, so the lines set no LD_AUDIT; write it with: {s}", .{ s.forwarders_hook.from, if (h.lib_present) files.map else files.lib, hook_write });
+        return "";
+    }
+    if (hookRefusal(c, files)) |r| {
+        warn("forwarders.hook is env [{s}] and {s}, so the lines set no LD_AUDIT. {s}.", .{ s.forwarders_hook.from, r.text, hookRemedy(r) });
         return "";
     }
     if (!h.map_parses) {
@@ -7782,7 +7808,9 @@ fn cmdForwardMap(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
         for (plan.skipped) |line| out.print(a, "#   left out: {s}\n", .{line}) catch oom();
         out.print(a, "# --write puts the hook at {s} ({d} bytes) and the table at {s}.\n", .{ files.lib, forward_hook_so.len, files.map }) catch oom();
         out.print(a, "# On disk the hook is {s} and the table is {s}.\n", .{ if (!h.lib_present) "missing" else if (h.lib_current) "current" else "not the one this eb-local carries", h.label() }) catch oom();
-        out.print(a, "# forwarders.hook is {s} [{s}]: eb-local env and eb-local dev {s}.\n", .{ @tagName(s.forwarders_hook.value), s.forwarders_hook.from, if (s.forwarders_hook.value == .env) "export the two variables below" else "set neither variable" }) catch oom();
+        const refused: ?hook_trust.Refusal = if (s.forwarders_hook.value == .env and h.lib_present and h.map_text != null) hookRefusal(c, files) else null;
+        out.print(a, "# forwarders.hook is {s} [{s}]: eb-local env and eb-local dev {s}.\n", .{ @tagName(s.forwarders_hook.value), s.forwarders_hook.from, if (s.forwarders_hook.value != .env or refused != null) "set neither variable" else "export the two variables below" }) catch oom();
+        if (refused) |r| out.print(a, "# They set neither because {s}. {s}.\n", .{ r.text, hookRemedy(r) }) catch oom();
         out.appendSlice(a, "# The dynamic loader of every process that has these variables loads the hook. A set-user-ID program ignores it.\n") catch oom();
         out.appendSlice(a, exports) catch oom();
         out.print(a, "# A program linked with this flag loads the hook without the variables, and reads {s} beside the hook:\n#   {s}\n", .{ forward_map.file_name, flag }) catch oom();
@@ -7792,7 +7820,11 @@ fn cmdForwardMap(c: Ctx, s: config.Settings, g: Global, o: ForwardOpts) u8 {
     if (!write) return if (emit(plan.text)) 0 else 1;
     out.print(a, "eb-local: wrote the loader hook {s} and its table of {d} row(s), {s}.\n", .{ files.lib, plan.rows.len, files.map }) catch oom();
     if (s.forwarders_hook.value == .env) {
-        out.print(a, "eb-local: forwarders.hook is env [{s}]: eb-local env and eb-local dev export LD_AUDIT and {s}.\n", .{ s.forwarders_hook.from, forward_map.env_name }) catch oom();
+        if (hookRefusal(c, files)) |r| {
+            out.print(a, "eb-local: forwarders.hook is env [{s}] and {s}, so eb-local env and eb-local dev set no LD_AUDIT. {s}.\n", .{ s.forwarders_hook.from, r.text, hookRemedy(r) }) catch oom();
+        } else {
+            out.print(a, "eb-local: forwarders.hook is env [{s}]: eb-local env and eb-local dev export LD_AUDIT and {s}.\n", .{ s.forwarders_hook.from, forward_map.env_name }) catch oom();
+        }
     } else {
         out.appendSlice(a, "eb-local: to load it in a shell or a job, set both variables, or set forwarders.hook to env and use eb-local env:\n") catch oom();
         var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, exports, "\n"), '\n');
@@ -7831,6 +7863,15 @@ fn doctorHook(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), lin
         note(a, out, lines, "info", "the loader hook {s} is not the one this eb-local carries; {s} replaces it", .{ files.lib, hook_write });
     }
     const in_env = std.mem.startsWith(u8, why, "LD_AUDIT");
+    if (h.lib_present and h.map_text != null) {
+        if (hookRefusal(c, files)) |r| {
+            if (!in_env) {
+                note(a, out, lines, "warn", "eb-local env and eb-local dev set no LD_AUDIT ({s}): {s}. {s}", .{ why, r.text, hookRemedy(r) });
+            } else if (r.kind == .access) {
+                note(a, out, lines, "warn", "LD_AUDIT loads a loader hook that someone else can replace: {s}. Unset LD_AUDIT. {s}", .{ r.text, hookRemedy(r) });
+            }
+        }
+    }
     if (h.map_text == null) {
         note(a, out, lines, "warn", "the loader hook has no table: {s} is missing ({s}), so it rewrites nothing. Write it with: {s}", .{ files.map, why, hook_write });
     } else if (!h.map_parses) {
@@ -11864,6 +11905,7 @@ test {
     _ = extend;
     _ = plan_check;
     _ = forward_map;
+    _ = hook_trust;
     _ = forward_exec;
     _ = rebind_origin;
     _ = lmodcache;
