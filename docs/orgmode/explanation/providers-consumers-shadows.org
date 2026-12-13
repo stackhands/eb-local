@@ -33,6 +33,7 @@ A consumer that loads a module by name (the =module= kind) follows the active pr
 - =eb-local providers= lists every provider of a name across the layers, the active one marked, with its age and consumer count. A forwarder shows as =forwarder -> TARGET=.
 - =env=, =dev= and =doctor= say when your prefix shadows a lower layer, and when the lower copy is newer. The setting =env.shadows= chooses what that does.
 - =eb-local uninstall= refuses to remove a provider while trees bind to it by path.
+- =eb-local check FILE= starts from one program in place of a module name: for each library the file needs it says when the copy that loads is not the active provider, when the directory the file recorded is gone and where the module is now, and when the library loads through a forwarder; see [[file:../howto/find-which-copy-a-program-loads.org][Find which copy of a module a program loads]].
 
 The base, under =/cvmfs=, has hundreds of modules and is not scanned. Its consumer counts cover the prefixes you name.
 

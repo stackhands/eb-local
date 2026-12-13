@@ -222,4 +222,5 @@ Without a site file, it ends with =Nothing above stops `eb-local eb`; `eb-local 
 
 - [[file:../reference/refusals.org][Refusals]]
 - [[file:../reference/cli.org][The eb-local command]]: =doctor= and =list=
+- [[file:find-which-copy-a-program-loads.org][Find which copy of a module a program loads]], for a program that stops with a missing library while its module loads
 - [[file:../explanation/install-variables.org][Where EESSI-extend installs]]

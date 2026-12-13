@@ -136,12 +136,15 @@ const usage_text =
     \\                                       --unwrapped: only clang, clang++, flang,
     \\                                       flang-new and ld.lld, where no wrapper comes
     \\                                       first; dev adds them after a build environment
-    \\  eb-local check [--static] [--recursive] [--quiet] [--json] FILE...
+    \\  eb-local check [--static | --strict] [--recursive] [--quiet] [--json] FILE...
     \\                                       whether a program or library built here runs here:
-    \\                                       its architecture, loader, run paths and libraries;
+    \\                                       its architecture, loader, run paths and libraries,
+    \\                                       and which copy of a module each library comes from;
     \\                                       --static fails a loader, a needed library or a run path;
+    \\                                       --strict fails a library of a copy that module load
+    \\                                       does not give;
     \\                                       --recursive audits resolved DT_NEEDED libraries too
-    \\  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--recursive] [--quiet] [--json]
+    \\  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static | --strict] [--recursive] [--quiet] [--json]
     \\                                       the same for every ELF file in those installations,
     \\                                       the dev tree, or DIR; a file that is not ELF is skipped.
     \\                                       --quiet prints a file only when it has a problem
@@ -2752,6 +2755,24 @@ const CheckFileJson = struct {
     /// Set by `check --static`. Absent from the ordinary check JSON.
     static_ok: bool = false,
     warnings: std.ArrayList([]const u8) = .empty,
+    findings: std.ArrayList(CheckFindingJson) = .empty,
+};
+
+/// One finding about the copy of a module a needed library comes from.
+const CheckFindingJson = struct {
+    library: []const u8,
+    /// `forwarder`, `broken-forwarder`, `old-copy`, `bypass`, `moved` or `gone`.
+    kind: []const u8,
+    module: []const u8,
+    /// The software directory the run path names.
+    root: []const u8,
+    layer: []const u8,
+    /// The copy `module load` gives, or the one that holds the library.
+    other_root: ?[]const u8,
+    other_layer: ?[]const u8,
+    forwarder: ?ForwarderJson,
+    fix: ?[]const u8,
+    text: []const u8,
 };
 
 const StaticFileOut = struct {
@@ -2775,6 +2796,7 @@ const CheckFileOut = struct {
     path: []const u8,
     machine: []const u8,
     problems: []const []const u8,
+    findings: []const CheckFindingJson,
 };
 
 const CheckReport = struct {
@@ -2784,6 +2806,21 @@ const CheckReport = struct {
     unreadable: bool,
     elf_count: usize,
     files: []const CheckFileOut,
+    warning_count: usize,
+};
+
+/// The layers `check` matches libraries against, and the layer `rebind` and
+/// `adopt` work on.
+const CheckLayers = struct {
+    lookup: providers.Lookup,
+    /// The selected prefix; null when the layers come from the environment alone.
+    prefix: ?[]const u8,
+    layer: providers.Layer,
+    eessi_version: []const u8,
+
+    fn subject(l: *const CheckLayers, file: []const u8) providers.Subject {
+        return .{ .file = file, .prefix = l.prefix, .layer = l.layer, .eessi_version = l.eessi_version };
+    }
 };
 
 const CheckQueueItem = struct {
@@ -2798,6 +2835,15 @@ const Check = struct {
     recursive: bool = false,
     /// `check --static`: fail a loader, a needed library or a run path.
     static_check: bool = false,
+    /// `check --strict`: a library of a copy `module load` does not give is a problem.
+    strict: bool = false,
+    warnings: usize = 0,
+    /// Read the configuration for the selected prefix. `check --prefix` does
+    /// not, and takes the layers the environment names.
+    configured: bool = true,
+    g: Global = .{},
+    settings: ?config.Settings = null,
+    layers: ?*CheckLayers = null,
     files: std.ArrayList(CheckFileJson) = .empty,
     audited: std.StringHashMapUnmanaged(void) = .empty,
     queued: std.StringHashMapUnmanaged(void) = .empty,
@@ -2841,10 +2887,151 @@ const Check = struct {
         if (k.files.items.len == 0) return;
         k.files.items[k.files.items.len - 1].problems.append(a, msg) catch oom();
     }
+
+    /// The layers, made at the first library that lies in a software directory
+    /// or whose run path names one, so a file with neither reads no
+    /// configuration and lists no tree.
+    fn layersOf(k: *Check, c: Ctx) *CheckLayers {
+        if (k.layers) |known| return known;
+        const a = c.a;
+        var p: ?Place = null;
+        if (k.configured) {
+            if (k.settings == null) k.settings = loadSettings(c, k.g);
+            p = locate(c, k.settings.?);
+        }
+        const node: ?[]const u8 = if (nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR"))) |raw| nonEmpty(std.mem.trimEnd(u8, raw, "/")) else null;
+        const layer: providers.Layer = if (p) |pl| (if (pl.project) .project else .user) else .user;
+        const made = a.create(CheckLayers) catch oom();
+        made.* = .{
+            .lookup = .{ .st = providerStackFor(c, p, &.{}, null), .node_target = node },
+            .prefix = if (p) |pl| storage.canonical(a, pl.prefix, c.cwd) catch oom() else null,
+            .layer = layer,
+            .eessi_version = nonEmpty(c.env.get("EESSI_VERSION")) orelse providers.default_eessi_version,
+        };
+        k.layers = made;
+        return made;
+    }
+
+    /// The findings for the library `lib` that the loader takes from `dir`.
+    fn loaded(k: *Check, c: Ctx, shown: *bool, quiet: bool, path: []const u8, machine: []const u8, real: []const u8, lib: []const u8, dir: []const u8) void {
+        if (providers.namedSoftwareDir(c.a, dir) == null) return;
+        const l = k.layersOf(c);
+        for (providers.loadedFindings(c.a, &l.lookup, l.subject(real), dir)) |f| k.finding(c, shown, quiet, path, machine, lib, f);
+    }
+
+    /// The finding for the library `lib` that no directory of `dirs` holds.
+    fn missing(k: *Check, c: Ctx, shown: *bool, quiet: bool, path: []const u8, machine: []const u8, real: []const u8, lib: []const u8, dirs: []const []const u8) void {
+        var named = false;
+        for (dirs) |d| if (providers.namedSoftwareDir(c.a, d)) |sd| {
+            if (std.mem.startsWith(u8, sd.rest, "lib")) named = true;
+        };
+        if (!named) return;
+        const l = k.layersOf(c);
+        if (providers.missingFinding(c.a, &l.lookup, l.subject(real), lib, dirs)) |f| k.finding(c, shown, quiet, path, machine, lib, f);
+    }
+
+    /// Print and record one finding. An old copy is a warning, and a problem
+    /// with `--strict`. The others are notes: a moved or missing module
+    /// explains the problem line above it, and a forwarder or a bypass changes
+    /// nothing about what loads today, so `--quiet` leaves those two out.
+    fn finding(k: *Check, c: Ctx, shown: *bool, quiet: bool, path: []const u8, machine: []const u8, lib: []const u8, f: providers.LibraryFinding) void {
+        const a = c.a;
+        const text = findingText(a, lib, f);
+        const fix = k.fixText(c, f);
+        const informs = f.kind == .forwarder or f.kind == .bypass;
+        if (f.kind == .old_copy and k.strict) {
+            showHeader(shown, path, machine);
+            k.problem(a, "{s}", .{text});
+        } else if (f.kind == .old_copy) {
+            k.warnings += 1;
+            if (!k.json) {
+                showHeader(shown, path, machine);
+                say("  warning: {s}", .{text});
+            }
+        } else if (!k.json and !(quiet and informs)) {
+            showHeader(shown, path, machine);
+            say("  note: {s}", .{text});
+        }
+        if (!k.json and !(quiet and informs)) if (fix) |how| say("  fix: {s}", .{how});
+        if (!k.json or k.files.items.len == 0) return;
+        k.files.items[k.files.items.len - 1].findings.append(a, .{
+            .library = lib,
+            .kind = findingLabel(f.kind),
+            .module = f.module,
+            .root = f.root,
+            .layer = @tagName(f.layer),
+            .other_root = if (f.other) |o| o.root else null,
+            .other_layer = if (f.other) |o| @tagName(o.layer) else null,
+            .forwarder = forwarderJson(f.forwarder),
+            .fix = fix,
+            .text = text,
+        }) catch oom();
+    }
+
+    /// The one command that repairs `f`, or what to do in its place; null
+    /// when nothing does. `rebind` and `adopt` are named with the layer and
+    /// the CPU target they need to reach the tree.
+    fn fixText(k: *Check, c: Ctx, f: providers.LibraryFinding) ?[]const u8 {
+        const a = c.a;
+        switch (f.fix) {
+            .none => return null,
+            .rebuild => return str(a, "build it again with {s} loaded", .{f.module}),
+            .rebind, .adopt => {
+                const l = k.layersOf(c);
+                const target = if (f.other) |o| o.target else "";
+                const on_node = if (l.lookup.node_target) |t| std.mem.eql(u8, t, target) else false;
+                return str(a, "eb-local{s} {s} {s}{s}", .{
+                    if (k.g.project) |dir| str(a, " --project {s}", .{q(a, dir)}) else "",
+                    @tagName(f.fix),
+                    f.module,
+                    if (on_node) "" else str(a, " --target {s}", .{target}),
+                });
+            },
+        }
+    }
 };
 
+/// The name of a finding in `check --json`.
+fn findingLabel(kind: providers.FindingKind) []const u8 {
+    return switch (kind) {
+        .forwarder => "forwarder",
+        .broken_forwarder => "broken-forwarder",
+        .old_copy => "old-copy",
+        .bypass => "bypass",
+        .moved => "moved",
+        .gone => "gone",
+    };
+}
+
+/// The sentence `check` prints for a finding about the needed library `lib`.
+fn findingText(a: Allocator, lib: []const u8, f: providers.LibraryFinding) []const u8 {
+    switch (f.kind) {
+        .forwarder => {
+            const fw = f.forwarder.?;
+            return str(a, "{s} loads through the forwarder {s} -> {s} ({s})", .{ lib, fw.link, fw.resolved, providers.targetKindLabel(fw.target_kind) });
+        },
+        .broken_forwarder => {
+            const fw = f.forwarder.?;
+            return str(a, "{s}: the forwarder {s} leads to {s}, which does not exist", .{ lib, fw.link, fw.resolved });
+        },
+        .old_copy => {
+            const top = f.other.?;
+            return str(a, "{s}: this file runs the {s} copy of {s}, {s}, while module load {s} gives the {s} copy, {s}", .{ lib, @tagName(f.layer), f.module, f.root, f.module, @tagName(top.layer), top.root });
+        },
+        .bypass => {
+            const top = f.other.?;
+            return str(a, "{s}: this file names the {s} copy of {s}, {s}, and not the forwarder module load {s} gives, {s}; it keeps this copy when the forwarder is switched", .{ lib, @tagName(f.layer), f.module, f.root, f.module, top.root });
+        },
+        .moved => {
+            const now = f.other.?;
+            return str(a, "{s}: {s} moved; {s} is gone, and the {s} copy is {s}", .{ lib, f.module, f.root, @tagName(now.layer), now.root });
+        },
+        .gone => return str(a, "{s}: {s} is gone, and no layer this invocation knows has {s}", .{ lib, f.root, f.module }),
+    }
+}
+
 /// A needed library found for `check`: its path and the list that gave it.
-const NeededHit = struct { path: []const u8, why: []const u8 };
+const NeededHit = struct { path: []const u8, dir: []const u8, why: []const u8 };
 
 /// The name `check` prints for a list of the loader's search.
 fn searchLabel(source: elfcheck.Source) []const u8 {
@@ -2859,7 +3046,7 @@ fn searchLabel(source: elfcheck.Source) []const u8 {
 /// The first regular file named `name` in `paths`, in the order of the loader.
 fn findNeeded(a: Allocator, name: []const u8, paths: elfcheck.SearchPaths) ?NeededHit {
     const hit = elfcheck.resolveNeeded(name, paths, .regular) orelse return null;
-    return .{ .path = std.fs.path.join(a, &.{ hit.dir, name }) catch oom(), .why = searchLabel(hit.source) };
+    return .{ .path = std.fs.path.join(a, &.{ hit.dir, name }) catch oom(), .dir = hit.dir, .why = searchLabel(hit.source) };
 }
 
 fn isFile(path: []const u8) bool {
@@ -2931,7 +3118,7 @@ fn checkStatus(c: Ctx, k: *Check, unreadable: bool, elfs: usize) u8 {
         const a = c.a;
         var outs: std.ArrayList(CheckFileOut) = .empty;
         for (k.files.items) |f| {
-            outs.append(a, .{ .path = f.path, .machine = f.machine, .problems = f.problems.items }) catch oom();
+            outs.append(a, .{ .path = f.path, .machine = f.machine, .problems = f.problems.items, .findings = f.findings.items }) catch oom();
         }
         if (k.static_check) {
             var static_outs: std.ArrayList(StaticFileOut) = .empty;
@@ -2956,13 +3143,18 @@ fn checkStatus(c: Ctx, k: *Check, unreadable: bool, elfs: usize) u8 {
                 .unreadable = unreadable,
                 .elf_count = elfs,
                 .files = outs.items,
+                .warning_count = k.warnings,
             };
             jsonout.emit(a, report);
         }
+    } else if (k.problems > 0 and k.warnings > 0) {
+        say("eb-local check: {d} problem(s), {d} warning(s)", .{ k.problems, k.warnings });
     } else if (k.problems > 0) {
         say("eb-local check: {d} problem(s)", .{k.problems});
     } else if (unreadable) {
         return 2;
+    } else if (k.warnings > 0) {
+        say("eb-local check: no problems, {d} warning(s)", .{k.warnings});
     } else say("eb-local check: no problems", .{});
     if (k.problems > 0) return 1;
     if (unreadable) return 2;
@@ -3084,6 +3276,11 @@ fn reportElf(
     };
     var env_paths = clean_paths;
     env_paths.ld_library_path = env_dirs;
+    // The run path in the order of the loader, for a library it does not find.
+    var run_dirs: std.ArrayList([]const u8) = .empty;
+    if (own_rpath) |list| run_dirs.appendSlice(a, list) catch oom();
+    run_dirs.appendSlice(a, clean_paths.inherited_rpath) catch oom();
+    if (own_runpath) |list| run_dirs.appendSlice(a, list) catch oom();
 
     for (elf.needed) |n| {
         if (std.mem.indexOfScalar(u8, n, '/') != null) {
@@ -3113,6 +3310,7 @@ fn reportElf(
                 if (!quiet) say("  needs    {s} => not found", .{n});
                 k.problem(a, "NEEDED library {s} cannot be resolved for {s}", .{ n, path });
             }
+            k.missing(c, &shown, quiet, path, machine, real, n, run_dirs.items);
             continue;
         };
         if (!quiet) say("  needs    {s} => {s}   [{s}]", .{ n, h.path, h.why });
@@ -3122,6 +3320,7 @@ fn reportElf(
             showHeader(&shown, path, machine);
             k.problem(a, "{s} comes from the host, not from EESSI", .{n});
         }
+        k.loaded(c, &shown, quiet, path, machine, real, n, h.dir);
         k.enqueue(a, h.path, effective_loader_root, child_rpath_list.items);
     }
 }
@@ -3242,11 +3441,12 @@ fn drainCheckQueue(c: Ctx, k: *Check, quiet: bool, unreadable: *bool, elfs: *usi
     }
 }
 
-fn cmdCheck(c: Ctx, files: []const []const u8, quiet: bool, json: bool, recursive: bool, static_check: bool) u8 {
+fn cmdCheck(c: Ctx, g: Global, files: []const []const u8, quiet: bool, recursive: bool, static_check: bool, strict: bool) u8 {
+    const json = g.json_out;
     if (files.len == 0) die("check needs one or more programs or libraries", .{});
     suppress_check_stdout = json;
     defer suppress_check_stdout = false;
-    var k: Check = .{ .json = json, .recursive = recursive, .static_check = static_check };
+    var k: Check = .{ .json = json, .recursive = recursive, .static_check = static_check, .strict = strict, .g = g };
     var unreadable = false;
     var elfs: usize = 0;
     for (files) |f| {
@@ -3329,8 +3529,9 @@ const CheckMode = enum { module, dev, prefix };
 
 /// Audit every ELF file in the installations `--module` names, in the dev
 /// tree, or under `--prefix`. `s` is set for a module or the dev tree.
-fn cmdCheckTree(c: Ctx, s: ?config.Settings, mode: CheckMode, modules: []const []const u8, prefix_dir: []const u8, quiet: bool, json: bool, recursive: bool, static_check: bool) u8 {
+fn cmdCheckTree(c: Ctx, g: Global, s: ?config.Settings, mode: CheckMode, modules: []const []const u8, prefix_dir: []const u8, quiet: bool, recursive: bool, static_check: bool, strict: bool) u8 {
     const a = c.a;
+    const json = g.json_out;
     var roots: std.ArrayList([]const u8) = .empty;
     switch (mode) {
         .prefix => {
@@ -3370,7 +3571,7 @@ fn cmdCheckTree(c: Ctx, s: ?config.Settings, mode: CheckMode, modules: []const [
     }
     suppress_check_stdout = json;
     defer suppress_check_stdout = false;
-    var k: Check = .{ .json = json, .recursive = recursive, .static_check = static_check };
+    var k: Check = .{ .json = json, .recursive = recursive, .static_check = static_check, .strict = strict, .g = g, .settings = s, .configured = mode != .prefix };
     var unreadable = false;
     var elfs: usize = 0;
     for (roots.items) |root| walkElfs(c, root, quiet, &k, &unreadable, &elfs, 0);
@@ -7125,8 +7326,9 @@ fn sourceRank(_: void, x: providers.Source, y: providers.Source) bool {
 
 /// The layers this invocation knows: the selected prefix, the prefixes named
 /// with `--prefix`, the user and project installs and the site tree the shell
-/// names, and the EESSI base. Highest layer first.
-fn providerStackFor(c: Ctx, p: Place, extra: []const []const u8, target: ?[]const u8) providers.Stack {
+/// names, and the EESSI base. Highest layer first. Without `p`, the layers
+/// the shell names and the base.
+fn providerStackFor(c: Ctx, p: ?Place, extra: []const []const u8, target: ?[]const u8) providers.Stack {
     const a = c.a;
     var sources: std.ArrayList(providers.Source) = .empty;
     const add = struct {
@@ -7136,7 +7338,7 @@ fn providerStackFor(c: Ctx, p: Place, extra: []const []const u8, target: ?[]cons
             list.append(c2.a, .{ .path = canon, .layer = layer, .is_tree = is_tree }) catch oom();
         }
     }.f;
-    add(c, &sources, p.prefix, if (p.project) .project else .user, false);
+    if (p) |selected| add(c, &sources, selected.prefix, if (selected.project) .project else .user, false);
     for (extra) |d| add(c, &sources, d, .other, false);
     if (nonEmpty(c.env.get("EESSI_USER_INSTALL"))) |v| add(c, &sources, v, .user, false);
     if (nonEmpty(c.env.get("EESSI_PROJECT_INSTALL"))) |v| add(c, &sources, v, .project, false);
@@ -11142,6 +11344,7 @@ fn runMain(init: std.process.Init) u8 {
     var check_quiet = false;
     var check_recursive = false;
     var check_static = false;
+    var check_strict = false;
     var check_dev = false;
     var check_prefix: ?[]const u8 = null;
     var check_modules: std.ArrayList([]const u8) = .empty;
@@ -11307,6 +11510,8 @@ fn runMain(init: std.process.Init) u8 {
                     check_static = true;
                 } else if (joined(x, "--static") != null) {
                     die("check --static takes no value", .{});
+                } else if (std.mem.eql(u8, x, "--strict")) {
+                    check_strict = true;
                 } else if (std.mem.eql(u8, x, "--quiet")) {
                     check_quiet = true;
                 } else if (std.mem.eql(u8, x, "--recursive")) {
@@ -11834,11 +12039,12 @@ fn runMain(init: std.process.Init) u8 {
         const modes: usize = @as(usize, @intFromBool(check_dev)) + @intFromBool(check_prefix != null) + @intFromBool(check_modules.items.len > 0);
         if (modes > 1 or (modes == 1 and rest.items.len > 0))
             die("check takes files, or one of --module, --dev and --prefix", .{});
-        if (modes == 0) return cmdCheck(c, rest.items, check_quiet, g.json_out, check_recursive, check_static);
-        if (check_prefix) |dir| return cmdCheckTree(c, null, .prefix, &.{}, dir, check_quiet, g.json_out, check_recursive, check_static);
+        if (check_static and check_strict) die("check takes --static or --strict, not both", .{});
+        if (modes == 0) return cmdCheck(c, g, rest.items, check_quiet, check_recursive, check_static, check_strict);
+        if (check_prefix) |dir| return cmdCheckTree(c, g, null, .prefix, &.{}, dir, check_quiet, check_recursive, check_static, check_strict);
         const s = loadSettings(c, g);
-        if (check_dev) return cmdCheckTree(c, s, .dev, &.{}, "", check_quiet, g.json_out, check_recursive, check_static);
-        return cmdCheckTree(c, s, .module, check_modules.items, "", check_quiet, g.json_out, check_recursive, check_static);
+        if (check_dev) return cmdCheckTree(c, g, s, .dev, &.{}, "", check_quiet, check_recursive, check_static, check_strict);
+        return cmdCheckTree(c, g, s, .module, check_modules.items, "", check_quiet, check_recursive, check_static, check_strict);
     }
     // Explicit install variables select the mode; without one, configuration
     // selects the same user prefix or project as env.

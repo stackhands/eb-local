@@ -9,6 +9,7 @@
     "problem_count": { "type": "integer", "minimum": 0 },
     "unreadable": { "type": "boolean" },
     "elf_count": { "type": "integer", "minimum": 0 },
+    "warning_count": { "type": "integer", "minimum": 0 },
     "files": {
       "type": "array",
       "items": {
@@ -19,7 +20,34 @@
           "machine": { "type": "string" },
           "problems": { "type": "array", "items": { "type": "string" } },
           "static": { "type": "boolean" },
-          "warnings": { "type": "array", "items": { "type": "string" } }
+          "warnings": { "type": "array", "items": { "type": "string" } },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["library", "kind", "module", "root", "layer", "other_root", "other_layer", "forwarder", "fix", "text"],
+              "properties": {
+                "library": { "type": "string" },
+                "kind": { "enum": ["old-copy", "bypass", "forwarder", "moved", "gone", "broken-forwarder"] },
+                "module": { "type": "string" },
+                "root": { "type": "string" },
+                "layer": { "enum": ["user", "project", "other", "site", "base"] },
+                "other_root": { "type": ["string", "null"] },
+                "other_layer": { "enum": ["user", "project", "other", "site", "base", null] },
+                "forwarder": {
+                  "type": ["object", "null"],
+                  "required": ["link", "target", "target_kind"],
+                  "properties": {
+                    "link": { "type": "string" },
+                    "target": { "type": "string" },
+                    "target_kind": { "enum": ["base", "generation", "other"] }
+                  }
+                },
+                "fix": { "type": ["string", "null"] },
+                "text": { "type": "string" }
+              }
+            }
+          }
         }
       }
     }
