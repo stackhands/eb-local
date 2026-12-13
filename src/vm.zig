@@ -22,6 +22,7 @@ const proc = common.proc;
 const Allocator = std.mem.Allocator;
 const storage = @import("storage.zig");
 const mount_table = @import("mountinfo.zig");
+const hook_trust = @import("hook_trust.zig");
 
 const guest_init = @embedFile("vm/guest-init.sh");
 const verify_script = @embedFile("vm/verify.sh");
@@ -583,6 +584,17 @@ fn readSmall(a: Allocator, path: []const u8) ?[]u8 {
     return fsx.readAll(a, fd, 1 << 20) catch null;
 }
 
+/// A regular file `name` in the directory `dir`, at most one mebibyte. The
+/// guest writes these files, so a symbolic link is not followed and a FIFO
+/// or a device is not read. Null for anything else.
+fn readSmallAt(a: Allocator, dir: fsx.fd_t, name: []const u8) ?[]u8 {
+    const fd = sys.openat(dir, name, .{ .NOFOLLOW = true, .NONBLOCK = true }, 0) catch return null;
+    defer sys.close(fd);
+    const st = fsx.fstat(fd) catch return null;
+    if (!st.isReg()) return null;
+    return fsx.readAll(a, fd, 1 << 20) catch null;
+}
+
 /// Bytes of a failed guest's `console.log` printed after its path.
 const console_tail_len: usize = 2000;
 
@@ -620,6 +632,16 @@ fn consoleTail(a: Allocator, path: []const u8) ?[]u8 {
 
 fn writeFile(path: []const u8, bytes: []const u8, mode: linux.mode_t) !void {
     const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, mode);
+    defer sys.close(fd);
+    try sys.writeAll(fd, bytes);
+    try sys.fchmod(fd, mode);
+}
+
+/// Create `name` in the directory `dir` and write `bytes`. The name must
+/// not exist, and a symbolic link there is not followed, so the bytes land
+/// in the directory the descriptor names whatever its path has become.
+fn writeFileAt(dir: fsx.fd_t, name: []const u8, bytes: []const u8, mode: linux.mode_t) !void {
+    const fd = try sys.openat(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, mode);
     defer sys.close(fd);
     try sys.writeAll(fd, bytes);
     try sys.fchmod(fd, mode);
@@ -1527,10 +1549,53 @@ fn eessiVersion(env: *const std.process.Environ.Map) []const u8 {
     return "2026.06";
 }
 
+/// The job directory and an `O_PATH` descriptor of it. The caller closes
+/// the descriptor.
+const Rundir = struct { path: []const u8, fd: fsx.fd_t };
+
+/// True when only the caller `uid` and root can rename or replace an entry
+/// of the directory `dir`: `dir` without its symbolic links, and every
+/// directory above it up to `/`, belongs to the caller or to root and is
+/// not writable by group or others, a directory with the sticky bit
+/// excepted. QEMU, virtiofsd and the guest reach the job directory by its
+/// path, so whoever can rename a component of that path chooses the init
+/// and the job script the guest runs with the caller's writable shares.
+fn privateParent(dir: []const u8, uid: linux.uid_t) bool {
+    var buf: [sys.path_max]u8 = undefined;
+    var at: []const u8 = fsx.realpath(fsx.cwd, dir, &buf) catch return false;
+    while (true) {
+        const st = fsx.statAt(fsx.cwd, at, false) catch return false;
+        if (!st.isDir()) return false;
+        if (hook_trust.fault(st, uid, true) != null) return false;
+        if (std.mem.eql(u8, at, "/")) return true;
+        at = std.fs.path.dirname(at) orelse return true;
+    }
+}
+
+/// Open the job directory `path` without following a symbolic link. Null
+/// unless it is a directory of the caller `uid` with no permission for
+/// group or others, which is what `fsx.mkdtemp` creates.
+fn openRundir(path: []const u8, uid: linux.uid_t) ?fsx.fd_t {
+    const fd = sys.openat(fsx.cwd, path, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true }, 0) catch return null;
+    const st = fsx.fstat(fd) catch {
+        sys.close(fd);
+        return null;
+    };
+    if (!st.isDir() or st.uid != uid or st.mode & 0o077 != 0) {
+        sys.close(fd);
+        return null;
+    }
+    return fd;
+}
+
 /// A directory for the job: `EB_LOCAL_VM_DIR`, TMPDIR, /var/tmp or /tmp.
 /// Under KVM it must be on the root file system, which the guest boots from.
-fn makeRundir(a: Allocator, env: *const std.process.Environ.Map, need_root_fs: bool) ?[]const u8 {
+/// A candidate `privateParent` refuses is named on stderr and skipped. The
+/// directory is created with mode 0700 and opened at once; every file the
+/// helper writes or reads in it goes through that descriptor.
+fn makeRundir(a: Allocator, env: *const std.process.Environ.Map, need_root_fs: bool) ?Rundir {
     const root_dev = (fsx.statAt(fsx.cwd, "/", true) catch return null).dev;
+    const uid = linux.geteuid();
     var cands: std.ArrayList([]const u8) = .empty;
     if (env.get("EB_LOCAL_VM_DIR")) |d| if (d.len > 0) cands.append(a, d) catch return null;
     if (env.get("TMPDIR")) |d| if (d.len > 0) cands.append(a, d) catch return null;
@@ -1541,7 +1606,16 @@ fn makeRundir(a: Allocator, env: *const std.process.Environ.Map, need_root_fs: b
         if (!st.isDir()) continue;
         if (need_root_fs and st.dev != root_dev) continue;
         if (std.mem.indexOfAny(u8, d, " \t\n") != null) continue;
-        return fsx.mkdtemp(a, d, "eb-local-vm.") catch continue;
+        if (!privateParent(d, uid)) {
+            err("{s} is not used for the job directory: it, or a directory above it, belongs to another user or is writable by group or others without the sticky bit", .{d});
+            continue;
+        }
+        const path = fsx.mkdtemp(a, d, "eb-local-vm.") catch continue;
+        const fd = openRundir(path, uid) orelse {
+            err("the job directory changed", .{});
+            return null;
+        };
+        return .{ .path = path, .fd = fd };
     }
     return null;
 }
@@ -1730,17 +1804,18 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         err("/dev/kvm is not readable and writable here; --mode kvm needs KVM", .{});
         return status_refused;
     }
-    const rundir = makeRundir(a, env, true) orelse {
+    const job_dir = makeRundir(a, env, true) orelse {
         err("no directory for the job on the root file system: set EB_LOCAL_VM_DIR", .{});
         return status_refused;
     };
+    const rundir = job_dir.path;
+    const job_fd = job_dir.fd;
     const rw_count = opened.items.len;
     const root_fd = openShareDir("/") catch |e| return shareFailure(e);
     if (!holdShare(a, &opened, "/", root_fd)) {
         err("out of memory", .{});
         return status_failed;
     }
-    const job_fd = openShareDir(rundir) catch |e| return shareFailure(e);
     if (!holdShare(a, &opened, rundir, job_fd)) {
         err("out of memory", .{});
         return status_failed;
@@ -1783,12 +1858,7 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         err("out of memory", .{});
         return status_failed;
     };
-    var pin_zbuf: [sys.path_max:0]u8 = undefined;
-    const pin_z = sys.z(&pin_zbuf, pin_host) catch {
-        err("out of memory", .{});
-        return status_failed;
-    };
-    const made = linux.errno(linux.mkdirat(linux.AT.FDCWD, pin_z.ptr, 0o700));
+    const made = linux.errno(linux.mkdirat(job_fd, "pin", 0o700));
     if (made != .SUCCESS and made != .EXIST) {
         err("a share needs a private mount namespace", .{});
         return status_refused;
@@ -1886,7 +1956,7 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
             .status => |code| return code,
             .value => |path| path,
         };
-        writeFile(p, f.bytes, f.mode) catch |e| {
+        writeFileAt(job_fd, f.name, f.bytes, f.mode) catch |e| {
             err("cannot write {s}: {s}", .{ p, sys.describe(sys.asError(e) orelse error.Unexpected) });
             return status_failed;
         };
@@ -1995,11 +2065,9 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
     };
     const raw = waitFor(q.pid);
 
-    const refused_path = oomTake([]u8, std.fs.path.join(a, &.{ rundir, "refused" })) orelse return status_failed;
-    const status_path = oomTake([]u8, std.fs.path.join(a, &.{ rundir, "status" })) orelse return status_failed;
     const outcome: Outcome = .{
-        .refused = readSmall(a, refused_path),
-        .status = readSmall(a, status_path),
+        .refused = readSmallAt(a, job_fd, "refused"),
+        .status = readSmallAt(a, job_fd, "status"),
     };
     const code = exitStatus(outcome);
     if (code == status_failed) {
@@ -2011,8 +2079,20 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
     }
     if (std.mem.eql(u8, env.get("EB_LOCAL_VM_KEEP") orelse "", "1")) {
         err("job directory kept: {s}", .{rundir});
-    } else fsx.deleteTree(a, fsx.cwd, rundir) catch {};
+    } else removeRundir(a, rundir, job_fd);
     return code;
+}
+
+/// Remove the job directory, unless its path names another directory than
+/// the one `fd` holds; that one is left and named on stderr.
+fn removeRundir(a: Allocator, rundir: []const u8, fd: fsx.fd_t) void {
+    const held = fsx.fstat(fd) catch return;
+    const now = fsx.statAt(fsx.cwd, rundir, false) catch return;
+    if (now.dev != held.dev or now.ino != held.ino) {
+        err("the job directory changed; {s} is not removed", .{rundir});
+        return;
+    }
+    fsx.deleteTree(a, fsx.cwd, rundir) catch {};
 }
 
 fn qemuRefusedModel(raw: u32) bool {
@@ -2043,10 +2123,12 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         err("the EESSI {s} compat layer is not readable at {s}", .{ version, compat });
         return status_refused;
     }
-    const rundir = makeRundir(a, env, false) orelse {
+    const job_dir = makeRundir(a, env, false) orelse {
         err("no directory for the job: set EB_LOCAL_VM_DIR", .{});
         return status_refused;
     };
+    const rundir = job_dir.path;
+    defer sys.close(job_dir.fd);
     const prefix_path = oomTake([]u8, std.fmt.allocPrint(a, "{s}/bin:{s}/usr/bin:{s}/sbin:{s}/usr/sbin", .{ compat, compat, compat, compat })) orelse return status_failed;
     const path = oomTake([]u8, std.fmt.allocPrint(a, "{s}:{s}", .{ prefix_path, env.get("PATH") orelse "/usr/bin:/bin" })) orelse return status_failed;
     var fwd: std.ArrayList([2][]const u8) = .empty;
@@ -2075,7 +2157,7 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
     };
     for (files) |f| {
         const p = oomTake([]u8, std.fs.path.join(a, &.{ rundir, f.name })) orelse return status_failed;
-        writeFile(p, f.bytes, f.mode) catch |e| {
+        writeFileAt(job_dir.fd, f.name, f.bytes, f.mode) catch |e| {
             err("cannot write {s}: {s}", .{ p, sys.describe(sys.asError(e) orelse error.Unexpected) });
             return status_failed;
         };
@@ -2138,11 +2220,10 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         },
     };
     const raw = waitFor(child.pid);
-    const refused_path = oomTake([]u8, std.fs.path.join(a, &.{ rundir, "refused" })) orelse return status_failed;
-    const refused = readSmall(a, refused_path);
+    const refused = readSmallAt(a, job_dir.fd, "refused");
     var code = termStatus(raw);
     if (refused != null) code = status_unverified;
-    fsx.deleteTree(a, fsx.cwd, rundir) catch {};
+    removeRundir(a, rundir, job_dir.fd);
     return code;
 }
 
@@ -5669,6 +5750,133 @@ test "a directory with the root inode on another device stays shareable" {
         std.debug.print("other device inode: child status {d}\n", .{code});
         return error.TestUnexpectedResult;
     }
+}
+
+test "a job directory is made only where no other user can rename it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uid = linux.geteuid();
+    const parent = try fsx.mkdtemp(a, "/tmp", "eb-local-rundir-");
+    defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    // A test host whose /tmp does not meet the rule has nothing to compare.
+    if (!privateParent(parent, uid)) return;
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{parent});
+    const below = try std.fmt.allocPrint(a, "{s}/below", .{shared});
+    const private = try std.fmt.allocPrint(a, "{s}/private", .{parent});
+    try common.atomic.makedirs(below);
+    try common.atomic.makedirs(private);
+    try chmodPath(below, 0o755);
+    try chmodPath(private, 0o700);
+    // Group-writable with the set-group-ID bit, as a project prefix is.
+    try chmodPath(shared, 0o2775);
+    try testing.expect(!privateParent(shared, uid));
+    try testing.expect(!privateParent(below, uid));
+    try chmodPath(shared, 0o777);
+    try testing.expect(!privateParent(shared, uid));
+    try chmodPath(shared, 0o1777);
+    try testing.expect(privateParent(shared, uid));
+    try chmodPath(shared, 0o755);
+    try testing.expect(privateParent(shared, uid));
+    try testing.expect(privateParent(below, uid));
+    // A link to the shared directory is judged as that directory.
+    try chmodPath(shared, 0o2775);
+    const link = try std.fmt.allocPrint(a, "{s}/link", .{private});
+    try makeSymlink(shared, link);
+    try testing.expect(!privateParent(link, uid));
+    try testing.expect(!privateParent("/nonexistent-eb-local-rundir", uid));
+
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("EB_LOCAL_VM_DIR", shared);
+    try env.put("TMPDIR", private);
+    const made = makeRundir(a, &env, false) orelse return error.TestUnexpectedResult;
+    defer sys.close(made.fd);
+    try testing.expect(std.mem.startsWith(u8, made.path, try std.fmt.allocPrint(a, "{s}/eb-local-vm.", .{private})));
+    const st = try fsx.fstat(made.fd);
+    try testing.expect(st.isDir());
+    try testing.expectEqual(@as(u32, 0o700), st.perm());
+    try testing.expect(statMatches(made.path, st));
+}
+
+test "the job directory descriptor refuses a link, another owner's mode and a file" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uid = linux.geteuid();
+    const parent = try fsx.mkdtemp(a, "/tmp", "eb-local-rundir-");
+    defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    const real = try std.fmt.allocPrint(a, "{s}/real", .{parent});
+    const link = try std.fmt.allocPrint(a, "{s}/link", .{parent});
+    const file = try std.fmt.allocPrint(a, "{s}/file", .{parent});
+    try common.atomic.makedirs(real);
+    try chmodPath(real, 0o700);
+    try makeSymlink(real, link);
+    try makeFile(file);
+    const fd = openRundir(real, uid) orelse return error.TestUnexpectedResult;
+    sys.close(fd);
+    try testing.expect(openRundir(link, uid) == null);
+    try testing.expect(openRundir(file, uid) == null);
+    try testing.expect(openRundir(real, uid +% 1) == null);
+    try chmodPath(real, 0o750);
+    try testing.expect(openRundir(real, uid) == null);
+    try chmodPath(real, 0o700);
+}
+
+test "a job file is created through the directory descriptor and never through a link" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parent = try fsx.mkdtemp(a, "/tmp", "eb-local-jobfile-");
+    defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    const job = try std.fmt.allocPrint(a, "{s}/job", .{parent});
+    const moved = try std.fmt.allocPrint(a, "{s}/moved", .{parent});
+    const victim = try std.fmt.allocPrint(a, "{s}/victim", .{parent});
+    try common.atomic.makedirs(job);
+    try chmodPath(job, 0o700);
+    const fd = openRundir(job, linux.geteuid()) orelse return error.TestUnexpectedResult;
+    defer sys.close(fd);
+    // The path names another directory; the descriptor still names the first.
+    try renamePath(job, moved);
+    try common.atomic.makedirs(job);
+    try writeFileAt(fd, "job.sh", "echo ok\n", 0o700);
+    try testing.expect(!fileExists(try std.fmt.allocPrint(a, "{s}/job.sh", .{job})));
+    const written = readSmall(a, try std.fmt.allocPrint(a, "{s}/job.sh", .{moved})) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("echo ok\n", written);
+    try testing.expectEqual(@as(u32, 0o700), (try fsx.statAt(fd, "job.sh", false)).perm());
+    // A name that exists is not opened, and a link is not followed.
+    try testing.expectError(error.Exists, writeFileAt(fd, "job.sh", "again\n", 0o700));
+    try makeSymlink(victim, try std.fmt.allocPrint(a, "{s}/init", .{moved}));
+    try testing.expectError(error.Exists, writeFileAt(fd, "init", "#!/bin/bash\n", 0o755));
+    try testing.expect(!fileExists(victim));
+    // The directory the path names is left when it is not the one held.
+    removeRundir(a, job, fd);
+    try testing.expect(isDir(job));
+    try renamePath(job, victim);
+    try renamePath(moved, job);
+    removeRundir(a, job, fd);
+    try testing.expect(!isDir(job));
+}
+
+test "a guest report is read only from a regular file in the job directory" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parent = try fsx.mkdtemp(a, "/tmp", "eb-local-report-");
+    defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    const fd = openRundir(parent, linux.geteuid()) orelse return error.TestUnexpectedResult;
+    defer sys.close(fd);
+    const outside = try std.fmt.allocPrint(a, "{s}.outside", .{parent});
+    try writeFile(outside, "0\n", 0o600);
+    defer _ = linux.unlinkat(linux.AT.FDCWD, (a.dupeSentinel(u8, outside, 0) catch unreachable).ptr, 0);
+    try writeFileAt(fd, "status", "7\n", 0o600);
+    try testing.expectEqualStrings("7\n", readSmallAt(a, fd, "status").?);
+    try makeSymlink(outside, try std.fmt.allocPrint(a, "{s}/refused", .{parent}));
+    try testing.expect(readSmallAt(a, fd, "refused") == null);
+    var fifo_buf: [sys.path_max:0]u8 = undefined;
+    const fifo = try sys.z(&fifo_buf, try std.fmt.allocPrint(a, "{s}/verified", .{parent}));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo.ptr, linux.S.IFIFO | 0o600, 0)));
+    try testing.expect(readSmallAt(a, fd, "verified") == null);
+    try testing.expect(readSmallAt(a, fd, "missing") == null);
 }
 
 test "paths inside another share are dropped" {

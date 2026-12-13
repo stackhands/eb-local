@@ -655,6 +655,10 @@ Exit status:
 | 125    | The VM or the emulation failed and COMMAND reported no status; the console log of a failed =kvm= run is kept and its path printed.                |
 | 126    | The guest refused: its CPU view does not name TARGET. COMMAND did not run, and stderr says which check failed.                                      |
 
+The job directory, which holds the guest's init, the job script and the virtiofsd sockets, is created with mode 0700 in =EB_LOCAL_VM_DIR=, =TMPDIR=, =/var/tmp= or =/tmp=.
+A candidate is skipped, with a line on stderr, when it or a directory above it belongs to a user other than the caller or root, or is writable by group or others without the sticky bit: QEMU and the guest reach the job directory by its path, and whoever can rename it chooses what the guest runs.
+The helper writes and reads the files in it through one descriptor, never follows a symbolic link there, and removes the directory afterwards only when its path still names the directory it created.
+
 A share path is refused with status 2 before QEMU starts.
 A relative path and an absolute path are checked the same way for =--share= and for =--share-ro=.
 The raw path is refused when it contains a newline or a null byte (NUL), before the root check and before =..= can remove that byte.
