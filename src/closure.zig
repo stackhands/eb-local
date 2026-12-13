@@ -1994,11 +1994,8 @@ fn auditStagedElfs(a: Allocator, stage_root: []const u8, source_prefix: []const 
 const Staging = struct {
     /// Open on that directory for as long as the import runs.
     fd: sys.fd_t,
-    /// The path the import uses for it. For a prefix it is
-    /// `/proc/self/fd/N/.` of `fd`, which names the directory `fd` is open
-    /// on whatever happens to the names above it. The final `.` makes the
-    /// last component a directory and not the link in `/proc`, for the
-    /// callers that open the parent of a tree without following a link.
+    /// The path it was opened by. The names above it can change while the
+    /// import runs; `fd` cannot.
     path: []const u8,
     /// The directory to remove afterwards, when this import made it.
     made: ?[]const u8 = null,
@@ -2030,7 +2027,7 @@ fn openStaging(a: Allocator, meta_dir: []const u8) !Staging {
     if (fsx.openDir(fsx.cwd, shared, false)) |fd| {
         if (ownedAndPrivate(fd)) {
             errdefer sys.close(fd);
-            return .{ .fd = fd, .path = try std.fmt.allocPrint(a, "/proc/self/fd/{d}/.", .{fd}) };
+            return .{ .fd = fd, .path = shared };
         }
         sys.close(fd);
     } else |_| {}
@@ -2042,7 +2039,7 @@ fn openStaging(a: Allocator, meta_dir: []const u8) !Staging {
         err("import: {s} is not a directory only the caller can write", .{own});
         return error.StagingNotPrivate;
     }
-    return .{ .fd = fd, .path = try std.fmt.allocPrint(a, "/proc/self/fd/{d}/.", .{fd}), .made = own };
+    return .{ .fd = fd, .path = own, .made = own };
 }
 
 /// Open `tmp` for the stage directory of a rebuild. `eb` reads the recipe
@@ -2064,7 +2061,10 @@ fn openRebuildStaging(a: Allocator, tmp: []const u8) !Staging {
     return .{ .fd = fd, .path = tmp };
 }
 
-/// Fail unless `path` still names the directory open as `fd`.
+/// Fail unless `path` still names the directory open as `fd`. The stage
+/// directory has a random name in a directory only the caller reads and
+/// writes, so a `staging` renamed away or replaced leaves `path` naming
+/// nothing; this check is made before each step that takes the path.
 fn stageUnchanged(fd: sys.fd_t, path: []const u8) !void {
     const held = try fsx.fstat(fd);
     const named: ?fsx.Stat = fsx.statAt(fsx.cwd, path, false) catch null;
@@ -2310,10 +2310,11 @@ fn performImport(
     // Extract payload entries (skip entry 0 manifest) into a stage directory
     // nobody else can rename or replace. `.eb-local` of a project is
     // writable by its group, so the stage directory is made in a directory
-    // only the caller writes, and reached through a descriptor on that
-    // directory, never through `.eb-local` again. A rebuild hands paths to
-    // `eb`, which cannot use a descriptor of this process, and moves nothing
-    // out of the stage directory, so it stages under TMPDIR.
+    // only the caller reads and writes, opened below a descriptor on that
+    // directory, and checked against its path before each step that takes
+    // the path. A rebuild hands paths to `eb`, which reads them for as long
+    // as it runs, and moves nothing out of the stage directory, so it
+    // stages under TMPDIR.
     const rebuild = std.mem.eql(u8, effective_mode, "rebuild");
     const staging = if (rebuild)
         try openRebuildStaging(a, nonEmpty(rc.env.get("TMPDIR")) orelse "/tmp")
@@ -2322,9 +2323,12 @@ fn performImport(
     defer staging.close();
 
     const stage_dir = try fsx.mkdtemp(a, staging.path, if (rebuild) "eb-local-import." else "import-");
-    defer fsx.deleteTree(a, fsx.cwd, stage_dir) catch {};
+    const stage_name = std.fs.path.basename(stage_dir);
+    defer fsx.deleteTree(a, staging.fd, stage_name) catch {};
 
-    const stage_fd = try fsx.openDir(fsx.cwd, stage_dir, false);
+    // Opened below the descriptor of the private directory: a stage
+    // directory that mkdtemp made anywhere else is not found here.
+    const stage_fd = try fsx.openDir(staging.fd, stage_name, false);
     defer sys.close(stage_fd);
 
     try closure_tar.extractEntriesAt(a, stage_fd, verified.entries[1..]);
@@ -2407,6 +2411,7 @@ fn performImport(
     } else {
         if (!same_prefix) {
             var why: []const u8 = "";
+            try stageUnchanged(stage_fd, stage_dir);
             const pre_scan = relocate.scanTree(a, stage_dir, manifest.source_prefix, .{
                 .mode = .elf_safe,
                 .drop_stale_pycache = true,
@@ -2414,7 +2419,7 @@ fn performImport(
             }, &why) catch relocate.ScanReport{};
             // The staging tree is private until it is moved into place below,
             // so it is flushed once, not file by file.
-            relocate.relocateTree(a, stage_dir, manifest.source_prefix, dest_prefix, .{
+            relocate.relocateTreePinned(a, stage_fd, stage_dir, manifest.source_prefix, dest_prefix, .{
                 .mode = .elf_safe,
                 .drop_stale_pycache = true,
                 .allow_equal_len_slash_pad = true,
@@ -2428,6 +2433,7 @@ fn performImport(
         }
 
         if (!skip_elfcheck) {
+            try stageUnchanged(stage_fd, stage_dir);
             elfs_checked = try auditStagedElfs(a, stage_dir, manifest.source_prefix, dest_prefix);
         }
 
@@ -2482,6 +2488,7 @@ fn performImport(
                     }
                     const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
                     const bk = try std.fmt.allocPrint(a, "{s}.staged.{d}.{s}", .{ dst_sw, linux.getpid(), rand_hex });
+                    try stageUnchanged(stage_fd, stage_dir);
                     try moveDirectory(a, src_sw, bk);
                     var swap_why: swap.Why = .{};
                     _ = swap.swapDirectories(a, dst_sw, bk, true, true, .{}, "closure", &swap_why) catch |se| {
@@ -2491,6 +2498,7 @@ fn performImport(
                     };
                     try committed_sw.append(a, .{ .dst = dst_sw, .backup = bk });
                 } else {
+                    try stageUnchanged(stage_fd, stage_dir);
                     try moveDirectory(a, src_sw, dst_sw);
                     try committed_sw.append(a, .{ .dst = dst_sw, .backup = null });
                 }
