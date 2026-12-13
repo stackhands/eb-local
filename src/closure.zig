@@ -1955,9 +1955,11 @@ fn auditStagedElfs(a: Allocator, stage_root: []const u8, source_prefix: []const 
 const Staging = struct {
     /// Open on that directory for as long as the import runs.
     fd: sys.fd_t,
-    /// The path the import uses for it. For a prefix it is `/proc/self/fd/N`
-    /// of `fd`, which names the directory `fd` is open on whatever happens
-    /// to the names above it.
+    /// The path the import uses for it. For a prefix it is
+    /// `/proc/self/fd/N/.` of `fd`, which names the directory `fd` is open
+    /// on whatever happens to the names above it. The final `.` makes the
+    /// last component a directory and not the link in `/proc`, for the
+    /// callers that open the parent of a tree without following a link.
     path: []const u8,
     /// The directory to remove afterwards, when this import made it.
     made: ?[]const u8 = null,
@@ -1989,7 +1991,7 @@ fn openStaging(a: Allocator, meta_dir: []const u8) !Staging {
     if (fsx.openDir(fsx.cwd, shared, false)) |fd| {
         if (ownedAndPrivate(fd)) {
             errdefer sys.close(fd);
-            return .{ .fd = fd, .path = try std.fmt.allocPrint(a, "/proc/self/fd/{d}", .{fd}) };
+            return .{ .fd = fd, .path = try std.fmt.allocPrint(a, "/proc/self/fd/{d}/.", .{fd}) };
         }
         sys.close(fd);
     } else |_| {}
@@ -2001,7 +2003,7 @@ fn openStaging(a: Allocator, meta_dir: []const u8) !Staging {
         err("import: {s} is not a directory only the caller can write", .{own});
         return error.StagingNotPrivate;
     }
-    return .{ .fd = fd, .path = try std.fmt.allocPrint(a, "/proc/self/fd/{d}", .{fd}), .made = own };
+    return .{ .fd = fd, .path = try std.fmt.allocPrint(a, "/proc/self/fd/{d}/.", .{fd}), .made = own };
 }
 
 /// Open `tmp` for the stage directory of a rebuild. `eb` reads the recipe
