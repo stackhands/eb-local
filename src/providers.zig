@@ -1412,6 +1412,324 @@ pub fn orphans(a: Allocator, installed: []const Installed, module: []const u8, k
     return out.items;
 }
 
+// ---- the copy a program loads -----------------------------------------------
+
+/// A `.../software/NAME/VERSION` directory and what a path names below it.
+pub const SoftwareDir = struct {
+    /// `.../software/NAME/VERSION`.
+    root: []const u8,
+    /// `NAME/VERSION`.
+    module: []const u8,
+    /// The path below the root, without its first slash; empty for the root.
+    rest: []const u8,
+};
+
+fn softwareDirAt(path: []const u8, root_end: usize, module: []const u8) SoftwareDir {
+    return .{
+        .root = path[0..root_end],
+        .module = module,
+        .rest = if (path.len > root_end) std.mem.trim(u8, path[root_end + 1 ..], "/") else "",
+    };
+}
+
+/// The software directory a normalised path lies in: the one `providerRoot`
+/// finds in a tree laid out as EESSI, else the last `software/NAME/VERSION`
+/// of the path, which is how a site tree with no CPU target in its path lays
+/// its installs out.
+pub fn softwareDir(path: []const u8) ?SoftwareDir {
+    if (providerRoot(path)) |r| return softwareDirAt(path, r.path.len, r.module);
+    const key = "/software/";
+    var end = path.len;
+    while (true) {
+        const at = std.mem.lastIndexOf(u8, path[0..end], key) orelse return null;
+        end = at + key.len - 1;
+        const name_start = at + key.len;
+        const tail = path[name_start..];
+        const s1 = std.mem.indexOfScalar(u8, tail, '/') orelse continue;
+        // software/linux/TARGET is the way down to a tree, not an install.
+        if (s1 == 0 or std.mem.eql(u8, tail[0..s1], "linux")) continue;
+        const after = tail[s1 + 1 ..];
+        const s2 = std.mem.indexOfScalar(u8, after, '/') orelse after.len;
+        if (s2 == 0) continue;
+        const root_end = name_start + s1 + 1 + s2;
+        return softwareDirAt(path, root_end, path[name_start..root_end]);
+    }
+}
+
+/// `softwareDir` of `path` once `.` and `..` are resolved, as a run path
+/// relative to the file spells them.
+pub fn namedSoftwareDir(a: Allocator, path: []const u8) ?SoftwareDir {
+    return softwareDir(normalized(a, path) orelse return null);
+}
+
+/// The base tree that pairs with the tree a path lies in: the EESSI version
+/// and the CPU target that a path below `versions/` names, in the base
+/// repository or in a prefix laid out like it.
+fn baseTargetOf(path: []const u8) ?BaseTarget {
+    const r = providerRoot(path) orelse return null;
+    const tree = treeOfRoot(r);
+    const key = "/software/linux/";
+    const at = std.mem.indexOf(u8, tree, key) orelse return null;
+    const target = tree[at + key.len ..];
+    const head = tree[0..at];
+    const slash = std.mem.lastIndexOfScalar(u8, head, '/') orelse return null;
+    if (!std.mem.endsWith(u8, head[0..slash], "/versions")) return null;
+    const version = head[slash + 1 ..];
+    if (version.len == 0 or target.len == 0) return null;
+    return .{ .version = version, .target = target };
+}
+
+/// Two spellings of one directory: the same text, or the same name in the
+/// same real parent. The last component is not followed, so a forwarder and
+/// the directory it leads to stay two.
+fn sameDir(a: Allocator, x: []const u8, y: []const u8) bool {
+    if (std.mem.eql(u8, x, y)) return true;
+    if (!std.mem.eql(u8, std.fs.path.basename(x), std.fs.path.basename(y))) return false;
+    const rx = realOf(a, std.fs.path.dirname(x) orelse return false) orelse return false;
+    const ry = realOf(a, std.fs.path.dirname(y) orelse return false) orelse return false;
+    return std.mem.eql(u8, rx, ry);
+}
+
+fn holdsFile(a: Allocator, root: []const u8, rest: []const u8, name: []const u8) bool {
+    const path = std.fs.path.join(a, &.{ root, rest, name }) catch return false;
+    const st = fsx.statAt(fsx.cwd, path, true) catch return false;
+    return st.isReg();
+}
+
+/// The providers `check` matches the libraries of a program against. The
+/// local layers are listed once, and the base is asked once for each module.
+pub const Lookup = struct {
+    st: Stack,
+    /// The CPU target of the shell, when it names one.
+    node_target: ?[]const u8 = null,
+    local: ?[]Entry = null,
+    bases: ?[]const BaseTarget = null,
+    found: std.StringHashMapUnmanaged([]const Provider) = .empty,
+
+    fn localEntries(l: *Lookup, a: Allocator) []Entry {
+        if (l.local) |known| return known;
+        const got = gather(a, l.st, .{}, false);
+        l.local = got;
+        return got;
+    }
+
+    /// The base trees `gather` looks in for the stack.
+    fn baseTrees(l: *Lookup, a: Allocator) []const BaseTarget {
+        if (l.bases) |known| return known;
+        var list: std.ArrayList(BaseTarget) = .empty;
+        for (l.st.extra_bases) |b| addBase(a, &list, b.version, b.target);
+        for (trees(a, l.st, null)) |t| {
+            if (t.target.len > 0 and t.version.len > 0) addBase(a, &list, t.version, t.target);
+        }
+        l.bases = list.items;
+        return list.items;
+    }
+
+    /// Every copy of `module`, for any CPU target: those of the local layers,
+    /// and those of the base trees of the stack and of `base`, the base tree a
+    /// library lies in. `gather` pairs a local copy with the base copy of its
+    /// own CPU target only, and a site tree with no CPU target in its path has
+    /// none, so the base is asked by name here.
+    fn copies(l: *Lookup, a: Allocator, module: []const u8, base: ?BaseTarget) []const Provider {
+        const b: BaseTarget = base orelse .{ .version = "", .target = "" };
+        const key = std.fmt.allocPrint(a, "{s}\n{s}\n{s}", .{ module, b.version, b.target }) catch return &.{};
+        if (l.found.get(key)) |known| return known;
+        var out: std.ArrayList(Provider) = .empty;
+        for (l.localEntries(a)) |e| {
+            if (std.mem.eql(u8, e.module, module)) out.appendSlice(a, e.providers) catch {};
+        }
+        var bases: std.ArrayList(BaseTarget) = .empty;
+        bases.appendSlice(a, l.baseTrees(a)) catch {};
+        if (base) |extra| addBase(a, &bases, extra.version, extra.target);
+        const names = a.alloc([]const u8, 1) catch return out.items;
+        names[0] = module;
+        const base_only: Stack = .{ .repo = l.st.repo, .sources = &.{}, .extra_bases = bases.items };
+        for (gather(a, base_only, .{ .names = names }, false)) |e| for (e.providers) |p| {
+            var seen = false;
+            for (out.items) |o| if (std.mem.eql(u8, o.root, p.root)) {
+                seen = true;
+            };
+            if (!seen) out.append(a, p) catch {};
+        };
+        l.found.put(a, key, out.items) catch {};
+        return out.items;
+    }
+};
+
+/// The copies among `all` that a shell of CPU target `target` has on its
+/// module path, highest layer first. A site tree with no CPU target in its
+/// path serves every target, so its copy is listed with those of `target`;
+/// for a library of such a tree, `node` is the target.
+fn onModulePath(a: Allocator, all: []const Provider, target: []const u8, node: ?[]const u8) []const Provider {
+    const wanted = if (target.len > 0) target else (node orelse "");
+    var out: std.ArrayList(Provider) = .empty;
+    for (all) |p| {
+        if (p.target.len > 0 and !std.mem.eql(u8, p.target, wanted)) continue;
+        out.append(a, p) catch {};
+    }
+    std.mem.sort(Provider, out.items, {}, struct {
+        fn lt(_: void, x: Provider, y: Provider) bool {
+            return layerRank(x.layer) < layerRank(y.layer);
+        }
+    }.lt);
+    return out.items;
+}
+
+/// The program `check` reads and the layer `rebind` and `adopt` work on.
+pub const Subject = struct {
+    /// The file, with links resolved.
+    file: []const u8,
+    /// The selected prefix; null when no configuration was read.
+    prefix: ?[]const u8 = null,
+    /// The layer of the selected prefix.
+    layer: Layer = .user,
+    /// The EESSI version `rebind` and `adopt` take the tree of.
+    eessi_version: []const u8 = default_eessi_version,
+};
+
+/// What `check` found about one needed library.
+pub const FindingKind = enum {
+    /// The library loads through a forwarder; `forwarder` is the link.
+    forwarder,
+    /// The forwarder the run path names leads to a directory that is gone.
+    broken_forwarder,
+    /// The copy that loads is not the one `module load` gives, which is `other`.
+    old_copy,
+    /// The copy that loads is the one the forwarder `other` leads to, named
+    /// by its own path: the program does not follow the link when it moves.
+    bypass,
+    /// The directory the run path names is gone, and `other` holds the library.
+    moved,
+    /// The directory the run path names is gone, and no layer has the module.
+    gone,
+};
+
+/// The one command that repairs a finding.
+pub const Fix = enum { none, rebind, adopt, rebuild };
+
+/// One finding of `check` for one needed library.
+pub const LibraryFinding = struct {
+    kind: FindingKind,
+    module: []const u8,
+    /// The software directory the run path names: the copy that loads, or
+    /// for `moved` and `gone` the one that is missing.
+    root: []const u8,
+    layer: Layer,
+    /// The copy `module load` gives, or the one that holds the library.
+    other: ?Provider = null,
+    forwarder: ?Forwarder = null,
+    fix: Fix = .none,
+};
+
+/// The tree `rebind` and `adopt` work on for CPU target `target`.
+fn selectedTree(a: Allocator, subject: Subject, target: []const u8) ?[]const u8 {
+    const prefix = subject.prefix orelse return null;
+    if (target.len == 0) return null;
+    return std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}", .{ prefix, subject.eessi_version, target }) catch null;
+}
+
+/// `eb-local rebind` reaches the file: `top` is a forwarder of the selected
+/// layer in front of the base copy `loaded`, and the file lies in an
+/// installed tree of the same target tree.
+fn rebindReaches(a: Allocator, subject: Subject, top: Provider, loaded: Provider) bool {
+    const f = top.forwarder orelse return false;
+    if (top.layer != subject.layer) return false;
+    const tree = selectedTree(a, subject, top.target) orelse return false;
+    if (!std.mem.eql(u8, top.tree, tree)) return false;
+    const base_root = f.base_root orelse return false;
+    if (!sameDir(a, base_root, loaded.root)) return false;
+    const own = softwareDir(subject.file) orelse return false;
+    if (!storage.under(own.root, tree) or std.mem.eql(u8, own.module, top.module)) return false;
+    const mf = std.fmt.allocPrint(a, "{s}/modules/all/{s}.lua", .{ tree, own.module }) catch return false;
+    return mtimeOf(mf) != null;
+}
+
+/// `eb-local adopt` makes the missing directory `gone` a link to `now`: the
+/// directory is the live path of the module in the selected layer, nothing is
+/// there, and `now` is the base copy for the same version and CPU target.
+fn adoptRestores(a: Allocator, st: Stack, subject: Subject, gone: SoftwareDir, now: Provider) bool {
+    if (now.layer != .base) return false;
+    const tree = selectedTree(a, subject, now.target) orelse return false;
+    const live = std.fmt.allocPrint(a, "{s}/software/{s}", .{ tree, gone.module }) catch return false;
+    if (!std.mem.eql(u8, live, gone.root)) return false;
+    if (fsx.statAt(fsx.cwd, live, false)) |_| {
+        return false;
+    } else |_| {}
+    const base = std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}/software/{s}", .{ st.repo, subject.eessi_version, now.target, gone.module }) catch return false;
+    return std.mem.eql(u8, base, now.root);
+}
+
+/// What there is to say about a library the loader finds in `dir`: that it
+/// loads through a forwarder, and that another copy of its module is the one
+/// `module load` gives. Empty for a directory outside every software
+/// directory, and for the copy that is active.
+pub fn loadedFindings(a: Allocator, l: *Lookup, subject: Subject, dir: []const u8) []const LibraryFinding {
+    var out: std.ArrayList(LibraryFinding) = .empty;
+    const sd = namedSoftwareDir(a, dir) orelse return out.items;
+    const all = l.copies(a, sd.module, baseTargetOf(sd.root));
+    var mine: ?Provider = null;
+    for (all) |p| if (mine == null and sameDir(a, p.root, sd.root)) {
+        mine = p;
+    };
+    const loaded = mine orelse return out.items;
+    if (loaded.forwarder) |f| out.append(a, .{ .kind = .forwarder, .module = sd.module, .root = loaded.root, .layer = loaded.layer, .forwarder = f }) catch {};
+    const copies = onModulePath(a, all, loaded.target, l.node_target);
+    if (copies.len == 0 or std.mem.eql(u8, copies[0].root, loaded.root)) return out.items;
+    const top = copies[0];
+    const same_files = if (top.forwarder) |f| sameDir(a, f.resolved, loaded.root) else false;
+    out.append(a, .{
+        .kind = if (same_files) .bypass else .old_copy,
+        .module = sd.module,
+        .root = loaded.root,
+        .layer = loaded.layer,
+        .other = top,
+        .forwarder = top.forwarder,
+        .fix = if (rebindReaches(a, subject, top, loaded)) .rebind else .rebuild,
+    }) catch {};
+    return out.items;
+}
+
+/// What there is to say about the library `name` that no directory of `dirs`,
+/// the run path in the order of the loader, holds. An entry of the form
+/// `.../software/NAME/VERSION/lib*` that is not a directory names a module:
+/// the finding says where a copy that holds the library is, or that no layer
+/// has the module. Null when no entry has that form.
+pub fn missingFinding(a: Allocator, l: *Lookup, subject: Subject, name: []const u8, dirs: []const []const u8) ?LibraryFinding {
+    var gone: ?LibraryFinding = null;
+    for (dirs) |raw| {
+        const sd = namedSoftwareDir(a, raw) orelse continue;
+        if (!std.mem.startsWith(u8, sd.rest, "lib")) continue;
+        const dir = std.fs.path.join(a, &.{ sd.root, sd.rest }) catch continue;
+        if (fsx.statAt(fsx.cwd, dir, true)) |s0| {
+            if (s0.isDir()) continue;
+        } else |_| {}
+        const layer = layerOf(l.st, sd.root);
+        var any = false;
+        var best: ?Provider = null;
+        for (l.copies(a, sd.module, baseTargetOf(sd.root))) |p| {
+            if (sameDir(a, p.root, sd.root)) {
+                const f = p.forwarder orelse continue;
+                if (f.target_present) continue;
+                return .{ .kind = .broken_forwarder, .module = sd.module, .root = sd.root, .layer = p.layer, .forwarder = f };
+            }
+            any = true;
+            if (!holdsFile(a, p.root, sd.rest, name)) continue;
+            const on_node = if (l.node_target) |t| std.mem.eql(u8, p.target, t) else false;
+            if (best == null or (on_node and !std.mem.eql(u8, best.?.target, p.target))) best = p;
+        }
+        if (best) |now| return .{
+            .kind = .moved,
+            .module = sd.module,
+            .root = sd.root,
+            .layer = layer,
+            .other = now,
+            .fix = if (adoptRestores(a, l.st, subject, sd, now)) .adopt else .rebuild,
+        };
+        if (!any and gone == null) gone = .{ .kind = .gone, .module = sd.module, .root = sd.root, .layer = layer };
+    }
+    return gone;
+}
+
 /// `YYYY-MM-DD HH:MM` in UTC.
 pub fn formatTime(a: Allocator, secs: i64) []const u8 {
     if (secs <= 0) return "unknown";
@@ -1591,4 +1909,224 @@ test "scanTree expands $LIB in a run path by the class of the file" {
     const narrow = scanTree(a, st, tree, "narrow/1.0");
     try std.testing.expectEqual(@as(u32, 1), testKind(narrow, "ztok/1.0", .rpath));
     try std.testing.expectEqual(@as(u32, 0), testKind(narrow, "ztok/1.0", .needed));
+}
+
+fn testText(path: []const u8, text: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| try common.atomic.makedirs(dir);
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, text);
+}
+
+fn testLink(target: []const u8, link: []const u8) !void {
+    if (std.fs.path.dirname(link)) |dir| try common.atomic.makedirs(dir);
+    var zt: [sys.path_max:0]u8 = undefined;
+    var zl: [sys.path_max:0]u8 = undefined;
+    const rc = linux.symlinkat((try sys.z(&zt, target)).ptr, linux.AT.FDCWD, (try sys.z(&zl, link)).ptr);
+    if (rc != 0) return error.TestUnexpectedResult;
+}
+
+/// One module of `tree` for a test: its module file and, with `lib`, a
+/// library of that name in `lib/`.
+fn testInstall(a: Allocator, tree: []const u8, module: []const u8, lib: ?[]const u8) !void {
+    try testText(try std.fmt.allocPrint(a, "{s}/modules/all/{s}.lua", .{ tree, module }), "-- module\n");
+    try common.atomic.makedirs(try std.fmt.allocPrint(a, "{s}/software/{s}/lib", .{ tree, module }));
+    if (lib) |name| try elfcheck.writeFixture(a, try std.fmt.allocPrint(a, "{s}/software/{s}/lib/{s}", .{ tree, module, name }), .{});
+}
+
+const test_target = "x86_64/amd/zen4";
+
+/// The trees of the tests below: a base repository, a site tree with no CPU
+/// target in its path, and a user prefix, all under a temporary directory.
+const TestTrees = struct {
+    top: []const u8,
+    repo: []const u8,
+    base: []const u8,
+    site: []const u8,
+    prefix: []const u8,
+    user: []const u8,
+
+    fn init(a: Allocator) !TestTrees {
+        const made = try fsx.mkdtemp(a, "/tmp", "eb-local-check-moved-");
+        var buf: [sys.path_max]u8 = undefined;
+        const top = try a.dupe(u8, try fsx.realpath(fsx.cwd, made, &buf));
+        const repo = try std.fs.path.join(a, &.{ top, "cvmfs/software.eessi.io" });
+        const prefix = try std.fs.path.join(a, &.{ top, "home/eessi" });
+        return .{
+            .top = top,
+            .repo = repo,
+            .base = try std.fmt.allocPrint(a, "{s}/versions/2026.06/software/linux/{s}", .{ repo, test_target }),
+            .site = try std.fs.path.join(a, &.{ top, "sw/arch/2026" }),
+            .prefix = prefix,
+            .user = try std.fmt.allocPrint(a, "{s}/versions/2026.06/software/linux/{s}", .{ prefix, test_target }),
+        };
+    }
+
+    fn lookup(t: TestTrees, a: Allocator) !Lookup {
+        const sources = try a.alloc(Source, 2);
+        sources[0] = .{ .path = t.prefix, .layer = .user };
+        sources[1] = .{ .path = t.site, .layer = .site, .is_tree = true };
+        const bases = try a.alloc(BaseTarget, 1);
+        bases[0] = .{ .version = "2026.06", .target = test_target };
+        return .{ .st = .{ .repo = t.repo, .sources = sources, .extra_bases = bases }, .node_target = test_target };
+    }
+
+    fn subject(t: TestTrees, file: []const u8) Subject {
+        return .{ .file = file, .prefix = t.prefix, .layer = .user, .eessi_version = "2026.06" };
+    }
+};
+
+test "softwareDir reads NAME/VERSION in a tree laid out as EESSI and in a site tree" {
+    const eessi = softwareDir("/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/GSL/2.8-GCC-15.2.0/lib64").?;
+    try std.testing.expectEqualStrings("GSL/2.8-GCC-15.2.0", eessi.module);
+    try std.testing.expectEqualStrings("/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/GSL/2.8-GCC-15.2.0", eessi.root);
+    try std.testing.expectEqualStrings("lib64", eessi.rest);
+    const site = softwareDir("/sw/arch/RHEL9/EB_production/2025/software/GSL/2.8-GCC-14.2.0/lib").?;
+    try std.testing.expectEqualStrings("GSL/2.8-GCC-14.2.0", site.module);
+    try std.testing.expectEqualStrings("/sw/arch/RHEL9/EB_production/2025/software/GSL/2.8-GCC-14.2.0", site.root);
+    try std.testing.expectEqualStrings("lib", site.rest);
+    const root = softwareDir("/sw/software/2025/software/zlib/1.3.1").?;
+    try std.testing.expectEqualStrings("zlib/1.3.1", root.module);
+    try std.testing.expectEqualStrings("", root.rest);
+    try std.testing.expect(softwareDir("/usr/lib64") == null);
+    try std.testing.expect(softwareDir("/opt/software/zlib") == null);
+    // The way down to a target tree is not an install.
+    try std.testing.expect(softwareDir("/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/modules") == null);
+}
+
+test "a library of the copy module load gives has no finding" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try TestTrees.init(a);
+    defer fsx.deleteTree(a, fsx.cwd, t.top) catch {};
+    try testInstall(a, t.base, "Demo/1.0", "libdemo.so.1");
+    try testInstall(a, t.site, "Demo/1.0", "libdemo.so.1");
+    try testInstall(a, t.base, "Only/2.0", "libonly.so.2");
+    var l = try t.lookup(a);
+    const prog = try std.fs.path.join(a, &.{ t.top, "home/prog" });
+
+    // The site copy is the one the module path gives first.
+    const site_lib = try std.fmt.allocPrint(a, "{s}/software/Demo/1.0/lib", .{t.site});
+    try std.testing.expectEqual(@as(usize, 0), loadedFindings(a, &l, t.subject(prog), site_lib).len);
+    // A module only the base has, and a directory outside every tree.
+    const only_lib = try std.fmt.allocPrint(a, "{s}/software/Only/2.0/lib", .{t.base});
+    try std.testing.expectEqual(@as(usize, 0), loadedFindings(a, &l, t.subject(prog), only_lib).len);
+    try std.testing.expectEqual(@as(usize, 0), loadedFindings(a, &l, t.subject(prog), "/usr/lib64").len);
+    // Every directory of the run path exists: a missing library is not a moved module.
+    const dirs = [_][]const u8{ site_lib, only_lib, "/usr/lib64" };
+    try std.testing.expect(missingFinding(a, &l, t.subject(prog), "libabsent.so.9", &dirs) == null);
+}
+
+test "a library of the base copy that a site copy hides is an old copy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try TestTrees.init(a);
+    defer fsx.deleteTree(a, fsx.cwd, t.top) catch {};
+    try testInstall(a, t.base, "Demo/1.0", "libdemo.so.1");
+    try testInstall(a, t.site, "Demo/1.0", "libdemo.so.1");
+    var l = try t.lookup(a);
+    const prog = try std.fs.path.join(a, &.{ t.top, "home/prog" });
+
+    const base_root = try std.fmt.allocPrint(a, "{s}/software/Demo/1.0", .{t.base});
+    // The run path of a file names its directory through `..` as well.
+    const spelled = try std.fmt.allocPrint(a, "{s}/bin/../lib", .{base_root});
+    const found = loadedFindings(a, &l, t.subject(prog), spelled);
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqual(FindingKind.old_copy, found[0].kind);
+    try std.testing.expectEqualStrings("Demo/1.0", found[0].module);
+    try std.testing.expectEqualStrings(base_root, found[0].root);
+    try std.testing.expectEqual(Layer.base, found[0].layer);
+    try std.testing.expectEqual(Layer.site, found[0].other.?.layer);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/software/Demo/1.0", .{t.site}), found[0].other.?.root);
+    try std.testing.expectEqual(Fix.rebuild, found[0].fix);
+}
+
+test "a run path into a directory that is gone names where the module is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try TestTrees.init(a);
+    defer fsx.deleteTree(a, fsx.cwd, t.top) catch {};
+    try testInstall(a, t.base, "Demo/1.0", "libdemo.so.1");
+    try common.atomic.makedirs(try std.fmt.allocPrint(a, "{s}/modules/all", .{t.site}));
+    var l = try t.lookup(a);
+    const prog = try std.fs.path.join(a, &.{ t.top, "home/prog" });
+
+    // The site removed its copy; the base has the module.
+    const site_root = try std.fmt.allocPrint(a, "{s}/software/Demo/1.0", .{t.site});
+    const site_dirs = [_][]const u8{ "/usr/lib64", try std.fmt.allocPrint(a, "{s}/lib", .{site_root}) };
+    const moved = missingFinding(a, &l, t.subject(prog), "libdemo.so.1", &site_dirs).?;
+    try std.testing.expectEqual(FindingKind.moved, moved.kind);
+    try std.testing.expectEqualStrings("Demo/1.0", moved.module);
+    try std.testing.expectEqualStrings(site_root, moved.root);
+    try std.testing.expectEqual(Layer.site, moved.layer);
+    try std.testing.expectEqual(Layer.base, moved.other.?.layer);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/software/Demo/1.0", .{t.base}), moved.other.?.root);
+    try std.testing.expectEqual(Fix.rebuild, moved.fix);
+
+    // The live path of the selected layer is what adopt makes a link.
+    const user_root = try std.fmt.allocPrint(a, "{s}/software/Demo/1.0", .{t.user});
+    const user_dirs = [_][]const u8{try std.fmt.allocPrint(a, "{s}/lib", .{user_root})};
+    const adopt = missingFinding(a, &l, t.subject(prog), "libdemo.so.1", &user_dirs).?;
+    try std.testing.expectEqual(FindingKind.moved, adopt.kind);
+    try std.testing.expectEqual(Fix.adopt, adopt.fix);
+
+    // No layer has the module.
+    const lost_root = try std.fmt.allocPrint(a, "{s}/software/Lost/3.0", .{t.site});
+    const lost_dirs = [_][]const u8{try std.fmt.allocPrint(a, "{s}/lib64", .{lost_root})};
+    const gone = missingFinding(a, &l, t.subject(prog), "liblost.so.3", &lost_dirs).?;
+    try std.testing.expectEqual(FindingKind.gone, gone.kind);
+    try std.testing.expectEqualStrings("Lost/3.0", gone.module);
+    try std.testing.expectEqualStrings(lost_root, gone.root);
+    try std.testing.expect(gone.other == null);
+    try std.testing.expectEqual(Fix.none, gone.fix);
+}
+
+test "a library that loads through a forwarder says so, and one that names the base copy is a bypass" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try TestTrees.init(a);
+    defer fsx.deleteTree(a, fsx.cwd, t.top) catch {};
+    try testInstall(a, t.base, "Demo/1.0", "libdemo.so.1");
+    const base_root = try std.fmt.allocPrint(a, "{s}/software/Demo/1.0", .{t.base});
+    const link = try std.fmt.allocPrint(a, "{s}/software/Demo/1.0", .{t.user});
+    try testText(try std.fmt.allocPrint(a, "{s}/modules/all/Demo/1.0.lua", .{t.user}), "-- module\n");
+    try testLink(base_root, link);
+    try testInstall(a, t.user, "app/1.0", null);
+    try common.atomic.makedirs(try std.fmt.allocPrint(a, "{s}/modules/all", .{t.site}));
+    // A forwarder whose target is gone.
+    try testText(try std.fmt.allocPrint(a, "{s}/modules/all/Away/2.0.lua", .{t.user}), "-- module\n");
+    const away = try std.fmt.allocPrint(a, "{s}/software/Away/2.0", .{t.user});
+    try testLink(try std.fmt.allocPrint(a, "{s}/software/Away/.2.0.g1", .{t.user}), away);
+    var l = try t.lookup(a);
+    const loose = try std.fs.path.join(a, &.{ t.top, "home/prog" });
+    const in_tree = try std.fmt.allocPrint(a, "{s}/software/app/1.0/bin/app", .{t.user});
+
+    const through = loadedFindings(a, &l, t.subject(loose), try std.fmt.allocPrint(a, "{s}/lib", .{link}));
+    try std.testing.expectEqual(@as(usize, 1), through.len);
+    try std.testing.expectEqual(FindingKind.forwarder, through[0].kind);
+    try std.testing.expectEqualStrings(link, through[0].forwarder.?.link);
+    try std.testing.expectEqualStrings(base_root, through[0].forwarder.?.resolved);
+    try std.testing.expectEqual(TargetKind.base, through[0].forwarder.?.target_kind);
+
+    // A tree of the selected prefix that names the base copy is what rebind rewrites.
+    const base_lib = try std.fmt.allocPrint(a, "{s}/lib", .{base_root});
+    const direct = loadedFindings(a, &l, t.subject(in_tree), base_lib);
+    try std.testing.expectEqual(@as(usize, 1), direct.len);
+    try std.testing.expectEqual(FindingKind.bypass, direct[0].kind);
+    try std.testing.expectEqual(Layer.user, direct[0].other.?.layer);
+    try std.testing.expectEqual(Fix.rebind, direct[0].fix);
+    // A program outside every tree is built again.
+    const outside = loadedFindings(a, &l, t.subject(loose), base_lib);
+    try std.testing.expectEqual(FindingKind.bypass, outside[0].kind);
+    try std.testing.expectEqual(Fix.rebuild, outside[0].fix);
+
+    // The forwarder whose target is gone holds no library.
+    const away_dirs = [_][]const u8{try std.fmt.allocPrint(a, "{s}/lib", .{away})};
+    const broken = missingFinding(a, &l, t.subject(loose), "libaway.so.2", &away_dirs).?;
+    try std.testing.expectEqual(FindingKind.broken_forwarder, broken.kind);
+    try std.testing.expect(!broken.forwarder.?.target_present);
 }
