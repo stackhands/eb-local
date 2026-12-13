@@ -1549,6 +1549,58 @@ fn eessiVersion(env: *const std.process.Environ.Map) []const u8 {
     return "2026.06";
 }
 
+/// True when `v` can be the one directory name under
+/// `/cvmfs/software.eessi.io/versions` that the helper and the guest build
+/// their paths from: letters, digits, `.`, `_` and `-`, and neither `.`
+/// nor `..`.
+fn versionName(v: []const u8) bool {
+    if (v.len == 0 or std.mem.eql(u8, v, ".") or std.mem.eql(u8, v, "..")) return false;
+    for (v) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '-' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// Status 2 after one line when `EESSI_VERSION` is not a `versionName`,
+/// else null.
+fn versionRefused(env: *const std.process.Environ.Map) ?u8 {
+    const v = eessiVersion(env);
+    if (versionName(v)) return null;
+    err("EESSI_VERSION is not a version name: it takes letters, digits, '.', '_' and '-'", .{});
+    return status_refused;
+}
+
+/// True when `repo` is one directory name under `/cvmfs`. A newline or a
+/// null byte is left for `mountsFile`, which refuses it with its own line.
+fn repoName(repo: []const u8) bool {
+    if (repo.len == 0 or std.mem.eql(u8, repo, ".") or std.mem.eql(u8, repo, "..")) return false;
+    return std.mem.indexOfScalar(u8, repo, '/') == null;
+}
+
+/// `MemTotal` of a `/proc/meminfo` text, in MiB.
+fn memTotalMib(text: []const u8) ?u64 {
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "MemTotal:")) continue;
+        var words = std.mem.tokenizeAny(u8, line["MemTotal:".len..], " \t");
+        const kib = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
+        return kib / 1024;
+    }
+    return null;
+}
+
+/// Status 2 after one line when the guest would be given more memory than
+/// the host has, else null. A host whose total cannot be read refuses
+/// nothing.
+fn memoryRefused(a: Allocator, memory_mib: u32) ?u8 {
+    const text = readSmall(a, "/proc/meminfo") orelse return null;
+    const total = memTotalMib(text) orelse return null;
+    if (memory_mib <= total) return null;
+    err("--memory {d} is more than the {d} MiB this host has", .{ memory_mib, total });
+    return status_refused;
+}
+
 /// The job directory and an `O_PATH` descriptor of it. The caller closes
 /// the descriptor.
 const Rundir = struct { path: []const u8, fd: fsx.fd_t };
@@ -1740,6 +1792,8 @@ fn holdShare(a: Allocator, opened: *std.ArrayList(HeldShare), path: []const u8, 
 
 fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, req: Request, t: *const Target, cpu: []const u8) u8 {
     if (invalidEnvStatus(env, &.{})) |code| return code;
+    if (versionRefused(env)) |code| return code;
+    if (memoryRefused(a, req.memory_mib)) |code| return code;
     // Refuse a bad share path before looking up QEMU, so the run fails
     // with a message when the path is the fault.
     const extra_rw = writableShares(a, env, cwd, req.share) catch |e| return shareFailure(e);
@@ -1762,6 +1816,10 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         },
     };
     a.free(preview);
+    for (cvmfs) |s| if (!repoName(s.host["/cvmfs/".len..])) {
+        err("EB_LOCAL_VM_CVMFS_REPOS takes repository names, each one directory under /cvmfs", .{});
+        return status_refused;
+    };
 
     // Open the normalised path and fstat that descriptor against `/`.
     // The virtiofsd child bind-mounts it onto a private tmpfs and passes
@@ -2110,8 +2168,18 @@ pub fn userEmulator(a: Allocator, env: *const std.process.Environ.Map, arch: []c
     return locate(a, env, static, &dirs);
 }
 
+/// True when `path` can be the interpreter field of the binfmt_misc line
+/// `tcg-ns.sh` writes: absolute, within the kernel's 127 bytes, and free
+/// of the colon that ends the field and of white space and control bytes.
+fn binfmtInterpreter(path: []const u8) bool {
+    if (path.len == 0 or path.len > 127 or path[0] != '/') return false;
+    for (path) |c| if (c == ':' or c <= ' ' or c == 0x7f) return false;
+    return true;
+}
+
 fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, req: Request, t: *const Target, cpu: []const u8) u8 {
     if (invalidEnvStatus(env, &.{})) |code| return code;
+    if (versionRefused(env)) |code| return code;
     const arch = @tagName(t.arch);
     const qemu = userEmulator(a, env, arch) orelse {
         err("qemu-{s} (or qemu-{s}-static) not found: put it on PATH or set EB_LOCAL_QEMU_DIR to its directory", .{ arch, arch });
@@ -2182,6 +2250,10 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
             err("no binfmt_misc entry for qemu-{s} and no unshare to register one in a user namespace", .{arch});
             return status_refused;
         };
+        if (!binfmtInterpreter(qemu)) {
+            err("the emulator path cannot be registered with binfmt_misc: it must be absolute, at most 127 bytes, and without a colon, a space or a newline", .{});
+            return status_refused;
+        }
         _ = oomTake(void, argv.appendSlice(a, &.{ unshare, "--user", "--map-root-user", "--mount", bash, ns_path })) orelse return status_failed;
         const uid_text = oomTake([]u8, std.fmt.allocPrint(a, "{d}", .{linux.getuid()})) orelse return status_failed;
         const gid_text = oomTake([]u8, std.fmt.allocPrint(a, "{d}", .{linux.getgid()})) orelse return status_failed;
@@ -5877,6 +5949,58 @@ test "a guest report is read only from a regular file in the job directory" {
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo.ptr, linux.S.IFIFO | 0o600, 0)));
     try testing.expect(readSmallAt(a, fd, "verified") == null);
     try testing.expect(readSmallAt(a, fd, "missing") == null);
+}
+
+test "an EESSI version is one directory name" {
+    try testing.expect(versionName("2026.06"));
+    try testing.expect(versionName("2025.06-001_rc"));
+    for ([_][]const u8{ "", ".", "..", "../../../tmp/x", "2026.06/..", "2026.06 x", "2026.06\n", "$(id)", "a'b" }) |bad| try testing.expect(!versionName(bad));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parent = try fsx.mkdtemp(a, "/tmp", "eb-local-version-");
+    defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    const args = [_][]const u8{ "--mode", "kvm", "--cpu-target", "x86_64/amd/zen4", "--", "true" };
+    const env = [_][2][]const u8{.{ "EESSI_VERSION", "../../../tmp/x" }};
+    try expectRefused(parent, &args, &env, "eb-local: vm-run: EESSI_VERSION is not a version name: it takes letters, digits, '.', '_' and '-'\n");
+}
+
+test "a cvmfs repository is one directory name under /cvmfs" {
+    try testing.expect(repoName("software.eessi.io"));
+    try testing.expect(repoName("dev.eessi.io"));
+    for ([_][]const u8{ "", ".", "..", "../etc", "a/b", "/etc" }) |bad| try testing.expect(!repoName(bad));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parent = try fsx.mkdtemp(a, "/tmp", "eb-local-repo-");
+    defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    const args = [_][]const u8{ "--mode", "kvm", "--cpu-target", "x86_64/amd/zen4", "--", "true" };
+    const env = [_][2][]const u8{.{ "EB_LOCAL_VM_CVMFS_REPOS", "software.eessi.io:../home" }};
+    try expectRefused(parent, &args, &env, "eb-local: vm-run: EB_LOCAL_VM_CVMFS_REPOS takes repository names, each one directory under /cvmfs\n");
+}
+
+test "guest memory is at most the host's" {
+    try testing.expectEqual(@as(?u64, 64000), memTotalMib("MemTotal:       65536000 kB\nMemFree:        1024 kB\n"));
+    try testing.expectEqual(@as(?u64, null), memTotalMib("MemFree: 1 kB\n"));
+    try testing.expectEqual(@as(?u64, null), memTotalMib("MemTotal: lots kB\n"));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parent = try fsx.mkdtemp(a, "/tmp", "eb-local-memory-");
+    defer fsx.deleteTree(a, fsx.cwd, parent) catch {};
+    const total = memTotalMib(readSmall(a, "/proc/meminfo") orelse return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    const args = [_][]const u8{ "--mode", "kvm", "--cpu-target", "x86_64/amd/zen4", "--memory", "4294967295", "--", "true" };
+    const want = try std.fmt.allocPrint(a, "eb-local: vm-run: --memory 4294967295 is more than the {d} MiB this host has\n", .{total});
+    try expectRefused(parent, &args, &.{}, want);
+}
+
+test "a binfmt_misc interpreter is an absolute path without a colon or white space" {
+    try testing.expect(binfmtInterpreter("/usr/bin/qemu-aarch64-static"));
+    for ([_][]const u8{ "", "qemu-aarch64", "/opt/a:b/qemu-aarch64", "/opt/a b/qemu-aarch64", "/opt/a\nb/qemu-aarch64" }) |bad| try testing.expect(!binfmtInterpreter(bad));
+    var long: [128]u8 = @splat('x');
+    long[0] = '/';
+    try testing.expect(binfmtInterpreter(long[0..127]));
+    try testing.expect(!binfmtInterpreter(&long));
 }
 
 test "paths inside another share are dropped" {

@@ -22,7 +22,7 @@ For =--mode tcg=, a target of the other architecture:
 - A kernel that lets you create user and mount namespaces, 6.7 or later, unless the host already has a =qemu-aarch64= entry in =binfmt_misc=. Without the entry, the helper registers the emulator in a namespace of its own, which needs no root.
 - The EESSI compatibility layer of the target's architecture under =/cvmfs/software.eessi.io=.
 
-=EESSI_VERSION= names the EESSI version both modes check; it defaults to =2026.06=.
+=EESSI_VERSION= names the EESSI version both modes check; it defaults to =2026.06=, and takes letters, digits, =.=, =_= and =-= only.
 
 * Run a command as a Zen 4
 
