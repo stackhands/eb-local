@@ -638,7 +638,7 @@ Before COMMAND starts, the guest checks that the CPU vendor, EESSI archdetect, a
 |-----------------------------+---------------------------------------------------------------------------------------------------------------------------------|
 | =--mode kvm=, =--mode tcg=  | The kind of virtual CPU.                                                                                                        |
 | =--cpu-target TARGET=       | The target to present; =x86_64/amd/zen2=, =zen3=, =zen4=, =x86_64/intel/haswell=, =skylake_avx512=, =cascadelake=, =icelake=, =sapphirerapids=, =aarch64/neoverse_n1=, =neoverse_v1= or =a64fx=. |
-| =--memory MiB=              | Guest memory under =kvm=, at least 256; default 8192. =tcg= has none to set.                                                    |
+| =--memory MiB=              | Guest memory under =kvm=, at least 256 and at most the memory the host has; default 8192. =tcg= has none to set.                |
 | =--cpus N=                  | Guest CPUs under =kvm=; default the CPUs this process may run on.                                                               |
 | =--share DIR=               | Also mount DIR writable in the guest, under =kvm=. The working directory and the directories named by =HOME=, =TMPDIR=, =XDG_CACHE_HOME=, =WORKING_DIR=, =EASYBUILD_PREFIX=, =EASYBUILD_BUILDPATH=, =EASYBUILD_INSTALLPATH=, =EASYBUILD_SOURCEPATH=, =EASYBUILD_REPOSITORYPATH= and the =EESSI_*_INSTALL= variables are mounted writable already. |
 | =--share-ro DIR=            | Also mount DIR read-only in the guest, under =kvm=, for a directory on a file system other than =/= that COMMAND needs.          |
@@ -655,9 +655,14 @@ Exit status:
 | 125    | The VM or the emulation failed and COMMAND reported no status; the console log of a failed =kvm= run is kept and its path printed.                |
 | 126    | The guest refused: its CPU view does not name TARGET. COMMAND did not run, and stderr says which check failed.                                      |
 
+The job directory, which holds the guest's init, the job script and the virtiofsd sockets, is created with mode 0700 in =EB_LOCAL_VM_DIR=, =TMPDIR=, =/var/tmp= or =/tmp=.
+A candidate is skipped, with a line on stderr, when it or a directory above it belongs to a user other than the caller or root, or is writable by group or others without the sticky bit: QEMU and the guest reach the job directory by its path, and whoever can rename it chooses what the guest runs.
+The helper writes and reads the files in it through one descriptor, never follows a symbolic link there, and removes the directory afterwards only when its path still names the directory it created.
+
 A share path is refused with status 2 before QEMU starts.
 A relative path and an absolute path are checked the same way for =--share= and for =--share-ro=.
 The raw path is refused when it contains a newline or a null byte (NUL), before the root check and before =..= can remove that byte.
+Status 2 also answers an =EESSI_VERSION= that is not one directory name of letters, digits, =.=, =_= and =-=, an =EB_LOCAL_VM_CVMFS_REPOS= entry that is not one directory name under =/cvmfs=, a =--memory= above the host's =MemTotal=, and, under =tcg= on a host without a =binfmt_misc= entry, an emulator path that is not absolute, is longer than 127 bytes, or contains a colon or white space.
 =--share= and =--share-ro= print the same sentence for that refusal, =a share path contains a newline or a null byte (NUL)=, and the path is not in it.
 A raw path that contains a newline or a null byte (NUL) and would normalise to =/= is the newline or null byte (NUL) refusal.
 When the raw path has neither byte, the path is refused when the normalised path is =/= or =//=, or when a stat of that normalised path has the same device and inode as =/=.
