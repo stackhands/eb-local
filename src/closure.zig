@@ -1375,6 +1375,12 @@ const VerifiedArchive = struct {
     archive_sha256: []const u8,
     detected_format: []const u8,
     expect_verified: bool = false,
+    /// What the caller trusts that covers the whole archive file, and with it
+    /// the manifest: "expect" for `--expect` with the SHA-256 of the file,
+    /// "signature" for a signature of an allowed signer, "ledger" for a
+    /// ledger entry of that SHA-256 under a trusted key. Null when the only
+    /// match is on `closure_id`, which covers the payload entries alone.
+    manifest_bound_by: ?[]const u8 = null,
     sig_verified: bool = false,
     sig_trusted: bool = false,
     signer: ?[]const u8 = null,
@@ -1441,10 +1447,16 @@ fn verifyArchiveFile(
         return error.ClosureIdMismatch;
     }
 
-    // Verify optional --expect sha256:ID against either closure_id or archive_sha256.
+    // Verify optional --expect sha256:ID against either closure_id or
+    // archive_sha256. The SHA-256 of the file is asked first: it covers the
+    // manifest, which closure_id does not.
     var expect_verified = false;
+    var expect_archive = false;
     if (expect_hex) |exp| {
-        if (std.mem.eql(u8, exp, manifest.closure_id) or std.mem.eql(u8, exp, archive_sha)) {
+        if (std.mem.eql(u8, exp, archive_sha)) {
+            expect_verified = true;
+            expect_archive = true;
+        } else if (std.mem.eql(u8, exp, manifest.closure_id)) {
             expect_verified = true;
         } else {
             return error.ExpectDigestMismatch;
@@ -1492,6 +1504,7 @@ fn verifyArchiveFile(
 
     var ledger_verified = false;
     var ledger_trusted = false;
+    var ledger_on_archive = false;
     var ledger_tree_size: ?u64 = null;
     var ledger_root: ?[]const u8 = null;
     if (lp_path) |lpp| {
@@ -1501,6 +1514,7 @@ fn verifyArchiveFile(
             for (ledger_pks) |pk| {
                 if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha)) |v| {
                     matched_ledger = v;
+                    ledger_on_archive = true;
                     break;
                 } else |_| {}
                 if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id)) |v| {
@@ -1514,8 +1528,12 @@ fn verifyArchiveFile(
             // Self-verify using the public key embedded in the signed head.
             const pkt = std.json.parseFromSlice(closure_ledger.ProofPacket, a, lp_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidLedgerProof;
             const pk = closure_ledger.parsePublicKey(a, pkt.value.head.public_key) catch return error.InvalidLedgerProof;
-            matched_ledger = closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha) catch
-                (closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id) catch return error.InvalidLedgerProof);
+            if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha)) |v| {
+                matched_ledger = v;
+                ledger_on_archive = true;
+            } else |_| {
+                matched_ledger = closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id) catch return error.InvalidLedgerProof;
+            }
         }
         const v_opt = matched_ledger.?;
         ledger_verified = true;
@@ -1531,6 +1549,14 @@ fn verifyArchiveFile(
         .archive_sha256 = archive_sha,
         .detected_format = @tagName(detected),
         .expect_verified = expect_verified,
+        .manifest_bound_by = if (expect_archive)
+            "expect"
+        else if (sig_trusted)
+            "signature"
+        else if (ledger_trusted and ledger_on_archive)
+            "ledger"
+        else
+            null,
         .sig_verified = sig_verified,
         .sig_trusted = sig_trusted,
         .signer = signer,
@@ -1539,6 +1565,16 @@ fn verifyArchiveFile(
         .ledger_tree_size = ledger_tree_size,
         .ledger_root = ledger_root,
     };
+}
+
+/// Say so when an archive passed the trust gate on `closure_id` alone. That
+/// digest covers the payload entries; the manifest beside them (module
+/// names, the source prefix, the paths import asks for) can differ between
+/// two archives of one id, so the note names the digest that accepts this
+/// file and no other.
+fn noteUnboundManifest(action: []const u8, v: VerifiedArchive) void {
+    if (v.manifest_bound_by != null) return;
+    cli.err("eb-local: closure: note: {s}: the closure_id covers the payload entries, not the manifest; --expect sha256:{s} accepts this archive file only\n", .{ action, v.archive_sha256 });
 }
 
 fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) u8 {
@@ -1798,6 +1834,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             module_count: usize,
             entry_count: usize,
             expect_verified: bool,
+            manifest_bound_by: ?[]const u8,
             sig_verified: bool,
             signer: ?[]const u8,
             ledger_verified: bool,
@@ -1813,6 +1850,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             .module_count = res.manifest.modules.len,
             .entry_count = res.manifest.entries.len,
             .expect_verified = res.expect_verified,
+            .manifest_bound_by = res.manifest_bound_by,
             .sig_verified = res.sig_verified,
             .signer = res.signer,
             .ledger_verified = res.ledger_verified,
@@ -1820,7 +1858,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             .ledger_root = res.ledger_root,
         });
     } else {
-        const msg = std.fmt.allocPrint(rc.a, "OK: {s} closure_id={s} modules={d} entries={d} expect={s} sig={s} ledger={s}\n", .{
+        const msg = std.fmt.allocPrint(rc.a, "OK: {s} closure_id={s} modules={d} entries={d} expect={s} sig={s} ledger={s} manifest={s}\n", .{
             arch,
             res.manifest.closure_id[0..16],
             res.manifest.modules.len,
@@ -1828,6 +1866,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             if (res.expect_verified) "matched" else "none",
             if (res.sig_verified) (res.signer orelse "verified") else "unsigned",
             if (res.ledger_verified) "verified" else "none",
+            res.manifest_bound_by orelse "unbound",
         }) catch return oom();
         _ = sys.writeAll(1, msg) catch {};
     }
@@ -2097,6 +2136,7 @@ fn performImport(
         err("import: refusing unverified archive; pass --expect sha256:{s} or configure --allowed-signers / --ledger-pubkey", .{manifest.closure_id});
         return error.UnverifiedImport;
     }
+    noteUnboundManifest("import", verified);
 
     try checkDeltaRequirements(a, dest_prefix, manifest.delta_required);
 
@@ -2755,7 +2795,8 @@ fn cmdPromote(rc: RunCtx, args: []const []const u8) u8 {
         },
     };
 
-    const res = performImport(rc, tmp_tar, dst, true, mode, exp.closure_id, null, null, null, null, force, dry_run, no_elfcheck) catch |e| switch (e) {
+    // The SHA-256 of the file just written binds the manifest as well as the payload.
+    const res = performImport(rc, tmp_tar, dst, true, mode, exp.archive_sha256, null, null, null, null, force, dry_run, no_elfcheck) catch |e| switch (e) {
         error.UnverifiedImport, error.InvalidExpectDigest, error.MissingExternalDep, error.PrefixTooLongForRewrite, error.TargetExists, error.DeltaMissing => return status_refused,
         else => {
             err("promote: import into {s} failed ({s})", .{ dst, @errorName(e) });
@@ -3000,6 +3041,7 @@ fn cmdExec(rc: RunCtx, name: []const u8, args: []const []const u8) u8 {
         err("{s}: refusing unverified archive; pass --expect sha256:{s} or configure --allowed-signers / --ledger-pubkey", .{ name, verified.manifest.closure_id });
         return status_refused;
     }
+    noteUnboundManifest(name, verified);
 
     const tmp_parent = nonEmpty(rc.env.get("TMPDIR")) orelse "/tmp";
     const extract_dir = fsx.mkdtemp(rc.a, tmp_parent, "eb-local-closure-exec.") catch return status_failed;

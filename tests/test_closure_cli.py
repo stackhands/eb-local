@@ -1066,6 +1066,84 @@ class ClosureCliTests(unittest.TestCase):
         self.assertEqual(list(loose.iterdir()), [])
         self.assertEqual(self.staging_names(dst), [])
 
+    def bound_by(self, arc, *options):
+        """What `closure verify` reports as binding the manifest, from the
+        JSON document and from the text line, which must agree."""
+        js = self.run_eb(["closure", "verify", str(arc), *options, "--json"])
+        self.assertEqual(js.returncode, 0, js.stdout + js.stderr)
+        doc = json.loads(js.stdout.strip())
+        validate_schema_basic(doc, "closure-verify.schema.json")
+        text = self.run_eb(["closure", "verify", str(arc), *options])
+        self.assertEqual(text.returncode, 0, text.stdout + text.stderr)
+        self.assertTrue(text.stdout.rstrip().endswith(f" manifest={doc['manifest_bound_by'] or 'unbound'}"), text.stdout)
+        return doc["manifest_bound_by"]
+
+    def test_verify_and_import_say_whether_the_manifest_is_bound(self):
+        make_module(self.src_prefix, "BindMod", "1.0")
+        arc, cid = self.export_plain_tar("BindMod/1.0", "bindmod.tar")
+        sha = hashlib.sha256(arc.read_bytes()).hexdigest()
+        self.assertNotEqual(sha, cid)
+        self.assertIsNone(self.bound_by(arc))
+        self.assertIsNone(self.bound_by(arc, "--expect", f"sha256:{cid}"))
+        self.assertEqual(self.bound_by(arc, "--expect", f"sha256:{sha}"), "expect")
+
+        # An edit of the manifest keeps the closure_id and changes the digest of the file.
+        def move(m):
+            m["source_prefix"] = "/opt/another/prefix"
+
+        moved = self.edited_manifest(arc, "moved.tar", move)
+        self.assertIsNone(self.bound_by(moved, "--expect", f"sha256:{cid}"))
+        mismatch = self.run_eb(["closure", "verify", str(moved), "--expect", f"sha256:{sha}", "--json"])
+        self.assertEqual(mismatch.returncode, 1)
+        self.assertEqual(json.loads(mismatch.stdout.strip())["error_code"], "ExpectDigestMismatch")
+        dst = self.root / "dst"
+        dst.mkdir()
+        refused = self.run_eb(["closure", "import", str(moved), "--expect", f"sha256:{sha}"], prefix=dst)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("ExpectDigestMismatch", refused.stderr)
+        self.assertFalse((dst / "versions").exists())
+
+        # Import on the closure_id goes on, and says what that id leaves open.
+        note = f"note: import: the closure_id covers the payload entries, not the manifest; --expect sha256:{sha} accepts this archive file only"
+        by_id = self.run_eb(["closure", "import", str(arc), "--expect", f"sha256:{cid}"], prefix=dst)
+        self.assertEqual(by_id.returncode, 0, by_id.stdout + by_id.stderr)
+        self.assertIn(note, by_id.stderr)
+        dst2 = self.root / "dst2"
+        dst2.mkdir()
+        by_file = self.run_eb(["closure", "import", str(arc), "--expect", f"sha256:{sha}"], prefix=dst2)
+        self.assertEqual(by_file.returncode, 0, by_file.stdout + by_file.stderr)
+        self.assertNotIn("note:", by_file.stderr)
+        self.assertNotIn("covers the payload entries", by_file.stderr)
+
+        # promote expects the file it wrote itself.
+        proj = self.root / "proj"
+        proj.mkdir()
+        os.chmod(proj, 0o2770)
+        pro = self.run_eb(["closure", "promote", "BindMod/1.0", "--to", str(proj)])
+        self.assertEqual(pro.returncode, 0, pro.stdout + pro.stderr)
+        self.assertNotIn("covers the payload entries", pro.stderr)
+
+        # A signature of an allowed signer is over the file, manifest included.
+        key = self.root / "bind_ed25519"
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key), "-q"], check=True)
+        sgn = self.run_eb(["closure", "sign", str(arc), "--key", str(key)])
+        self.assertEqual(sgn.returncode, 0, sgn.stderr)
+        pub = (self.root / "bind_ed25519.pub").read_text().split()
+        allowed = self.root / "bind_allowed"
+        allowed.write_text(f"ci@site.example {pub[0]} {pub[1]}\n")
+        self.assertEqual(self.bound_by(arc, "--allowed-signers", str(allowed)), "signature")
+        # Without allowed signers the signature names no one the caller trusts.
+        self.assertIsNone(self.bound_by(arc))
+        dst3 = self.root / "dst3"
+        dst3.mkdir()
+        signed = self.run_eb(["closure", "import", str(arc), "--allowed-signers", str(allowed)], prefix=dst3)
+        self.assertEqual(signed.returncode, 0, signed.stdout + signed.stderr)
+        self.assertNotIn("covers the payload entries", signed.stderr)
+        # The signature does not verify over the edited copy.
+        shutil.copy(f"{arc}.sig", f"{moved}.sig")
+        bad = self.run_eb(["closure", "verify", str(moved), "--allowed-signers", str(allowed)])
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+
     def test_closure_exec_userns_when_available(self):
         probe = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True)
         if probe.returncode != 0:

@@ -19,6 +19,19 @@ Every closure archive is a deterministic PAX =tar= stream optionally compressed 
 * Trust gate and signatures
 
 Every =closure import= requires either =--expect sha256:ID= (matching =closure_id= or =archive_sha256=), a signature verified against =allowed_signers=, or an =eb-stack= RFC 9162 inclusion proof verified against =ledger_pubkeys=.
+
+The three do not cover the same bytes:
+
+| What the caller trusts | Covers |
+|------------------------+--------|
+| =--expect= with =closure_id= | The payload entries: path, kind, mode, size and SHA-256 of each. Not the manifest. |
+| =--expect= with the SHA-256 of the archive file | The whole file: manifest and payload. |
+| Signature of an allowed signer | The whole file: SSHSIG signs the bytes of the archive. |
+| Ledger proof under a trusted key | The whole file when the ledger entry is its SHA-256; the payload entries when the entry is the =closure_id=. |
+
+=closure_id= is computed as it always was, so an id published for an archive keeps verifying. It leaves the manifest open: =created_at=, =source_prefix=, the module names and trees, =external_deps= and =delta_required= may differ between two archives of one id. The path fields are held to a safe form whatever the caller trusts (see [[*Archive format][Archive format]]); the values themselves are bound only by a digest or a signature over the file. =--expect= asks the SHA-256 of the file first and the =closure_id= second.
+=closure verify= ends its line with =manifest=expect=, =manifest=signature= or =manifest=ledger= for the first thing in that order that covers the file, and with =manifest=unbound= when nothing does; =--json= carries the same as =manifest_bound_by=, null for unbound. A signature that verifies without =allowed_signers= names no signer the caller trusts and counts as unbound.
+=closure import=, =exec= and =view= go on when the trust gate passes on =closure_id= alone, and print a note on standard error that names the =--expect sha256:= value which accepts that archive file only. =closure promote= expects the SHA-256 of the archive it has just written.
 Re-importing the same =closure_id= into the same prefix is idempotent (all modules are skipped without writing).
 =closure verify --installed [CLOSURE_ID]= (or =closure verify= with no archive path) rechecks recorded imports on disk.
 

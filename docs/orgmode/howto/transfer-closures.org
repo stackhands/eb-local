@@ -76,6 +76,8 @@ eb-local --project /projects/dest/eessi closure import myapp-2.0.tar.zst \
     --allowed-signers /etc/eb-local/allowed_signers
 #+end_src
 
+For an unsigned archive, pass the SHA-256 of the file (=sha256sum myapp-2.0.tar.zst= on the exporting host, sent apart from the archive) as =--expect sha256:DIGEST=: it covers the manifest as well as the payload.
+The =closure_id= is accepted too, and covers the payload only; the import then prints a note that names the digest of the file.
 Running =closure import= a second time for the same =closure_id= skips all already-installed modules cleanly.
 Run =eb-local --project /projects/dest/eessi closure verify --installed= at any time to recheck imported modules and ELF binaries against their receipts.
 
