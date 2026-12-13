@@ -27,6 +27,7 @@ The title names the task.
    install-what-eessi-lacks
    use-eessi-without-cvmfs
    find-what-is-wrong
+   find-which-copy-a-program-loads
    refresh-the-module-cache
    set-module-defaults-and-aliases
    overlay-a-recipe

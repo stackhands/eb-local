@@ -17,8 +17,8 @@ eb-local [OPTION]... env [--strict] [--json]
 eb-local [OPTION]... dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
 eb-local [OPTION]... leave
 eb-local rpath-wrappers [--for FAMILY | --unwrapped]
-eb-local check [--static] [--recursive] [--quiet] [--json] FILE...
-eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--recursive] [--quiet] [--json]
+eb-local check [--static | --strict] [--recursive] [--quiet] [--json] FILE...
+eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static | --strict] [--recursive] [--quiet] [--json]
 eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--also-allow FILE] [--objdump PATH]
 eb-local [OPTION]... submit [--on NAME,...] [--print] <easyconfig> [eb options]
 eb-local [OPTION]... list [--json | --missing] [NAME[/VERSION]...]
@@ -117,12 +117,15 @@ directory you own.
                                        --unwrapped: only clang, clang++, flang,
                                        flang-new and ld.lld, where no wrapper comes
                                        first; dev adds them after a build environment
-  eb-local check [--static] [--recursive] [--quiet] [--json] FILE...
+  eb-local check [--static | --strict] [--recursive] [--quiet] [--json] FILE...
                                        whether a program or library built here runs here:
-                                       its architecture, loader, run paths and libraries;
+                                       its architecture, loader, run paths and libraries,
+                                       and which copy of a module each library comes from;
                                        --static fails a loader, a needed library or a run path;
+                                       --strict fails a library of a copy that module load
+                                       does not give;
                                        --recursive audits resolved DT_NEEDED libraries too
-  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static] [--recursive] [--quiet] [--json]
+  eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static | --strict] [--recursive] [--quiet] [--json]
                                        the same for every ELF file in those installations,
                                        the dev tree, or DIR; a file that is not ELF is skipped.
                                        --quiet prints a file only when it has a problem
@@ -354,13 +357,14 @@ After =eb=, every word goes to =eb= except =-h= and =--help=; after =eb --=, eve
 
 Each option that takes a value also takes it after an equals sign, as in =--profile=gpu=.
 An empty value is refused either way, with =OPTION needs a value=.
-=eb= applies =--profile=, =--project= and =--config= through the same configuration selection as =env=; =site=, =check= and =rpath-wrappers= take them and do not use them.
+=eb= applies =--profile=, =--project= and =--config= through the same configuration selection as =env=; =site= and =rpath-wrappers= take them and do not use them.
+=check= uses them only to find the selected prefix, when a library lies in a software directory or a run path names one; see [[*check][check]].
 
 The version line names the program, its version, the target and optimize mode of the build, the Zig version, and the commit given to =zig build= as =-Dcommit=, or =unknown=.
 Built with =zig build --release=safe -Dcommit=0123abc=, it prints:
 
 #+begin_example
-eb-local 3.14.2 (x86_64-linux-musl, safe, zig 0.17.1, 0123abc)
+eb-local 3.15.1 (x86_64-linux-musl, safe, zig 0.17.1, 0123abc)
 #+end_example
 
 Between =v3.6.0= and =v3.7.0= the command line adds the =closure= and =mirror= subcommands, =dev --static=, =check --static=, and =doctor --cvmfs=; no flag was removed or renamed.
@@ -734,6 +738,36 @@ A problem is a line of its own, after =problem:=, below the line it concerns:
 | =LIBRARY is found only through LD_LIBRARY_PATH=                                                                  | The same, but a directory in =LD_LIBRARY_PATH= holds it.                                    |
 | =LIBRARY comes from the host, not from EESSI=                                                                    | EESSI is loaded, and the library resolves outside it.                                       |
 
+Below the line of a library, =check= says which copy of a module the library comes from, when that is not the copy =module load= gives or when the library loads through a forwarder.
+A library whose directory is =.../software/NAME/VERSION= or lies below one belongs to the module =NAME/VERSION=; this covers a tree laid out as EESSI and a site tree with no CPU target in its path.
+The copies of the module are those =providers= lists for the layers this invocation knows: the selected prefix, the user and project installs and the site tree the shell names, and the base. A site tree with no CPU target in its path counts for every CPU target.
+A library with no line of this kind comes from the copy that is active, or from a directory that is no software directory.
+
+| Line                                                                                                              | When                                                                                         | Counts as |
+|-------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------+-----------|
+| =warning: LIBRARY: this file runs the LAYER copy of NAME/VERSION, DIR, while module load NAME/VERSION gives the LAYER copy, DIR= | The library resolves in a copy that a higher layer hides. The file runs; a fix made in the higher copy does not reach it. | A warning; a problem with =--strict=. |
+| =note: LIBRARY: this file names the LAYER copy of NAME/VERSION, DIR, and not the forwarder module load NAME/VERSION gives, DIR; it keeps this copy when the forwarder is switched= | The active copy is a forwarder that leads to the copy the file names by its own path. The same files load today. | Nothing. |
+| =note: LIBRARY loads through the forwarder LINK -> TARGET (KIND)=                                                  | The library resolves below a forwarder. =KIND= is =base=, =generation= or =other=, as in =providers=. | Nothing. |
+| =note: LIBRARY: NAME/VERSION moved; DIR is gone, and the LAYER copy is DIR=                                        | The library is not found, a run path entry =.../software/NAME/VERSION/lib*= is no directory, and another copy of the module holds the library under the same subdirectory. | Nothing more: the line above it is the problem. |
+| =note: LIBRARY: DIR is gone, and no layer this invocation knows has NAME/VERSION=                                   | The same, and no layer has the module.                                                       | Nothing more. |
+| =note: LIBRARY: the forwarder LINK leads to TARGET, which does not exist=                                          | The library is not found, and the run path entry lies below a forwarder whose target is gone. | Nothing more. |
+
+A line =fix:= follows when one command or one action repairs the finding:
+
+| Fix                                          | When                                                                                                    |
+|----------------------------------------------+---------------------------------------------------------------------------------------------------------|
+| =eb-local rebind NAME/VERSION=               | The active copy is a forwarder of the selected layer in front of the base copy the file names, and the file lies in an installed tree of that layer for the same CPU target: the tree =rebind= rewrites. |
+| =eb-local adopt NAME/VERSION=                | The directory that is gone is =software/NAME/VERSION= of the selected layer, nothing is there, and the base has the module for that CPU target: the link =adopt= makes is the path the file recorded. |
+| =build it again with NAME/VERSION loaded=    | Every other old copy, bypass or moved module. A program outside the installed trees, and any file that names a site tree, is built again. |
+
+Both commands are printed with =--project DIR= when =check= was given it, and with =--target TARGET= when the tree is not for the CPU target of the shell.
+=--strict= counts each =warning:= line as a problem, prints it after =problem:=, and exits 1 for it. It does not go with =--static=.
+The last line counts the warnings after the problems, as in =eb-local check: no problems, 1 warning(s)=, and is unchanged when there are none.
+
+=check= reads the configuration for these lines only, to find the selected prefix, at the first library that lies in a software directory or whose run path names one; a file with neither reads no configuration and lists no tree.
+A configuration that cannot be read stops =check= there, as it stops =providers=.
+=--prefix= reads no configuration at all: its findings come from the layers the shell names and the base, and the fix is then never =rebind= or =adopt=.
+
 =check= reads ELF32 and ELF64 files in either byte order.
 The search for a library named without a slash follows ld.so(8):
 
@@ -758,20 +792,25 @@ A file that is not ELF is skipped, and a symbolic link is not followed, so a lin
 =--module= may be repeated, and further =NAME/VERSION= words after it name more modules.
 Each must be installed. Every CPU target's installation is audited, and the module files are not: they are not ELF.
 =--dev= reads =EB_LOCAL_DEV_PREFIX= when it is set, and otherwise =<prefix>/dev/$EESSI_VERSION/$EESSI_SOFTWARE_SUBDIR=, with =$EESSI_ACCELERATOR_TARGET= appended when that is set.
-=--prefix= is any directory and does not read the site file.
+=--prefix= is any directory and does not read the site file or any other configuration.
 The three are alternatives to naming files, and to each other.
-=--quiet= prints a file only when it has a problem, and still ends with the summary line.
+=--quiet= prints a file only when it has a problem or a warning, with the =note:= and =fix:= lines that explain them, and still ends with the summary line.
+It leaves out a =note:= about a forwarder that changes nothing about what loads.
 With no ELF file in the tree, and without =--quiet=, =check= says =eb-local check: no ELF files= and then =eb-local check: no problems=.
 
 =--static= checks that a file has no program interpreter, no =DT_NEEDED= entry and no =DT_RPATH= or =DT_RUNPATH=.
 A static position-independent executable may keep the dynamic tags a relocation needs.
 A symbol such as =getaddrinfo=, and a =/cvmfs= string, is a warning.
 A file with no symbol table says the symbol check was not possible, and the check looks for =nsswitch.conf=, =gconv-modules= and =locale-archive= instead.
-=--json= prints one line of JSON with =schema_version= 1, =kind= =check=, =problem_count=, =unreadable=, =elf_count=, and a =files= array of =path=, =machine= and =problems=.
-With =--static=, each file also has =static= and =warnings=.
+=--json= prints one line of JSON with =schema_version= 1, =kind= =check=, =problem_count=, =unreadable=, =elf_count=, =warning_count=, and a =files= array of =path=, =machine=, =problems= and =findings=.
+Each finding has =library=, =kind= (=old-copy=, =bypass=, =forwarder=, =moved=, =gone= or =broken-forwarder=), =module=, =root= and =layer= (the software directory the run path names), =other_root= and =other_layer= (the copy =module load= gives, or the one that holds the library; null when there is none), =forwarder= (as in =providers=, or null), =fix= (the text after =fix:=, or null) and =text= (the sentence of the line).
+=warning_count= counts the =old-copy= findings; with =--strict= they are in =problems= and =problem_count= instead, and stay in =findings=.
+=warning_count= and =findings= are additions to schema version 1: every key a reader of the earlier output used is still there with the same meaning.
+With =--static=, each file has =static= and =warnings= in place of =findings=, and the report has no =warning_count=.
 The shape is in [[file:json/check.schema.json][check.schema.json]].
 
 It exits 0 when there are no problems, 1 when there are, and 2 when a named file cannot be read or is not ELF, or when a file in a tree cannot be read.
+A warning does not change the status; with =--strict= it is a problem.
 A file that is not ELF is not a failure of a tree audit.
 With =--json=, these codes are unchanged; only the summary on stdout is JSON.
 

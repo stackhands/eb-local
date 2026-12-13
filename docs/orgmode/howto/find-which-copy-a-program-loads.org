@@ -1,0 +1,94 @@
+#+title: Find which copy of a module a program loads
+
+Use this when a program that ran before stops with the loader's =cannot open shared object file= although =module load= works, or when a fixed copy of a module was announced and you want to know whether your program runs it.
+A module name can be installed in your prefix, in the site tree and in EESSI, and a program recorded one of those directories when it was built; [[file:../explanation/providers-consumers-shadows.org][Providers, consumers and shadows]] says why the two can disagree.
+
+* Before you start
+
+- The shell the program runs in, with EESSI and your modules loaded: =eval "$(eb-local env)"=.
+- The path of the program, or of the library that fails to load.
+
+The paths below are an example: a site tree under =/apps/site/2026=, the base under =/cvmfs/software.eessi.io=, and the module =GSL/2.8-GCC-15.2.0=.
+
+* Steps
+
+1. Check the program:
+
+   #+begin_src bash
+   eb-local check ./myprogram
+   #+end_src
+
+   Each library has a =needs= line with the file the loader takes.
+   A =warning:= or =note:= line below it is about the copy of the module that file belongs to, and a =fix:= line names what repairs it.
+   A library with no such line comes from the copy =module load= gives.
+
+2. A library that is not found, with a run path into a directory that is gone, means the module moved:
+
+   #+begin_example
+     needs    libgsl.so.28 => not found
+     problem: NEEDED library libgsl.so.28 cannot be resolved for /home/alice/myprogram
+     note: libgsl.so.28: GSL/2.8-GCC-15.2.0 moved; /apps/site/2026/software/GSL/2.8-GCC-15.2.0 is gone, and the base copy is /cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/GSL/2.8-GCC-15.2.0
+     fix: build it again with GSL/2.8-GCC-15.2.0 loaded
+   eb-local check: 1 problem(s)
+   #+end_example
+
+   The site removed its copy because EESSI ships the module. =module load= finds the EESSI one, so the module list looks right; the program still names the old directory.
+   Load the module and build the program again: the new build records the directory that exists.
+   When the directory that is gone was in your own prefix, the fix line is =eb-local adopt NAME/VERSION=: it makes that path a link to the base copy, and the program runs again without a build.
+   When the note says =no layer this invocation knows has NAME/VERSION=, no tree has the module: install it, or build the program against a version that exists.
+
+3. A library that resolves, with a =warning:= line, means the program runs a copy that another one hides:
+
+   #+begin_example
+     needs    libgsl.so.28 => /cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/GSL/2.8-GCC-15.2.0/lib/libgsl.so.28   [RPATH]
+     warning: libgsl.so.28: this file runs the base copy of GSL/2.8-GCC-15.2.0, /cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/GSL/2.8-GCC-15.2.0, while module load GSL/2.8-GCC-15.2.0 gives the site copy, /apps/site/2026/software/GSL/2.8-GCC-15.2.0
+     fix: build it again with GSL/2.8-GCC-15.2.0 loaded
+   eb-local check: no problems, 1 warning(s)
+   #+end_example
+
+   The site, or you, built a copy of a module EESSI has, for a fix. The program was built before that and keeps the EESSI library: it runs, exits 0, and does not have the fix.
+   =LD_LIBRARY_PATH= does not change this, because the loader reads the recorded run path first.
+   Build the program again with the module loaded.
+   The fix line is =eb-local rebind NAME/VERSION= when two things hold: the program is a module you installed in your prefix, and the copy =module load= gives is a forwarder there.
+   =rebind= rewrites the installed tree in place of a build.
+   [[file:reach-every-consumer-of-a-forwarded-module.org][Reach every consumer of a forwarded module]] has the steps.
+
+4. A =note:= line that starts with the library and =loads through the forwarder= needs nothing done: the program follows the link, and the line says where the link leads today.
+
+5. Check every file of a module you installed, or of a directory, and show only what has a finding:
+
+   #+begin_src bash
+   eb-local check --quiet --module myapp/1.0
+   eb-local check --quiet --prefix ~/src/myapp/build
+   #+end_src
+
+   =--prefix= reads no configuration, so its fix line is never =rebind= or =adopt=.
+
+6. In a job script, make a library of a hidden copy stop the job before the program starts:
+
+   #+begin_src bash
+   eb-local check --quiet --strict ./myprogram || exit 1
+   #+end_src
+
+   Without =--strict= a warning leaves the exit status at 0.
+
+* Check that it worked
+
+After the rebuild, =adopt= or =rebind=, the same command prints no =warning:= and no =problem:= line and ends with:
+
+#+begin_example
+eb-local check: no problems
+#+end_example
+
+* Limits
+
+- =check= compares against the layers this invocation knows: the selected prefix, the install variables and the site tree your shell names, and the base. A copy in a prefix it does not know is not listed; =eb-local providers NAME/VERSION --prefix DIR= shows more.
+- It reads the file, not a running process. A plugin or a Python extension loaded later gets whichever copy the process mapped first; =grep libNAME /proc/PID/maps= shows what a running process has.
+- It follows the libraries the file names directly. =--recursive= follows theirs too, and reports each library file once.
+
+* Related
+
+- [[file:../reference/cli.org][The eb-local command]]: =check=, =providers=, =rebind= and =adopt=
+- [[file:see-what-binds-to-a-module.org][See what binds to a module before you remove or replace it]]
+- [[file:take-a-base-module-over.org][Take a base module over for a fix and give it back]]
+- [[file:find-what-is-wrong.org][Find what is wrong with a build or a module]]

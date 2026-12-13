@@ -80,6 +80,7 @@ intersphinx_timeout = 30
 html_theme = "shibuya"
 html_title = "eb-local"
 html_baseurl = "https://stackhands.github.io/eb-local/"
+templates_path = ["_templates"]
 html_static_path = ["_static"]
 html_css_files = ["stackhands.css"]
 _logos = {
