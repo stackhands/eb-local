@@ -751,6 +751,399 @@ class ClosureCliTests(unittest.TestCase):
         imp = self.run_eb(["closure", "import", str(bad), "--expect", f"sha256:{closure_id}"], prefix=dst)
         self.assertNotEqual(imp.returncode, 0, imp.stdout + imp.stderr)
 
+    def edited_manifest(self, arc, name, edit):
+        """A copy of the plain tar `arc` whose manifest `edit` has changed.
+
+        The manifest is entry 0 under a ustar header: the copy carries the
+        new size and header checksum and leaves every payload entry alone.
+        """
+        raw = arc.read_bytes()
+        header = bytearray(raw[:512])
+        self.assertEqual(header[:21], b"closure-manifest.json")
+        size = int(header[124:135], 8)
+        manifest = json.loads(raw[512:512 + size])
+        edit(manifest)
+        body = (json.dumps(manifest, indent=2) + "\n").encode()
+        header[124:136] = b"%011o\0" % len(body)
+        header[148:156] = b" " * 8
+        header[148:156] = b"%06o\0 " % sum(header)
+        rest = raw[512 + (size + 511) // 512 * 512:]
+        out = self.root / name
+        out.write_bytes(bytes(header) + body + b"\0" * (-len(body) % 512) + rest)
+        return out
+
+    def export_plain_tar(self, module, name):
+        arc = self.root / name
+        exp = self.run_eb(["closure", "export", module, "-o", str(arc), "--format", "tar", "--json"])
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        return arc, json.loads(exp.stdout.strip())["closure_id"]
+
+    def test_an_unedited_copy_of_the_manifest_still_verifies(self):
+        # The control for the tests below: what they refuse is the edit, not the rewrite.
+        make_module(self.src_prefix, "PathMod", "1.0")
+        arc, cid = self.export_plain_tar("PathMod/1.0", "pathmod.tar")
+        same = self.edited_manifest(arc, "same.tar", lambda m: None)
+        ver = self.run_eb(["closure", "verify", str(same), "--expect", f"sha256:{cid}"])
+        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+        dst = self.root / "dst"
+        dst.mkdir()
+        imp = self.run_eb(["closure", "import", str(same), "--expect", f"sha256:{cid}", "--json"], prefix=dst)
+        self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+        self.assertEqual(json.loads(imp.stdout.strip())["imported"], ["PathMod/1.0"])
+        self.assertTrue((dst / "versions" / EESSI_VER / "software" / "linux" / TARGET / "modules/all/PathMod/1.0.lua").is_file())
+
+    def test_a_manifest_path_field_that_leaves_the_prefix_is_refused_by_every_reader(self):
+        make_module(self.src_prefix, "PathMod", "1.0")
+        arc, cid = self.export_plain_tar("PathMod/1.0", "pathmod.tar")
+        outside = self.root / "outside"
+        expect = ["--expect", f"sha256:{cid}"]
+
+        def module_field(key, value):
+            def edit(m):
+                m["modules"][0][key] = value
+            return edit
+
+        def top_field(key, value):
+            def edit(m):
+                m[key] = value
+            return edit
+
+        def tree_root(m):
+            m["trees"][0]["rel_root"] = "versions/../../outside"
+
+        def delta(m):
+            m["delta_required"] = [{
+                "eessi_version": EESSI_VER, "target": TARGET, "module": "PathMod/../../x",
+                "tree_sha256": "0" * 64, "rel_tree": "",
+            }]
+
+        def external(m):
+            m["external_deps"] = [{"module": "PathMod/1.0", "file": "bin/x", "path": "relative/lib"}]
+
+        cases = [
+            ("modules[0].name", module_field("name", "../../../../../outside")),
+            ("modules[0].name", module_field("name", "-PathMod")),
+            ("modules[0].name", module_field("name", "Path/Mod")),
+            ("modules[0].version", module_field("version", "..")),
+            ("modules[0].version", module_field("version", ".1.0")),
+            ("modules[0].rel_tree", module_field("rel_tree", str(outside))),
+            ("modules[0].rel_tree", module_field("rel_tree", "versions/./x")),
+            ("modules[0].id", module_field("id", "Other/1.0")),
+            ("trees[0].rel_root", tree_root),
+            ("source_prefix", top_field("source_prefix", "relative/prefix")),
+            ("source_prefix", top_field("source_prefix", "/")),
+            ("source_prefix", top_field("source_prefix", str(self.src_prefix) + "/../x")),
+            ("easystack_path", top_field("easystack_path", "../easystack.yml")),
+            ("delta_required[0].module", delta),
+            ("external_deps[0].path", external),
+        ]
+        for number, (field, edit) in enumerate(cases):
+            with self.subTest(field=field, number=number):
+                bad = self.edited_manifest(arc, f"bad{number}.tar", edit)
+                dst = self.root / f"dst{number}"
+                dst.mkdir()
+                runs = {
+                    "verify": self.run_eb(["closure", "verify", str(bad), *expect]),
+                    "import": self.run_eb(["closure", "import", str(bad), *expect], prefix=dst),
+                    "import --dry-run": self.run_eb(["closure", "import", str(bad), *expect, "--dry-run"], prefix=dst),
+                    "exec": self.run_eb(["closure", "exec", *expect, str(bad), "--", "/bin/true"]),
+                    "view": self.run_eb(["closure", "view", *expect, str(bad), "--", "/bin/true"]),
+                }
+                for action, run in runs.items():
+                    self.assertEqual(run.returncode, 1, f"{action}: {run.stdout}{run.stderr}")
+                    self.assertIn(f"eb-local: closure: manifest field {field} must be ", run.stderr, action)
+                    self.assertIn("UnsafeManifestField", run.stderr, action)
+                self.assertFalse((dst / "versions").exists())
+                self.assertFalse((dst / ".eb-local").exists())
+                js = self.run_eb(["closure", "verify", str(bad), "--json"])
+                self.assertEqual(js.returncode, 1, js.stdout + js.stderr)
+                self.assertEqual(json.loads(js.stdout.strip())["error_code"], "UnsafeManifestField")
+        self.assertFalse(outside.exists())
+
+    def test_export_and_promote_refuse_a_module_name_no_reader_accepts(self):
+        make_module(self.src_prefix, "-dash", "1.0")
+        arc = self.root / "dash.tar"
+        exp = self.run_eb(["closure", "export", "-o", str(arc), "--format", "tar"])
+        self.assertEqual(exp.returncode, 1, exp.stdout + exp.stderr)
+        self.assertIn("eb-local: closure: export: manifest field modules[0].name must be ", exp.stderr)
+        self.assertFalse(arc.exists())
+        proj = self.root / "proj"
+        proj.mkdir()
+        os.chmod(proj, 0o2770)
+        pro = self.run_eb(["closure", "promote", "--to", str(proj)])
+        self.assertEqual(pro.returncode, 1, pro.stdout + pro.stderr)
+        self.assertIn("manifest field modules[0].name must be ", pro.stderr)
+        self.assertIn("UnsafeManifestField", pro.stderr)
+        self.assertFalse((proj / "versions").exists())
+        self.assertFalse((proj / ".eb-local").exists())
+
+    def test_verify_installed_refuses_a_receipt_that_names_a_path_outside_the_prefix(self):
+        make_module(self.src_prefix, "RecMod", "1.0")
+        arc, cid = self.export_plain_tar("RecMod/1.0", "recmod.tar")
+        dst = self.root / "dst"
+        dst.mkdir()
+        imp = self.run_eb(["closure", "import", str(arc), "--expect", f"sha256:{cid}"], prefix=dst)
+        self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+        ok = self.run_eb(["closure", "verify", "--installed"], prefix=dst)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        receipt = dst / ".eb-local" / "closures" / f"{cid}.json"
+        doc = json.loads(receipt.read_text())
+        doc["trees"][0]["rel_root"] = "../outside"
+        receipt.write_text(json.dumps(doc) + "\n")
+        bad = self.run_eb(["closure", "verify", "--installed"], prefix=dst)
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn(f"/.eb-local/closures/{cid}.json names a tree or module", bad.stderr)
+        js = self.run_eb(["closure", "verify", "--installed", "--json"], prefix=dst)
+        self.assertEqual(json.loads(js.stdout.strip())["error_code"], "UnsafeReceiptField")
+
+    def with_symlink_member(self, arc, name, path, target):
+        """A copy of the plain tar `arc` in which the member `path` is a
+        symbolic link to `target`, with the manifest row and the closure_id
+        such an archive has; returns the copy and that id."""
+        raw = arc.read_bytes()
+        with tarfile.open(arc) as tf:
+            member = tf.getmember(path)
+        end = member.offset_data + (member.size + 511) // 512 * 512
+        link = tarfile.TarInfo(path)
+        link.type = tarfile.SYMTYPE
+        link.linkname = target
+        link.mode = 0o777
+        staged = self.root / f"{name}.members"
+        staged.write_bytes(raw[:member.offset] + link.tobuf(tarfile.PAX_FORMAT) + raw[end:])
+        ids = []
+
+        def edit(m):
+            row = next(e for e in m["entries"] if e["path"] == path)
+            row.update(kind="symlink", mode=0o777, size=0, linkname=target, prefix_offsets=[],
+                       sha256=hashlib.sha256(target.encode()).hexdigest())
+            h = hashlib.sha256(b"eb-local-closure-v1\n")
+            for e in m["entries"]:
+                line = f"{e['kind']}\t{e['mode']:o}\t{e['size']}\t{e['path']}\t{e['sha256']}"
+                if e.get("linkname"):
+                    line += "\t" + e["linkname"]
+                h.update(line.encode() + b"\n")
+            m["closure_id"] = h.hexdigest()
+            ids.append(m["closure_id"])
+
+        return self.edited_manifest(staged, name, edit), ids[0]
+
+    def test_import_copies_no_file_through_a_module_file_that_is_a_symlink(self):
+        make_module(self.src_prefix, "LinkMod", "1.0")
+        arc, cid = self.export_plain_tar("LinkMod/1.0", "linkmod.tar")
+        secret = self.root / "id_private"
+        secret.write_text("PRIVATE KEY\n")
+        secret.chmod(0o600)
+        rel_tree = f"versions/{EESSI_VER}/software/linux/{TARGET}"
+        mf = f"{rel_tree}/modules/all/LinkMod/1.0.lua"
+        bad, bad_id = self.with_symlink_member(arc, "linked.tar", mf, str(secret))
+        self.assertNotEqual(bad_id, cid)
+        # The archive is consistent with its own manifest: only import objects.
+        ver = self.run_eb(["closure", "verify", str(bad), "--expect", f"sha256:{bad_id}"])
+        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+        for extra in ([], ["--dry-run"], ["--mode", "rewrite"]):
+            dst = self.root / ("dst" + "".join(extra).replace("-", ""))
+            dst.mkdir()
+            imp = self.run_eb(["closure", "import", str(bad), "--expect", f"sha256:{bad_id}", *extra], prefix=dst)
+            self.assertEqual(imp.returncode, 1, imp.stdout + imp.stderr)
+            self.assertIn(f"import: the module file {mf} of LinkMod/1.0 is not a regular file in the archive", imp.stderr)
+            self.assertIn("ModuleFileNotRegular", imp.stderr)
+            self.assertFalse((dst / mf).exists())
+            self.assertFalse((dst / rel_tree).exists())
+            self.assertFalse((dst / ".eb-local").exists())
+
+    def test_import_refuses_an_installation_that_is_a_symlink(self):
+        make_module(self.src_prefix, "LinkTree", "1.0")
+        arc, _ = self.export_plain_tar("LinkTree/1.0", "linktree.tar")
+        outside = self.root / "outside"
+        outside.mkdir()
+        rel_tree = f"versions/{EESSI_VER}/software/linux/{TARGET}"
+        sw = f"{rel_tree}/software/LinkTree/1.0"
+        bad, bad_id = self.with_symlink_member(arc, "linkedtree.tar", sw, str(outside))
+        dst = self.root / "dst"
+        dst.mkdir()
+        imp = self.run_eb(["closure", "import", str(bad), "--expect", f"sha256:{bad_id}"], prefix=dst)
+        self.assertEqual(imp.returncode, 1, imp.stdout + imp.stderr)
+        self.assertIn(f"import: the installation {sw} of LinkTree/1.0 is not a directory in the archive", imp.stderr)
+        self.assertFalse((dst / rel_tree).exists())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def staging_names(self, prefix):
+        return sorted(p.name for p in (prefix / ".eb-local").iterdir() if p.name.startswith("staging"))
+
+    def test_import_stages_in_a_directory_only_the_caller_writes(self):
+        make_module(self.src_prefix, "StageMod", "1.0")
+        arc, cid = self.export_plain_tar("StageMod/1.0", "stagemod.tar")
+        expect = ["--expect", f"sha256:{cid}"]
+        mf = Path("versions") / EESSI_VER / "software" / "linux" / TARGET / "modules/all/StageMod/1.0.lua"
+
+        # A new prefix gets a staging directory of mode 0700, empty afterwards.
+        fresh = self.root / "fresh"
+        fresh.mkdir()
+        imp = self.run_eb(["closure", "import", str(arc), *expect], prefix=fresh)
+        self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+        staging = fresh / ".eb-local" / "staging"
+        self.assertEqual(stat.S_IMODE(staging.stat().st_mode) & 0o077, 0)
+        self.assertEqual(list(staging.iterdir()), [])
+        self.assertEqual(self.staging_names(fresh), ["staging"])
+        self.assertTrue((fresh / mf).is_file())
+
+        # A staging directory the group writes is left as it is and not used.
+        shared = self.root / "shared"
+        (shared / ".eb-local" / "staging").mkdir(parents=True)
+        (shared / ".eb-local" / "staging").chmod(0o2775)
+        imp = self.run_eb(["closure", "import", str(arc), *expect], prefix=shared)
+        self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+        self.assertEqual(stat.S_IMODE((shared / ".eb-local" / "staging").stat().st_mode), 0o2775)
+        self.assertEqual(list((shared / ".eb-local" / "staging").iterdir()), [])
+        self.assertEqual(self.staging_names(shared), ["staging"])
+        self.assertTrue((shared / mf).is_file())
+
+        # A staging name that is a link to another directory is not followed.
+        linked = self.root / "linked"
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (linked / ".eb-local").mkdir(parents=True)
+        (linked / ".eb-local" / "staging").symlink_to(elsewhere)
+        imp = self.run_eb(["closure", "import", str(arc), *expect], prefix=linked)
+        self.assertEqual(imp.returncode, 0, imp.stdout + imp.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertTrue((linked / ".eb-local" / "staging").is_symlink())
+        self.assertEqual(self.staging_names(linked), ["staging"])
+        self.assertTrue((linked / mf).is_file())
+
+        # promote stages the same way in the project directory.
+        proj = self.root / "proj"
+        proj.mkdir()
+        os.chmod(proj, 0o2770)
+        pro = self.run_eb(["closure", "promote", "StageMod/1.0", "--to", str(proj)])
+        self.assertEqual(pro.returncode, 0, pro.stdout + pro.stderr)
+        self.assertEqual(stat.S_IMODE((proj / ".eb-local" / "staging").stat().st_mode) & 0o077, 0)
+        self.assertEqual(list((proj / ".eb-local" / "staging").iterdir()), [])
+        self.assertTrue((proj / mf).is_file())
+
+    def test_a_rebuild_stages_where_nobody_else_can_rename_the_recipe(self):
+        make_module(self.src_prefix, "RebuildMod", "1.0")
+        arc, cid = self.export_plain_tar("RebuildMod/1.0", "rebuildmod.tar")
+        bindir = self.root / "ebbin"
+        bindir.mkdir()
+        log = self.root / "eb-args.json"
+        eb = bindir / "eb"
+        eb.write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            args = sys.argv[1:]
+            paths = [a.split("=", 1)[1] if a.startswith("--") and "=" in a else a for a in args if a != "--force"]
+            json.dump({{"args": args, "present": [os.path.exists(p) for p in paths[:1]]}}, open({str(log)!r}, "w"))
+        """))
+        eb.chmod(0o755)
+        path = f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+        command = ["closure", "import", str(arc), "--expect", f"sha256:{cid}", "--mode", "rebuild"]
+
+        # A temporary directory others can write, without the sticky bit, is refused.
+        loose = self.root / "loose-tmp"
+        loose.mkdir()
+        loose.chmod(0o777)
+        dst = self.root / "dst"
+        dst.mkdir()
+        bad = self.run_eb(command, prefix=dst, extra_env={"PATH": path, "TMPDIR": str(loose)})
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn(f"import --mode rebuild: {loose} is writable by others and not sticky", bad.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual(list(loose.iterdir()), [])
+
+        # A sticky one, as /tmp is, holds the stage directory; nothing is staged under the prefix.
+        loose.chmod(0o1777)
+        run = self.run_eb(command, prefix=dst, extra_env={"PATH": path, "TMPDIR": str(loose)})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        seen = json.loads(log.read_text())
+        self.assertEqual(seen["present"], [True])
+        staged = [a for a in seen["args"] if str(loose) in a]
+        self.assertGreaterEqual(len(staged), 2, seen["args"])
+        for arg in seen["args"]:
+            if "sourcepath" in arg or arg.endswith(".eb") or "easystack" in arg:
+                self.assertIn(f"{loose}/eb-local-import.", arg)
+            self.assertNotIn("/.eb-local/", arg)
+        self.assertEqual(list(loose.iterdir()), [])
+        self.assertEqual(self.staging_names(dst), [])
+
+    def bound_by(self, arc, *options):
+        """What `closure verify` reports as binding the manifest, from the
+        JSON document and from the text line, which must agree."""
+        js = self.run_eb(["closure", "verify", str(arc), *options, "--json"])
+        self.assertEqual(js.returncode, 0, js.stdout + js.stderr)
+        doc = json.loads(js.stdout.strip())
+        validate_schema_basic(doc, "closure-verify.schema.json")
+        text = self.run_eb(["closure", "verify", str(arc), *options])
+        self.assertEqual(text.returncode, 0, text.stdout + text.stderr)
+        self.assertTrue(text.stdout.rstrip().endswith(f" manifest={doc['manifest_bound_by'] or 'unbound'}"), text.stdout)
+        return doc["manifest_bound_by"]
+
+    def test_verify_and_import_say_whether_the_manifest_is_bound(self):
+        make_module(self.src_prefix, "BindMod", "1.0")
+        arc, cid = self.export_plain_tar("BindMod/1.0", "bindmod.tar")
+        sha = hashlib.sha256(arc.read_bytes()).hexdigest()
+        self.assertNotEqual(sha, cid)
+        self.assertIsNone(self.bound_by(arc))
+        self.assertIsNone(self.bound_by(arc, "--expect", f"sha256:{cid}"))
+        self.assertEqual(self.bound_by(arc, "--expect", f"sha256:{sha}"), "expect")
+
+        # An edit of the manifest keeps the closure_id and changes the digest of the file.
+        def move(m):
+            m["source_prefix"] = "/opt/another/prefix"
+
+        moved = self.edited_manifest(arc, "moved.tar", move)
+        self.assertIsNone(self.bound_by(moved, "--expect", f"sha256:{cid}"))
+        mismatch = self.run_eb(["closure", "verify", str(moved), "--expect", f"sha256:{sha}", "--json"])
+        self.assertEqual(mismatch.returncode, 1)
+        self.assertEqual(json.loads(mismatch.stdout.strip())["error_code"], "ExpectDigestMismatch")
+        dst = self.root / "dst"
+        dst.mkdir()
+        refused = self.run_eb(["closure", "import", str(moved), "--expect", f"sha256:{sha}"], prefix=dst)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("ExpectDigestMismatch", refused.stderr)
+        self.assertFalse((dst / "versions").exists())
+
+        # Import on the closure_id goes on, and says what that id leaves open.
+        note = f"note: import: the closure_id covers the payload entries, not the manifest; --expect sha256:{sha} accepts this archive file only"
+        by_id = self.run_eb(["closure", "import", str(arc), "--expect", f"sha256:{cid}"], prefix=dst)
+        self.assertEqual(by_id.returncode, 0, by_id.stdout + by_id.stderr)
+        self.assertIn(note, by_id.stderr)
+        dst2 = self.root / "dst2"
+        dst2.mkdir()
+        by_file = self.run_eb(["closure", "import", str(arc), "--expect", f"sha256:{sha}"], prefix=dst2)
+        self.assertEqual(by_file.returncode, 0, by_file.stdout + by_file.stderr)
+        self.assertNotIn("note:", by_file.stderr)
+        self.assertNotIn("covers the payload entries", by_file.stderr)
+
+        # promote expects the file it wrote itself.
+        proj = self.root / "proj"
+        proj.mkdir()
+        os.chmod(proj, 0o2770)
+        pro = self.run_eb(["closure", "promote", "BindMod/1.0", "--to", str(proj)])
+        self.assertEqual(pro.returncode, 0, pro.stdout + pro.stderr)
+        self.assertNotIn("covers the payload entries", pro.stderr)
+
+        # A signature of an allowed signer is over the file, manifest included.
+        key = self.root / "bind_ed25519"
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key), "-q"], check=True)
+        sgn = self.run_eb(["closure", "sign", str(arc), "--key", str(key)])
+        self.assertEqual(sgn.returncode, 0, sgn.stderr)
+        pub = (self.root / "bind_ed25519.pub").read_text().split()
+        allowed = self.root / "bind_allowed"
+        allowed.write_text(f"ci@site.example {pub[0]} {pub[1]}\n")
+        self.assertEqual(self.bound_by(arc, "--allowed-signers", str(allowed)), "signature")
+        # Without allowed signers the signature names no one the caller trusts.
+        self.assertIsNone(self.bound_by(arc))
+        dst3 = self.root / "dst3"
+        dst3.mkdir()
+        signed = self.run_eb(["closure", "import", str(arc), "--allowed-signers", str(allowed)], prefix=dst3)
+        self.assertEqual(signed.returncode, 0, signed.stdout + signed.stderr)
+        self.assertNotIn("covers the payload entries", signed.stderr)
+        # The signature does not verify over the edited copy.
+        shutil.copy(f"{arc}.sig", f"{moved}.sig")
+        bad = self.run_eb(["closure", "verify", str(moved), "--allowed-signers", str(allowed)])
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+
     def test_closure_exec_userns_when_available(self):
         probe = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True)
         if probe.returncode != 0:

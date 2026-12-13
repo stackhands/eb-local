@@ -518,6 +518,110 @@ fn computeClosureId(entries: []const ManifestEntry) [64]u8 {
     return std.fmt.bytesToHex(out, .lower);
 }
 
+/// The manifest or receipt field a path check refused, and the rule it broke.
+const BadField = struct {
+    name: []const u8 = "",
+    rule: []const u8 = "",
+};
+
+const rule_rel = "must be a relative path with no empty, '.' or '..' component";
+const rule_component = "must be one path component that starts with neither '.' nor '-'";
+const rule_abs = "must be an absolute, normalised path below '/'";
+const rule_abs_any = "must be an absolute path";
+const rule_id = "must be NAME/VERSION of the same entry";
+
+/// True for a relative path that stays below the directory it is joined to:
+/// not empty, not absolute, no empty, `.` or `..` component, no trailing
+/// slash and no control character.
+fn safeRelPath(p: []const u8) bool {
+    closure_tar.validateArchivePath(p) catch return false;
+    return true;
+}
+
+/// True for one path component a module name or version may be. `closure
+/// plan` lists no name and no version that starts with a dot, so a leading
+/// dot is refused with `.` and `..`; a leading dash is refused because the
+/// value is also passed to programs as part of an argument.
+fn safeComponent(s: []const u8) bool {
+    if (s.len == 0 or s[0] == '.' or s[0] == '-') return false;
+    for (s) |c| {
+        if (c == '/' or c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// True for an absolute path in normal form that is not `/` itself.
+fn safeAbsPath(p: []const u8) bool {
+    if (p.len < 2 or p[0] != '/') return false;
+    return safeRelPath(p[1..]);
+}
+
+fn badField(a: Allocator, bad: *BadField, rule: []const u8, comptime fmt: []const u8, args: anytype) error{ OutOfMemory, UnsafeManifestField } {
+    bad.* = .{ .name = std.fmt.allocPrint(a, fmt, args) catch return error.OutOfMemory, .rule = rule };
+    return error.UnsafeManifestField;
+}
+
+/// Check a `NAME/VERSION` module id: two safe components around one slash.
+fn safeModuleId(id: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, id, '/') orelse return false;
+    return safeComponent(id[0..slash]) and safeComponent(id[slash + 1 ..]);
+}
+
+/// Check every manifest field that a command joins into a filesystem path.
+/// `closure_id` covers the payload entries only, so these fields are not
+/// bound by `--expect sha256:CLOSURE_ID` and are held to a form that cannot
+/// leave the directory they are joined to. On refusal `bad` names the field.
+fn checkManifestPaths(a: Allocator, m: Manifest, bad: *BadField) error{ OutOfMemory, UnsafeManifestField }!void {
+    if (!safeAbsPath(m.source_prefix)) return badField(a, bad, rule_abs, "source_prefix", .{});
+    if (m.easystack_path) |es| {
+        if (!safeRelPath(es)) return badField(a, bad, rule_rel, "easystack_path", .{});
+    }
+    for (m.trees, 0..) |t, i| {
+        if (!safeRelPath(t.rel_root)) return badField(a, bad, rule_rel, "trees[{d}].rel_root", .{i});
+    }
+    for (m.modules, 0..) |mod, i| {
+        if (!safeComponent(mod.name)) return badField(a, bad, rule_component, "modules[{d}].name", .{i});
+        if (!safeComponent(mod.version)) return badField(a, bad, rule_component, "modules[{d}].version", .{i});
+        if (!safeRelPath(mod.rel_tree)) return badField(a, bad, rule_rel, "modules[{d}].rel_tree", .{i});
+        const id_ok = mod.id.len == mod.name.len + 1 + mod.version.len and
+            std.mem.startsWith(u8, mod.id, mod.name) and
+            mod.id[mod.name.len] == '/' and
+            std.mem.endsWith(u8, mod.id, mod.version);
+        if (!id_ok) return badField(a, bad, rule_id, "modules[{d}].id", .{i});
+    }
+    for (m.delta_required, 0..) |req, i| {
+        if (!safeModuleId(req.module)) return badField(a, bad, rule_id, "delta_required[{d}].module", .{i});
+        if (req.rel_tree.len > 0) {
+            if (!safeRelPath(req.rel_tree)) return badField(a, bad, rule_rel, "delta_required[{d}].rel_tree", .{i});
+        } else {
+            if (!safeComponent(req.eessi_version)) return badField(a, bad, rule_component, "delta_required[{d}].eessi_version", .{i});
+            if (!safeRelPath(req.target)) return badField(a, bad, rule_rel, "delta_required[{d}].target", .{i});
+        }
+    }
+    for (m.external_deps, 0..) |ext, i| {
+        // A run path entry is recorded as the ELF file spells it, so it is
+        // held to being absolute, not to a normal form; import only asks
+        // whether it exists.
+        var ext_ok = ext.path.len > 0 and ext.path[0] == '/';
+        for (ext.path) |c| {
+            if (c < 0x20 or c == 0x7f) ext_ok = false;
+        }
+        if (!ext_ok) return badField(a, bad, rule_abs_any, "external_deps[{d}].path", .{i});
+    }
+}
+
+/// True when every field of a receipt that `closure verify --installed`
+/// joins into a path has the form `checkManifestPaths` asks of a manifest.
+fn receiptPathsSafe(rec: Receipt) bool {
+    for (rec.trees) |t| {
+        if (!safeRelPath(t.rel_root)) return false;
+    }
+    for (rec.modules) |id| {
+        if (!safeModuleId(id)) return false;
+    }
+    return true;
+}
+
 fn entryKindStr(k: closure_tar.Kind) []const u8 {
     return switch (k) {
         .file => "file",
@@ -1073,6 +1177,12 @@ fn performExport(
         .sources = included_sources.items,
         .entries = m_entries.items,
     };
+    // An archive every reader would refuse is not written.
+    var bad_field: BadField = .{};
+    checkManifestPaths(a, manifest, &bad_field) catch |e| {
+        if (e == error.UnsafeManifestField) err("export: manifest field {s} {s}", .{ bad_field.name, bad_field.rule });
+        return e;
+    };
 
     var m_buf: std.Io.Writer.Allocating = .init(a);
     try std.json.Stringify.value(manifest, .{ .whitespace = .indent_2 }, &m_buf.writer);
@@ -1265,6 +1375,12 @@ const VerifiedArchive = struct {
     archive_sha256: []const u8,
     detected_format: []const u8,
     expect_verified: bool = false,
+    /// What the caller trusts that covers the whole archive file, and with it
+    /// the manifest: "expect" for `--expect` with the SHA-256 of the file,
+    /// "signature" for a signature of an allowed signer, "ledger" for a
+    /// ledger entry of that SHA-256 under a trusted key. Null when the only
+    /// match is on `closure_id`, which covers the payload entries alone.
+    manifest_bound_by: ?[]const u8 = null,
     sig_verified: bool = false,
     sig_trusted: bool = false,
     signer: ?[]const u8 = null,
@@ -1306,6 +1422,12 @@ fn verifyArchiveFile(
     if (manifest.schema_version != 1 or !std.mem.eql(u8, manifest.kind, "eb-local-closure-manifest")) {
         return error.InvalidManifest;
     }
+    // Path fields are checked before any command joins one into a path.
+    var bad: BadField = .{};
+    checkManifestPaths(a, manifest, &bad) catch |e| {
+        if (e == error.UnsafeManifestField) err("manifest field {s} {s}", .{ bad.name, bad.rule });
+        return e;
+    };
 
     // Verify exact 1:1 correspondence and SHA-256 of every archived entry.
     const payload_entries = entries[1..];
@@ -1325,10 +1447,16 @@ fn verifyArchiveFile(
         return error.ClosureIdMismatch;
     }
 
-    // Verify optional --expect sha256:ID against either closure_id or archive_sha256.
+    // Verify optional --expect sha256:ID against either closure_id or
+    // archive_sha256. The SHA-256 of the file is asked first: it covers the
+    // manifest, which closure_id does not.
     var expect_verified = false;
+    var expect_archive = false;
     if (expect_hex) |exp| {
-        if (std.mem.eql(u8, exp, manifest.closure_id) or std.mem.eql(u8, exp, archive_sha)) {
+        if (std.mem.eql(u8, exp, archive_sha)) {
+            expect_verified = true;
+            expect_archive = true;
+        } else if (std.mem.eql(u8, exp, manifest.closure_id)) {
             expect_verified = true;
         } else {
             return error.ExpectDigestMismatch;
@@ -1376,6 +1504,7 @@ fn verifyArchiveFile(
 
     var ledger_verified = false;
     var ledger_trusted = false;
+    var ledger_on_archive = false;
     var ledger_tree_size: ?u64 = null;
     var ledger_root: ?[]const u8 = null;
     if (lp_path) |lpp| {
@@ -1385,6 +1514,7 @@ fn verifyArchiveFile(
             for (ledger_pks) |pk| {
                 if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha)) |v| {
                     matched_ledger = v;
+                    ledger_on_archive = true;
                     break;
                 } else |_| {}
                 if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id)) |v| {
@@ -1398,8 +1528,12 @@ fn verifyArchiveFile(
             // Self-verify using the public key embedded in the signed head.
             const pkt = std.json.parseFromSlice(closure_ledger.ProofPacket, a, lp_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidLedgerProof;
             const pk = closure_ledger.parsePublicKey(a, pkt.value.head.public_key) catch return error.InvalidLedgerProof;
-            matched_ledger = closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha) catch
-                (closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id) catch return error.InvalidLedgerProof);
+            if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha)) |v| {
+                matched_ledger = v;
+                ledger_on_archive = true;
+            } else |_| {
+                matched_ledger = closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id) catch return error.InvalidLedgerProof;
+            }
         }
         const v_opt = matched_ledger.?;
         ledger_verified = true;
@@ -1415,6 +1549,14 @@ fn verifyArchiveFile(
         .archive_sha256 = archive_sha,
         .detected_format = @tagName(detected),
         .expect_verified = expect_verified,
+        .manifest_bound_by = if (expect_archive)
+            "expect"
+        else if (sig_trusted)
+            "signature"
+        else if (ledger_trusted and ledger_on_archive)
+            "ledger"
+        else
+            null,
         .sig_verified = sig_verified,
         .sig_trusted = sig_trusted,
         .signer = signer,
@@ -1425,10 +1567,23 @@ fn verifyArchiveFile(
     };
 }
 
+/// Say so when an archive passed the trust gate on `closure_id` alone. That
+/// digest covers the payload entries; the manifest beside them (module
+/// names, the source prefix, the paths import asks for) can differ between
+/// two archives of one id, so the note names the digest that accepts this
+/// file and no other.
+fn noteUnboundManifest(action: []const u8, v: VerifiedArchive) void {
+    if (v.manifest_bound_by != null) return;
+    cli.err("eb-local: closure: note: {s}: the closure_id covers the payload entries, not the manifest; --expect sha256:{s} accepts this archive file only\n", .{ action, v.archive_sha256 });
+}
+
 fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) u8 {
     const a = rc.a;
     const dir = std.fs.path.join(a, &.{ rc.prefix, ".eb-local", "closures" }) catch return oom();
     var receipts: std.ArrayList(Receipt) = .empty;
+    // A receipt whose tree or module names could leave the prefix is not read
+    // further, and the verification fails on it.
+    var unsafe_receipt: ?[]const u8 = null;
     if (fsx.openDir(fsx.cwd, dir, false)) |dfd| {
         defer sys.close(dfd);
         var it = fsx.DirIter.init(a, dfd) catch return oom();
@@ -1443,9 +1598,30 @@ fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) 
                 const clean = if (fid.len > 7 and std.ascii.eqlIgnoreCase(fid[0..7], "sha256:")) fid[7..] else fid;
                 if (!std.mem.startsWith(u8, rec.closure_id, clean)) continue;
             }
+            if (!receiptPathsSafe(rec)) {
+                unsafe_receipt = a.dupe(u8, e.name) catch return oom();
+                continue;
+            }
             receipts.append(a, rec) catch return oom();
         }
     } else |_| {}
+
+    if (unsafe_receipt) |name| {
+        if (json_flag) {
+            const FailDoc = struct {
+                schema_version: u32 = jsonout.schema_version,
+                kind: []const u8 = "closure-verify",
+                ok: bool = false,
+                archive: []const u8,
+                installed: bool = true,
+                error_code: []const u8,
+            };
+            jsonout.emit(a, FailDoc{ .archive = filter_id orelse rc.prefix, .error_code = "UnsafeReceiptField" });
+        } else {
+            err("verify: receipt {s}/{s} names a tree or module that is not a path below the prefix", .{ dir, name });
+        }
+        return status_failed;
+    }
 
     if (receipts.items.len == 0) {
         const err_code = "NoMatchingReceipt";
@@ -1658,6 +1834,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             module_count: usize,
             entry_count: usize,
             expect_verified: bool,
+            manifest_bound_by: ?[]const u8,
             sig_verified: bool,
             signer: ?[]const u8,
             ledger_verified: bool,
@@ -1673,6 +1850,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             .module_count = res.manifest.modules.len,
             .entry_count = res.manifest.entries.len,
             .expect_verified = res.expect_verified,
+            .manifest_bound_by = res.manifest_bound_by,
             .sig_verified = res.sig_verified,
             .signer = res.signer,
             .ledger_verified = res.ledger_verified,
@@ -1680,7 +1858,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             .ledger_root = res.ledger_root,
         });
     } else {
-        const msg = std.fmt.allocPrint(rc.a, "OK: {s} closure_id={s} modules={d} entries={d} expect={s} sig={s} ledger={s}\n", .{
+        const msg = std.fmt.allocPrint(rc.a, "OK: {s} closure_id={s} modules={d} entries={d} expect={s} sig={s} ledger={s} manifest={s}\n", .{
             arch,
             res.manifest.closure_id[0..16],
             res.manifest.modules.len,
@@ -1688,6 +1866,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
             if (res.expect_verified) "matched" else "none",
             if (res.sig_verified) (res.signer orelse "verified") else "unsigned",
             if (res.ledger_verified) "verified" else "none",
+            res.manifest_bound_by orelse "unbound",
         }) catch return oom();
         _ = sys.writeAll(1, msg) catch {};
     }
@@ -1811,6 +1990,115 @@ fn auditStagedElfs(a: Allocator, stage_root: []const u8, source_prefix: []const 
     return checked;
 }
 
+/// The directory an import makes its stage directory in.
+const Staging = struct {
+    /// Open on that directory for as long as the import runs.
+    fd: sys.fd_t,
+    /// The path it was opened by. The names above it can change while the
+    /// import runs; `fd` cannot.
+    path: []const u8,
+    /// The directory to remove afterwards, when this import made it.
+    made: ?[]const u8 = null,
+
+    fn close(self: Staging) void {
+        sys.close(self.fd);
+        if (self.made) |p| sys.unlinkat(fsx.cwd, p, linux.AT.REMOVEDIR) catch {};
+    }
+};
+
+/// True when `fd` is a directory the caller owns that neither its group nor
+/// others can write: nobody else can rename, remove or add a name in it.
+fn ownedAndPrivate(fd: sys.fd_t) bool {
+    const st = fsx.fstat(fd) catch return false;
+    return st.isDir() and st.uid == linux.getuid() and st.mode & 0o022 == 0;
+}
+
+/// Open the directory under `meta_dir` (`<prefix>/.eb-local`) that holds the
+/// stage directories of the caller. It is `staging`, made 0700, when the
+/// caller owns it and nobody else can write it. A `staging` of another
+/// member of the project, or one its group can write, is left alone and a
+/// fresh 0700 `staging-UID-RANDOM` beside it is used for this import and
+/// removed after it. A stage directory in a directory others write can be
+/// renamed away and replaced between two steps of the import.
+fn openStaging(a: Allocator, meta_dir: []const u8) !Staging {
+    const shared = try std.fs.path.join(a, &.{ meta_dir, "staging" });
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(linux.AT.FDCWD, (try sys.z(&zb, shared)).ptr, 0o700);
+    if (fsx.openDir(fsx.cwd, shared, false)) |fd| {
+        if (ownedAndPrivate(fd)) {
+            errdefer sys.close(fd);
+            return .{ .fd = fd, .path = shared };
+        }
+        sys.close(fd);
+    } else |_| {}
+    const own = try fsx.mkdtemp(a, meta_dir, try std.fmt.allocPrint(a, "staging-{d}-", .{linux.getuid()}));
+    errdefer sys.unlinkat(fsx.cwd, own, linux.AT.REMOVEDIR) catch {};
+    const fd = try fsx.openDir(fsx.cwd, own, false);
+    errdefer sys.close(fd);
+    if (!ownedAndPrivate(fd)) {
+        err("import: {s} is not a directory only the caller can write", .{own});
+        return error.StagingNotPrivate;
+    }
+    return .{ .fd = fd, .path = own, .made = own };
+}
+
+/// Open `tmp` for the stage directory of a rebuild. `eb` reads the recipe
+/// and the sources by path for as long as it runs, so the directory that
+/// holds the stage directory must keep others from renaming it: the caller
+/// owns it and nobody else writes it, or it is sticky, as `/tmp` is.
+fn openRebuildStaging(a: Allocator, tmp: []const u8) !Staging {
+    _ = a;
+    const fd = fsx.openDir(fsx.cwd, tmp, true) catch |e| {
+        err("import --mode rebuild: cannot open the temporary directory {s}: {s}", .{ tmp, sys.describe(e) });
+        return e;
+    };
+    errdefer sys.close(fd);
+    const st = try fsx.fstat(fd);
+    if (!ownedAndPrivate(fd) and st.mode & 0o1000 == 0) {
+        err("import --mode rebuild: {s} is writable by others and not sticky; set TMPDIR to a directory only you can write", .{tmp});
+        return error.StagingNotPrivate;
+    }
+    return .{ .fd = fd, .path = tmp };
+}
+
+/// Fail unless `path` still names the directory open as `fd`. The stage
+/// directory has a random name in a directory only the caller reads and
+/// writes, so a `staging` renamed away or replaced leaves `path` naming
+/// nothing; this check is made before each step that takes the path.
+fn stageUnchanged(fd: sys.fd_t, path: []const u8) !void {
+    const held = try fsx.fstat(fd);
+    const named: ?fsx.Stat = fsx.statAt(fsx.cwd, path, false) catch null;
+    if (named == null or named.?.dev != held.dev or named.?.ino != held.ino) {
+        err("import: the stage directory {s} was replaced while the import ran", .{path});
+        return error.StageDirectoryReplaced;
+    }
+}
+
+/// Read the regular file `rel` below the stage directory open as
+/// `stage_fd`. Every component is opened relative to the one before it with
+/// `O_NOFOLLOW`, so the bytes come from a file of the stage directory and
+/// never from the target of a symbolic link an archive planted in it.
+fn readStagedFile(a: Allocator, stage_fd: sys.fd_t, rel: []const u8, limit: usize) ![]u8 {
+    try closure_tar.validateArchivePath(rel);
+    var cur = stage_fd;
+    var owned = false;
+    defer if (owned) sys.close(cur);
+    var base = rel;
+    if (std.mem.lastIndexOfScalar(u8, rel, '/')) |slash| {
+        base = rel[slash + 1 ..];
+        var it = std.mem.splitScalar(u8, rel[0..slash], '/');
+        while (it.next()) |seg| {
+            const next = try fsx.openDir(cur, seg, false);
+            if (owned) sys.close(cur);
+            cur = next;
+            owned = true;
+        }
+    }
+    const f = try fsx.openRegular(cur, base, false);
+    defer sys.close(f.fd);
+    return try fsx.readAll(a, f.fd, limit);
+}
+
 const ImportOutcome = struct {
     closure_id: []const u8,
     dest_prefix: []const u8,
@@ -1848,6 +2136,7 @@ fn performImport(
         err("import: refusing unverified archive; pass --expect sha256:{s} or configure --allowed-signers / --ledger-pubkey", .{manifest.closure_id});
         return error.UnverifiedImport;
     }
+    noteUnboundManifest("import", verified);
 
     try checkDeltaRequirements(a, dest_prefix, manifest.delta_required);
 
@@ -1962,6 +2251,31 @@ fn performImport(
         try imported_names.append(a, m.id);
     }
 
+    // Import copies the bytes of each staged module file into the prefix, so
+    // the archive must carry that file as a regular file. A symbolic link
+    // there, which may point anywhere, would have import copy a file of the
+    // caller's into a tree the whole group reads.
+    if (!std.mem.eql(u8, effective_mode, "rebuild")) {
+        var kinds = std.StringHashMap(closure_tar.Kind).init(a);
+        defer kinds.deinit();
+        for (verified.entries[1..]) |e| try kinds.put(e.path, e.kind);
+        for (to_import.items) |m| {
+            const mf_rel = try std.fmt.allocPrint(a, "{s}/modules/all/{s}/{s}.lua", .{ m.rel_tree, m.name, m.version });
+            const mf_kind = kinds.get(mf_rel);
+            if (mf_kind == null or mf_kind.? != .file) {
+                err("import: the module file {s} of {s} is not a regular file in the archive", .{ mf_rel, m.id });
+                return error.ModuleFileNotRegular;
+            }
+            const sw_rel = try std.fmt.allocPrint(a, "{s}/software/{s}/{s}", .{ m.rel_tree, m.name, m.version });
+            if (kinds.get(sw_rel)) |sw_kind| {
+                if (sw_kind != .dir) {
+                    err("import: the installation {s} of {s} is not a directory in the archive", .{ sw_rel, m.id });
+                    return error.SoftwareTreeNotDirectory;
+                }
+            }
+        }
+    }
+
     if (dry_run) {
         return .{
             .closure_id = manifest.closure_id,
@@ -1973,11 +2287,9 @@ fn performImport(
         };
     }
 
-    // Ensure `<dest>/.eb-local/{staging,closures}` exist and acquire lock.
+    // Ensure `<dest>/.eb-local/closures` exists and acquire lock.
     const meta_dir = try std.fs.path.join(a, &.{ dest_prefix, ".eb-local" });
-    const staging_parent = try std.fs.path.join(a, &.{ meta_dir, "staging" });
     const closures_dir = try std.fs.path.join(a, &.{ meta_dir, "closures" });
-    try atomic.makedirs(staging_parent);
     try atomic.makedirs(closures_dir);
 
     const dest_st = try fsx.statAt(fsx.cwd, dest_prefix, true);
@@ -1995,11 +2307,31 @@ fn performImport(
         if (user_lock) |ul| ul.release() catch {};
     }
 
-    // Extract payload entries (skip entry 0 manifest) into same-filesystem stage dir.
-    const stage_dir = try fsx.mkdtemp(a, staging_parent, "import-");
-    defer fsx.deleteTree(a, fsx.cwd, stage_dir) catch {};
+    // Extract payload entries (skip entry 0 manifest) into a stage directory
+    // nobody else can rename or replace. `.eb-local` of a project is
+    // writable by its group, so the stage directory is made in a directory
+    // only the caller reads and writes, opened below a descriptor on that
+    // directory, and checked against its path before each step that takes
+    // the path. A rebuild hands paths to `eb`, which reads them for as long
+    // as it runs, and moves nothing out of the stage directory, so it
+    // stages under TMPDIR.
+    const rebuild = std.mem.eql(u8, effective_mode, "rebuild");
+    const staging = if (rebuild)
+        try openRebuildStaging(a, nonEmpty(rc.env.get("TMPDIR")) orelse "/tmp")
+    else
+        try openStaging(a, meta_dir);
+    defer staging.close();
 
-    try closure_tar.extractEntries(a, stage_dir, verified.entries[1..]);
+    const stage_dir = try fsx.mkdtemp(a, staging.path, if (rebuild) "eb-local-import." else "import-");
+    const stage_name = std.fs.path.basename(stage_dir);
+    defer fsx.deleteTree(a, staging.fd, stage_name) catch {};
+
+    // Opened below the descriptor of the private directory: a stage
+    // directory that mkdtemp made anywhere else is not found here.
+    const stage_fd = try fsx.openDir(staging.fd, stage_name, false);
+    defer sys.close(stage_fd);
+
+    try closure_tar.extractEntriesAt(a, stage_fd, verified.entries[1..]);
 
     var relocated_files: usize = 0;
     var pycache_removed: usize = 0;
@@ -2025,6 +2357,7 @@ fn performImport(
                         try std.fmt.allocPrint(a, "--sourcepath={s}", .{staged_sources}),
                     });
                     if (force) try argv.append(a, "--force");
+                    try stageUnchanged(stage_fd, stage_dir);
                     const r = try proc.run(a, eb_exe, argv.items, rc.envp, .{
                         .stdout_limit = 4 * 1024 * 1024,
                         .stderr_limit = 4 * 1024 * 1024,
@@ -2063,6 +2396,7 @@ fn performImport(
                     try std.fmt.allocPrint(a, "--sourcepath={s}", .{staged_sources}),
                 });
                 if (force) try argv.append(a, "--force");
+                try stageUnchanged(stage_fd, stage_dir);
                 const r = try proc.run(a, eb_exe, argv.items, rc.envp, .{
                     .stdout_limit = 4 * 1024 * 1024,
                     .stderr_limit = 4 * 1024 * 1024,
@@ -2077,6 +2411,7 @@ fn performImport(
     } else {
         if (!same_prefix) {
             var why: []const u8 = "";
+            try stageUnchanged(stage_fd, stage_dir);
             const pre_scan = relocate.scanTree(a, stage_dir, manifest.source_prefix, .{
                 .mode = .elf_safe,
                 .drop_stale_pycache = true,
@@ -2084,7 +2419,7 @@ fn performImport(
             }, &why) catch relocate.ScanReport{};
             // The staging tree is private until it is moved into place below,
             // so it is flushed once, not file by file.
-            relocate.relocateTree(a, stage_dir, manifest.source_prefix, dest_prefix, .{
+            relocate.relocateTreePinned(a, stage_fd, stage_dir, manifest.source_prefix, dest_prefix, .{
                 .mode = .elf_safe,
                 .drop_stale_pycache = true,
                 .allow_equal_len_slash_pad = true,
@@ -2098,6 +2433,7 @@ fn performImport(
         }
 
         if (!skip_elfcheck) {
+            try stageUnchanged(stage_fd, stage_dir);
             elfs_checked = try auditStagedElfs(a, stage_dir, manifest.source_prefix, dest_prefix);
         }
 
@@ -2152,6 +2488,7 @@ fn performImport(
                     }
                     const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
                     const bk = try std.fmt.allocPrint(a, "{s}.staged.{d}.{s}", .{ dst_sw, linux.getpid(), rand_hex });
+                    try stageUnchanged(stage_fd, stage_dir);
                     try moveDirectory(a, src_sw, bk);
                     var swap_why: swap.Why = .{};
                     _ = swap.swapDirectories(a, dst_sw, bk, true, true, .{}, "closure", &swap_why) catch |se| {
@@ -2161,6 +2498,7 @@ fn performImport(
                     };
                     try committed_sw.append(a, .{ .dst = dst_sw, .backup = bk });
                 } else {
+                    try stageUnchanged(stage_fd, stage_dir);
                     try moveDirectory(a, src_sw, dst_sw);
                     try committed_sw.append(a, .{ .dst = dst_sw, .backup = null });
                 }
@@ -2169,11 +2507,11 @@ fn performImport(
 
         // 2. Commit modulefiles under modules/all/<name>/<ver>.lua (makes modules visible).
         for (to_import.items) |m| {
-            const src_mf = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ stage_dir, m.rel_tree, m.name, m.version });
+            const mf_rel = try std.fmt.allocPrint(a, "{s}/modules/all/{s}/{s}.lua", .{ m.rel_tree, m.name, m.version });
             const dst_mf_parent = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}", .{ dest_prefix, m.rel_tree, m.name });
             const dst_mf = try std.fmt.allocPrint(a, "{s}/{s}.lua", .{ dst_mf_parent, m.version });
             try atomic.makedirs(dst_mf_parent);
-            const mf_bytes = try readFileAll(a, src_mf, 16 * 1024 * 1024);
+            const mf_bytes = try readStagedFile(a, stage_fd, mf_rel, 16 * 1024 * 1024);
             try writeAtomicFile(a, dst_mf, mf_bytes, if (use_group_lock) @as(u32, 0o664) else 0o644);
             if (use_group_lock) ensureGroupPerms(a, dst_mf, dest_st.gid);
             try committed_mf.append(a, dst_mf);
@@ -2183,14 +2521,13 @@ fn performImport(
         // (reading relocated symlink targets from stage_dir rather than pre-relocation archive entries).
         for (verified.entries[1..]) |e| {
             if (e.kind == .symlink and std.mem.indexOf(u8, e.path, "/modules/") != null and std.mem.indexOf(u8, e.path, "/modules/all/") == null) {
-                const src_link = try std.fs.path.join(a, &.{ stage_dir, e.path });
                 const dst_link = try std.fs.path.join(a, &.{ dest_prefix, e.path });
                 if (std.fs.path.dirname(dst_link)) |p| try atomic.makedirs(p);
                 var zsl: [sys.path_max:0]u8 = undefined;
                 var lbuf: [sys.path_max]u8 = undefined;
                 const target_str = blk: {
-                    if (sys.z(&zsl, src_link)) |zs| {
-                        if (sys.call(linux.readlinkat, .{ linux.AT.FDCWD, zs.ptr, &lbuf, lbuf.len })) |n| {
+                    if (sys.z(&zsl, e.path)) |zs| {
+                        if (sys.call(linux.readlinkat, .{ stage_fd, zs.ptr, &lbuf, lbuf.len })) |n| {
                             break :blk lbuf[0..n];
                         } else |_| {}
                     } else |_| {}
@@ -2202,13 +2539,12 @@ fn performImport(
                 _ = linux.unlinkat(linux.AT.FDCWD, zlp.ptr, 0);
                 _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, target_str)).ptr, linux.AT.FDCWD, zlp.ptr });
             } else if (e.kind == .file and std.mem.endsWith(u8, e.path, "/modules/all/.modulerc.lua")) {
-                const src_mrc = try std.fs.path.join(a, &.{ stage_dir, e.path });
                 const dst_mrc = try std.fs.path.join(a, &.{ dest_prefix, e.path });
                 if (fsx.statAt(fsx.cwd, dst_mrc, false)) |_| {
                     // Preserve existing destination .modulerc.lua rather than clobbering site defaults.
                 } else |_| {
                     if (std.fs.path.dirname(dst_mrc)) |p| try atomic.makedirs(p);
-                    const mrc_bytes = try readFileAll(a, src_mrc, 4 * 1024 * 1024);
+                    const mrc_bytes = try readStagedFile(a, stage_fd, e.path, 4 * 1024 * 1024);
                     try writeAtomicFile(a, dst_mrc, mrc_bytes, if (use_group_lock) @as(u32, 0o664) else 0o644);
                 }
             }
@@ -2467,7 +2803,8 @@ fn cmdPromote(rc: RunCtx, args: []const []const u8) u8 {
         },
     };
 
-    const res = performImport(rc, tmp_tar, dst, true, mode, exp.closure_id, null, null, null, null, force, dry_run, no_elfcheck) catch |e| switch (e) {
+    // The SHA-256 of the file just written binds the manifest as well as the payload.
+    const res = performImport(rc, tmp_tar, dst, true, mode, exp.archive_sha256, null, null, null, null, force, dry_run, no_elfcheck) catch |e| switch (e) {
         error.UnverifiedImport, error.InvalidExpectDigest, error.MissingExternalDep, error.PrefixTooLongForRewrite, error.TargetExists, error.DeltaMissing => return status_refused,
         else => {
             err("promote: import into {s} failed ({s})", .{ dst, @errorName(e) });
@@ -2712,6 +3049,7 @@ fn cmdExec(rc: RunCtx, name: []const u8, args: []const []const u8) u8 {
         err("{s}: refusing unverified archive; pass --expect sha256:{s} or configure --allowed-signers / --ledger-pubkey", .{ name, verified.manifest.closure_id });
         return status_refused;
     }
+    noteUnboundManifest(name, verified);
 
     const tmp_parent = nonEmpty(rc.env.get("TMPDIR")) orelse "/tmp";
     const extract_dir = fsx.mkdtemp(rc.a, tmp_parent, "eb-local-closure-exec.") catch return status_failed;
@@ -2831,4 +3169,91 @@ test "findPrefixOffsets locates non-overlapping prefix occurrences" {
     try std.testing.expectEqual(@as(usize, 2), offs.len);
     try std.testing.expectEqual(@as(u64, 3), offs[0]);
     try std.testing.expectEqual(@as(u64, 18), offs[1]);
+}
+
+test "checkManifestPaths names the field that could leave the prefix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mod: ManifestModule = .{
+        .name = "App",
+        .version = "1.0",
+        .id = "App/1.0",
+        .eessi_version = "2026.06",
+        .target = "x86_64/amd/zen4",
+        .rel_tree = "versions/2026.06/software/linux/x86_64/amd/zen4",
+        .tree_sha256 = "",
+        .size_bytes = 0,
+        .file_count = 0,
+        .has_binary_prefix_refs = false,
+        .elf_files = 0,
+        .text_files = 0,
+        .pycache_files = 0,
+        .symlinks = 0,
+        .max_shebang_len = 0,
+    };
+    const good: Manifest = .{
+        .closure_id = "",
+        .created_at = "",
+        .tool_version = "",
+        .source_prefix = "/home/user/eessi",
+        .format = "tar",
+        .easystack_path = "easystack/closure.yml",
+        .trees = &.{.{ .eessi_version = "2026.06", .target = "x86_64/amd/zen4", .rel_root = mod.rel_tree }},
+        .modules = &.{mod},
+    };
+    var bad: BadField = .{};
+    try checkManifestPaths(a, good, &bad);
+
+    var m = good;
+    var edited = mod;
+    edited.name = "../../../../home/victim/.config";
+    m.modules = &.{edited};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("modules[0].name", bad.name);
+
+    edited = mod;
+    edited.version = ".hidden";
+    m.modules = &.{edited};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("modules[0].version", bad.name);
+
+    edited = mod;
+    edited.rel_tree = "versions/../..";
+    m.modules = &.{edited};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("modules[0].rel_tree", bad.name);
+
+    edited = mod;
+    edited.id = "Other/1.0";
+    m.modules = &.{edited};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("modules[0].id", bad.name);
+
+    m = good;
+    m.trees = &.{.{ .eessi_version = "2026.06", .target = "t", .rel_root = "/etc" }};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("trees[0].rel_root", bad.name);
+
+    for ([_][]const u8{ "relative/prefix", "/", "/home/../etc", "/home//user", "/home/user/", "" }) |sp| {
+        m = good;
+        m.source_prefix = sp;
+        try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+        try std.testing.expectEqualStrings("source_prefix", bad.name);
+    }
+
+    m = good;
+    m.easystack_path = "../outside.yml";
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("easystack_path", bad.name);
+
+    m = good;
+    m.delta_required = &.{.{ .eessi_version = "..", .target = "t", .module = "A/1", .tree_sha256 = "" }};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("delta_required[0].eessi_version", bad.name);
+
+    m = good;
+    m.external_deps = &.{.{ .module = "A/1", .file = "bin/a", .path = "opt/lib" }};
+    try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
+    try std.testing.expectEqualStrings("external_deps[0].path", bad.name);
 }

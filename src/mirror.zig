@@ -565,9 +565,11 @@ fn writeList(a: Allocator, cwd: []const u8, output: ?[]const u8, text: []const u
 // ---------------------------------------------------------------- sync
 
 /// True for a line a plan may hold: relative, without `.` or `..`
-/// components or empty ones, so a copy stays inside the repository.
+/// components or empty ones, so a copy stays inside the repository, and
+/// not starting with `-`, which GNU tar reads as an option in a list of
+/// files (`--directory=/home/other` makes it archive from there).
 pub fn safePlanPath(p: []const u8) bool {
-    if (p.len == 0 or p[0] == '/') return false;
+    if (p.len == 0 or p[0] == '/' or p[0] == '-') return false;
     var it = std.mem.splitScalar(u8, p, '/');
     while (it.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
@@ -582,6 +584,9 @@ test "safePlanPath refuses absolute, dotted and empty components" {
     try std.testing.expect(!safePlanPath("versions/../../etc"));
     try std.testing.expect(!safePlanPath("versions//init"));
     try std.testing.expect(!safePlanPath(""));
+    try std.testing.expect(!safePlanPath("--directory=/home/other"));
+    try std.testing.expect(!safePlanPath("-C"));
+    try std.testing.expect(safePlanPath("versions/-dash/init"));
 }
 
 /// The paths a plan file lists, each checked with `safePlanPath`, or null
@@ -735,12 +740,22 @@ fn cmdSync(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, r
         err("sync: name a destination directory, an rsync destination, or - for a tar stream", .{});
         return status_refused;
     };
-    _ = readPlan(a, pf, "sync") orelse return status_refused;
+    const plan = readPlan(a, pf, "sync") orelse return status_refused;
+    // tar and rsync read the lines this process checked, from a descriptor
+    // they inherit: the plan file is not opened a second time, so a file
+    // replaced after the check changes nothing.
+    const list_fd = planListFd(a, plan) catch |e| {
+        err("sync: cannot hold the checked plan in memory: {s}", .{@errorName(e)});
+        return status_failed;
+    };
+    const list = std.fmt.allocPrint(a, "/proc/self/fd/{d}", .{list_fd}) catch return oom();
     const path_env = env.get("PATH") orelse "/usr/bin:/bin";
-    const files_from = std.fmt.allocPrint(a, "--files-from={s}", .{pf}) catch return oom();
+    const files_from = std.fmt.allocPrint(a, "--files-from={s}", .{list}) catch return oom();
     const src = std.fmt.allocPrint(a, "{s}/", .{repo}) catch return oom();
+    // --verbatim-files-from (GNU tar 1.29) makes tar take each line of the
+    // list as a name, never as an option.
     const argv: []const []const u8 = if (std.mem.eql(u8, d, "-"))
-        &.{ "tar", "-C", repo, "--numeric-owner", "--ignore-failed-read", "-cf", "-", "-T", pf }
+        &.{ "tar", "-C", repo, "--numeric-owner", "--ignore-failed-read", "--verbatim-files-from", "-cf", "-", "-T", list }
     else
         &.{ "rsync", "-aHr", "--numeric-ids", files_from, src, std.fmt.allocPrint(a, "{s}/", .{d}) catch return oom() };
     const exe = (proc.resolveExecutable(a, argv[0], path_env) catch return oom()) orelse {
@@ -748,6 +763,22 @@ fn cmdSync(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, r
         return status_refused;
     };
     return execOrStatus(a, exe, argv, envp);
+}
+
+/// A descriptor on an unnamed file in memory that holds `plan`, one path a
+/// line. It has no name another process can replace, and it stays open
+/// across exec, so the program run next reads it as `/proc/self/fd/N`.
+fn planListFd(a: Allocator, plan: []const []const u8) (Allocator.Error || sys.Error)!sys.fd_t {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    for (plan) |p| {
+        try text.appendSlice(a, p);
+        try text.append(a, '\n');
+    }
+    const fd: sys.fd_t = @intCast(try sys.call(linux.memfd_create, .{ "eb-local-mirror-plan", @as(u32, 0) }));
+    errdefer sys.close(fd);
+    try sys.writeAll(fd, text.items);
+    return fd;
 }
 
 /// Replace this process with `exe`; the status when that fails.

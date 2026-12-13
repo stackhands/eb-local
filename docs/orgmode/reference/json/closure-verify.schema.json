@@ -18,6 +18,7 @@
     "module_count": { "type": "integer", "minimum": 0 },
     "entry_count": { "type": "integer", "minimum": 0 },
     "expect_verified": { "type": "boolean" },
+    "manifest_bound_by": { "enum": ["expect", "signature", "ledger", null] },
     "sig_verified": { "type": "boolean" },
     "signer": { "type": ["string", "null"] },
     "ledger_verified": { "type": "boolean" },

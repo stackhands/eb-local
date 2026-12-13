@@ -75,7 +75,7 @@ const Allocator = std.mem.Allocator;
 
 const tool = "eb-local";
 /// The version `eb-local --version` prints, and the release it is.
-pub const version = "3.14.2";
+pub const version = "3.15.0";
 
 const usage_text =
     \\eb-local: install and build software on top of EESSI 2026.06, into a
@@ -8427,8 +8427,10 @@ const rebind_relocate: common.relocate.Options = .{
     .skip_names = &.{"easybuild"},
 };
 
-/// One ELF file of a tree and the bytes it gets.
-const OriginFile = struct { path: []const u8, bytes: []const u8 };
+/// One ELF file of a tree and the bytes it gets. `dir_dev` and `dir_ino`
+/// are the directory the plan read the file in: the write goes to that
+/// directory or not at all.
+const OriginFile = struct { path: []const u8, bytes: []const u8, dir_dev: u64, dir_ino: u64 };
 
 /// The ELF files below `root` that name `base`, each with its run path led
 /// to `link` relative to the file. Null, with the reason in `why`, when a
@@ -8445,6 +8447,10 @@ fn originPlan(a: Allocator, root: []const u8, base: []const u8, link: []const u8
             return null;
         };
         defer sys.close(dfd);
+        const dir_st = fsx.fstat(dfd) catch |e| {
+            why.* = str(a, "cannot read {s} ({s})", .{ dir, sys.describe(e) });
+            return null;
+        };
         var it = fsx.DirIter.init(a, dfd) catch oom();
         while (it.next() catch null) |e| {
             const abs = std.fs.path.join(a, &.{ dir, e.name }) catch oom();
@@ -8473,7 +8479,7 @@ fn originPlan(a: Allocator, root: []const u8, base: []const u8, link: []const u8
                     return null;
                 },
             } orelse continue;
-            out.append(a, .{ .path = abs, .bytes = bytes }) catch oom();
+            out.append(a, .{ .path = abs, .bytes = bytes, .dir_dev = dir_st.dev, .dir_ino = dir_st.ino }) catch oom();
         }
     }
     return out.items;
@@ -8481,22 +8487,32 @@ fn originPlan(a: Allocator, root: []const u8, base: []const u8, link: []const u8
 
 /// Replace `file.path` by its new bytes, by a rename, with the owner, mode
 /// and ACLs of the file kept. A read-only directory is opened for the
-/// rename and closed again.
+/// rename and closed again. The directory is opened once, without
+/// following a link, and must be the one the plan read: its mode is
+/// changed through that descriptor and the file is written below
+/// `/proc/self/fd/N` of it, so a path whose directory was replaced by a
+/// link after the plan leads no write and no chmod anywhere else.
 fn writeOriginFile(a: Allocator, file: OriginFile, why: *[]const u8) bool {
     const dir = std.fs.path.dirname(file.path) orelse return false;
-    const dstat = fsx.statAt(fsx.cwd, dir, false) catch |e| {
+    const dfd = fsx.openDir(fsx.cwd, dir, false) catch |e| {
+        why.* = str(a, "cannot open {s} ({s})", .{ dir, sys.describe(e) });
+        return false;
+    };
+    defer sys.close(dfd);
+    const dstat = fsx.fstat(dfd) catch |e| {
         why.* = str(a, "cannot read {s} ({s})", .{ dir, sys.describe(e) });
         return false;
     };
-    var zb: [sys.path_max:0]u8 = undefined;
-    const zdir = sys.z(&zb, dir) catch return false;
+    if (dstat.dev != file.dir_dev or dstat.ino != file.dir_ino) {
+        why.* = str(a, "{s} is not the directory that was read for the plan", .{dir});
+        return false;
+    }
     const sealed = dstat.perm() & 0o200 == 0;
-    if (sealed) _ = linux.fchmodat(linux.AT.FDCWD, zdir.ptr, @intCast(dstat.perm() | 0o200));
-    defer if (sealed) {
-        _ = linux.fchmodat(linux.AT.FDCWD, zdir.ptr, @intCast(dstat.perm()));
-    };
+    if (sealed) sys.fchmod(dfd, @intCast(dstat.perm() | 0o200)) catch {};
+    defer if (sealed) sys.fchmod(dfd, @intCast(dstat.perm())) catch {};
+    const pinned = str(a, "/proc/self/fd/{d}/{s}", .{ dfd, std.fs.path.basename(file.path) });
     var w: common.atomic.Why = .{};
-    common.atomic.atomicWrite(a, file.path, file.bytes, .{}, &w) catch {
+    common.atomic.atomicWrite(a, pinned, file.bytes, .{}, &w) catch {
         why.* = str(a, "cannot replace {s}: {s}", .{ file.path, w.msg });
         return false;
     };

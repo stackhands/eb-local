@@ -11,7 +11,30 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  # A release is cut from reviewed history only: the tagged commit must be an
+  # ancestor of main. build needs this job and publish needs build, so a tag
+  # pushed on an unmerged commit by mistake builds and publishes nothing. A
+  # tag on a commit that edits this file can drop the check; the tag ruleset
+  # and the `release` environment of the publish job cover that case
+  # (RELEASING.md).
+  guard:
+    name: tagged commit is on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::tag ${GITHUB_REF_NAME} points at ${GITHUB_SHA}, which is not an ancestor of origin/main; merge the release commit to main, then tag that commit"
+            exit 1
+          fi
+
   build:
+    needs: guard
     strategy:
       matrix:
         include:
@@ -25,9 +48,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # No Zig cache in a release job: a cache entry is writable by any
+      # workflow run on the default branch, and a release builds from source.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+          use-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
@@ -81,6 +107,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The only job with write permissions runs in the `release` environment:
+    # its required reviewer and tag rule are repository settings, outside the
+    # reach of a workflow file edited on the tagged commit.
+    environment: release
     permissions:
       contents: write
       id-token: write
@@ -102,9 +132,12 @@ jobs:
           pattern: bin-*
           merge-multiple: true
           path: dist
+      # No Zig cache in a release job: a cache entry is writable by any
+      # workflow run on the default branch, and a release builds from source.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+          use-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """mirror: the plan from a stand-in Lmod, the checks of sync, and exec in a namespace."""
+import json
 import os
 import platform
 import shlex
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
@@ -248,6 +250,65 @@ class MirrorSync(unittest.TestCase):
             names = t.getnames()
         self.assertIn("versions/v/init/bash", names)
         self.assertNotIn("secret", names)
+
+    def test_a_plan_line_tar_would_read_as_an_option_is_refused(self):
+        other = self.root / "other"
+        other.mkdir()
+        (other / "key").write_text("private\n")
+        for line in (f"--directory={other}", "-C", "--files-from=/etc/hostname", "-versions"):
+            for dest in ("-", str(self.root / "out")):
+                run = subprocess.run([binary.ZIG, "mirror", "sync", "--plan", self.plan(f"{line}\nkey\n"), dest],
+                                     env=self.env, capture_output=True)
+                self.assertEqual(run.returncode, 2, line)
+                self.assertEqual(run.stdout, b"", line)
+                self.assertIn(b"not a path inside the repository", run.stderr)
+            run = tool(["missing", "--plan", self.plan(line + "\n"), "--mirror", str(self.repo)], self.env)
+            self.assertEqual(run.returncode, 2, line)
+        self.assertFalse((self.root / "out").exists())
+        # A dash inside a path is a name like any other.
+        (self.repo / "versions" / "v" / "-dash").mkdir()
+        (self.repo / "versions" / "v" / "-dash" / "file").write_text("x\n")
+        run = subprocess.run([binary.ZIG, "mirror", "sync", "--plan", self.plan("versions/v/-dash\n"), "-"],
+                             env=self.env, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        tar = self.root / "dash.tar"
+        tar.write_bytes(run.stdout)
+        with tarfile.open(tar) as t:
+            self.assertIn("versions/v/-dash/file", t.getnames())
+
+    def stand_in(self, name):
+        """An environment with a stand-in for `name` first on PATH, which
+        records its arguments and the list of files it is given."""
+        bindir = self.root / "bin"
+        bindir.mkdir(exist_ok=True)
+        tool_path = bindir / name
+        tool_path.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, sys
+            args = sys.argv[1:]
+            lists = [a.split("=", 1)[1] for a in args if a.startswith("--files-from=")]
+            if "-T" in args:
+                lists.append(args[args.index("-T") + 1])
+            json.dump({{"args": args, "list": lists[0], "lines": open(lists[0]).read()}},
+                      open({str(self.root / "seen.json")!r}, "w"))
+        """))
+        tool_path.chmod(0o755)
+        return dict(self.env, PATH=f"{bindir}:{self.env['PATH']}")
+
+    def test_tar_and_rsync_read_the_checked_lines_and_not_the_plan_file(self):
+        plan = self.plan("versions/v/init\nversions/v\n")
+        for name, dest in (("tar", "-"), ("rsync", str(self.root / "out"))):
+            with self.subTest(program=name):
+                run = tool(["sync", "--plan", plan, dest], self.stand_in(name))
+                self.assertEqual(run.returncode, 0, run.stderr)
+                seen = json.loads((self.root / "seen.json").read_text())
+                self.assertEqual(seen["lines"], "versions/v/init\nversions/v\n")
+                self.assertNotEqual(seen["list"], plan)
+                self.assertNotIn(plan, " ".join(seen["args"]))
+                self.assertRegex(seen["list"], r"^/proc/self/fd/\d+$")
+                if name == "tar":
+                    # The option comes before the list it applies to.
+                    self.assertLess(seen["args"].index("--verbatim-files-from"), seen["args"].index("-T"))
 
     def test_sync_needs_a_plan_and_one_destination(self):
         self.assertEqual(tool(["sync", "out"], self.env).returncode, 2)
