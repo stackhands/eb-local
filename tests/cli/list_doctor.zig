@@ -90,10 +90,13 @@ fn writeAt(fx: *Fixture, parts: []const []const u8, data: []const u8) ![]u8 {
 fn withoutSiteFile(fx: *Fixture, extra: []const [2][]const u8) !Run {
     const xdg = try fx.path(&.{"xdg"});
     const repo = try fx.path(&.{"repo"});
+    const empty_bin = try fx.path(&.{"empty-bin"});
+    try std.Io.Dir.cwd().createDirPath(io, empty_bin);
     var list: std.ArrayList([2][]const u8) = .empty;
     try list.append(fx.a, .{ "EB_LOCAL_CONFIG", "" });
     try list.append(fx.a, .{ "XDG_CONFIG_HOME", xdg });
     try list.append(fx.a, .{ "SLURM_JOB_ID", "" });
+    try list.append(fx.a, .{ "PATH", empty_bin });
     try list.append(fx.a, .{ "EESSI_CVMFS_REPO", repo });
     try list.appendSlice(fx.a, extra);
     return fx.runTool(&.{"doctor"}, list.items);
@@ -289,7 +292,7 @@ test "doctor in a good allocation finds nothing that stops a build" {
 test "doctor without workspace is byte identical" {
     var fx = try Fixture.init();
     defer fx.deinit();
-    const run = try fx.runToolClean(&.{"doctor"}, &.{});
+    const run = try fx.runToolClean(&.{"doctor"}, &.{.{ "PATH", "" }});
     const expected = try doctorExpected(&fx);
     try expectCode(run, 0);
     try harness.expectEqualBytes(run, run.stdout, expected);

@@ -945,7 +945,7 @@ class CleanFilesystemEdgeCases(StorageFixture):
         argv, env = binary.command(
             self.script,
             ["clean", "--delete", "--workspaces"],
-            dict(self.env),
+            dict(self.env, EB_LOCAL_CLEAN_TRASH="none"),
         )
         run = subprocess.run(argv, env=env, cwd=self.root, capture_output=True, text=False)
         expected = (
@@ -957,6 +957,62 @@ class CleanFilesystemEdgeCases(StorageFixture):
         self.assertEqual((run.returncode, run.stdout, run.stderr), (0, expected, b""))
         self.assertFalse(reprod.exists())
         self.assertFalse(ws.exists())
+
+    def test_clean_with_rtrash_makes_readonly_reprod_writable_before_trashing(self):
+        logs = self.prefix / ".eb-local" / "logs"
+        reprod = logs / "reprod_ro"
+        nested = reprod / "sub"
+        nested.mkdir(parents=True)
+        inner = nested / "easybuild.log"
+        inner.write_text("reprod\n")
+        old = time.time() - 40 * 86400
+        os.utime(inner, (old, old))
+        os.utime(nested, (old, old))
+        os.utime(reprod, (old, old))
+        inner.chmod(0o444)
+        nested.chmod(0o555)
+        reprod.chmod(0o555)
+
+        rtrash_bin = self.root / "rtrash-bin"
+        rtrash_bin.mkdir()
+        rtrash = rtrash_bin / "rtrash"
+        rtrash.write_text(
+            "#!/bin/sh\n"
+            'set -eu\n'
+            'if [ "$1" != "put" ]; then exit 2; fi\n'
+            'shift\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in -r) shift ;; --) shift; break ;; *) break ;; esac\n'
+            'done\n'
+            'for p in "$@"; do\n'
+            '  [ -w "$p" ] || { echo "rtrash: $p is not writable" >&2; exit 1; }\n'
+            '  [ -w "$p/sub" ] || { echo "rtrash: $p/sub is not writable" >&2; exit 1; }\n'
+            '  rm -rf -- "$p"\n'
+            'done\n',
+            encoding="utf-8",
+        )
+        rtrash.chmod(0o755)
+
+        argv, env = binary.command(
+            self.script,
+            ["clean"],
+            dict(
+                self.env,
+                SLURM_JOB_ID="",
+                EB_LOCAL_CLEAN_TRASH="rtrash",
+                PATH=f"{rtrash_bin}:{self.env['PATH']}",
+            ),
+        )
+        try:
+            run = subprocess.run(argv, env=env, cwd=self.root, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("moved 1 item(s) to the trash", run.stdout)
+            self.assertFalse(reprod.exists())
+        finally:
+            if reprod.exists():
+                reprod.chmod(0o755)
+                if nested.exists():
+                    nested.chmod(0o755)
 
     def test_clean_reports_actual_count_and_exits_1_on_partial_delete_failure(self):
         sources = self.prefix / ".eb-local" / "sources"
@@ -973,7 +1029,7 @@ class CleanFilesystemEdgeCases(StorageFixture):
             argv, env = binary.command(
                 self.script,
                 ["clean", "--delete", "--no-logs", "--sources"],
-                dict(self.env, SLURM_JOB_ID=""),
+                dict(self.env, SLURM_JOB_ID="", EB_LOCAL_CLEAN_TRASH="none"),
             )
             run = subprocess.run(argv, env=env, cwd=self.root, capture_output=True, text=True)
             self.assertEqual(run.returncode, 1, run.stdout + run.stderr)

@@ -21,9 +21,12 @@ class DoctorCliModes(unittest.TestCase):
         init_file.write_text("# init\n", encoding="utf-8")
 
     def run_doctor(self, args, **env_overrides):
+        cache = Path(__file__).resolve().parent.parent / ".zig-cache" / "doctor-modes-cache"
+        cache.mkdir(parents=True, exist_ok=True)
         env = {
             "PATH": "/usr/bin:/bin",
             "HOME": str(self.root),
+            "XDG_CACHE_HOME": str(cache),
             "EB_LOCAL_CONFIG": "",
             "EESSI_CVMFS_REPO": str(self.repo),
         }

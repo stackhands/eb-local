@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end CLI tests for `eb-local closure`."""
+from __future__ import annotations
+
 import hashlib
 import json
 import os

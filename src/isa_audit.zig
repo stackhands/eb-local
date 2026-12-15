@@ -6,6 +6,7 @@
 //! violation. Code that selects its instruction set at run time is listed in
 //! an allow file and reported as dispatch, which does not fail the audit.
 const std = @import("std");
+const linux = std.os.linux;
 const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
@@ -636,19 +637,65 @@ fn pickTool(a: Allocator, arch: Arch, override: ?[]const u8, path_env: []const u
 
 /// Disassemble `file` into `out_path`; null on success, else why not.
 fn disassemble(a: Allocator, tool: Tool, arch: Arch, file: []const u8, out_path: []const u8, envp: proc.Envp) ?[]const u8 {
+    const out_fd = sys.openat(fsx.cwd, out_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600) catch |e|
+        return std.fmt.allocPrint(a, "cannot open disassembly output ({s})", .{sys.describe(e)}) catch oom();
+    defer sys.close(out_fd);
     var argv: std.ArrayList([]const u8) = .empty;
-    argv.appendSlice(a, &.{ "sh", "-c", "out=$1; shift; exec \"$@\" >\"$out\"", "sh", out_path, tool.exe, "-d" }) catch oom();
+    argv.appendSlice(a, &.{ tool.exe, "-d" }) catch oom();
     if (tool.gnu) {
         if (arch == .x86_64) argv.appendSlice(a, &.{ "-w", "-M", "intel" }) catch oom();
     } else if (arch == .x86_64) {
         argv.append(a, "--x86-asm-syntax=intel") catch oom();
     }
     argv.append(a, file) catch oom();
-    const r = proc.run(a, "/bin/sh", argv.items, envp, .{ .stdout_limit = 4096, .stdout_overflow = .truncate, .stderr_limit = 4096, .timeout_ms = 3_600_000 }) catch |e|
-        return std.fmt.allocPrint(a, "objdump did not run ({s})", .{@errorName(e)}) catch oom();
-    if (r.term == .exited and r.term.exited == 0) return null;
-    const first = std.mem.sliceTo(trimSpace(r.stderr), '\n');
-    return std.fmt.allocPrint(a, "objdump failed ({d}): {s}", .{ r.term.code(), first }) catch oom();
+    if (comptime @hasField(proc.Options, "stdout_fd")) {
+        const r = proc.run(a, tool.exe, argv.items, envp, .{ .stdout_fd = out_fd, .stderr_limit = 4096, .timeout_ms = 3_600_000 }) catch |e|
+            return std.fmt.allocPrint(a, "objdump did not run ({s})", .{@errorName(e)}) catch oom();
+        if (r.term == .exited and r.term.exited == 0) return null;
+        const first = std.mem.sliceTo(trimSpace(r.stderr), '\n');
+        return std.fmt.allocPrint(a, "objdump failed ({d}): {s}", .{ r.term.code(), first }) catch oom();
+    } else {
+        // Direct fork+dup2+execve without /bin/sh when zig-common < 0.20.0.
+        const zexe = a.dupeSentinel(u8, tool.exe, 0) catch oom();
+        const zargv = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch oom();
+        for (argv.items, 0..) |arg, idx| zargv[idx] = a.dupeSentinel(u8, arg, 0) catch oom();
+        var err_pipe: [2]sys.fd_t = undefined;
+        _ = sys.call(linux.pipe2, .{ &err_pipe, linux.O{ .CLOEXEC = true } }) catch |e|
+            return std.fmt.allocPrint(a, "objdump pipe failed ({s})", .{sys.describe(e)}) catch oom();
+        defer sys.close(err_pipe[0]);
+        const fork_rc = sys.call(linux.fork, .{}) catch |e| {
+            sys.close(err_pipe[1]);
+            return std.fmt.allocPrint(a, "objdump fork failed ({s})", .{sys.describe(e)}) catch oom();
+        };
+        if (fork_rc == 0) {
+            sys.close(err_pipe[0]);
+            const dn = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY }, 0);
+            if (linux.errno(dn) == .SUCCESS) {
+                _ = linux.dup2(@intCast(dn), 0);
+                if (dn > 2) _ = linux.close(@intCast(dn));
+            }
+            if (linux.errno(linux.dup2(out_fd, 1)) != .SUCCESS) linux.exit_group(127);
+            if (linux.errno(linux.dup2(err_pipe[1], 2)) != .SUCCESS) linux.exit_group(127);
+            if (out_fd > 2) _ = linux.close(out_fd);
+            if (err_pipe[1] > 2) _ = linux.close(err_pipe[1]);
+            _ = linux.execve(zexe.ptr, zargv.ptr, envp);
+            linux.exit_group(127);
+        }
+        sys.close(err_pipe[1]);
+        const stderr_bytes = fsx.readAll(a, err_pipe[0], 4096) catch "";
+        var status: i32 = 0;
+        const pid: linux.pid_t = @intCast(fork_rc);
+        while (true) {
+            const wrc = linux.waitpid(pid, &status, 0);
+            if (linux.errno(wrc) == .INTR) continue;
+            break;
+        }
+        const raw_st: u32 = @bitCast(status);
+        if (linux.W.IFEXITED(raw_st) and linux.W.EXITSTATUS(raw_st) == 0) return null;
+        const code: u32 = if (linux.W.IFEXITED(raw_st)) linux.W.EXITSTATUS(raw_st) else 128 + @as(u32, @backingInt(linux.W.TERMSIG(raw_st)));
+        const first = std.mem.sliceTo(trimSpace(stderr_bytes), '\n');
+        return std.fmt.allocPrint(a, "objdump failed ({d}): {s}", .{ code, first }) catch oom();
+    }
 }
 
 const FileStats = struct {

@@ -24,9 +24,311 @@ const storage = @import("storage.zig");
 const mount_table = @import("mountinfo.zig");
 const hook_trust = @import("hook_trust.zig");
 
-const guest_init = @embedFile("vm/guest-init.sh");
 const verify_script = @embedFile("vm/verify.sh");
-const tcg_ns_script = @embedFile("vm/tcg-ns.sh");
+
+/// One parsed entry from `/run/ebvm/mounts`.
+pub const MountEntry = struct {
+    kind: []const u8,
+    a: []const u8,
+    b: []const u8,
+    c: []const u8,
+};
+
+/// Parse one shell-single-quoted line written by `mountsFile` without invoking
+/// any shell or `eval`. Returns `null` for blank or malformed lines.
+pub fn parseMountsLine(a: Allocator, line: []const u8) Allocator.Error!?MountEntry {
+    var fields: [4][]const u8 = .{ "", "", "", "" };
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+        if (i >= line.len) break;
+        if (count >= fields.len) return null;
+        var word: std.ArrayList(u8) = .empty;
+        while (i < line.len and line[i] != ' ' and line[i] != '\t') {
+            if (line[i] == '\'') {
+                i += 1;
+                while (i < line.len and line[i] != '\'') : (i += 1) {
+                    try word.append(a, line[i]);
+                }
+                if (i >= line.len) return null; // Unterminated quote.
+                i += 1;
+            } else if (line[i] == '\\' and i + 1 < line.len) {
+                i += 1;
+                try word.append(a, line[i]);
+                i += 1;
+            } else {
+                try word.append(a, line[i]);
+                i += 1;
+            }
+        }
+        fields[count] = try word.toOwnedSlice(a);
+        count += 1;
+    }
+    if (count < 3) return null;
+    return .{
+        .kind = fields[0],
+        .a = fields[1],
+        .b = fields[2],
+        .c = if (count >= 4) fields[3] else "",
+    };
+}
+
+fn writeProcText(path: [*:0]const u8, text: []const u8) bool {
+    const fd_rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return false;
+    const fd: sys.fd_t = @intCast(fd_rc);
+    defer sys.close(fd);
+    sys.writeAll(fd, text) catch return false;
+    return true;
+}
+
+fn enterUserNsRaw(inner_uid: linux.uid_t, outer_uid: linux.uid_t, inner_gid: linux.gid_t, outer_gid: linux.gid_t, mount_ns: bool) bool {
+    const flags: u32 = @as(u32, linux.CLONE.NEWUSER) | (if (mount_ns) @as(u32, linux.CLONE.NEWNS) else 0);
+    if (linux.errno(linux.unshare(flags)) != .SUCCESS) return false;
+    _ = writeProcText("/proc/self/setgroups", "deny\n");
+    var ubuf: [64]u8 = undefined;
+    const umap = std.fmt.bufPrint(&ubuf, "{d} {d} 1\n", .{ inner_uid, outer_uid }) catch return false;
+    if (!writeProcText("/proc/self/uid_map", umap)) return false;
+    var gbuf: [64]u8 = undefined;
+    const gmap = std.fmt.bufPrint(&gbuf, "{d} {d} 1\n", .{ inner_gid, outer_gid }) catch return false;
+    if (!writeProcText("/proc/self/gid_map", gmap)) return false;
+    return true;
+}
+
+/// First stage of `eb-local __vm-run --mode tcg` when the host has no
+/// `binfmt_misc` entry for the emulator: enters a user+mount namespace,
+/// registers the emulator in `binfmt_misc`, enters a nested user namespace
+/// under the caller's uid/gid, and execs the job script without `unshare`
+/// or `tcg-ns.sh`.
+pub fn runTcgNs(a: Allocator, env: *const std.process.Environ.Map) u8 {
+    const arch = env.get("EBVM_ARCH") orelse return 125;
+    const qemu = env.get("EBVM_QEMU_USER") orelse return 125;
+    const cpu = env.get("EBVM_QEMU_CPU") orelse "";
+    const uid_s = env.get("EBVM_UID") orelse return 125;
+    const gid_s = env.get("EBVM_GID") orelse return 125;
+    const job = env.get("EBVM_JOB") orelse return 125;
+    const path = env.get("EBVM_PATH") orelse "/usr/bin:/bin";
+    const bash = env.get("EBVM_BASH") orelse "/bin/bash";
+    const want_uid = std.fmt.parseInt(linux.uid_t, uid_s, 10) catch return 125;
+    const want_gid = std.fmt.parseInt(linux.gid_t, gid_s, 10) catch return 125;
+
+    const caller_uid = linux.getuid();
+    const caller_gid = linux.getgid();
+    if (!enterUserNsRaw(0, caller_uid, 0, caller_gid, true)) {
+        err("cannot enter user and mount namespace for binfmt_misc", .{});
+        return 125;
+    }
+    if (linux.errno(linux.mount("none", "/proc/sys/fs/binfmt_misc", "binfmt_misc", 0, 0)) != .SUCCESS) {
+        err("cannot mount binfmt_misc in a user namespace", .{});
+        return 125;
+    }
+    const prefix = if (std.mem.eql(u8, arch, "aarch64"))
+        ":qemu-aarch64:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\xb7\\x00:\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:"
+    else if (std.mem.eql(u8, arch, "x86_64"))
+        ":qemu-x86_64:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00:\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:"
+    else
+        return 125;
+    const reg_line = std.fmt.allocPrint(a, "{s}{s}:OCF\n", .{ prefix, qemu }) catch return 125;
+    if (!writeProcText("/proc/sys/fs/binfmt_misc/register", reg_line)) {
+        err("cannot register {s}", .{qemu});
+        return 125;
+    }
+    if (!enterUserNsRaw(want_uid, 0, want_gid, 0, false)) {
+        err("cannot drop back to caller uid/gid in nested user namespace", .{});
+        return 125;
+    }
+    var envb: common.env.Builder = .init(a);
+    var eit = env.iterator();
+    while (eit.next()) |e| envb.set(e.key_ptr.*, e.value_ptr.*) catch return 125;
+    envb.set("QEMU_CPU", cpu) catch return 125;
+    envb.set("PATH", path) catch return 125;
+    const envp = envb.envp() catch return 125;
+    const bash_z = a.allocSentinel(u8, bash.len, 0) catch return 125;
+    @memcpy(bash_z, bash);
+    const job_z = a.allocSentinel(u8, job.len, 0) catch return 125;
+    @memcpy(job_z, job);
+    const argv = [_:null]?[*:0]const u8{ bash_z.ptr, job_z.ptr };
+    _ = linux.execve(bash_z.ptr, &argv, envp);
+    err("cannot exec {s} {s}", .{ bash, job });
+    return 125;
+}
+
+fn guestPoweroff() noreturn {
+    linux.sync();
+    _ = writeProcText("/proc/sysrq-trigger", "o\n");
+    _ = linux.reboot(.MAGIC1, .MAGIC2, .POWER_OFF, null);
+    while (true) {
+        var ts: linux.timespec = .{ .sec = 30, .nsec = 0 };
+        _ = linux.nanosleep(&ts, null);
+    }
+}
+
+fn guestSymlink(target: [*:0]const u8, linkpath: [*:0]const u8) void {
+    _ = linux.unlinkat(linux.AT.FDCWD, linkpath, 0);
+    _ = linux.symlinkat(target, linux.AT.FDCWD, linkpath);
+}
+
+fn guestBringUpLoopback() void {
+    const sock_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(sock_rc) != .SUCCESS) return;
+    const sock: sys.fd_t = @intCast(sock_rc);
+    defer sys.close(sock);
+    var ifr = std.mem.zeroes(linux.ifreq);
+    @memcpy(ifr.ifrn.name[0..2], "lo");
+    if (linux.errno(linux.ioctl(sock, linux.SIOCGIFFLAGS, @intFromPtr(&ifr))) != .SUCCESS) return;
+    ifr.ifru.flags.UP = true;
+    _ = linux.ioctl(sock, linux.SIOCSIFFLAGS, @intFromPtr(&ifr));
+}
+
+fn guestRawTty(path: [*:0]const u8) void {
+    const fd_rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return;
+    const fd: sys.fd_t = @intCast(fd_rc);
+    defer sys.close(fd);
+    var tio: linux.termios = undefined;
+    if (linux.errno(linux.ioctl(fd, linux.T.CGETS, @intFromPtr(&tio))) != .SUCCESS) return;
+    tio.iflag.IGNBRK = false;
+    tio.iflag.BRKINT = false;
+    tio.iflag.PARMRK = false;
+    tio.iflag.ISTRIP = false;
+    tio.iflag.INLCR = false;
+    tio.iflag.IGNCR = false;
+    tio.iflag.ICRNL = false;
+    tio.iflag.IXON = false;
+    tio.oflag.OPOST = false;
+    tio.lflag.ECHO = false;
+    tio.lflag.ECHONL = false;
+    tio.lflag.ICANON = false;
+    tio.lflag.ISIG = false;
+    tio.lflag.IEXTEN = false;
+    _ = linux.ioctl(fd, linux.T.CSETS, @intFromPtr(&tio));
+}
+
+fn appendGuestLog(msg: []const u8) void {
+    const fd_rc = linux.openat(linux.AT.FDCWD, "/run/ebvm/init.log", .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o644);
+    if (linux.errno(fd_rc) != .SUCCESS) return;
+    const fd: sys.fd_t = @intCast(fd_rc);
+    defer sys.close(fd);
+    sys.writeAll(fd, msg) catch {};
+}
+
+/// PID 1 of an `eb-local __vm-run --mode kvm` guest. Mounts virtual filesystems
+/// and virtiofs shares via direct `mount(2)`, brings up `lo` and raw serial
+/// consoles via `ioctl(2)`, parses `/run/ebvm/mounts` and `/run/ebvm/ids`
+/// directly in Zig without any shell or `eval`, drops privileges to the
+/// caller's uid/gid/groups, runs `/run/ebvm/job.sh`, records the status, and
+/// powers off the VM cleanly.
+pub fn runGuestInit(a: Allocator) u8 {
+    _ = linux.mount("proc", "/proc", "proc", 0, 0);
+    _ = linux.mount("sys", "/sys", "sysfs", 0, 0);
+    _ = linux.mount("dev", "/dev", "devtmpfs", 0, 0);
+    // udev would create these; without /dev/fd EESSI's archdetect falls back to generic.
+    guestSymlink("/proc/self/fd", "/dev/fd");
+    guestSymlink("/proc/self/fd/0", "/dev/stdin");
+    guestSymlink("/proc/self/fd/1", "/dev/stdout");
+    guestSymlink("/proc/self/fd/2", "/dev/stderr");
+    _ = linux.mkdirat(linux.AT.FDCWD, "/dev/pts", 0o755);
+    _ = linux.mkdirat(linux.AT.FDCWD, "/dev/shm", 0o1777);
+    _ = linux.mount("devpts", "/dev/pts", "devpts", 0, 0);
+    _ = linux.mount("shm", "/dev/shm", "tmpfs", 0, 0);
+    _ = linux.mount("tmp", "/tmp", "tmpfs", 0, 0);
+    _ = linux.mount("run", "/run", "tmpfs", 0, 0);
+    _ = linux.mkdirat(linux.AT.FDCWD, "/run/ebvm", 0o755);
+    if (linux.errno(linux.mount("job", "/run/ebvm", "virtiofs", 0, 0)) != .SUCCESS) {
+        guestPoweroff();
+    }
+    guestBringUpLoopback();
+    guestRawTty("/dev/ttyS1");
+    guestRawTty("/dev/ttyS2");
+
+    if (readSmall(a, "/run/ebvm/mounts")) |mtext| {
+        var lines = std.mem.splitScalar(u8, mtext, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const entry = (parseMountsLine(a, line) catch null) orelse continue;
+            var az: [sys.path_max:0]u8 = undefined;
+            var bz: [sys.path_max:0]u8 = undefined;
+            const ap = sys.z(&az, entry.a) catch continue;
+            const bp = sys.z(&bz, entry.b) catch continue;
+            if (std.mem.eql(u8, entry.kind, "tmpfs")) {
+                _ = linux.mount(ap.ptr, bp.ptr, "tmpfs", 0, 0);
+            } else if (std.mem.eql(u8, entry.kind, "virtiofs")) {
+                common.atomic.makedirs(entry.b) catch {};
+                const flags: u32 = if (std.mem.eql(u8, entry.c, "ro")) linux.MS.RDONLY else 0;
+                if (linux.errno(linux.mount(ap.ptr, bp.ptr, "virtiofs", flags, 0)) != .SUCCESS) {
+                    const log_line = std.fmt.allocPrint(a, "mount of share {s} on {s} failed\n", .{ entry.a, entry.b }) catch "mount failed\n";
+                    appendGuestLog(log_line);
+                }
+            }
+        }
+    }
+
+    var uid: linux.uid_t = 0;
+    var gid: linux.gid_t = 0;
+    var groups: std.ArrayList(linux.gid_t) = .empty;
+    if (readSmall(a, "/run/ebvm/ids")) |itext| {
+        var lines = std.mem.splitScalar(u8, itext, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "EBVM_UID=")) {
+                uid = std.fmt.parseInt(linux.uid_t, line["EBVM_UID=".len..], 10) catch uid;
+            } else if (std.mem.startsWith(u8, line, "EBVM_GID=")) {
+                gid = std.fmt.parseInt(linux.gid_t, line["EBVM_GID=".len..], 10) catch gid;
+            } else if (std.mem.startsWith(u8, line, "EBVM_GROUPS=")) {
+                const raw = std.mem.trim(u8, line["EBVM_GROUPS=".len..], "'\" ");
+                var git = std.mem.splitScalar(u8, raw, ',');
+                while (git.next()) |gs| {
+                    if (gs.len == 0) continue;
+                    if (std.fmt.parseInt(linux.gid_t, gs, 10)) |g| groups.append(a, g) catch {} else |_| {}
+                }
+            }
+        }
+    }
+
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) == .SUCCESS) {
+        const pid: linux.pid_t = @intCast(pid_rc);
+        if (pid == 0) {
+            if (groups.items.len > 0) {
+                _ = linux.syscall2(.setgroups, groups.items.len, @intFromPtr(groups.items.ptr));
+            } else {
+                _ = linux.syscall2(.setgroups, 0, 0);
+            }
+            _ = linux.setgid(gid);
+            _ = linux.setuid(uid);
+            const in_fd = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY }, 0);
+            if (linux.errno(in_fd) == .SUCCESS) {
+                _ = linux.dup2(@intCast(in_fd), linux.STDIN_FILENO);
+                if (@as(sys.fd_t, @intCast(in_fd)) > 2) sys.close(@intCast(in_fd));
+            }
+            const out_fd = linux.openat(linux.AT.FDCWD, "/dev/ttyS1", .{ .ACCMODE = .WRONLY }, 0);
+            if (linux.errno(out_fd) == .SUCCESS) {
+                _ = linux.dup2(@intCast(out_fd), linux.STDOUT_FILENO);
+                if (@as(sys.fd_t, @intCast(out_fd)) > 2) sys.close(@intCast(out_fd));
+            }
+            const err_fd = linux.openat(linux.AT.FDCWD, "/dev/ttyS2", .{ .ACCMODE = .WRONLY }, 0);
+            if (linux.errno(err_fd) == .SUCCESS) {
+                _ = linux.dup2(@intCast(err_fd), linux.STDERR_FILENO);
+                if (@as(sys.fd_t, @intCast(err_fd)) > 2) sys.close(@intCast(err_fd));
+            }
+            const argv = [_:null]?[*:0]const u8{ "/bin/bash", "/run/ebvm/job.sh" };
+            const envp = [_:null]?[*:0]const u8{
+                "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            };
+            _ = linux.execve("/bin/bash", &argv, &envp);
+            _ = linux.execve("/usr/bin/bash", &argv, &envp);
+            linux.exit_group(127);
+        }
+        var st: i32 = 0;
+        _ = linux.waitpid(pid, &st, 0);
+        const raw_st: u32 = @bitCast(st);
+        const exit_code: u8 = if ((raw_st & 0x7f) == 0) @intCast((raw_st >> 8) & 0xff) else @intCast(128 + (raw_st & 0x7f));
+        var sbuf: [16]u8 = undefined;
+        const stext = std.fmt.bufPrint(&sbuf, "{d}\n", .{exit_code}) catch "1\n";
+        _ = writeProcText("/run/ebvm/status", stext);
+    }
+    guestPoweroff();
+}
 
 /// Refused before anything started: usage, an unknown target, a target this
 /// mode cannot present, a missing tool, or a share path.
@@ -2002,8 +2304,23 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         .value => |text| text,
     };
 
+    var self_buf: [sys.path_max]u8 = undefined;
+    const self_exe = fsx.selfExe(&self_buf) orelse {
+        err("cannot locate eb-local executable for guest init", .{});
+        return status_failed;
+    };
+    var self_z: [sys.path_max:0]u8 = undefined;
+    const self_zp = sys.z(&self_z, self_exe) catch {
+        err("eb-local executable path is too long", .{});
+        return status_failed;
+    };
+    _ = linux.unlinkat(job_fd, "init", 0);
+    if (linux.errno(linux.symlinkat(self_zp.ptr, job_fd, "init")) != .SUCCESS) {
+        err("cannot link guest init to {s}", .{self_exe});
+        return status_failed;
+    }
+
     const files = [_]struct { name: []const u8, bytes: []const u8, mode: linux.mode_t }{
-        .{ .name = "init", .bytes = guest_init, .mode = 0o755 },
         .{ .name = "verify.sh", .bytes = verify_script, .mode = 0o755 },
         .{ .name = "job.sh", .bytes = job, .mode = 0o700 },
         .{ .name = "mounts", .bytes = mount_text, .mode = 0o600 },
@@ -2220,7 +2537,6 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
     })) orelse return status_failed;
     const files = [_]struct { name: []const u8, bytes: []const u8, mode: linux.mode_t }{
         .{ .name = "verify.sh", .bytes = verify_script, .mode = 0o755 },
-        .{ .name = "tcg-ns.sh", .bytes = tcg_ns_script, .mode = 0o755 },
         .{ .name = "job.sh", .bytes = job, .mode = 0o700 },
     };
     for (files) |f| {
@@ -2231,7 +2547,6 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         };
     }
     const job_path = oomTake([]u8, std.fs.path.join(a, &.{ rundir, "job.sh" })) orelse return status_failed;
-    const ns_path = oomTake([]u8, std.fs.path.join(a, &.{ rundir, "tcg-ns.sh" })) orelse return status_failed;
     const bash = locate(a, env, "bash", &.{ "/usr/bin", "/bin" }) orelse {
         err("bash not found", .{});
         return status_refused;
@@ -2246,15 +2561,17 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         _ = oomTake(void, argv.appendSlice(a, &.{ bash, job_path })) orelse return status_failed;
         _ = oomTake(void, extra.append(a, .{ "PATH", path })) orelse return status_failed;
     } else {
-        const unshare = locate(a, env, "unshare", &.{ "/usr/bin", "/bin" }) orelse {
-            err("no binfmt_misc entry for qemu-{s} and no unshare to register one in a user namespace", .{arch});
-            return status_refused;
-        };
         if (!binfmtInterpreter(qemu)) {
             err("the emulator path cannot be registered with binfmt_misc: it must be absolute, at most 127 bytes, and without a colon, a space or a newline", .{});
             return status_refused;
         }
-        _ = oomTake(void, argv.appendSlice(a, &.{ unshare, "--user", "--map-root-user", "--mount", bash, ns_path })) orelse return status_failed;
+        var self_buf: [sys.path_max]u8 = undefined;
+        const self_exe = fsx.selfExe(&self_buf) orelse {
+            err("cannot locate eb-local executable for __vm-tcg-ns", .{});
+            return status_failed;
+        };
+        const self_dup = oomTake([]u8, a.dupe(u8, self_exe)) orelse return status_failed;
+        _ = oomTake(void, argv.appendSlice(a, &.{ self_dup, "__vm-tcg-ns" })) orelse return status_failed;
         const uid_text = oomTake([]u8, std.fmt.allocPrint(a, "{d}", .{linux.getuid()})) orelse return status_failed;
         const gid_text = oomTake([]u8, std.fmt.allocPrint(a, "{d}", .{linux.getgid()})) orelse return status_failed;
         const idv = [_][2][]const u8{
@@ -2265,6 +2582,7 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
             .{ "EBVM_GID", gid_text },
             .{ "EBVM_JOB", job_path },
             .{ "EBVM_PATH", path },
+            .{ "EBVM_BASH", bash },
         };
         _ = oomTake(void, extra.appendSlice(a, &idv)) orelse return status_failed;
     }
@@ -2549,89 +2867,23 @@ test "a guest mount keeps a path with a space and an apostrophe" {
     try testing.expectEqualStrings(abs, got[0]);
     const text = try mountsFile(a, &.{.{ .tag = "rw0", .host = abs, .guest = abs, .readonly = false }}, false);
     try testing.expect(std.mem.indexOf(u8, text, try shellQuote(a, abs)) != null);
-    try testing.expect(std.mem.indexOf(u8, guest_init, "eval \"set -- $line\" || continue") != null);
-    try expectMountPath(text, abs);
+    const parsed = (try parseMountsLine(a, std.mem.trimEnd(u8, text, "\n"))).?;
+    try testing.expectEqualStrings(abs, parsed.b);
     // A non-UTF-8 byte stays one field, the same way a non-ASCII path does.
     const raw = "/opt/caf\xc3\xa9/\xff x";
     const raw_text = try mountsFile(a, &.{.{ .tag = "rw0", .host = raw, .guest = raw, .readonly = false }}, false);
-    try expectMountPath(raw_text, raw);
+    const raw_parsed = (try parseMountsLine(a, std.mem.trimEnd(u8, raw_text, "\n"))).?;
+    try testing.expectEqualSlices(u8, raw, raw_parsed.b);
 }
 
 fn expectMountPath(text: []const u8, want: []const u8) !void {
-    const script =
-        \\line=$1
-        \\line=${line%$'\n'}
-        \\eval "set -- $line" || exit 9
-        \\printf '%s' "$3"
-    ;
-    const ran = try std.process.run(testing.allocator, std.testing.io, .{
-        .argv = &.{ "/bin/bash", "--noprofile", "--norc", "-c", script, "bash", text },
-    });
-    defer testing.allocator.free(ran.stdout);
-    defer testing.allocator.free(ran.stderr);
-    try testing.expect(ran.term.success());
-    try testing.expectEqualStrings(want, ran.stdout);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = (try parseMountsLine(arena.allocator(), std.mem.trimEnd(u8, text, "\n"))) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(u8, want, parsed.b);
 }
 
-/// The read/eval loop in `guest-init.sh`, from the embedded script.
-fn guestMountLoop() []const u8 {
-    const start_s = "while IFS= read -r line";
-    const end_s = "done < /run/ebvm/mounts";
-    const start = std.mem.indexOf(u8, guest_init, start_s) orelse unreachable;
-    const tail = guest_init[start..];
-    const rel = std.mem.indexOf(u8, tail, end_s) orelse unreachable;
-    return tail[0 .. rel + end_s.len];
-}
-
-/// Run that loop under bash. `mount` and `mkdir` record arguments instead of mounting.
-fn runGuestMountLoop(a: Allocator, dir: []const u8, mounts: []const u8, marker: []const u8) ![]const []const u8 {
-    const loop = guestMountLoop();
-    const needle = "done < /run/ebvm/mounts";
-    const redirected = try std.mem.concat(a, u8, &.{ loop[0 .. loop.len - needle.len], "done < \"$MOUNTS\"\n" });
-    const loop_path = try std.fmt.allocPrint(a, "{s}/loop.sh", .{dir});
-    const mounts_path = try std.fmt.allocPrint(a, "{s}/mounts", .{dir});
-    const out_dir = try std.fmt.allocPrint(a, "{s}/out", .{dir});
-    try writeFile(loop_path, redirected, 0o644);
-    try writeFile(mounts_path, mounts, 0o644);
-    try common.atomic.makedirs(out_dir);
-    const harness =
-        \\OUT=$1
-        \\LOOP=$2
-        \\MARKER=$3
-        \\MOUNTS=$4
-        \\n=0
-        \\mount() {
-        \\  local arg
-        \\  for arg in "$@"; do
-        \\    printf '%s' "$arg" > "$OUT/$n"
-        \\    n=$((n + 1))
-        \\  done
-        \\}
-        \\mkdir() { return 0; }
-        \\. "$LOOP"
-        \\if [ -e "$MARKER" ]; then
-        \\  echo payload-ran >&2
-        \\  exit 9
-        \\fi
-    ;
-    const ran = try std.process.run(testing.allocator, std.testing.io, .{
-        .argv = &.{ "/bin/bash", "--noprofile", "--norc", "-c", harness, "bash", out_dir, loop_path, marker, mounts_path },
-    });
-    defer testing.allocator.free(ran.stdout);
-    defer testing.allocator.free(ran.stderr);
-    if (!ran.term.success()) std.debug.print("guest loop stderr:\n{s}\n", .{ran.stderr});
-    try testing.expect(ran.term.success());
-    var got: std.ArrayList([]const u8) = .empty;
-    var i: usize = 0;
-    while (true) : (i += 1) {
-        const p = try std.fmt.allocPrint(a, "{s}/{d}", .{ out_dir, i });
-        const bytes = readSmall(a, p) orelse break;
-        try got.append(a, bytes);
-    }
-    return got.toOwnedSlice(a);
-}
-
-test "the guest init loop returns every quoted field unchanged" {
+test "the native Zig guest mounts parser returns every quoted field unchanged without eval" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2642,17 +2894,17 @@ test "the guest init loop returns every quoted field unchanged" {
     const tag = "it's $\\`\xc3\xa9\xff";
     const guest = try std.fmt.allocPrint(a, "/opt/{s}/`touch {s}`/$(touch {s})", .{ tag, marker, marker });
     const text = try mountsFile(a, &.{.{ .tag = tag, .host = guest, .guest = guest, .readonly = false }}, true);
-    const loop = guestMountLoop();
-    try testing.expect(std.mem.indexOf(u8, guest_init, loop) != null);
-    try testing.expect(std.mem.indexOf(u8, loop, "eval \"set -- $line\" || continue") != null);
-    const got = try runGuestMountLoop(a, parent, text, marker);
-    const want = [_][]const u8{
-        "-t", "tmpfs",    "cvmfs", "/cvmfs",
-        "-t", "virtiofs", "-o",    "rw",
-        tag,  guest,
-    };
-    try testing.expectEqual(want.len, got.len);
-    for (want, got) |w, g| try testing.expectEqualSlices(u8, w, g);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+    const m0 = (try parseMountsLine(a, lines.next().?)).?;
+    try testing.expectEqualStrings("tmpfs", m0.kind);
+    try testing.expectEqualStrings("cvmfs", m0.a);
+    try testing.expectEqualStrings("/cvmfs", m0.b);
+    const m1 = (try parseMountsLine(a, lines.next().?)).?;
+    try testing.expectEqualStrings("virtiofs", m1.kind);
+    try testing.expectEqualSlices(u8, tag, m1.a);
+    try testing.expectEqualSlices(u8, guest, m1.b);
+    try testing.expectEqualStrings("rw", m1.c);
+    try testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, marker, false));
 }
 
 test "a newline in a cvmfs repo or share writes no mounts line" {
@@ -6152,7 +6404,6 @@ test "the guest scripts check every detector and refuse" {
     try testing.expect(std.mem.indexOf(u8, verify_script, "-march=native") != null);
     try testing.expect(std.mem.indexOf(u8, verify_script, "-mcpu=native") != null);
     try testing.expect(std.mem.indexOf(u8, verify_script, "vendor_id") != null);
-    try testing.expect(std.mem.indexOf(u8, guest_init, "/dev/fd") != null);
 }
 
 test "readInterpreter reads the loader of either class and byte order" {

@@ -31,198 +31,417 @@ pub const self_linking = [_][]const u8{ "clang", "clang++", "flang", "flang-new"
 /// command it stands in for, so wrappers never call each other.
 pub const marker = ".eb-local-rpath";
 
-/// One script for every name: it runs the next command of its own name on
-/// PATH. An empty entry is the current directory, including the one a
-/// trailing colon names, as execvp searches. When that command links, it
-/// adds a run path for each absolute
+/// One native wrapper for every name: `eb-local` installs symlinks to itself
+/// under `~/.cache/eb-local/rpath-<hash>/<name>` and dispatches by `argv[0]`
+/// (or explicit `__rpath-wrap <name> -- <args...>`) without spawning any shell
+/// or `xargs`.
+///
+/// It runs the next command of its own name on PATH. An empty entry is the
+/// current directory, including the one a trailing colon names, as execvp
+/// searches. When that command links, it adds a run path for each absolute
 /// library directory named with -L or by the absolute path of an existing
-/// `lib*.so` file, and for
-/// a compiler driver for each LIBRARY_PATH entry, which EESSI's modules set
-/// and the driver passes to the linker; system and compatibility-layer
-/// directories are left out, as the loader finds those itself, and so are
-/// stub directories (`stubs/lib64` of a CUDA toolkit): a stub is for the
-/// link only, and one on the run path is loaded in place of the driver's
-/// library. Other `.so`
-/// names are commonly runtime-loaded plugins, not link inputs that create a
-/// DT_NEEDED entry, so they are not inferred here. The arguments of a
-/// response file, @FILE, count as arguments of the command: Meson and CMake
-/// put a long link line in one. --disable-new-dtags writes RPATH rather
-/// than RUNPATH, so LD_LIBRARY_PATH cannot override it, as in EasyBuild.
-pub const script =
-    \\#!/bin/bash
-    \\# RPATH wrapper written by eb-local; see `eb-local help`.
-    \\name=${0##*/}
-    \\real=
-    \\# read drops a trailing colon, so an empty entry would disappear. Split
-    \\# on colons and keep every one. An empty entry is the current directory.
-    \\# An unset PATH is the default command search path, not the current directory.
-    \\path_dirs=()
-    \\if [ -n "${PATH+x}" ]; then _eb_path_rest="${PATH}:"; else _eb_path_rest="/bin:/usr/bin:"; fi
-    \\while [ -n "$_eb_path_rest" ]; do
-    \\    path_dirs+=("${_eb_path_rest%%:*}")
-    \\    _eb_path_rest="${_eb_path_rest#*:}"
-    \\done
-    \\unset _eb_path_rest
-    \\clean_path=
-    \\have_clean=0
-    \\for raw_d in "${path_dirs[@]}"; do
-    \\    d=$raw_d
-    \\    [ -n "$d" ] || d=.
-    \\    if [ -e "$d/.eb-local-rpath" ]; then
-    \\        continue
-    \\    fi
-    \\    if [ $have_clean = 0 ]; then
-    \\        clean_path=$raw_d
-    \\        have_clean=1
-    \\    else
-    \\        clean_path="$clean_path:$raw_d"
-    \\    fi
-    \\    if [ -z "$real" ] && [ -f "$d/$name" ] && [ -x "$d/$name" ]; then
-    \\        real=$d/$name
-    \\    fi
-    \\done
-    \\if [ -z "$real" ]; then
-    \\    echo "eb-local RPATH wrapper: no $name on PATH after the wrappers" >&2
-    \\    exit 127
-    \\fi
-    \\if [ -n "${PATH+x}" ]; then export PATH="$clean_path"; fi
-    \\case $name in ld | ld.*) linker=1 ;; *) linker=0 ;; esac
-    \\link=1 info_only=1 want_dir=0
-    \\[ $# -eq 0 ] && link=0
-    \\dirs=()
-    \\scan() {
-    \\    local arg=$1
-    \\    if [ $want_dir = 1 ]; then
-    \\        dirs+=("$arg")
-    \\        want_dir=0
-    \\        return
-    \\    fi
-    \\    case $arg in
-    \\        -c | -S | -E | -M | -MM | -fsyntax-only | --analyze | --precompile | --preprocess | -emit-ast | -emit-pch) [ $linker = 0 ] && link=0 ;;
-    \\        -i) [ $linker = 1 ] && link=0 ;;
-    \\        -r | -Ur | --relocatable | -help | --help-hidden | --help-list | --help-list-hidden | -version | --version | -qversion | -dumpversion | -dumpfullversion | -dumpmachine | -print-* | --print-* | '-###') link=0 ;;
-    \\        -L | --library-path) want_dir=1 ;;
-    \\        -L*) dirs+=("${arg#-L}") ;;
-    \\        --library-path=*) dirs+=("${arg#--library-path=}") ;;
-    \\        # The file name must start with lib. A directory named lib is not enough.
-    \\        # lib64/plugin.so is a plugin, so this arm does not record its parent.
-    \\        # The wrapper appends each inferred run path after the original arguments.
-    \\        # An earlier -L directory written as a run path comes before a later inferred parent that is also written.
-    \\        # A run path in the original arguments comes before every inferred run path.
-    \\        # The inferred parent is searched first only when it is the earliest DT_RPATH entry.
-    \\        /?*)
-    \\            case ${arg##*/} in
-    \\                lib*.so | lib*.so.[0-9]*) [ -f "$arg" ] && dirs+=("${arg%/*}") ;;
-    \\            esac
-    \\            ;;
-    \\    esac
-    \\    case $arg in
-    \\        -v | -V | --version | -qversion | --help | --help=* | -dumpversion | -dumpfullversion | -dumpmachine | -print-* | --print-* | '-###') ;;
-    \\        *) info_only=0 ;;
-    \\    esac
-    \\}
-    \\for arg in "$@"; do
-    \\    case $arg in
-    \\        @?*)
-    \\            # A response file holds more arguments, quoted as a shell
-    \\            # would; xargs splits them the same way. One that cannot be
-    \\            # read is passed on untouched, as the driver reads it.
-    \\            if [ -r "${arg#@}" ] && command -v xargs >/dev/null 2>&1; then
-    \\                info_only=0
-    \\                while IFS= read -r -d '' word; do
-    \\                    scan "$word"
-    \\                done < <(xargs printf '%s\0' < "${arg#@}" 2>/dev/null)
-    \\                continue
-    \\            fi
-    \\            ;;
-    \\    esac
-    \\    scan "$arg"
-    \\done
-    \\# A stub directory is for the link only. One on the run path is loaded in
-    \\# place of the real library (the CUDA toolkit's stub libcuda.so in place of
-    \\# the driver's), so run paths the command passes itself lose such entries:
-    \\# -Wl,-rpath,LIST and -Wl,-rpath=LIST from a compiler driver, -rpath LIST
-    \\# and -rpath=LIST to a linker, and the -Wl,-rpath -Wl,LIST pair. A value
-    \\# holding a comma, and arguments inside a response file, pass unchanged.
-    \\stub_dir() {
-    \\    local d=$1
-    \\    while [[ $d == *//* ]]; do d=${d//\/\//\/}; done
-    \\    while [ "${d%/}" != "$d" ] && [ "$d" != / ]; do d=${d%/}; done
-    \\    case $d in */stubs | */stubs/lib | */stubs/lib64 | */lib/stubs | */lib64/stubs) return 0 ;; esac
-    \\    return 1
-    \\}
-    \\# Sets kept to LIST without stub directories and dropped to 1 when one went.
-    \\drop_stubs() {
-    \\    local rest="$1:" e
-    \\    kept= dropped=0
-    \\    while [ -n "$rest" ]; do
-    \\        e=${rest%%:*}
-    \\        rest=${rest#*:}
-    \\        if stub_dir "$e"; then dropped=1; continue; fi
-    \\        kept=${kept:+$kept:}$e
-    \\    done
-    \\}
-    \\args=()
-    \\rpath_next=0
-    \\for arg in "$@"; do
-    \\    if [ $rpath_next = 1 ]; then
-    \\        rpath_next=0
-    \\        if [ $linker = 1 ]; then v=$arg; else v=${arg#-Wl,}; fi
-    \\        if { [ $linker = 1 ] || [ "$v" != "$arg" ]; } && [[ $v != *,* ]]; then
-    \\            drop_stubs "$v"
-    \\            if [ $dropped = 1 ]; then
-    \\                if [ -z "$kept" ]; then unset 'args[${#args[@]}-1]'; continue; fi
-    \\                if [ $linker = 1 ]; then arg=$kept; else arg=-Wl,$kept; fi
-    \\            fi
-    \\        fi
-    \\        args+=("$arg")
-    \\        continue
-    \\    fi
-    \\    opt= v=
-    \\    case $linker:$arg in
-    \\        0:-Wl,-rpath | 0:-Wl,--rpath | 1:-rpath | 1:--rpath) rpath_next=1 ;;
-    \\        0:-Wl,-rpath,*) opt=-Wl,-rpath, v=${arg#-Wl,-rpath,} ;;
-    \\        0:-Wl,--rpath,*) opt=-Wl,--rpath, v=${arg#-Wl,--rpath,} ;;
-    \\        0:-Wl,-rpath=* | 0:-Wl,--rpath=* | 1:-rpath=* | 1:--rpath=*) opt=${arg%%=*}= v=${arg#*=} ;;
-    \\    esac
-    \\    if [ -n "$opt" ] && [[ $v != *,* ]]; then
-    \\        drop_stubs "$v"
-    \\        if [ $dropped = 1 ]; then
-    \\            [ -n "$kept" ] && args+=("$opt$kept")
-    \\            continue
-    \\        fi
-    \\    fi
-    \\    args+=("$arg")
-    \\done
-    \\[ $info_only = 1 ] && link=0
-    \\[ $link = 1 ] || exec "$real" "$@"
-    \\if [ $linker = 0 ] && [ -n "${LIBRARY_PATH-}" ]; then
-    \\    IFS=: read -r -a library_dirs <<< "$LIBRARY_PATH"
-    \\    dirs+=("${library_dirs[@]}")
-    \\fi
-    \\extra=()
-    \\seen=:
-    \\eprefix=${EESSI_EPREFIX-}
-    \\while [[ $eprefix == *//* ]]; do eprefix=${eprefix//\/\//\/}; done
-    \\while [ "${eprefix%/}" != "$eprefix" ] && [ "$eprefix" != / ]; do eprefix=${eprefix%/}; done
-    \\for d in "${dirs[@]}"; do
-    \\    while [[ $d == *//* ]]; do d=${d//\/\//\/}; done
-    \\    while [ "${d%/}" != "$d" ] && [ "$d" != / ]; do d=${d%/}; done
-    \\    case $d in /?*) ;; *) continue ;; esac
-    \\    case $d in *,* | *:*) continue ;; esac
-    \\    case $d in /lib | /lib/* | /lib64 | /lib64/* | /usr | /usr/*) continue ;; esac
-    \\    case $d in */stubs | */stubs/lib | */stubs/lib64 | */lib/stubs | */lib64/stubs) continue ;; esac
-    \\    if [ -n "$eprefix" ]; then
-    \\        case $d in "$eprefix" | "$eprefix"/*) continue ;; esac
-    \\    fi
-    \\    case $seen in *":$d:"*) continue ;; esac
-    \\    seen=$seen$d:
-    \\    if [ $linker = 1 ]; then extra+=(-rpath "$d"); else extra+=("-Wl,-rpath,$d"); fi
-    \\done
-    \\if [ $linker = 1 ]; then extra+=(--disable-new-dtags); else extra+=("-Wl,--disable-new-dtags"); fi
-    \\exec "$real" "${args[@]}" "${extra[@]}"
-    \\
-;
+/// `lib*.so` file, and for a compiler driver for each LIBRARY_PATH entry,
+/// which EESSI's modules set and the driver passes to the linker; system and
+/// compatibility-layer directories are left out, as the loader finds those
+/// itself, and so are stub directories (`stubs/lib64` of a CUDA toolkit): a
+/// stub is for the link only, and one on the run path is loaded in place of
+/// the driver's library. Other `.so` names are commonly runtime-loaded
+/// plugins, not link inputs that create a DT_NEEDED entry, so they are not
+/// inferred here. The arguments of a response file, @FILE, count as arguments
+/// of the command: Meson and CMake put a long link line in one, expanded in
+/// Zig with GNU libiberty buildargv quoting rules. --disable-new-dtags writes
+/// RPATH rather than RUNPATH, so LD_LIBRARY_PATH cannot override it, as in
+/// EasyBuild.
+const wrapper_abi_tag = "eb-local-rpath-native-v1";
+
+/// True when `name` is one of the wrapped compiler or linker names.
+pub fn isWrapperName(name: []const u8) bool {
+    for (names) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+/// The resolved target executable, cleaned `PATH`, and rewritten `argv` for one
+/// RPATH wrapper invocation.
+pub const WrapPlan = struct {
+    real: []const u8,
+    clean_path: ?[]const u8,
+    argv: []const []const u8,
+};
+
+/// Errors returned while planning an RPATH wrapper invocation.
+pub const WrapError = error{NotFound} || Allocator.Error;
+
+fn normalizeDir(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var prev_slash = false;
+    for (raw) |c| {
+        if (c == '/') {
+            if (prev_slash) continue;
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        try out.append(a, c);
+    }
+    while (out.items.len > 1 and out.items[out.items.len - 1] == '/') {
+        _ = out.pop();
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn isStubDir(d: []const u8) bool {
+    const suffixes = [_][]const u8{
+        "/stubs",
+        "/stubs/lib",
+        "/stubs/lib64",
+        "/lib/stubs",
+        "/lib64/stubs",
+    };
+    for (suffixes) |s| {
+        if (std.mem.endsWith(u8, d, s)) return true;
+    }
+    return false;
+}
+
+fn dropStubs(a: Allocator, list: []const u8) Allocator.Error!struct { kept: []const u8, dropped: bool } {
+    var kept: std.ArrayList(u8) = .empty;
+    var dropped = false;
+    var it = std.mem.splitScalar(u8, list, ':');
+    while (it.next()) |e| {
+        const norm = try normalizeDir(a, e);
+        if (isStubDir(norm)) {
+            dropped = true;
+            continue;
+        }
+        if (kept.items.len > 0) try kept.append(a, ':');
+        try kept.appendSlice(a, e);
+    }
+    return .{ .kept = try kept.toOwnedSlice(a), .dropped = dropped };
+}
+
+fn isLibSoName(base: []const u8) bool {
+    if (!std.mem.startsWith(u8, base, "lib")) return false;
+    if (std.mem.endsWith(u8, base, ".so")) return true;
+    if (std.mem.indexOf(u8, base, ".so.")) |idx| {
+        const rest = base[idx + 4 ..];
+        return rest.len > 0 and std.ascii.isDigit(rest[0]);
+    }
+    return false;
+}
+
+fn isNonLinkingFlag(word: []const u8, linker: bool) bool {
+    if (!linker) {
+        const compiler_only = [_][]const u8{
+            "-c",            "-S",        "-E",           "-M",           "-MM",
+            "-fsyntax-only", "--analyze", "--precompile", "--preprocess", "-emit-ast",
+            "-emit-pch",
+        };
+        for (compiler_only) |f| if (std.mem.eql(u8, word, f)) return true;
+    } else if (std.mem.eql(u8, word, "-i")) {
+        return true;
+    }
+    const common_flags = [_][]const u8{
+        "-r",            "-Ur",         "--relocatable",      "-help",
+        "--help-hidden", "--help-list", "--help-list-hidden", "-version",
+        "--version",     "-qversion",   "-dumpversion",       "-dumpfullversion",
+        "-dumpmachine",  "-###",
+    };
+    for (common_flags) |f| if (std.mem.eql(u8, word, f)) return true;
+    return std.mem.startsWith(u8, word, "-print-") or std.mem.startsWith(u8, word, "--print-");
+}
+
+fn isInfoOnlyFlag(word: []const u8) bool {
+    const exact = [_][]const u8{
+        "-v",     "-V",           "--version",        "-qversion",
+        "--help", "-dumpversion", "-dumpfullversion", "-dumpmachine",
+        "-###",
+    };
+    for (exact) |f| if (std.mem.eql(u8, word, f)) return true;
+    return std.mem.startsWith(u8, word, "--help=") or
+        std.mem.startsWith(u8, word, "-print-") or
+        std.mem.startsWith(u8, word, "--print-");
+}
+
+fn isSystemDir(d: []const u8) bool {
+    return std.mem.eql(u8, d, "/lib") or std.mem.startsWith(u8, d, "/lib/") or
+        std.mem.eql(u8, d, "/lib64") or std.mem.startsWith(u8, d, "/lib64/") or
+        std.mem.eql(u8, d, "/usr") or std.mem.startsWith(u8, d, "/usr/");
+}
+
+fn isExecutableFile(path: []const u8) bool {
+    const st = fsx.statAt(fsx.cwd, path, true) catch return false;
+    if (!st.isReg()) return false;
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zp = sys.z(&zb, path) catch return false;
+    return linux.errno(linux.faccessat(linux.AT.FDCWD, zp.ptr, linux.X_OK, 0)) == .SUCCESS;
+}
+
+/// Plan one wrapper invocation: locate the real tool after skipping `.eb-local-rpath`
+/// directories, strip wrapper directories from `PATH`, strip CUDA/driver stub
+/// directories from explicit run-path flags, and infer `-Wl,-rpath,...` / `-rpath`
+/// flags when linking.
+pub fn planWrap(
+    a: Allocator,
+    name: []const u8,
+    raw_args: []const []const u8,
+    path_env: ?[]const u8,
+    library_path: ?[]const u8,
+    eprefix_raw: ?[]const u8,
+) WrapError!WrapPlan {
+    const search_path = path_env orelse "/bin:/usr/bin";
+    var clean_buf: std.ArrayList(u8) = .empty;
+    var have_clean = false;
+    var real: ?[]const u8 = null;
+
+    var pit = std.mem.splitScalar(u8, search_path, ':');
+    while (pit.next()) |raw_d| {
+        const d = if (raw_d.len == 0) "." else raw_d;
+        const m = try std.fs.path.join(a, &.{ d, marker });
+        if (fsx.statAt(fsx.cwd, m, false)) |_| {
+            continue;
+        } else |_| {}
+        if (have_clean) {
+            try clean_buf.append(a, ':');
+        } else {
+            have_clean = true;
+        }
+        try clean_buf.appendSlice(a, raw_d);
+        if (real == null) {
+            const candidate = try std.fs.path.join(a, &.{ d, name });
+            if (isExecutableFile(candidate)) real = candidate;
+        }
+    }
+    const real_exe = real orelse return error.NotFound;
+    const clean_path: ?[]const u8 = if (path_env != null) try clean_buf.toOwnedSlice(a) else null;
+
+    const linker = std.mem.eql(u8, name, "ld") or std.mem.startsWith(u8, name, "ld.");
+    var link = raw_args.len > 0;
+    var info_only = true;
+    var want_dir = false;
+    var dirs: std.ArrayList([]const u8) = .empty;
+
+    const Scanner = struct {
+        fn scan(
+            alloc: Allocator,
+            word: []const u8,
+            is_linker: bool,
+            link_p: *bool,
+            info_p: *bool,
+            want_p: *bool,
+            dirs_p: *std.ArrayList([]const u8),
+        ) Allocator.Error!void {
+            if (want_p.*) {
+                try dirs_p.append(alloc, word);
+                want_p.* = false;
+                return;
+            }
+            if (isNonLinkingFlag(word, is_linker)) {
+                link_p.* = false;
+            } else if (std.mem.eql(u8, word, "-L") or std.mem.eql(u8, word, "--library-path")) {
+                want_p.* = true;
+            } else if (std.mem.startsWith(u8, word, "-L") and word.len > 2) {
+                try dirs_p.append(alloc, word[2..]);
+            } else if (std.mem.startsWith(u8, word, "--library-path=")) {
+                try dirs_p.append(alloc, word["--library-path=".len..]);
+            } else if (word.len >= 2 and word[0] == '/') {
+                const base = std.fs.path.basename(word);
+                if (isLibSoName(base)) {
+                    if (fsx.statAt(fsx.cwd, word, true)) |st| {
+                        if (st.isReg()) {
+                            if (std.fs.path.dirname(word)) |parent| {
+                                try dirs_p.append(alloc, parent);
+                            }
+                        }
+                    } else |_| {}
+                }
+            }
+            if (!isInfoOnlyFlag(word)) info_p.* = false;
+        }
+    };
+
+    for (raw_args) |arg| {
+        if (arg.len >= 2 and arg[0] == '@') {
+            const rsp_path = arg[1..];
+            const readable = if (fsx.statAt(fsx.cwd, rsp_path, true)) |st| st.isReg() else |_| false;
+            if (readable) {
+                if (expandAtFiles(a, &.{arg})) |words| {
+                    info_only = false;
+                    for (words) |w| try Scanner.scan(a, w, linker, &link, &info_only, &want_dir, &dirs);
+                    continue;
+                } else |_| {}
+            }
+        }
+        try Scanner.scan(a, arg, linker, &link, &info_only, &want_dir, &dirs);
+    }
+
+    if (info_only) link = false;
+    if (!link) {
+        var out_argv: std.ArrayList([]const u8) = .empty;
+        try out_argv.append(a, real_exe);
+        try out_argv.appendSlice(a, raw_args);
+        return .{ .real = real_exe, .clean_path = clean_path, .argv = try out_argv.toOwnedSlice(a) };
+    }
+
+    var filtered: std.ArrayList([]const u8) = .empty;
+    var rpath_next = false;
+    for (raw_args) |arg| {
+        if (rpath_next) {
+            rpath_next = false;
+            const has_wl = !linker and std.mem.startsWith(u8, arg, "-Wl,");
+            const v = if (linker) arg else if (has_wl) arg[4..] else arg;
+            if ((linker or has_wl) and std.mem.indexOfScalar(u8, v, ',') == null) {
+                const res = try dropStubs(a, v);
+                if (res.dropped) {
+                    if (res.kept.len == 0) {
+                        if (filtered.items.len > 0) _ = filtered.pop();
+                        continue;
+                    }
+                    const replacement = if (linker) res.kept else try std.fmt.allocPrint(a, "-Wl,{s}", .{res.kept});
+                    try filtered.append(a, replacement);
+                    continue;
+                }
+            }
+            try filtered.append(a, arg);
+            continue;
+        }
+        if ((!linker and (std.mem.eql(u8, arg, "-Wl,-rpath") or std.mem.eql(u8, arg, "-Wl,--rpath"))) or
+            (linker and (std.mem.eql(u8, arg, "-rpath") or std.mem.eql(u8, arg, "--rpath"))))
+        {
+            rpath_next = true;
+            try filtered.append(a, arg);
+            continue;
+        }
+        var opt: ?[]const u8 = null;
+        var val: []const u8 = "";
+        if (!linker) {
+            if (std.mem.startsWith(u8, arg, "-Wl,-rpath,")) {
+                opt = "-Wl,-rpath,";
+                val = arg["-Wl,-rpath,".len..];
+            } else if (std.mem.startsWith(u8, arg, "-Wl,--rpath,")) {
+                opt = "-Wl,--rpath,";
+                val = arg["-Wl,--rpath,".len..];
+            } else if (std.mem.startsWith(u8, arg, "-Wl,-rpath=")) {
+                opt = "-Wl,-rpath=";
+                val = arg["-Wl,-rpath=".len..];
+            } else if (std.mem.startsWith(u8, arg, "-Wl,--rpath=")) {
+                opt = "-Wl,--rpath=";
+                val = arg["-Wl,--rpath=".len..];
+            }
+        } else {
+            if (std.mem.startsWith(u8, arg, "-rpath=")) {
+                opt = "-rpath=";
+                val = arg["-rpath=".len..];
+            } else if (std.mem.startsWith(u8, arg, "--rpath=")) {
+                opt = "--rpath=";
+                val = arg["--rpath=".len..];
+            }
+        }
+        if (opt) |prefix| {
+            if (std.mem.indexOfScalar(u8, val, ',') == null) {
+                const res = try dropStubs(a, val);
+                if (res.dropped) {
+                    if (res.kept.len > 0) {
+                        try filtered.append(a, try std.fmt.allocPrint(a, "{s}{s}", .{ prefix, res.kept }));
+                    }
+                    continue;
+                }
+            }
+        }
+        try filtered.append(a, arg);
+    }
+
+    if (!linker) {
+        if (nonEmpty(library_path)) |lp| {
+            var lit = std.mem.splitScalar(u8, lp, ':');
+            while (lit.next()) |ldir| try dirs.append(a, ldir);
+        }
+    }
+
+    const eprefix = if (nonEmpty(eprefix_raw)) |ep| try normalizeDir(a, ep) else "";
+    var seen = std.StringHashMap(void).init(a);
+    var extra: std.ArrayList([]const u8) = .empty;
+    for (dirs.items) |raw_dir| {
+        const d = try normalizeDir(a, raw_dir);
+        if (d.len < 2 or d[0] != '/') continue;
+        if (std.mem.indexOfAny(u8, d, ",:") != null) continue;
+        if (isSystemDir(d)) continue;
+        if (isStubDir(d)) continue;
+        if (eprefix.len > 0) {
+            if (std.mem.eql(u8, d, eprefix)) continue;
+            if (std.mem.startsWith(u8, d, eprefix) and d.len > eprefix.len and d[eprefix.len] == '/') continue;
+        }
+        if (seen.contains(d)) continue;
+        try seen.put(d, {});
+        if (linker) {
+            try extra.append(a, "-rpath");
+            try extra.append(a, d);
+        } else {
+            try extra.append(a, try std.fmt.allocPrint(a, "-Wl,-rpath,{s}", .{d}));
+        }
+    }
+    if (linker) {
+        try extra.append(a, "--disable-new-dtags");
+    } else {
+        try extra.append(a, "-Wl,--disable-new-dtags");
+    }
+
+    var out_argv: std.ArrayList([]const u8) = .empty;
+    try out_argv.append(a, real_exe);
+    try out_argv.appendSlice(a, filtered.items);
+    try out_argv.appendSlice(a, extra.items);
+    return .{ .real = real_exe, .clean_path = clean_path, .argv = try out_argv.toOwnedSlice(a) };
+}
+
+/// Execute the wrapped compiler or linker directly via `execve`, never returning
+/// on success. Returns 127 when the real executable cannot be found or exec'd.
+pub fn execWrap(
+    a: Allocator,
+    env: *const std.process.Environ.Map,
+    name: []const u8,
+    raw_args: []const []const u8,
+) u8 {
+    const plan = planWrap(
+        a,
+        name,
+        raw_args,
+        env.get("PATH"),
+        env.get("LIBRARY_PATH"),
+        env.get("EESSI_EPREFIX"),
+    ) catch |err| switch (err) {
+        error.NotFound => {
+            var buf: [512]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "eb-local RPATH wrapper: no {s} on PATH after the wrappers\n", .{name}) catch "eb-local RPATH wrapper: tool not found\n";
+            sys.writeAll(linux.STDERR_FILENO, msg) catch {};
+            return 127;
+        },
+        error.OutOfMemory => {
+            sys.writeAll(linux.STDERR_FILENO, "eb-local RPATH wrapper: out of memory\n") catch {};
+            return 127;
+        },
+    };
+
+    var envb: common.env.Builder = .init(a);
+    var eit = env.iterator();
+    while (eit.next()) |entry| {
+        envb.set(entry.key_ptr.*, entry.value_ptr.*) catch return 127;
+    }
+    if (plan.clean_path) |cp| envb.set("PATH", cp) catch return 127;
+    const envp = envb.envp() catch return 127;
+
+    var exe_z: [sys.path_max:0]u8 = undefined;
+    const exe_zp = sys.z(&exe_z, plan.real) catch return 127;
+    const argv_z = a.allocSentinel(?[*:0]const u8, plan.argv.len, null) catch return 127;
+    for (plan.argv, 0..) |w, i| {
+        const dup = a.allocSentinel(u8, w.len, 0) catch return 127;
+        @memcpy(dup, w);
+        argv_z[i] = dup.ptr;
+    }
+    _ = linux.execve(exe_zp.ptr, argv_z.ptr, envp);
+    var err_buf: [512]u8 = undefined;
+    const emsg = std.fmt.bufPrint(&err_buf, "eb-local RPATH wrapper: cannot exec {s}\n", .{plan.real}) catch "eb-local RPATH wrapper: exec failed\n";
+    sys.writeAll(linux.STDERR_FILENO, emsg) catch {};
+    return 127;
+}
 
 /// `NoCacheDir` when the cache directory, `$XDG_CACHE_HOME`, else
 /// `$HOME/.cache`, is unset, empty or relative; `Unsafe` when the wrappers'
@@ -243,12 +462,18 @@ pub fn cacheHome(a: Allocator, env: *const std.process.Environ.Map) Error![]cons
 }
 
 /// The directory for the wrappers of `found`: below the user's cache
-/// directory, named by the names it holds and the script it writes.
+/// directory, named by the names it holds and the `eb-local` binary they
+/// symlink to.
 pub fn directory(a: Allocator, env: *const std.process.Environ.Map, found: []const []const u8) Error![]const u8 {
     const cache = try cacheHome(a, env);
     const base = try std.fs.path.join(a, &.{ cache, "eb-local" });
+    var exe_buf: [sys.path_max]u8 = undefined;
+    const self_exe = fsx.selfExe(&exe_buf) orelse "";
     var h = std.hash.Wyhash.init(0);
-    h.update(script);
+    h.update(wrapper_abi_tag);
+    h.update("\x00");
+    h.update(self_exe);
+    h.update("\x00");
     for (found) |n| {
         h.update(n);
         h.update("\x00");
@@ -295,7 +520,8 @@ pub fn unwrapped(a: Allocator, path: []const u8, among: []const []const u8) Allo
 }
 
 /// Write the wrappers for `found` into `dir`, a directory the caller owns
-/// and no one else can write; existing wrappers with the same bytes stay.
+/// and no one else can write; existing symlinks pointing to this `eb-local`
+/// binary stay.
 pub fn write(a: Allocator, dir: []const u8, found: []const []const u8) Error!void {
     if (std.fs.path.dirname(dir)) |parent| {
         if (fsx.statAt(fsx.cwd, parent, false)) |pst| {
@@ -324,8 +550,40 @@ pub fn write(a: Allocator, dir: []const u8, found: []const []const u8) Error!voi
         const zp = try sys.z(&zb, dir);
         if (linux.errno(linux.fchmodat(linux.AT.FDCWD, zp.ptr, 0o700)) != .SUCCESS) return error.Unsafe;
     }
-    for (found) |n| try put(a, try std.fs.path.join(a, &.{ dir, n }), script, 0o700);
+    var exe_buf: [sys.path_max]u8 = undefined;
+    const self_exe = fsx.selfExe(&exe_buf) orelse return error.Unsafe;
+    for (found) |n| try putLink(try std.fs.path.join(a, &.{ dir, n }), self_exe);
     try put(a, try std.fs.path.join(a, &.{ dir, marker }), "", 0o600);
+}
+
+fn putLink(path: []const u8, target: []const u8) Error!void {
+    if (comptime build_options.test_ops) {
+        if (storage.takeWriteErrno()) |e| return storage.injectedSysError(e);
+    }
+    if (fsx.statAt(fsx.cwd, path, false)) |st| {
+        if (!st.isLink() or st.uid != linux.getuid()) return error.Unsafe;
+        var lbuf: [sys.path_max]u8 = undefined;
+        var pzb: [sys.path_max:0]u8 = undefined;
+        const pzp = try sys.z(&pzb, path);
+        const rc = linux.readlinkat(linux.AT.FDCWD, pzp.ptr, &lbuf, lbuf.len);
+        if (linux.errno(rc) != .SUCCESS) return error.Unsafe;
+        if (std.mem.eql(u8, lbuf[0..rc], target)) return;
+        return error.Unsafe;
+    } else |err| switch (err) {
+        error.NotFound => {},
+        else => return error.Unsafe,
+    }
+    var tzb: [sys.path_max:0]u8 = undefined;
+    var pzb: [sys.path_max:0]u8 = undefined;
+    const tzp = try sys.z(&tzb, target);
+    const pzp = try sys.z(&pzb, path);
+    const rc = linux.symlinkat(tzp.ptr, linux.AT.FDCWD, pzp.ptr);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOSPC => error.NoSpace,
+        .ACCES, .PERM, .ROFS => error.AccessDenied,
+        else => error.Unsafe,
+    };
 }
 
 fn put(a: Allocator, path: []const u8, bytes: []const u8, mode: u32) Error!void {
@@ -376,7 +634,8 @@ test "a wrapper that cannot be written frees the reason" {
     var tb: [sys.path_max:0]u8 = undefined;
     var lb: [sys.path_max:0]u8 = undefined;
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink((try sys.z(&tb, root)).ptr, (try sys.z(&lb, link)).ptr)));
-    try std.testing.expectError(error.Unsafe, put(std.testing.allocator, link, script, 0o700));
+    try std.testing.expectError(error.Unsafe, put(std.testing.allocator, link, wrapper_abi_tag, 0o700));
+    try std.testing.expectError(error.Unsafe, putLink(link, "/nonexistent/eb-local"));
 }
 
 test "failed wrapper write leaves no marker or newly created directory" {
@@ -409,7 +668,7 @@ test "failed wrapper write leaves no marker or newly created directory" {
     try std.testing.expectError(error.Unsafe, write(a, nested_dir, &.{"clang"}));
 }
 
-test "wrapper script disables linking for llvm and intel info or analysis flags" {
+test "wrapper disables linking for llvm and intel info or analysis flags" {
     for ([_][]const u8{
         "--analyze",
         "--precompile",
@@ -417,9 +676,9 @@ test "wrapper script disables linking for llvm and intel info or analysis flags"
         "--help-hidden",
         "-version",
         "-dumpmachine",
-        "--print-*",
+        "--print-search-dirs",
     }) |flag| {
-        try std.testing.expect(std.mem.indexOf(u8, script, flag) != null);
+        try std.testing.expect(isNonLinkingFlag(flag, false));
     }
 }
 
@@ -464,8 +723,9 @@ test "a compiler is unwrapped unless a wrapper of eb-local's or EasyBuild's come
     }
 }
 
-test "wrapper script recognizes --help=class flags as info-only" {
-    try std.testing.expect(std.mem.indexOf(u8, script, "--help | --help=*") != null);
+test "wrapper recognizes --help=class flags as info-only" {
+    try std.testing.expect(isInfoOnlyFlag("--help"));
+    try std.testing.expect(isInfoOnlyFlag("--help=warnings"));
 }
 
 test "a shared object whose file name does not start with lib adds no run path" {
@@ -476,25 +736,9 @@ test "a shared object whose file name does not start with lib adds no run path" 
             try sys.writeAll(fd, bytes);
         }
 
-        fn wrapStdout(exe: []const u8, argv: []const []const u8, envp: proc.Envp) ![]u8 {
-            const r = try proc.run(std.testing.allocator, exe, argv, envp, .{
-                .stdout_limit = 1 << 16,
-                .stderr_limit = 4096,
-                .timeout_ms = 10_000,
-            });
-            defer std.testing.allocator.free(r.stderr);
-            errdefer std.testing.allocator.free(r.stdout);
-            switch (r.term) {
-                .exited => |code| if (code != 0) {
-                    std.debug.print("wrapper exit {d} stderr:\n{s}\n", .{ code, r.stderr });
-                    return error.TestUnexpectedResult;
-                },
-                .signaled => |sig| {
-                    std.debug.print("wrapper signal {d} stderr:\n{s}\n", .{ sig, r.stderr });
-                    return error.TestUnexpectedResult;
-                },
-            }
-            return r.stdout;
+        fn containsArg(argv: []const []const u8, want: []const u8) bool {
+            for (argv) |arg| if (std.mem.eql(u8, arg, want)) return true;
+            return false;
         }
     };
 
@@ -514,10 +758,8 @@ test "a shared object whose file name does not start with lib adds no run path" 
     try common.atomic.makedirs(lib64);
     try common.atomic.makedirs(ver);
 
-    const wrap_gcc = try std.fs.path.join(a, &.{ wrap, "gcc" });
     const real_gcc = try std.fs.path.join(a, &.{ real, "gcc" });
-    try Io.writeBytes(wrap_gcc, script, 0o755);
-    try Io.writeBytes(real_gcc, "#!/bin/bash\nprintf '%s\\n' \"$@\"\n", 0o755);
+    try Io.writeBytes(real_gcc, "#!/bin/sh\n", 0o755);
     try Io.writeBytes(try std.fs.path.join(a, &.{ wrap, marker }), "", 0o644);
 
     const plugin = try std.fs.path.join(a, &.{ lib64, "plugin.so" });
@@ -527,27 +769,19 @@ test "a shared object whose file name does not start with lib adds no run path" 
     try Io.writeBytes(libfoo, "", 0o644);
     try Io.writeBytes(versioned, "", 0o644);
 
-    var envb: common.env.Builder = .init(std.testing.allocator);
-    defer envb.deinit();
-    try envb.set("PATH", try std.fmt.allocPrint(a, "{s}:{s}", .{ wrap, real }));
-    const envp = try envb.envp();
-
-    const plugin_out = try Io.wrapStdout(wrap_gcc, &.{ wrap_gcc, "main.c", plugin }, envp);
-    defer std.testing.allocator.free(plugin_out);
+    const path_env = try std.fmt.allocPrint(a, "{s}:{s}", .{ wrap, real });
     const lib64_flag = try std.fmt.allocPrint(a, "-Wl,-rpath,{s}", .{lib64});
-    if (std.mem.indexOf(u8, plugin_out, lib64_flag) != null) {
-        std.debug.print("unexpected run path in:\n{s}\n", .{plugin_out});
-    }
-    try std.testing.expect(std.mem.indexOf(u8, plugin_out, lib64_flag) == null);
-
-    const lib_out = try Io.wrapStdout(wrap_gcc, &.{ wrap_gcc, "main.c", libfoo }, envp);
-    defer std.testing.allocator.free(lib_out);
-    try std.testing.expect(std.mem.indexOf(u8, lib_out, lib64_flag) != null);
-
-    const ver_out = try Io.wrapStdout(wrap_gcc, &.{ wrap_gcc, "main.c", versioned }, envp);
-    defer std.testing.allocator.free(ver_out);
     const ver_flag = try std.fmt.allocPrint(a, "-Wl,-rpath,{s}", .{ver});
-    try std.testing.expect(std.mem.indexOf(u8, ver_out, ver_flag) != null);
+
+    const plugin_plan = try planWrap(a, "gcc", &.{ "main.c", plugin }, path_env, null, null);
+    try std.testing.expectEqualStrings(real_gcc, plugin_plan.real);
+    try std.testing.expect(!Io.containsArg(plugin_plan.argv, lib64_flag));
+
+    const lib_plan = try planWrap(a, "gcc", &.{ "main.c", libfoo }, path_env, null, null);
+    try std.testing.expect(Io.containsArg(lib_plan.argv, lib64_flag));
+
+    const ver_plan = try planWrap(a, "gcc", &.{ "main.c", versioned }, path_env, null, null);
+    try std.testing.expect(Io.containsArg(ver_plan.argv, ver_flag));
 }
 
 test "write rolls back newly created parent on makedirs failure and keeps dangling symlink" {
@@ -1037,48 +1271,24 @@ test "wrapper strips its own directory from PATH so a shim like ccache does not 
         }
     }.f;
 
-    const wrap_gcc = try std.fs.path.join(a, &.{ wrap, "gcc" });
     const shim_gcc = try std.fs.path.join(a, &.{ ccache_dir, "gcc" });
     const real_gcc = try std.fs.path.join(a, &.{ real, "gcc" });
     const libfoo = try std.fs.path.join(a, &.{ dep, "libfoo.so.3" });
-    try writeBytes(wrap_gcc, script, 0o755);
     try writeBytes(try std.fs.path.join(a, &.{ wrap, marker }), "", 0o644);
     try writeBytes(libfoo, "", 0o644);
-    // Simulate ccache: searches PATH from the start, skipping only its own directory.
-    const shim_src = try std.fmt.allocPrint(a,
-        \\#!/bin/bash
-        \\self="{s}"
-        \\IFS=: read -r -a ds <<< "$PATH"
-        \\for d in "${{ds[@]}}"; do
-        \\    [ "$d" = "$self" ] && continue
-        \\    if [ -x "$d/gcc" ]; then exec "$d/gcc" "$@"; fi
-        \\done
-        \\exit 127
-        \\
-    , .{ccache_dir});
-    try writeBytes(shim_gcc, shim_src, 0o755);
-    try writeBytes(real_gcc, "#!/bin/bash\nprintf '%s\\n' \"$@\"\n", 0o755);
+    try writeBytes(shim_gcc, "#!/bin/sh\n", 0o755);
+    try writeBytes(real_gcc, "#!/bin/sh\n", 0o755);
 
-    var envb: common.env.Builder = .init(std.testing.allocator);
-    defer envb.deinit();
-    try envb.set("PATH", try std.fmt.allocPrint(a, "{s}:{s}:{s}:/usr/bin:/bin", .{ wrap, ccache_dir, real }));
-    const envp = try envb.envp();
-
-    const r = try proc.run(std.testing.allocator, wrap_gcc, &.{ wrap_gcc, "main.c", libfoo, "-o", "prog" }, envp, .{
-        .stdout_limit = 1 << 16,
-        .stderr_limit = 4096,
-        .timeout_ms = 10_000,
-    });
-    defer std.testing.allocator.free(r.stdout);
-    defer std.testing.allocator.free(r.stderr);
-    const exit_code: u8 = switch (r.term) {
-        .exited => |code| code,
-        .signaled => 255,
-    };
-    try std.testing.expectEqual(@as(u8, 0), exit_code);
+    const path_env = try std.fmt.allocPrint(a, "{s}:{s}:{s}:/usr/bin:/bin", .{ wrap, ccache_dir, real });
+    const plan = try planWrap(a, "gcc", &.{ "main.c", libfoo, "-o", "prog" }, path_env, null, null);
+    try std.testing.expectEqualStrings(shim_gcc, plan.real);
+    try std.testing.expect(plan.clean_path != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan.clean_path.?, wrap) == null);
+    try std.testing.expect(std.mem.indexOf(u8, plan.clean_path.?, ccache_dir) != null);
     const flag = try std.fmt.allocPrint(a, "-Wl,-rpath,{s}", .{dep});
-    const first = std.mem.indexOf(u8, r.stdout, flag);
-    try std.testing.expect(first != null);
-    // Flag must appear exactly once (no wrapper re-entry through ccache).
-    try std.testing.expect(std.mem.indexOfPos(u8, r.stdout, first.? + flag.len, flag) == null);
+    var count: usize = 0;
+    for (plan.argv) |w| if (std.mem.eql(u8, w, flag)) {
+        count += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), count);
 }

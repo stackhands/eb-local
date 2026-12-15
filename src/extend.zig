@@ -162,13 +162,34 @@ pub const cargo_linker = @embedFile("cargo-linker.sh");
 /// `script`, every build script and `dev` include the same bytes.
 pub const host_ca_bundle = @embedFile("host-ca-bundle.sh");
 
-/// Lines that extend EasyBuild's run-path filter with the base directories of
-/// the names a prefix forwards, and refuse to run when the plan installs into
-/// a symbolic-link install directory. The decisions are `eb-local
-/// __plan-check`, found through EB_LOCAL_PLAN_CHECK. `script` and every build
-/// script include the same bytes, after the install path is known and before
-/// `eb` runs.
-pub const forwarder_guard = @embedFile("forwarder-guard.sh");
+/// Thin call into `eb-local __plan-check --guard`, which performs symlink
+/// scanning, run-path filter extension, `eb -D` execution, and forwarder
+/// policy checks natively in Zig.
+pub const forwarder_guard =
+    \\if [ ! -x "${EB_LOCAL_PLAN_CHECK:-}" ]; then
+    \\    if [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ] || [ -n "${EB_LOCAL_FWDCHECK_NAMES:-}" ] || [ -d "$installpath/software" ]; then
+    \\        eb_local_need=
+    \\        [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ] || [ -n "${EB_LOCAL_FWDCHECK_NAMES:-}" ] && eb_local_need=1
+    \\        if [ -z "$eb_local_need" ]; then
+    \\            for eb_local_dir in "$installpath"/software/* "$installpath"/software/*/*; do
+    \\                if [ -L "$eb_local_dir" ]; then eb_local_need=1; break; fi
+    \\            done
+    \\        fi
+    \\        if [ -n "$eb_local_need" ]; then
+    \\            echo "eb-local: ${EB_LOCAL_PLAN_CHECK:-the eb-local that wrote this script} cannot be run, so the forwarder checks cannot be made; nothing was built." >&2
+    \\            exit 2
+    \\        fi
+    \\    fi
+    \\else
+    \\    eb_local_filter=$("$EB_LOCAL_PLAN_CHECK" __plan-check --guard --installpath "$installpath" -- "$@") || exit $?
+    \\    if [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ]; then
+    \\        export EASYBUILD_RPATH_FILTER=$eb_local_filter
+    \\    fi
+    \\fi
+    \\unset eb_local_need eb_local_dir eb_local_filter
+    \\unset EB_LOCAL_RPATH_FILTER_ADD EB_LOCAL_PLAN_CHECK EB_LOCAL_FWDCHECK_NAMES EB_LOCAL_FWDCHECK_MISSING EB_LOCAL_FWDCHECK_REPO EB_LOCAL_FWDCHECK_TREES
+    \\
+;
 
 const script_before =
     \\set -eo pipefail
@@ -981,6 +1002,9 @@ test "without rustc the compat linker is still on PATH" {
     var r = try Run.init();
     defer r.deinit();
     try r.fake("2026.06", null);
+    // Shadow any host /usr/bin/rustc so the test does not depend on whether
+    // rustc is installed on the host.
+    try r.write("bin/rustc", "#!/bin/sh\nexit 127\n", 0o755);
     const out = try r.launch(&.{});
     try ok(out);
     try testing.expect(envVar(out.stdout, "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER") == null);

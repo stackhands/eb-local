@@ -499,6 +499,15 @@ fn envSet(env: *const std.process.Environ.Map, name: []const u8) bool {
     return v.len > 0;
 }
 
+/// Read live CernVM-FS client telemetry directly from kernel virtual xattrs
+/// (`user.revision`, `user.version`, `user.proxy`, `user.host`, `user.nioerr`,
+/// `user.expires`, `user.nclg`) on `repo_path` via `fgetxattr(2)` with zero
+/// subprocess spawns. Returns `null` when the path is not a live CVMFS mount
+/// exposing virtual xattrs.
+pub fn readTelemetry(a: Allocator, repo_path: []const u8) ?common.fsprofile.CvmfsTelemetry {
+    return (common.fsprofile.readCvmfsTelemetryPath(a, repo_path) catch return null) orelse null;
+}
+
 /// Classify `repo`. A cvmfsexec namespace needs a fuse mount of `cvmfs2` at
 /// `/cvmfs/<name>`, a uid map that is not the identity, and the three
 /// variables cvmfsexec sets. A mountrepo mount is a fuse mount whose target
@@ -509,7 +518,9 @@ pub fn classify(a: Allocator, repo: Repo, mount: Mount, mountinfo: []const u8, u
     const at_cvmfs = try std.fmt.allocPrint(a, "/cvmfs/{s}", .{repo.name});
     const namespace = !identityUidMap(uid_map) and envSet(env, "CVMFSMOUNT") and envSet(env, "CVMFSUMOUNT") and envSet(env, "CVMFSEXEC_CMDFD");
     if (namespace) for (entries) |e| {
-        if (std.mem.eql(u8, e.target, at_cvmfs) and std.mem.eql(u8, e.fstype, "fuse") and std.mem.eql(u8, e.source, "cvmfs2"))
+        const is_cvmfs_fuse = (std.mem.eql(u8, e.fstype, "fuse") and std.mem.eql(u8, e.source, "cvmfs2")) or
+            std.mem.eql(u8, e.fstype, "fuse.cvmfs");
+        if (std.mem.eql(u8, e.target, at_cvmfs) and is_cvmfs_fuse)
             return .{ .kind = .namespace, .at = at_cvmfs };
     };
     const suffix = try std.fmt.allocPrint(a, "/dist/cvmfs/{s}", .{repo.name});
