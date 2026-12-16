@@ -1,0 +1,3 @@
+tests/fixtures/closure/ecs/numpy-1.26.4.eb
+tests/fixtures/closure/ecs/SciPy-bundle-2024.05.eb
+tests/fixtures/closure/ecs/GCCcore-15.2.0.eb

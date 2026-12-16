@@ -1,0 +1,7 @@
+easyblock = 'Bundle'
+name = 'SciPy-bundle'
+version = '2024.05'
+homepage = 'https://example.org/SciPy-bundle'
+description = "Fixture bundle."
+toolchain = SYSTEM
+moduleclass = 'lang'

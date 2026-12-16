@@ -1531,8 +1531,55 @@ pub fn buildPlan(
     };
 }
 
-/// Match an `(name, version)` tuple from an `.eb` recipe against installed local
-/// modules or base EESSI modules.
+/// The toolchain named by an `.eb` recipe, or null for `system` and
+/// `dummy`.
+fn recipeToolchain(eb_text: []const u8) ?EbDepTuple {
+    const tc_val = findAssignValue(eb_text, "toolchain") orelse return null;
+    const name = extractQuotedAfterKey(tc_val, "name") orelse return null;
+    const ver = extractQuotedAfterKey(tc_val, "version") orelse return null;
+    if (std.mem.eql(u8, name, "system") or std.mem.eql(u8, name, "dummy")) return null;
+    return .{ .name = name, .version = ver };
+}
+
+/// Tier of an id for `name/version` and an optional toolchain.
+/// 1 is exactly `name/version-toolchain`.
+/// 2 starts with `name/version-toolchain-`.
+/// 4 is another valid id that starts with `name/version-`.
+/// This function returns only tier 4 when there is no toolchain.
+/// The bare id, tier 3, is chosen by the caller.
+/// The first tier that has a candidate in a source wins.
+/// The installed set is read before the base tree.
+/// A bare installed id beats a toolchain id found only on the base tree.
+/// The bare id is used when no installed id carries the toolchain.
+fn ebDepTier(id: []const u8, exact: []const u8, tc: ?EbDepTuple) ?u8 {
+    if (!config.validModule(id)) return null;
+    if (!(id.len > exact.len and std.mem.startsWith(u8, id, exact) and id[exact.len] == '-')) return null;
+    if (tc) |t| {
+        const rest = id[exact.len + 1 ..];
+        const mark = t.name.len + 1 + t.version.len;
+        if (rest.len >= mark and std.mem.startsWith(u8, rest, t.name) and rest[t.name.len] == '-' and std.mem.startsWith(u8, rest[t.name.len + 1 ..], t.version)) {
+            if (rest.len == mark) return 1;
+            if (rest[mark] == '-') return 2;
+        }
+    }
+    return 4;
+}
+
+/// Match an `(name, version)` tuple from an `.eb` recipe against installed
+/// local modules or base modules.
+/// A tuple `validModule` refuses is dropped before any directory is read,
+/// and a warning is written.
+/// Tier 1 is the id `name/version-toolchain`.
+/// Tier 2 is an id that starts with `name/version-toolchain-`.
+/// Tier 3 is the bare `name/version` id, when it is installed or has a
+/// `.lua` file on the base tree.
+/// Tier 4 is the first other valid `name/version-` id.
+/// A system or dummy recipe uses tier 3 and then tier 4.
+/// Within one tier, the first candidate in the existing walk wins.
+/// The first tier that has a candidate in a source wins.
+/// The installed set is read before the base tree.
+/// A bare installed id beats a toolchain id found only on the base tree.
+/// The bare id is used when no installed id carries the toolchain.
 fn resolveEbDepModule(
     a: Allocator,
     tree: TreeRef,
@@ -1540,29 +1587,80 @@ fn resolveEbDepModule(
     dep: EbDepTuple,
     installed: []const []const u8,
     inst_set: *const std.StringHashMap(void),
+    toolchain: ?EbDepTuple,
 ) !?[]const u8 {
     const exact = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep.name, dep.version });
-    if (inst_set.contains(exact)) return exact;
-    const prefix_dash = try std.fmt.allocPrint(a, "{s}/{s}-", .{ dep.name, dep.version });
-    for (installed) |cand| {
-        if (std.mem.startsWith(u8, cand, prefix_dash)) return cand;
+    errdefer a.free(exact);
+    if (!config.validModule(exact)) {
+        common.cli.err("eb-local: refusing dependency {s}, which is not a module name\n", .{exact});
+        a.free(exact);
+        return null;
     }
-    // Check base EESSI module tree.
-    const base_exact = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ base_cvmfs, tree.rel_root, dep.name, dep.version });
-    if (fsx.statAt(fsx.cwd, base_exact, true)) |_| return exact else |_| {}
+    var best: ?[]const u8 = null;
+    var best_tier: u8 = 9;
+    var fallback: ?[]const u8 = null;
+    for (installed) |cand| {
+        const tier = ebDepTier(cand, exact, toolchain) orelse continue;
+        if (tier < 3 and (best == null or tier < best_tier)) {
+            best = cand;
+            best_tier = tier;
+        } else if (tier == 4 and fallback == null) {
+            fallback = cand;
+        }
+    }
+    if (best) |id| {
+        a.free(exact);
+        return id;
+    }
+    if (inst_set.contains(exact)) return exact;
+    if (fallback) |id| {
+        a.free(exact);
+        return id;
+    }
+    // Check the base module tree.
+    // The same tiers, in directory order.
+    var owned_best: ?[]const u8 = null;
+    var owned_tier: u8 = 9;
+    var owned_fallback: ?[]const u8 = null;
     const base_dir = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}", .{ base_cvmfs, tree.rel_root, dep.name });
+    defer a.free(base_dir);
     if (fsx.openDir(fsx.cwd, base_dir, true)) |dfd| {
         defer sys.close(dfd);
-        const ver_dash = try std.fmt.allocPrint(a, "{s}-", .{dep.version});
         var it = try fsx.DirIter.init(a, dfd);
+        defer it.deinit(a);
         while (try it.next()) |e| {
             if (!std.mem.endsWith(u8, e.name, ".lua")) continue;
             const v = e.name[0 .. e.name.len - ".lua".len];
-            if (std.mem.startsWith(u8, v, ver_dash)) {
-                return try std.fmt.allocPrint(a, "{s}/{s}", .{ dep.name, v });
-            }
+            const id = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep.name, v });
+            const tier = ebDepTier(id, exact, toolchain) orelse {
+                a.free(id);
+                continue;
+            };
+            if (tier < 3 and (owned_best == null or tier < owned_tier)) {
+                if (owned_best) |old| a.free(old);
+                owned_best = id;
+                owned_tier = tier;
+            } else if (tier == 4 and owned_fallback == null) {
+                owned_fallback = id;
+            } else a.free(id);
         }
     } else |_| {}
+    if (owned_best) |id| {
+        if (owned_fallback) |fb| a.free(fb);
+        a.free(exact);
+        return id;
+    }
+    const base_exact = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ base_cvmfs, tree.rel_root, dep.name, dep.version });
+    defer a.free(base_exact);
+    if (fsx.statAt(fsx.cwd, base_exact, true)) |_| {
+        if (owned_fallback) |fb| a.free(fb);
+        return exact;
+    } else |_| {}
+    if (owned_fallback) |id| {
+        a.free(exact);
+        return id;
+    }
+    a.free(exact);
     return null;
 }
 
@@ -1605,8 +1703,16 @@ fn collectDirectModuleDeps(
             const f = fsx.openRegular(dfd, e.name, false) catch continue;
             defer sys.close(f.fd);
             const body = fsx.readAll(a, f.fd, 4 * 1024 * 1024) catch continue;
+            const tc = recipeToolchain(body);
             for (parseEasyconfigDeps(a, body) catch &.{}) |tup| {
-                if (try resolveEbDepModule(a, tree, base_cvmfs, tup, installed, inst_set)) |resolved| {
+                // A dependency whose name and version are the recipe toolchain is resolved
+                // with no suffix.
+                const prefer: ?EbDepTuple = blk: {
+                    const t = tc orelse break :blk null;
+                    if (std.mem.eql(u8, tup.name, t.name) and std.mem.eql(u8, tup.version, t.version)) break :blk null;
+                    break :blk t;
+                };
+                if (try resolveEbDepModule(a, tree, base_cvmfs, tup, installed, inst_set, prefer)) |resolved| {
                     if (!std.mem.eql(u8, resolved, mod_id) and !seen.contains(resolved)) {
                         try seen.put(resolved, {});
                         try out.append(a, resolved);
@@ -2019,4 +2125,568 @@ test "discoverTrees reads no hidden directory as a CPU target" {
     try std.testing.expectEqualStrings("x86_64/amd/zen4", found[0].target);
     try std.testing.expectEqualStrings(zen4, found[0].abs_root);
     try std.testing.expectEqualStrings("x86_64/generic", found[1].target);
+}
+
+const tree_rel = "versions/2026.06/software/linux/x86_64";
+
+fn scratchTree(a: Allocator, root: []const u8) !TreeRef {
+    return .{
+        .eessi_version = "2026.06",
+        .target = "x86_64",
+        .abs_root = try std.fs.path.join(a, &.{ root, tree_rel }),
+        .rel_root = tree_rel,
+    };
+}
+
+fn writeBytes(path: []const u8, bytes: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, bytes);
+}
+
+fn readBytes(a: Allocator, path: []const u8) ![]u8 {
+    const f = try fsx.openRegular(fsx.cwd, path, false);
+    defer sys.close(f.fd);
+    return fsx.readAll(a, f.fd, 4 * 1024 * 1024);
+}
+
+fn expectChildExit(comptime body: fn () u8) !void {
+    const pid: isize = @bitCast(linux.fork());
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) linux.exit_group(body());
+    var status: i32 = 0;
+    while (linux.errno(linux.wait4(@intCast(pid), &status, 0, null)) == .INTR) {}
+    const word: u32 = @bitCast(status);
+    const code = if (word & 0x7f == 0) linux.W.EXITSTATUS(word) else 0xff;
+    if (code != 0) std.debug.print("child status {d} code {d}\n", .{ word, code });
+    try std.testing.expectEqual(@as(u32, 0), code);
+}
+
+var refusal_dir: []const u8 = "";
+
+fn refusalChild() u8 {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const a = arena_state.allocator();
+    var wb: [sys.path_max]u8 = undefined;
+    const warn = std.fmt.bufPrint(&wb, "{s}/warn.txt", .{refusal_dir}) catch return 2;
+    const fd = sys.openat(fsx.cwd, warn, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644) catch return 3;
+    if (linux.errno(linux.dup2(fd, 2)) != .SUCCESS) return 4;
+    const tree = TreeRef{
+        .eessi_version = "2026.06",
+        .target = "x86_64",
+        .abs_root = std.fmt.allocPrint(a, "{s}/{s}", .{ refusal_dir, tree_rel }) catch return 5,
+        .rel_root = tree_rel,
+    };
+    var inst = std.StringHashMap(void).init(a);
+    const bad = [_]EbDepTuple{
+        .{ .name = "..", .version = "1.0" },
+        .{ .name = "Foo", .version = ".." },
+        .{ .name = "Foo", .version = "../marker" },
+        .{ .name = ".", .version = "1.0" },
+        .{ .name = "Foo", .version = "." },
+        .{ .name = "*", .version = "1" },
+    };
+    for (bad, 0..) |dep, i| {
+        const got = resolveEbDepModule(a, tree, refusal_dir, dep, &.{}, &inst, null) catch return 6;
+        if (got != null) return 10 + @as(u8, @intCast(i));
+    }
+    return 0;
+}
+
+test "a dependency name or version with dot-dot is not a module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-mod-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const tree = try scratchTree(a, root);
+    const modules = try std.fs.path.join(a, &.{ root, tree.rel_root, "modules" });
+    try common.atomic.makedirs(modules);
+    try writeBytes(try std.fs.path.join(a, &.{ modules, "1.0.lua" }), "-- name\n");
+    const foo = try std.fs.path.join(a, &.{ modules, "all", "Foo" });
+    try common.atomic.makedirs(foo);
+    try writeBytes(try std.fs.path.join(a, &.{ foo, "...lua" }), "-- version\n");
+    var inst = std.StringHashMap(void).init(a);
+    const bad = [_]EbDepTuple{
+        .{ .name = "..", .version = "1.0" },
+        .{ .name = "Foo", .version = ".." },
+        .{ .name = "Foo", .version = "../marker" },
+        .{ .name = ".", .version = "1.0" },
+        .{ .name = "Foo", .version = "." },
+        .{ .name = "*", .version = "1" },
+    };
+    for (bad) |dep| {
+        const got = try resolveEbDepModule(a, tree, root, dep, &.{}, &inst, null);
+        try std.testing.expect(got == null);
+    }
+
+    refusal_dir = root;
+    try expectChildExit(refusalChild);
+    const warn = try readBytes(a, try std.fs.path.join(a, &.{ root, "warn.txt" }));
+    const notes = [_][]const u8{
+        "refusing dependency ../1.0",
+        "refusing dependency Foo/..",
+        "refusing dependency Foo/../marker",
+        "refusing dependency ./1.0",
+        "refusing dependency Foo/.",
+        "refusing dependency */1",
+    };
+    for (notes) |note| try std.testing.expect(std.mem.indexOf(u8, warn, note) != null);
+}
+
+test "a recipe follows its toolchain when two installs share a version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-tc-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const tree = try scratchTree(a, root);
+    const installed = [_][]const u8{
+        "Py/3.11.5-GCCcore-12.3.0",
+        "Py/3.11.5-GCCcore-13.2.0",
+    };
+    var inst = std.StringHashMap(void).init(a);
+    for (installed) |id| try inst.put(id, {});
+    const tc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const listed = try resolveEbDepModule(a, tree, root, .{ .name = "Py", .version = "3.11.5" }, &installed, &inst, tc);
+    try std.testing.expectEqualStrings("Py/3.11.5-GCCcore-13.2.0", listed.?);
+
+    const sw = try std.fs.path.join(a, &.{ tree.abs_root, "software", "App", "1.0" });
+    const eb_dir = try std.fs.path.join(a, &.{ sw, "easybuild" });
+    try common.atomic.makedirs(eb_dir);
+    try writeBytes(try std.fs.path.join(a, &.{ eb_dir, "App-1.0.eb" }),
+        \\name = 'App'
+        \\version = '1.0'
+        \\toolchain = {'name': 'GCCcore', 'version': '13.2.0'}
+        \\dependencies = [('Py', '3.11.5')]
+        \\
+    );
+    const deps = try collectDirectModuleDeps(a, root, root, tree, "App/1.0", sw, "/no/such/module.lua", &installed, &inst);
+    try std.testing.expectEqual(@as(usize, 1), deps.len);
+    try std.testing.expectEqualStrings("Py/3.11.5-GCCcore-13.2.0", deps[0]);
+
+    const py = try std.fs.path.join(a, &.{ root, tree.rel_root, "modules", "all", "Py" });
+    try common.atomic.makedirs(py);
+    try writeBytes(try std.fs.path.join(a, &.{ py, "3.11.5-GCCcore-12.3.0.lua" }), "-- old\n");
+    try writeBytes(try std.fs.path.join(a, &.{ py, "3.11.5-GCCcore-13.2.0.lua" }), "-- new\n");
+    var none = std.StringHashMap(void).init(a);
+    const from_base = try resolveEbDepModule(a, tree, root, .{ .name = "Py", .version = "3.11.5" }, &.{}, &none, tc);
+    try std.testing.expectEqualStrings("Py/3.11.5-GCCcore-13.2.0", from_base.?);
+}
+
+fn plantLua(a: Allocator, root: []const u8, tree: TreeRef, id: []const u8) !void {
+    const slash = std.mem.indexOfScalar(u8, id, '/') orelse return error.TestUnexpectedResult;
+    const dir = try std.fs.path.join(a, &.{ root, tree.rel_root, "modules", "all", id[0..slash] });
+    try common.atomic.makedirs(dir);
+    const file = try std.fmt.allocPrint(a, "{s}.lua", .{id[slash + 1 ..]});
+    try writeBytes(try std.fs.path.join(a, &.{ dir, file }), "-- module\n");
+}
+
+fn expectInstall(a: Allocator, tree: TreeRef, root: []const u8, dep: EbDepTuple, installed: []const []const u8, tc: ?EbDepTuple, want: []const u8) !void {
+    var inst = std.StringHashMap(void).init(a);
+    for (installed) |id| try inst.put(id, {});
+    const got = try resolveEbDepModule(a, tree, root, dep, installed, &inst, tc) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(want, got);
+}
+
+fn expectBase(a: Allocator, tree: TreeRef, root: []const u8, dep: EbDepTuple, ids: []const []const u8, tc: ?EbDepTuple, want: []const u8) !void {
+    for (ids) |id| try plantLua(a, root, tree, id);
+    var none = std.StringHashMap(void).init(a);
+    const got = try resolveEbDepModule(a, tree, root, dep, &.{}, &none, tc) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(want, got);
+}
+
+test "a toolchain id beats a bare id, a version suffix and a longer version" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-tier-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const tree = try scratchTree(a, root);
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+    const bare_and_tc = [_][]const u8{ "Foo/1.0", "Foo/1.0-GCCcore-13.2.0" };
+    try expectInstall(a, tree, root, foo, &bare_and_tc, gcc, "Foo/1.0-GCCcore-13.2.0");
+    try expectBase(a, tree, root, foo, &bare_and_tc, gcc, "Foo/1.0-GCCcore-13.2.0");
+
+    const scipy = EbDepTuple{ .name = "SciPy-bundle", .version = "2024.05" };
+    const scipy_ids = [_][]const u8{ "SciPy-bundle/2024.05", "SciPy-bundle/2024.05-gfbf-2024a" };
+    const gfbf = EbDepTuple{ .name = "gfbf", .version = "2024a" };
+    try expectInstall(a, tree, root, scipy, &scipy_ids, gfbf, "SciPy-bundle/2024.05-gfbf-2024a");
+    try expectBase(a, tree, root, scipy, &scipy_ids, gfbf, "SciPy-bundle/2024.05-gfbf-2024a");
+
+    const numpy = EbDepTuple{ .name = "numpy", .version = "1.26.4" };
+    const numpy_ids = [_][]const u8{
+        "numpy/1.26.4-GCCcore-12.3.0-Python-3.11.3",
+        "numpy/1.26.4-GCCcore-13.2.0-Python-3.11.3",
+    };
+    const numpy_want = "numpy/1.26.4-GCCcore-13.2.0-Python-3.11.3";
+    try expectInstall(a, tree, root, numpy, &numpy_ids, gcc, numpy_want);
+    try expectBase(a, tree, root, numpy, &numpy_ids, gcc, numpy_want);
+
+    const wrong_first = [_][]const u8{ "Foo/1.0-1-GCCcore-13.2.0", "Foo/1.0-GCCcore-13.2.0" };
+    const exact_first = [_][]const u8{ "Foo/1.0-GCCcore-13.2.0", "Foo/1.0-1-GCCcore-13.2.0" };
+    const dotted = [_][]const u8{ "Foo/1.0-GCCcore-13.2.0.1", "Foo/1.0-GCCcore-13.2.0" };
+    try expectInstall(a, tree, root, foo, &wrong_first, gcc, "Foo/1.0-GCCcore-13.2.0");
+    try expectInstall(a, tree, root, foo, &exact_first, gcc, "Foo/1.0-GCCcore-13.2.0");
+    try expectInstall(a, tree, root, foo, &dotted, gcc, "Foo/1.0-GCCcore-13.2.0");
+
+    const foss_ids = [_][]const u8{ "Bar/2.0-GCCcore-13.2.0", "Bar/2.0-foss-2024a" };
+    const foss = EbDepTuple{ .name = "foss", .version = "2024a" };
+    try expectInstall(a, tree, root, .{ .name = "Bar", .version = "2.0" }, &foss_ids, foss, "Bar/2.0-foss-2024a");
+    try expectBase(a, tree, root, .{ .name = "Bar", .version = "2.0" }, &foss_ids, foss, "Bar/2.0-foss-2024a");
+
+    const system_ids = [_][]const u8{ "Foo/1.0-system-", "Foo/1.0" };
+    try expectInstall(a, tree, root, foo, &system_ids, null, "Foo/1.0");
+    try expectBase(a, tree, root, foo, &system_ids, null, "Foo/1.0");
+
+    const sw = try std.fs.path.join(a, &.{ tree.abs_root, "software", "App", "1.0" });
+    const eb_dir = try std.fs.path.join(a, &.{ sw, "easybuild" });
+    try common.atomic.makedirs(eb_dir);
+    try writeBytes(try std.fs.path.join(a, &.{ eb_dir, "App-1.0.eb" }),
+        \\name = 'App'
+        \\version = '1.0'
+        \\toolchain = {'name': 'system', 'version': 'system'}
+        \\dependencies = [('Foo', '1.0')]
+        \\
+    );
+    var sys_inst = std.StringHashMap(void).init(a);
+    for (system_ids) |id| try sys_inst.put(id, {});
+    const deps = try collectDirectModuleDeps(a, root, root, tree, "App/1.0", sw, "/no/such/module.lua", &system_ids, &sys_inst);
+    try std.testing.expectEqual(@as(usize, 1), deps.len);
+    try std.testing.expectEqualStrings("Foo/1.0", deps[0]);
+}
+
+test "resolveEbDepModule pins the source order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-src-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const tree = try scratchTree(a, root);
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+    try plantLua(a, root, tree, "Foo/1.0-GCCcore-13.2.0");
+    const bare = [_][]const u8{"Foo/1.0"};
+    try expectInstall(a, tree, root, foo, &bare, gcc, "Foo/1.0");
+    const older = [_][]const u8{"Foo/1.0-GCCcore-12.3.0"};
+    try expectInstall(a, tree, root, foo, &older, gcc, "Foo/1.0-GCCcore-12.3.0");
+    const numpy = EbDepTuple{ .name = "numpy", .version = "1.26.4" };
+    const numpy_old = "numpy/1.26.4-GCCcore-12.3.0-Python-3.11.3";
+    try plantLua(a, root, tree, "numpy/1.26.4-GCCcore-13.2.0-Python-3.11.3");
+    const numpy_installed = [_][]const u8{numpy_old};
+    try expectInstall(a, tree, root, numpy, &numpy_installed, gcc, numpy_old);
+}
+
+fn expectBorrowed(a: Allocator, tree: TreeRef, root: []const u8, dep: EbDepTuple, installed: []const []const u8, tc: ?EbDepTuple, want: []const u8) !void {
+    var inst = std.StringHashMap(void).init(a);
+    defer inst.deinit();
+    for (installed) |id| try inst.put(id, {});
+    const got = try resolveEbDepModule(a, tree, root, dep, installed, &inst, tc) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(want, got);
+}
+
+test "resolveEbDepModule frees the exact buffer on a borrowed return" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-exact-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const tree = try scratchTree(setup, root);
+    const gpa = std.testing.allocator;
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+    const tier1 = [_][]const u8{"Foo/1.0-GCCcore-13.2.0"};
+    try expectBorrowed(gpa, tree, root, foo, &tier1, gcc, tier1[0]);
+    const tier2 = [_][]const u8{"Foo/1.0-GCCcore-13.2.0-Python-3.11.3"};
+    try expectBorrowed(gpa, tree, root, foo, &tier2, gcc, tier2[0]);
+    const tier4 = [_][]const u8{"Foo/1.0-foss-2023a"};
+    try expectBorrowed(gpa, tree, root, foo, &tier4, gcc, tier4[0]);
+    var bare_set = std.StringHashMap(void).init(gpa);
+    defer bare_set.deinit();
+    try bare_set.put("Foo/1.0", {});
+    const bare = try resolveEbDepModule(gpa, tree, root, foo, &.{}, &bare_set, gcc) orelse return error.TestUnexpectedResult;
+    defer gpa.free(bare);
+    try std.testing.expectEqualStrings("Foo/1.0", bare);
+    try plantLua(setup, root, tree, "Foo/1.0-GCCcore-13.2.0");
+    var base_set = std.StringHashMap(void).init(gpa);
+    defer base_set.deinit();
+    const from_base = try resolveEbDepModule(gpa, tree, root, foo, &.{}, &base_set, gcc) orelse return error.TestUnexpectedResult;
+    defer gpa.free(from_base);
+    try std.testing.expectEqualStrings("Foo/1.0-GCCcore-13.2.0", from_base);
+    var none = std.StringHashMap(void).init(gpa);
+    defer none.deinit();
+    const refused = try resolveEbDepModule(gpa, tree, root, .{ .name = "..", .version = "1.0" }, &.{}, &none, null);
+    try std.testing.expect(refused == null);
+}
+
+test "the first installed id in one tier wins" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-tie-i-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const tree = try scratchTree(a, root);
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+    const ids = [_][]const u8{
+        "Foo/1.0-GCCcore-13.2.0-Python-3.11.3",
+        "Foo/1.0-GCCcore-13.2.0-Python-3.12.3",
+    };
+    try expectInstall(a, tree, root, foo, &ids, gcc, ids[0]);
+}
+
+fn firstBaseTier(a: Allocator, root: []const u8, tree: TreeRef, dep: EbDepTuple, tc: EbDepTuple) ![]const u8 {
+    const exact = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep.name, dep.version });
+    const base_dir = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}", .{ root, tree.rel_root, dep.name });
+    const dfd = try fsx.openDir(fsx.cwd, base_dir, true);
+    defer sys.close(dfd);
+    var it = try fsx.DirIter.init(a, dfd);
+    var count: usize = 0;
+    var first: ?[]const u8 = null;
+    while (try it.next()) |e| {
+        if (!std.mem.endsWith(u8, e.name, ".lua")) continue;
+        const v = e.name[0 .. e.name.len - ".lua".len];
+        const id = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep.name, v });
+        const tier = ebDepTier(id, exact, tc) orelse continue;
+        if (tier < 3) {
+            count += 1;
+            if (first == null) first = id;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
+    return first orelse error.TestUnexpectedResult;
+}
+
+test "the first base-tree id in one tier wins" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-tie-b-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const tree = try scratchTree(a, root);
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+    const ids = [_][]const u8{
+        "Foo/1.0-GCCcore-13.2.0-Python-3.11.3",
+        "Foo/1.0-GCCcore-13.2.0-Python-3.12.3",
+    };
+    for (ids) |id| try plantLua(a, root, tree, id);
+    const want = try firstBaseTier(a, root, tree, foo, gcc);
+    try expectBase(a, tree, root, foo, &ids, gcc, want);
+}
+
+fn hashLine(a: Allocator, name: []const u8) ![]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(name, &digest, .{});
+    var hex: [64]u8 = undefined;
+    const digits = "0123456789abcdef";
+    for (digest, 0..) |byte, n| {
+        hex[n * 2] = digits[byte >> 4];
+        hex[n * 2 + 1] = digits[byte & 0xf];
+    }
+    return std.fmt.allocPrint(a, "{s}  {s}\n", .{ hex, name });
+}
+
+fn buildOrderDouble(a: Allocator, bin_dir: []const u8) !void {
+    const zig_exe = std.process.Environ.getPosix(std.testing.environ, "EB_LOCAL_TEST_ZIG") orelse {
+        std.debug.print("EB_LOCAL_TEST_ZIG is unset\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    const dest = try std.fmt.allocPrint(a, "{s}/eb-stack", .{bin_dir});
+    const emit = try std.fmt.allocPrint(a, "-femit-bin={s}", .{dest});
+    const home = std.process.Environ.getPosix(std.testing.environ, "HOME") orelse "/tmp";
+    const path = std.process.Environ.getPosix(std.testing.environ, "PATH") orelse "/usr/bin:/bin";
+    const home_z = try std.fmt.allocPrintSentinel(a, "HOME={s}", .{home}, 0);
+    const path_z = try std.fmt.allocPrintSentinel(a, "PATH={s}", .{path}, 0);
+    var env_buf = [_:null]?[*:0]const u8{ home_z.ptr, path_z.ptr, null };
+    const argv = [_][]const u8{ zig_exe, "build-exe", "tests/cli/eb_stack_double.zig", emit };
+    const built = try proc.run(std.testing.allocator, zig_exe, &argv, &env_buf, .{
+        .stderr_limit = 1 << 20,
+        .timeout_ms = 120_000,
+    });
+    defer built.deinit(std.testing.allocator);
+    switch (built.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("double build failed\n{s}\n", .{built.stderr});
+            return error.TestUnexpectedResult;
+        },
+        .signaled => return error.TestUnexpectedResult,
+    }
+}
+
+fn orderEnv(a: Allocator, log_path: []const u8) !struct { kv: [:0]u8, buf: [2:null]?[*:0]const u8 } {
+    const kv = try std.fmt.allocPrintSentinel(a, "EB_STACK_DOUBLE_LOG={s}", .{log_path}, 0);
+    return .{ .kv = kv, .buf = [_:null]?[*:0]const u8{ kv.ptr, null } };
+}
+
+test "tryEbStackOrder maps recipes and keeps installed, root and hashes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-order-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const bin_dir = try std.fs.path.join(a, &.{ root, "bin" });
+    try common.atomic.makedirs(bin_dir);
+    try buildOrderDouble(a, bin_dir);
+
+    const tree = try scratchTree(a, root);
+    const eb_dir = try std.fs.path.join(a, &.{ tree.abs_root, "software", "Foo", "1.0", "easybuild" });
+    try common.atomic.makedirs(eb_dir);
+    try writeBytes(try std.fs.path.join(a, &.{ eb_dir, "Foo-1.0.eb" }), "name = 'Foo'\nversion = '1.0'\n");
+    const with_mods = try std.fs.path.join(a, &.{ root, "with" });
+    try common.atomic.makedirs(try std.fs.path.join(a, &.{ with_mods, tree.rel_root, "modules", "all" }));
+    const without_mods = try std.fs.path.join(a, &.{ root, "without" });
+    try common.atomic.makedirs(without_mods);
+
+    const installed = [_][]const u8{"Foo/1.0"};
+    const requested = [_][]const u8{"Foo/1.0"};
+    const log_on = try std.fs.path.join(a, &.{ root, "on.log" });
+    var env_on = try orderEnv(a, log_on);
+    const on = tryEbStackOrder(a, tree, &installed, &requested, with_mods, bin_dir, &env_on.buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), on.order.len);
+    try std.testing.expectEqualStrings("Foo/1.0", on.order[0]);
+    const want_hash = try hashLine(a, "Foo-1.0.eb");
+    const got_hash = on.input_hashes orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(want_hash, got_hash);
+    const got_yaml = on.easystack_yaml orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("easy_stack:\n  - Foo-1.0.eb\n", got_yaml);
+    const log = try readBytes(a, log_on);
+    const mods = try std.fmt.allocPrint(a, "{s}/{s}/modules/all", .{ with_mods, tree.rel_root });
+    const installed_line = try std.fmt.allocPrint(a, "--installed\n{s}\n", .{mods});
+    try std.testing.expect(std.mem.indexOf(u8, log, installed_line) != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "--root\nFoo\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "--root\nFoo/1.0\n") == null);
+
+    const log_off = try std.fs.path.join(a, &.{ root, "off.log" });
+    var env_off = try orderEnv(a, log_off);
+    const off = tryEbStackOrder(a, tree, &installed, &requested, without_mods, bin_dir, &env_off.buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Foo/1.0", off.order[0]);
+    const quiet = try readBytes(a, log_off);
+    try std.testing.expect(std.mem.indexOf(u8, quiet, "--installed\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, quiet, "--root\nFoo\n") != null);
+}
+
+test "eb-stack 0.10.0 fixture pairs each ordered recipe with a hash" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const order = try readBytes(a, "tests/fixtures/closure/order.txt");
+    const hashes = try readBytes(a, "tests/fixtures/closure/hashes.txt");
+    const yaml = try readBytes(a, "tests/fixtures/closure/easystack.yaml");
+    const rows = [_][]const u8{
+        "tests/fixtures/closure/ecs/numpy-1.26.4.eb",
+        "tests/fixtures/closure/ecs/SciPy-bundle-2024.05.eb",
+        "tests/fixtures/closure/ecs/GCCcore-15.2.0.eb",
+    };
+    const keys = [_][]const u8{
+        "964d003a4b7dfee70a02a3c095a2b35ceec42d5f7754ce6311f3d8945e9fd567  numpy-1.26.4-system-Python-3.11.3\n",
+        "73802761aef40deea290df899cce408ff67b4828e98c6d5902b62847a0d5a088  SciPy-bundle-2024.05-system\n",
+        "58b57d98b1f682db15efddf387d60f8fac544b17da30ab07a5688bdbb22803e2  GCCcore-15.2.0-system\n",
+    };
+    for (rows) |row| try std.testing.expect(std.mem.indexOf(u8, order, row) != null);
+    for (keys) |key| try std.testing.expect(std.mem.indexOf(u8, hashes, key) != null);
+    try std.testing.expectEqualStrings("easyconfigs:\n- numpy-1.26.4.eb\n- SciPy-bundle-2024.05.eb\n- GCCcore-15.2.0.eb\n", yaml);
+}
+
+test "the first tier 4 installed id wins" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-tie-4-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const tree = try scratchTree(a, root);
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+    const ids = [_][]const u8{
+        "Foo/1.0-foss-2023a",
+        "Foo/1.0-gompi-2023a",
+    };
+    try expectInstall(a, tree, root, foo, &ids, gcc, ids[0]);
+}
+
+fn firstBaseTier4(a: Allocator, root: []const u8, tree: TreeRef, dep: EbDepTuple, tc: EbDepTuple) ![]const u8 {
+    const exact = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep.name, dep.version });
+    const base_dir = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}", .{ root, tree.rel_root, dep.name });
+    const dfd = try fsx.openDir(fsx.cwd, base_dir, true);
+    defer sys.close(dfd);
+    var it = try fsx.DirIter.init(a, dfd);
+    defer it.deinit(a);
+    var count: usize = 0;
+    var first: ?[]const u8 = null;
+    while (try it.next()) |e| {
+        if (!std.mem.endsWith(u8, e.name, ".lua")) continue;
+        const v = e.name[0 .. e.name.len - ".lua".len];
+        const id = try std.fmt.allocPrint(a, "{s}/{s}", .{ dep.name, v });
+        const tier = ebDepTier(id, exact, tc) orelse continue;
+        if (tier == 4) {
+            count += 1;
+            if (first == null) first = id;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
+    return first orelse error.TestUnexpectedResult;
+}
+
+test "the first tier 4 base-tree id wins" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-tie-4b-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const tree = try scratchTree(a, root);
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+    const ids = [_][]const u8{
+        "Foo/1.0-foss-2023a",
+        "Foo/1.0-gompi-2023a",
+    };
+    for (ids) |id| try plantLua(a, root, tree, id);
+    const want = try firstBaseTier4(a, root, tree, foo, gcc);
+    try expectBase(a, tree, root, foo, &ids, gcc, want);
+}
+
+test "resolveEbDepModule frees the exact buffer when nothing matches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-none-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const tree = try scratchTree(setup, root);
+    const gpa = std.testing.allocator;
+    var none = std.StringHashMap(void).init(gpa);
+    defer none.deinit();
+    const got = try resolveEbDepModule(gpa, tree, root, .{ .name = "Foo", .version = "1.0" }, &.{}, &none, .{ .name = "GCCcore", .version = "13.2.0" });
+    try std.testing.expect(got == null);
+}
+
+test "resolveEbDepModule frees every base-tree id it does not return" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-walk-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const tree = try scratchTree(setup, root);
+    const gpa = std.testing.allocator;
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+    const ids = [_][]const u8{
+        "Foo/2.0",
+        "Foo/1.0-foss-2023a",
+        "Foo/1.0-gompi-2023a",
+        "Foo/1.0-GCCcore-13.2.0-a",
+        "Foo/1.0-GCCcore-13.2.0-b",
+        "Foo/1.0-GCCcore-13.2.0-c",
+        "Foo/1.0-GCCcore-13.2.0",
+    };
+    for (ids) |id| try plantLua(setup, root, tree, id);
+    var none = std.StringHashMap(void).init(gpa);
+    defer none.deinit();
+    const best = try resolveEbDepModule(gpa, tree, root, foo, &.{}, &none, gcc) orelse return error.TestUnexpectedResult;
+    defer gpa.free(best);
+    try std.testing.expectEqualStrings("Foo/1.0-GCCcore-13.2.0", best);
+    try plantLua(setup, root, tree, "Foo/1.0");
+    const bare = try resolveEbDepModule(gpa, tree, root, foo, &.{}, &none, null) orelse return error.TestUnexpectedResult;
+    defer gpa.free(bare);
+    try std.testing.expectEqualStrings("Foo/1.0", bare);
 }
