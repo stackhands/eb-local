@@ -2505,18 +2505,21 @@ test "resolveEbDepModule frees a tier-4 base id when allocation fails" {
 
 /// Counts the live allocations as long as a `DirIter` buffer. The walks
 /// run on an arena, which hides a buffer nobody frees from the leak check.
-const IterBufs = struct {
+pub const IterBufs = struct {
     child: Allocator,
     len: usize,
     live: usize = 0,
 
-    fn init(child: Allocator) !IterBufs {
+    /// Init builds the counter and records the buffer length of one
+    /// directory iterator from child.
+    pub fn init(child: Allocator) !IterBufs {
         var probe = try fsx.DirIter.init(child, fsx.cwd);
         defer probe.deinit(child);
         return .{ .child = child, .len = probe.buf.len };
     }
 
-    fn allocator(self: *IterBufs) Allocator {
+    /// An allocator that counts live directory-iterator buffers.
+    pub fn allocator(self: *IterBufs) Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 

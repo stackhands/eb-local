@@ -904,6 +904,7 @@ fn collectDirTarEntries(
             .mode = dst.perm() & 0o777,
         });
         var it = try fsx.DirIter.init(a, dfd);
+        defer it.deinit(a);
         while (try it.next()) |e| {
             const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
             const c_arc = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.arc, e.name });
@@ -1587,6 +1588,7 @@ fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) 
     if (fsx.openDir(fsx.cwd, dir, false)) |dfd| {
         defer sys.close(dfd);
         var it = fsx.DirIter.init(a, dfd) catch return oom();
+        defer it.deinit(a);
         while (it.next() catch null) |e| {
             if (!std.mem.endsWith(u8, e.name, ".json")) continue;
             const f = fsx.openRegular(dfd, e.name, false) catch continue;
@@ -1896,6 +1898,7 @@ fn ensureGroupPerms(a: Allocator, path: []const u8, gid: u32) void {
             const dfd = fsx.openDir(fsx.cwd, cur, false) catch continue;
             defer sys.close(dfd);
             var it = fsx.DirIter.init(a, dfd) catch continue;
+            defer it.deinit(a);
             while (it.next() catch null) |e| {
                 const child = std.fs.path.join(a, &.{ cur, e.name }) catch continue;
                 stack.append(a, child) catch continue;
@@ -1949,6 +1952,7 @@ fn auditStagedElfs(a: Allocator, stage_root: []const u8, source_prefix: []const 
         const dfd = fsx.openDir(fsx.cwd, dir, false) catch continue;
         defer sys.close(dfd);
         var it = try fsx.DirIter.init(a, dfd);
+        defer it.deinit(a);
         while (try it.next()) |e| {
             const child = try std.fs.path.join(a, &.{ dir, e.name });
             const st = fsx.statAt(dfd, e.name, false) catch continue;
@@ -2380,6 +2384,7 @@ fn performImport(
                 };
                 defer sys.close(dfd);
                 var it = try fsx.DirIter.init(a, dfd);
+                defer it.deinit(a);
                 var eb_file: ?[]const u8 = null;
                 while (try it.next()) |e| {
                     if (std.mem.endsWith(u8, e.name, ".eb")) {
@@ -2871,6 +2876,7 @@ fn cmdList(rc: RunCtx, args: []const []const u8) u8 {
     if (fsx.openDir(fsx.cwd, dir, false)) |dfd| {
         defer sys.close(dfd);
         var it = fsx.DirIter.init(rc.a, dfd) catch return oom();
+        defer it.deinit(rc.a);
         while (it.next() catch null) |e| {
             if (!std.mem.endsWith(u8, e.name, ".json")) continue;
             const f = fsx.openRegular(dfd, e.name, false) catch continue;
@@ -3256,4 +3262,128 @@ test "checkManifestPaths names the field that could leave the prefix" {
     m.external_deps = &.{.{ .module = "A/1", .file = "bin/a", .path = "opt/lib" }};
     try std.testing.expectError(error.UnsafeManifestField, checkManifestPaths(a, m, &bad));
     try std.testing.expectEqualStrings("external_deps[0].path", bad.name);
+}
+
+test "closure directory walks free their iterator buffers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-closure-walk-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const writeFile = struct {
+        fn go(path: []const u8, text: []const u8) !void {
+            if (std.fs.path.dirname(path)) |dir| try common.atomic.makedirs(dir);
+            const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+            defer sys.close(fd);
+            try sys.writeAll(fd, text);
+        }
+    }.go;
+
+    const tree = try std.fs.path.join(setup, &.{ root, "tree" });
+    try writeFile(try std.fs.path.join(setup, &.{ tree, "a.txt" }), "hello");
+    const stage = try std.fs.path.join(setup, &.{ root, "stage" });
+    try writeFile(try std.fs.path.join(setup, &.{ stage, "note" }), "x");
+    const perms = try std.fs.path.join(setup, &.{ root, "perms" });
+    try writeFile(try std.fs.path.join(setup, &.{ perms, "f" }), "p");
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, ".eb-local", "closures" }));
+    try writeFile(try std.fs.path.join(setup, &.{ root, ".eb-local", "closures", "note.txt" }), "n");
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    const a = bufs.allocator();
+
+    var entries: std.ArrayList(closure_tar.Entry) = .empty;
+    try collectDirTarEntries(a, tree, "mod", false, &.{}, &entries);
+    try std.testing.expect(entries.items.len >= 2);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    // Each index fails one allocation.
+    // An error after the iterator exists must still leave zero live
+    // buffers.
+    const Gate = struct {
+        child: Allocator,
+        bufs: *closure_plan.IterBufs,
+        err_after_iter: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            } };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawAlloc(len, alignment, ret_addr) orelse {
+                if (self.bufs.live > 0) self.err_after_iter = true;
+                return null;
+            };
+            return p;
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    var saw_error_after_iter = false;
+    var index: usize = 0;
+    while (index < 10000) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+        var gate: Gate = .{ .child = failing.allocator(), .bufs = &bufs };
+        var swept: std.ArrayList(closure_tar.Entry) = .empty;
+        if (collectDirTarEntries(gate.allocator(), tree, "mod", false, &.{}, &swept)) |_| {
+            try std.testing.expectEqual(@as(usize, 0), bufs.live);
+            if (!failing.has_induced_failure) break;
+        } else |walk_err| {
+            try std.testing.expectEqual(@as(usize, 0), bufs.live);
+            try std.testing.expectEqual(error.OutOfMemory, walk_err);
+            if (gate.err_after_iter) saw_error_after_iter = true;
+        }
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(saw_error_after_iter);
+
+    ensureGroupPerms(a, perms, linux.getgid());
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    try std.testing.expectEqual(@as(usize, 0), try auditStagedElfs(a, stage, "/old", "/new"));
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    var map: std.process.Environ.Map = .init(setup);
+    var b: common.env.Builder = .init(setup);
+    const rc: RunCtx = .{
+        .a = a,
+        .env = &map,
+        .envp = try b.envp(),
+        .cwd = root,
+        .settings = .{},
+        .prefix = root,
+        .is_project = false,
+        .tool_version = "0",
+    };
+    // cmdList writes the human list to stdout.
+    // The test runner owns that descriptor, so the list goes to
+    // /dev/null for this call.
+    const saved_out = linux.dup(1);
+    try std.testing.expect(linux.errno(saved_out) == .SUCCESS);
+    const sink = try sys.openat(fsx.cwd, "/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+    defer sys.close(sink);
+    defer sys.close(@intCast(saved_out));
+    try std.testing.expect(linux.errno(linux.dup2(sink, 1)) == .SUCCESS);
+    defer _ = linux.dup2(@intCast(saved_out), 1);
+    try std.testing.expectEqual(status_ok, cmdList(rc, &.{}));
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+    try std.testing.expectEqual(status_failed, verifyInstalledClosures(rc, null, false));
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
 }

@@ -43,6 +43,7 @@ const fsx = common.fsx;
 const cli = common.cli;
 const proc = common.proc;
 const mount_table = @import("mountinfo.zig");
+const closure_plan = @import("closure_plan.zig");
 const Allocator = std.mem.Allocator;
 
 /// Refused before anything ran: usage, a malformed, absent or foreign target, a
@@ -343,6 +344,7 @@ fn addTreeExcept(a: Allocator, out: *std.ArrayList([]const u8), repo: []const u8
     };
     defer sys.close(fd);
     var it = fsx.DirIter.init(a, fd) catch return false;
+    defer it.deinit(a);
     while (it.next() catch {
         err("plan: cannot read {s}", .{dir});
         return false;
@@ -432,6 +434,7 @@ fn targetPaths(a: Allocator, env: *const std.process.Environ.Map, repo: []const 
     if (fsx.openDir(fsx.cwd, dot_lmod, false)) |fd| {
         defer sys.close(fd);
         var it = fsx.DirIter.init(a, fd) catch return false;
+        defer it.deinit(a);
         while (it.next() catch null) |e| {
             if (std.mem.eql(u8, e.name, "cache")) continue;
             addPath(a, out, repo, std.fmt.allocPrint(a, "{s}/{s}", .{ dot_lmod, e.name }) catch return false) catch return false;
@@ -984,6 +987,7 @@ fn populate(a: Allocator, host: []const u8, new: []const u8, skip: []const u8, s
     const staging_parent = std.fs.path.dirname(staging) orelse "/";
     var hide_staging: ?bool = null;
     var it = fsx.DirIter.init(a, fd) catch return fail("read", host, .NOMEM);
+    defer it.deinit(a);
     while (it.next() catch |e| return fail("read", host, failureErrno(e))) |e| {
         if (std.mem.eql(u8, e.name, skip)) continue;
         // A recursive bind of the unbindable staging tmpfs returns EINVAL.
@@ -1369,4 +1373,58 @@ pub fn execBindMounted(
     if (linux.W.IFEXITED(st)) return linux.W.EXITSTATUS(st);
     if (linux.W.IFSIGNALED(st)) return signalStatus(linux.W.TERMSIG(st));
     return status_failed;
+}
+
+test "mirror directory walks free their iterator buffers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-mirror-walk-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const writeFile = struct {
+        fn go(path: []const u8, text: []const u8) !void {
+            if (std.fs.path.dirname(path)) |dir| try common.atomic.makedirs(dir);
+            const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+            defer sys.close(fd);
+            try sys.writeAll(fd, text);
+        }
+    }.go;
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    const a = bufs.allocator();
+    const repo = try std.fs.path.join(setup, &.{ root, "repo" });
+    try writeFile(try std.fs.path.join(setup, &.{ repo, "compat", "keep" }), "k");
+    var except: std.ArrayList([]const u8) = .empty;
+    try std.testing.expect(addTreeExcept(a, &except, repo, "compat", &.{"skip"}));
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+    var saw_keep = false;
+    for (except.items) |p| {
+        if (std.mem.eql(u8, p, "compat/keep")) saw_keep = true;
+    }
+    try std.testing.expect(saw_keep);
+
+    const ver = "2026.06";
+    const target = "x86_64/amd/zen4";
+    const lmod = try std.fmt.allocPrint(setup, "{s}/versions/{s}/compat/linux/x86_64/usr/share/Lmod/libexec/lmod", .{ repo, ver });
+    try writeFile(lmod, "#!/bin/sh\nexit 0\n");
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.fchmodat(linux.AT.FDCWD, (try sys.z(&zb, lmod)).ptr, 0o755);
+    try writeFile(try std.fmt.allocPrint(setup, "{s}/versions/{s}/software/linux/{s}/.lmod/site", .{ repo, ver, target }), "x");
+    var map: std.process.Environ.Map = .init(setup);
+    try map.put("HOME", "/tmp");
+    var paths: std.ArrayList([]const u8) = .empty;
+    try std.testing.expect(targetPaths(a, &map, repo, ver, target, &.{}, &paths));
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+    var saw_site = false;
+    for (paths.items) |p| {
+        if (std.mem.endsWith(u8, p, "/.lmod/site")) saw_site = true;
+    }
+    try std.testing.expect(saw_site);
+
+    const host = try std.fs.path.join(setup, &.{ root, "host" });
+    const new_root = try std.fs.path.join(setup, &.{ root, "new" });
+    try writeFile(try std.fs.path.join(setup, &.{ host, "a.txt" }), "a");
+    try common.atomic.makedirs(new_root);
+    _ = populate(a, host, new_root, "absent", try std.fs.path.join(setup, &.{ root, "staging" }));
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
 }
