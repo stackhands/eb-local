@@ -2,6 +2,36 @@
 
 <!-- towncrier release notes start -->
 
+## 3.16.0 (2026-12-16)
+
+### Features
+
+- Use `zig-common`'s `fsprofile` for `workspaceClass` mount classification (covering GPFS, Lustre, BeeGFS, CephFS, WekaFS, VirtioFS, CernVM-FS, and GVFS without misclassifying FUSE or parallel filesystems as node-local), batch `statx` with `AT_STATX_DONT_SYNC` via `uring.BatchStat` in `storage.removeOnMount` while preserving mount-boundary checks, and report live CernVM-FS client telemetry (`user.revision`, `user.version`, `user.proxy`, `user.nclg`, `user.nioerr`) via `fgetxattr(2)` in `eb-local doctor --cvmfs`. ([#fsprofile-cvmfs-xattr](https://github.com/stackhands/eb-local/pull/fsprofile-cvmfs-xattr))
+- `eb-local check` says which copy of a module each needed library comes from. A library of a copy that a higher layer hides gets a `warning:` line that names both copies: the program runs, and a fix made in the higher copy does not reach it. `--strict` makes that a problem. A library that is not found because its run path names a `software/NAME/VERSION` directory that is gone gets a `note:` line. The note says where the module is now, or that no layer has it. A library that loads through a forwarder is named with the link and its target. A `fix:` line follows with `eb-local rebind NAME/VERSION`, `eb-local adopt NAME/VERSION` or a rebuild, whichever applies. `--json` adds `findings` to each file and `warning_count` to the report.
+
+### Fixes
+
+- Isolate CLI test fixtures from inherited host `SLURM_*` variables, `sbatch` on `PATH`, and compiler-cache environment variables (`CCACHE_DIR`, `SCCACHE_DIR`, `CMAKE_*_COMPILER_LAUNCHER`, `RUSTC_WRAPPER`) so `zig build cli` passes reliably inside Slurm allocations and build nodes. ([#cli-test-isolation](https://github.com/stackhands/eb-local/pull/cli-test-isolation))
+- A dependency that is not a module name is refused before its path is
+  read.
+  The plan prefers the module whose id is the name, the version and the
+  recipe toolchain, and then the same id with a version suffix.
+  The first tier that has a candidate in a source wins.
+  The installed set is read before the base tree.
+  A bare installed id beats a toolchain id found only on the base tree.
+  The bare id is used when no installed id carries the toolchain.
+  A system or dummy recipe keeps the bare id.
+- The base-tree walk frees an owned module id when a later read fails.
+  Each directory walk in the closure plan frees its buffer.
+- eb-local builds against zig-common 0.20.0.
+  Storage uses its fsprofile and uring modules.
+  The CernVM-FS reader uses its fsprofile module.
+
+### Documentation
+
+- The how-to on reaching every consumer of a forwarded module shows the loader hook and the mount reaching a base program of EESSI 2026.06 that starts through the compatibility layer's loader.
+
+
 ## 3.15.1 (2026-12-13)
 
 ### Fixes
