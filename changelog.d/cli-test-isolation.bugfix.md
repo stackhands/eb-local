@@ -1,0 +1,1 @@
+Isolate CLI test fixtures from inherited host `SLURM_*` variables, `sbatch` on `PATH`, and compiler-cache environment variables (`CCACHE_DIR`, `SCCACHE_DIR`, `CMAKE_*_COMPILER_LAUNCHER`, `RUSTC_WRAPPER`) so `zig build cli` passes reliably inside Slurm allocations and build nodes.

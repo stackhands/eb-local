@@ -20,7 +20,9 @@
 //! copy of it exists. Exit status 0 lets the run go on, 2 refuses it.
 const std = @import("std");
 const common = @import("zig_common");
+const sys = common.sys;
 const fsx = common.fsx;
+const proc = common.proc;
 const cli = common.cli;
 const config = @import("config.zig");
 const providers = @import("providers.zig");
@@ -243,20 +245,151 @@ pub fn decide(a: Allocator, o: Options, entries: []const Entry, probe: Probe) Al
     return .{ .text = out.items };
 }
 
-const usage = "usage: eb-local __plan-check --installpath DIR [--target ARCH] [--eessi-version V] [--repo DIR] [--trees A:B] [--names \"N ...\"] [--missing fail|warn] < PLAN\n       eb-local __plan-check --filter-add REGEX[,REGEX...]\n";
+const usage = "usage: eb-local __plan-check --installpath DIR [--target ARCH] [--eessi-version V] [--repo DIR] [--trees A:B] [--names \"N ...\"] [--missing fail|warn] < PLAN\n       eb-local __plan-check --filter-add REGEX[,REGEX...]\n       eb-local __plan-check --guard --installpath DIR [-- EB_ARGS...]\n";
+
+fn nonEmpty(v: ?[]const u8) ?[]const u8 {
+    const s = v orelse return null;
+    return if (s.len > 0) s else null;
+}
+
+/// True when `<installpath>/software/*` or `<installpath>/software/*/*` holds
+/// at least one symbolic link.
+fn softwareHasSymlink(a: Allocator, installpath: []const u8) bool {
+    const sw = std.fs.path.join(a, &.{ installpath, "software" }) catch return false;
+    const sw_fd = fsx.openDir(fsx.cwd, sw, true) catch return false;
+    defer sys.close(sw_fd);
+    var it = fsx.DirIter.init(a, sw_fd) catch return false;
+    defer it.deinit(a);
+    while (it.next() catch null) |e| {
+        const st = fsx.statAt(sw_fd, e.name, false) catch continue;
+        if (st.isLink()) return true;
+        if (!st.isDir()) continue;
+        const sub_fd = fsx.openDir(sw_fd, e.name, false) catch continue;
+        defer sys.close(sub_fd);
+        var vit = fsx.DirIter.init(a, sub_fd) catch continue;
+        defer vit.deinit(a);
+        while (vit.next() catch null) |kid| {
+            const kst = fsx.statAt(sub_fd, kid.name, false) catch continue;
+            if (kst.isLink()) return true;
+        }
+    }
+    return false;
+}
+
+fn isPlanOnlyArg(arg: []const u8) bool {
+    const flags = [_][]const u8{
+        "-D", "--dry-run", "--dry-run-short", "-x", "--extended-dry-run", "-h", "--help", "--version",
+    };
+    for (flags) |f| if (std.mem.eql(u8, arg, f)) return true;
+    return false;
+}
+
+fn runGuard(a: Allocator, env: *const std.process.Environ.Map, installpath: []const u8, eb_args: []const []const u8) u8 {
+    const linked = softwareHasSymlink(a, installpath);
+    const fwd_names = nonEmpty(env.get("EB_LOCAL_FWDCHECK_NAMES")) orelse "";
+    const policy = fwd_names.len > 0;
+    const filter_add = nonEmpty(env.get("EB_LOCAL_RPATH_FILTER_ADD"));
+    const updated_filter: ?[]const u8 = if (filter_add) |add| blk: {
+        const value = providers.rpathFilterValue(a, env.get("EASYBUILD_RPATH_FILTER"), add);
+        cli.put(1, value);
+        break :blk value;
+    } else null;
+
+    if (nonEmpty(env.get("EB_LOCAL_RUN_TOOL")) != null) return 0;
+    if (!linked and !policy) return 0;
+    for (eb_args) |arg| if (isPlanOnlyArg(arg)) return 0;
+
+    const eb_exe = proc.which(a, "eb", env.get("PATH") orelse "") catch null;
+    var plan_text: []const u8 = "";
+    var plan_ok = false;
+    if (eb_exe) |exe| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        argv.appendSlice(a, &.{ exe, "-D" }) catch {
+            cli.err("eb-local: __plan-check: out of memory\n", .{});
+            return 2;
+        };
+        argv.appendSlice(a, eb_args) catch {
+            cli.err("eb-local: __plan-check: out of memory\n", .{});
+            return 2;
+        };
+        var envb: common.env.Builder = .init(a);
+        var eit = env.iterator();
+        while (eit.next()) |e| envb.set(e.key_ptr.*, e.value_ptr.*) catch return 2;
+        if (updated_filter) |f| envb.set("EASYBUILD_RPATH_FILTER", f) catch return 2;
+        const envp = envb.envp() catch return 2;
+        if (proc.run(a, exe, argv.items, envp, .{
+            .stdout_limit = 64 << 20,
+            .stderr_limit = 64 << 10,
+            .timeout_ms = 600_000,
+        })) |ran| {
+            if (ran.term.code() == 0) {
+                plan_text = ran.stdout;
+                plan_ok = true;
+            }
+        } else |_| {}
+    }
+    if (!plan_ok) {
+        if (linked) {
+            cli.err("eb-local: eb -D could not make the plan of this run, and {s}/software holds a symbolic link, so nothing says the run stays out of the tree behind it. Run eb -D with the same arguments to see its error; nothing was built.\n", .{installpath});
+            return 2;
+        }
+        plan_text = "";
+    }
+    if (linked and std.mem.indexOf(u8, plan_text, " * [") == null) {
+        cli.err("eb-local: eb -D printed a plan that names no module, and {s}/software holds a symbolic link, so nothing says the run stays out of the tree behind it. Run eb -D with the same arguments to see what it prints; nothing was built.\n", .{installpath});
+        return 2;
+    }
+
+    const target = nonEmpty(env.get("EB_LOCAL_CPU_TARGET")) orelse (nonEmpty(env.get("EESSI_SOFTWARE_SUBDIR")) orelse "");
+    const missing_str = nonEmpty(env.get("EB_LOCAL_FWDCHECK_MISSING")) orelse "warn";
+    const o: Options = .{
+        .installpath = installpath,
+        .target = target,
+        .eessi_version = nonEmpty(env.get("EESSI_VERSION")) orelse "",
+        .repo = nonEmpty(env.get("EB_LOCAL_FWDCHECK_REPO")) orelse "",
+        .trees = nonEmpty(env.get("EB_LOCAL_FWDCHECK_TREES")) orelse "",
+        .names = fwd_names,
+        .missing = if (std.mem.eql(u8, missing_str, "fail")) .fail else .warn,
+    };
+    const entries = parse(a, plan_text) catch {
+        cli.err("eb-local: __plan-check: out of memory\n", .{});
+        return 1;
+    };
+    const verdict = decide(a, o, entries, real_probe) catch {
+        cli.err("eb-local: __plan-check: out of memory\n", .{});
+        return 1;
+    };
+    if (verdict.linked.len > 0) {
+        cli.err("eb-local: {s} is a symbolic link, and this run would install into it. EasyBuild cleans an install directory through the path, which empties the tree behind the link. A forwarded name is rebuilt with the staged-rebuild tool; nothing was built.\n", .{verdict.linked});
+        return 2;
+    }
+    if (verdict.text.len > 0) cli.put(2, verdict.text);
+    return if (verdict.refuse) 2 else 0;
+}
 
 /// `__plan-check`. The first form reads `eb -D` output on standard input and
 /// prints the refusal or the warning on standard error: status 0 lets the run
 /// go on, 2 refuses it, 1 is a failure of the check. The second form prints
 /// the value EASYBUILD_RPATH_FILTER takes, from the environment given, with
-/// the expressions of its argument added, and reads no input.
+/// the expressions of its argument added, and reads no input. The third form
+/// (`--guard`) runs the entire forwarder/symlink guard natively in Zig.
 pub fn run(a: Allocator, env: *const std.process.Environ.Map, args: []const []const u8) u8 {
     var o: Options = .{ .installpath = "" };
     var filter_add: ?[]const u8 = null;
+    var guard_mode = false;
+    var guard_args: []const []const u8 = &.{};
     var have_installpath = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (std.mem.eql(u8, arg, "--guard")) {
+            guard_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) {
+            guard_args = args[i + 1 ..];
+            break;
+        }
         if (i + 1 >= args.len) {
             cli.err("eb-local: __plan-check: {s} needs a value\n{s}", .{ arg, usage });
             return 1;
@@ -284,6 +417,13 @@ pub fn run(a: Allocator, env: *const std.process.Environ.Map, args: []const []co
             cli.err("eb-local: __plan-check: unknown option {s}\n{s}", .{ arg, usage });
             return 1;
         }
+    }
+    if (guard_mode) {
+        if (!have_installpath) {
+            cli.err("eb-local: __plan-check --guard needs --installpath\n{s}", .{usage});
+            return 1;
+        }
+        return runGuard(a, env, o.installpath, guard_args);
     }
     if (filter_add) |add| {
         const value = providers.rpathFilterValue(a, env.get("EASYBUILD_RPATH_FILTER"), add);

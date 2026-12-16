@@ -509,8 +509,8 @@ class LinkedInstallGuard(Build):
     def test_the_guard_is_in_the_explained_script(self):
         run = self.build(["--explain", "recipe.eb"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('eb -D "$@"', run.stdout)
-        self.assertIn("is a symbolic link, and this run would install into it", run.stdout)
+        self.assertIn('__plan-check --guard --installpath "$installpath" -- "$@"', run.stdout)
+        self.assertIn("cannot be run, so the forwarder checks cannot be made", run.stdout)
 
 
 class EbLauncher(Build):
@@ -520,7 +520,7 @@ class EbLauncher(Build):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("export EB_LOCAL_RPATH_FILTER_ADD=", run.stdout)
         self.assertIn(escaped(self.base) + "/.*", run.stdout)
-        self.assertIn('eb -D "$@"', run.stdout)
+        self.assertIn('__plan-check --guard --installpath "$installpath" -- "$@"', run.stdout)
         plain = self.run_wrapper(["--explain", "eb", "recipe.eb"], EESSI_CVMFS_REPO=str(self.repo), EB_LOCAL_PREFIX=str(self.root / "bare"))
         self.assertNotIn("EB_LOCAL_RPATH_FILTER_ADD", plain.stdout.split("set --")[0])
 

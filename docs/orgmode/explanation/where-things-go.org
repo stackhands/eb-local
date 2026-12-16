@@ -38,7 +38,8 @@ On the node's own disk they stay off the file systems that other jobs share, and
 tmpfs would hold them in the node's memory, which the compilers and the job need.
 
 So a build works only in a mount made for its job, of the file system type the site file names, owned by you.
-A shared parallel file system, tmpfs, a directory inside a larger mount, and a symbolic link are each refused before anything is made: a link could lead the build onto another job's storage or a shared one.
+A shared parallel file system (=gpfs=, =lustre=, =beegfs=, =ceph=, =wekafs=), network storage (=nfs=, =cifs=, =sshfs=), desktop virtual FUSE (=fuse.gvfsd-fuse=), =tmpfs=, a =noexec= mount, a directory inside a larger mount, and a symbolic link are each identified via kernel =statfs(2)= plus =/proc/self/mountinfo= FUSE disambiguation and refused before anything is made: a link could lead the build onto another job's storage or a shared one.
+When a build cleans up its workspace on exit, =eb-local= batches directory =statx(2)= checks via =io_uring= with =AT_STATX_DONT_SYNC= while preserving strict same-device and mount-boundary guards.
 =eb-local doctor= checks the mount in an allocation the same way, and says on one line what a build would refuse.
 
 * Why installs, sources and logs go in the prefix

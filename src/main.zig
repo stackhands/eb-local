@@ -5593,6 +5593,10 @@ fn cmdClean(c: Ctx, s: config.Settings, g: Global, o: CleanOpts, json: bool) u8 
     var removed_items: usize = 0;
     if (targets.len > 0) {
         if (trash == .rtrash) {
+            // EasyBuild reprod directories and sealed trees may be read-only;
+            // rtrash needs directories writable to move them into the trash
+            // and later empty it, just as uninstall does.
+            for (targets) |t| if (t.dir) makeWritable(c, t.path, 0);
             var argv: std.ArrayList([]const u8) = .empty;
             argv.appendSlice(a, &.{ rtrash.?, "put" }) catch oom();
             for (targets) |t| if (t.dir) {
@@ -6142,10 +6146,7 @@ fn maskMaterialize(c: Ctx, plan: MaskPlan, dir: []const u8) union(enum) { ok: Ma
             rules_path = str(a, "{s}/rules", .{dir});
             if (!cpumask.writeFile(a, rules_path, cpumask.rulesFile(a, profile), 0o644)) return .{ .failed = str(a, "cannot write {s}", .{rules_path}) };
         }
-        const path_env = c.env.get("PATH") orelse "/usr/bin:/bin";
-        const unshare = (proc.which(a, "unshare", path_env) catch null) orelse return .{ .failed = "unshare is not on PATH; the cpuid route needs it for a user and mount namespace" };
-        const setpriv = proc.which(a, "setpriv", path_env) catch null;
-        prefix = cpumask.namespaceWords(a, unshare, setpriv, fake);
+        prefix = cpumask.namespaceWords(a, self_exe, fake);
     }
     const vars = cpumask.maskVariables(a, plan.profile orelse .{ .subdir = plan.subdir, .arch = cpumask.archOf(plan.subdir) orelse .x86_64 }, libs, rules_path, hooks, self_exe, plan.route, plan.allow_archspec);
     return .{ .ok = .{ .vars = vars, .prefix = prefix } };
@@ -9338,7 +9339,24 @@ fn reportCvmfs(c: Ctx, s: config.Settings, tasks: u8, out: *std.ArrayList(u8), j
     const mount = cvmfs.mountState(repo.path, cvmfsMountOverride(c));
     var failed = false;
     switch (mount) {
-        .ok => note(a, out, json_lines, "ok  ", "CernVM-FS repository {s} is mounted", .{repo.path}),
+        .ok => {
+            note(a, out, json_lines, "ok  ", "CernVM-FS repository {s} is mounted", .{repo.path});
+            if (cvmfs.readTelemetry(a, repo.path)) |t| {
+                if (t.revision) |rev| {
+                    note(
+                        a,
+                        out,
+                        json_lines,
+                        "info",
+                        "CernVM-FS xattr telemetry: revision={d} version={s} proxy={s} catalogs={d}",
+                        .{ rev, t.version orelse "?", t.proxy orelse "?", t.loaded_catalogs orelse 0 },
+                    );
+                }
+                if (t.io_errors) |nerr| if (nerr > 0) {
+                    note(a, out, json_lines, "warn", "CernVM-FS client reports {d} I/O error(s) via user.nioerr xattr", .{nerr});
+                };
+            }
+        },
         .enotconn => {
             note(a, out, json_lines, "FAIL", "CernVM-FS repository {s} is a stale FUSE mount: transport endpoint is not connected", .{repo.path});
             failed = true;
@@ -11256,6 +11274,30 @@ fn runMain(init: std.process.Init) u8 {
         if (nonEmpty(c.env.get("EB_LOCAL_TEST_WRITE_ERRNO"))) |v| storage.test_write_errno = storage.testErrno(v);
         if (nonEmpty(c.env.get("EB_LOCAL_TEST_GROUP_GRACE_MS"))) |v| test_group_grace_ms = std.fmt.parseInt(i64, v, 10) catch 0;
     }
+    // PID 1 inside a KVM guest (`init=<rundir>/init` symlinked to eb-local) or
+    // explicit `__vm-init` / `__vm-tcg-ns` internal VM helpers.
+    if (linux.getpid() == 1 or (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-init"))) {
+        return vm.runGuestInit(a);
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-tcg-ns")) {
+        return vm.runTcgNs(a, c.env);
+    }
+    if (argv_all.len > 0) {
+        const invoked = std.fs.path.basename(argv_all[0]);
+        if (rpath.isWrapperName(invoked)) {
+            const raw_args = a.alloc([]const u8, argv_all.len - 1) catch oom();
+            for (argv_all[1..], 0..) |arg, idx| raw_args[idx] = arg;
+            return rpath.execWrap(a, c.env, invoked, raw_args);
+        }
+    }
+    if (argv_all.len >= 2 and std.mem.eql(u8, argv_all[1], "__rpath-wrap")) {
+        if (argv_all.len < 3) return 2;
+        const tool_name = argv_all[2];
+        const rest = if (argv_all.len >= 4 and std.mem.eql(u8, argv_all[3], "--")) argv_all[4..] else argv_all[3..];
+        const raw_args = a.alloc([]const u8, rest.len) catch oom();
+        for (rest, 0..) |arg, idx| raw_args[idx] = arg;
+        return rpath.execWrap(a, c.env, tool_name, raw_args);
+    }
     // A single program name, then eb's own arguments: an eb-stack target.
     if (extend.engaged(c.env)) {
         const raw = argv_all[1..];
@@ -11270,6 +11312,11 @@ fn runMain(init: std.process.Init) u8 {
         const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return vm.run(a, c.env, cwd, rest);
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__mask-ns")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return cpumask.runMaskNs(a, c.env, c.envp, rest);
     }
     // The internal helper `__plan-check` is what the build scripts call with
     // the plan `eb -D` printed; it is not a documented command either.

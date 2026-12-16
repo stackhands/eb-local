@@ -177,6 +177,7 @@ ok   cvmfs_config chksetup exited 0
 #+end_example
 
 A stale mount, whose kernel status is transport endpoint is not connected, is a =FAIL=, and the probe is not run.
+When the CernVM-FS client exposes virtual extended attributes on the mounted repository (=user.revision=, =user.version=, =user.proxy=, =user.nclg=, =user.nioerr=), =eb-local doctor --cvmfs= reads them directly via Linux =fgetxattr(2)= without spawning =cvmfs_config= or =cvmfs_talk=, flagging non-zero client I/O error counts (=user.nioerr=).
 =--cvmfs-parallel N=, or =doctor.cvmfs_parallel=, reads repository metadata from N tasks, and only inside an allocation.
 It uses =srun= when that is on =PATH=.
 

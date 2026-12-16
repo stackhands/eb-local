@@ -133,7 +133,7 @@ class JsonCli(StorageFixture):
         self.assertEqual((dry.returncode, dry.stdout, dry.stderr), (0, expected_dry, b""))
 
         argv, env = binary.command(
-            self.script, ["clean", "--delete"], dict(self.env, SLURM_JOB_ID="")
+            self.script, ["clean", "--delete"], dict(self.env, SLURM_JOB_ID="", EB_LOCAL_CLEAN_TRASH="none")
         )
         deleted = subprocess.run(argv, env=env, cwd=self.root, capture_output=True, text=False)
         expected_del = (
@@ -191,7 +191,7 @@ class JsonCli(StorageFixture):
         self.assertEqual(refused["removed_items"], 0)
         self.assertTrue(old_file.exists())
 
-        deleted = self.run_json(["clean", "--delete", "--json"], SLURM_JOB_ID="")
+        deleted = self.run_json(["clean", "--delete", "--json"], SLURM_JOB_ID="", EB_LOCAL_CLEAN_TRASH="none")
         validate(deleted, schema)
         self.assertEqual(deleted["action"], "deleted")
         self.assertEqual(deleted["removed_items"], 2)

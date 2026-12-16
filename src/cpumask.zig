@@ -666,20 +666,147 @@ fn isFile(path: []const u8) bool {
 
 // ---- the command the build runs ------------------------------------------
 
-/// The words in front of the build command for the cpuid route: an
-/// unprivileged user and mount namespace that keeps the caller's uid (a
-/// mapped root makes OpenMPI's prterun refuse to start), with `fake` bound
-/// over /proc/cpuinfo. The ambient capabilities the namespace gives are
-/// dropped before the command runs when `setpriv` exists.
-pub fn namespaceWords(a: Allocator, unshare: []const u8, setpriv: ?[]const u8, fake: []const u8) []const []const u8 {
-    const script = if (setpriv != null)
-        "mount --bind \"$0\" /proc/cpuinfo || exit 98; exec \"$1\" --ambient-caps=-all --inh-caps=-all \"${@:2}\""
-    else
-        "mount --bind \"$0\" /proc/cpuinfo || exit 98; exec \"$@\"";
+/// The words in front of the build command for the cpuid route: invokes
+/// `eb-local __mask-ns <fake> --`, which enters an unprivileged user and
+/// mount namespace directly via Linux syscalls (`zig-common.userns`), keeps
+/// the caller's uid (a mapped root makes OpenMPI's prterun refuse to start),
+/// bind-mounts `fake` over `/proc/cpuinfo`, clears ambient & inheritable
+/// capabilities, and `execve`s the command without `unshare`, `bash`,
+/// `mount`, or `setpriv`.
+pub fn namespaceWords(a: Allocator, self_exe: []const u8, fake: []const u8) []const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    out.appendSlice(a, &.{ unshare, "--user", "--map-current-user", "--keep-caps", "--mount", "--propagation", "slave", "bash", "-c", script, fake }) catch @panic("out of memory");
-    if (setpriv) |s| out.append(a, s) catch @panic("out of memory");
+    out.appendSlice(a, &.{ self_exe, "__mask-ns", fake, "--" }) catch @panic("out of memory");
     return out.items;
+}
+
+const CapHeader = extern struct { version: u32, pid: i32 };
+const CapData = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
+
+fn clearCapabilities() void {
+    // Clear ambient capabilities first, then zero inheritable/permitted/effective.
+    _ = linux.prctl(47, 4, 0, 0, 0); // PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL
+    var hdr: CapHeader = .{ .version = LINUX_CAPABILITY_VERSION_3, .pid = 0 };
+    var data = [2]CapData{
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+    };
+    _ = linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data));
+}
+
+fn writeProcLine(path: [*:0]const u8, text: []const u8) linux.E {
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    const e = linux.errno(rc);
+    if (e != .SUCCESS) return e;
+    const fd: sys.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var off: usize = 0;
+    while (off < text.len) {
+        const w = linux.write(fd, text[off..].ptr, text.len - off);
+        const we = linux.errno(w);
+        if (we == .INTR) continue;
+        if (we != .SUCCESS) return we;
+        if (w == 0) return .IO;
+        off += w;
+    }
+    return .SUCCESS;
+}
+
+fn enterMaskNamespace() ?linux.E {
+    if (comptime @hasDecl(common, "userns")) {
+        if (common.userns.enter(.{ .map_uid = null, .map_gid = null, .make_root_private = true })) |f| {
+            common.cli.err("eb-local: __mask-ns: {s}{s}{s}: {s}\n", .{
+                f.step,
+                if (f.path.len > 0) " " else "",
+                f.path,
+                sys.describeErrno(f.errno),
+            });
+            return f.errno;
+        }
+        return null;
+    }
+    const uid = linux.getuid();
+    const gid = linux.getgid();
+    const urc = linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS);
+    if (linux.errno(urc) != .SUCCESS) {
+        const e = linux.errno(urc);
+        common.cli.err("eb-local: __mask-ns: unshare: {s}\n", .{sys.describeErrno(e)});
+        return e;
+    }
+    const sg = writeProcLine("/proc/self/setgroups", "deny");
+    if (sg != .SUCCESS and sg != .NOENT) {
+        common.cli.err("eb-local: __mask-ns: /proc/self/setgroups: {s}\n", .{sys.describeErrno(sg)});
+        return sg;
+    }
+    var buf: [64]u8 = undefined;
+    const uline = std.fmt.bufPrint(&buf, "{d} {d} 1\n", .{ uid, uid }) catch unreachable;
+    const ue = writeProcLine("/proc/self/uid_map", uline);
+    if (ue != .SUCCESS) {
+        common.cli.err("eb-local: __mask-ns: /proc/self/uid_map: {s}\n", .{sys.describeErrno(ue)});
+        return ue;
+    }
+    const gline = std.fmt.bufPrint(&buf, "{d} {d} 1\n", .{ gid, gid }) catch unreachable;
+    const ge = writeProcLine("/proc/self/gid_map", gline);
+    if (ge != .SUCCESS) {
+        common.cli.err("eb-local: __mask-ns: /proc/self/gid_map: {s}\n", .{sys.describeErrno(ge)});
+        return ge;
+    }
+    const priv = linux.mount("none", "/", null, linux.MS.REC | linux.MS.PRIVATE, 0);
+    if (linux.errno(priv) != .SUCCESS) {
+        const e = linux.errno(priv);
+        common.cli.err("eb-local: __mask-ns: make / private: {s}\n", .{sys.describeErrno(e)});
+        return e;
+    }
+    return null;
+}
+
+fn bindMountCpuinfo(fake: []const u8) ?linux.E {
+    if (comptime @hasDecl(common, "userns")) {
+        if (common.userns.bindMount(fake, "/proc/cpuinfo", false)) |f| {
+            common.cli.err("eb-local: __mask-ns: bind {s} -> /proc/cpuinfo: {s}\n", .{ fake, sys.describeErrno(f.errno) });
+            return f.errno;
+        }
+        return null;
+    }
+    var sb: [sys.path_max:0]u8 = undefined;
+    const zs = sys.z(&sb, fake) catch {
+        common.cli.err("eb-local: __mask-ns: bind {s} -> /proc/cpuinfo: File name too long\n", .{fake});
+        return .NAMETOOLONG;
+    };
+    const rc = linux.mount(zs.ptr, "/proc/cpuinfo", null, linux.MS.BIND, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        const e = linux.errno(rc);
+        common.cli.err("eb-local: __mask-ns: bind {s} -> /proc/cpuinfo: {s}\n", .{ fake, sys.describeErrno(e) });
+        return e;
+    }
+    return null;
+}
+
+/// Internal helper `eb-local __mask-ns <fake-cpuinfo> -- <cmd> [args...]`.
+/// Replaces `unshare --user --map-current-user --mount bash -c 'mount --bind ...'`.
+pub fn runMaskNs(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, args: []const []const u8) u8 {
+    if (args.len < 3 or !std.mem.eql(u8, args[1], "--")) {
+        common.cli.err("eb-local: __mask-ns needs <cpuinfo> -- <command> [args...]\n", .{});
+        return 2;
+    }
+    const fake = args[0];
+    const cmd_args = args[2..];
+    if (enterMaskNamespace() != null) return 98;
+    if (bindMountCpuinfo(fake) != null) return 98;
+    clearCapabilities();
+    const path_env = env.get("PATH") orelse "/bin:/usr/bin";
+    const exe = (proc.resolveExecutable(a, cmd_args[0], path_env) catch null) orelse {
+        common.cli.err("eb-local: __mask-ns: {s}: not found on PATH\n", .{cmd_args[0]});
+        return 127;
+    };
+    const zexe = a.dupeSentinel(u8, exe, 0) catch return 127;
+    const zargv = a.allocSentinel(?[*:0]const u8, cmd_args.len, null) catch return 127;
+    for (cmd_args, 0..) |arg, i| {
+        zargv[i] = a.dupeSentinel(u8, arg, 0) catch return 127;
+    }
+    const rc = linux.execve(zexe.ptr, zargv.ptr, envp);
+    common.cli.err("eb-local: __mask-ns: exec {s}: {s}\n", .{ exe, sys.describeErrno(linux.errno(rc)) });
+    return 126;
 }
 
 /// The variables the masked command gets.
@@ -1047,18 +1174,16 @@ test "the masked aarch64 cpuinfo carries the part and the features" {
     try testing.expectEqualStrings("0x41", cpuinfoField(n1, "CPU implementer").?);
 }
 
-test "the namespace keeps the caller's uid and binds the cpuinfo" {
+test "the namespace helper invokes __mask-ns directly without unshare or bash" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const w = namespaceWords(a, "/usr/bin/unshare", null, "/w/cpuinfo");
-    try testing.expectEqualStrings("--map-current-user", w[2]);
-    for (w) |x| try testing.expect(!std.mem.eql(u8, x, "--map-root-user"));
-    try testing.expect(std.mem.indexOf(u8, w[9], "mount --bind \"$0\" /proc/cpuinfo") != null);
-    try testing.expectEqualStrings("/w/cpuinfo", w[10]);
-    const sp = namespaceWords(a, "/usr/bin/unshare", "/usr/bin/setpriv", "/w/cpuinfo");
-    try testing.expectEqualStrings("/usr/bin/setpriv", sp[sp.len - 1]);
-    try testing.expect(std.mem.indexOf(u8, sp[9], "--ambient-caps=-all") != null);
+    const w = namespaceWords(a, "/usr/local/bin/eb-local", "/w/cpuinfo");
+    try testing.expectEqual(@as(usize, 4), w.len);
+    try testing.expectEqualStrings("/usr/local/bin/eb-local", w[0]);
+    try testing.expectEqualStrings("__mask-ns", w[1]);
+    try testing.expectEqualStrings("/w/cpuinfo", w[2]);
+    try testing.expectEqualStrings("--", w[3]);
 }
 
 test "the cache key follows the libc and the compiler" {

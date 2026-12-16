@@ -1028,17 +1028,6 @@ fn sameInventory(left: []const []const u8, right: []const []const u8) bool {
     return true;
 }
 
-const avail_script =
-    \\if command -v module >/dev/null 2>&1; then
-    \\    module --terse avail
-    \\elif [ -n "${LMOD_CMD:-}" ]; then
-    \\    "$LMOD_CMD" bash --terse avail
-    \\else
-    \\    echo "module command and LMOD_CMD are unavailable" >&2
-    \\    exit 127
-    \\fi
-;
-
 fn readInventory(
     io: std.Io,
     a: std.mem.Allocator,
@@ -1059,20 +1048,34 @@ fn readInventory(
     }
     _ = io;
     if (receivedSignal() != null) return error.Canceled;
-    const bash = (try common.proc.resolveExecutable(a, "bash", child_env.get("PATH"))) orelse return error.ModuleNotFound;
-    defer a.free(bash);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const envp = try envpOf(arena.allocator(), &child_env);
-    const ran = common.proc.run(arena.allocator(), bash, &.{ bash, "--noprofile", "--norc", "-c", avail_script }, envp, .{
+    const aa = arena.allocator();
+    const envp = try envpOf(aa, &child_env);
+    const run_opts: common.proc.Options = .{
         .stdout_limit = 8 * 1024 * 1024,
         .stderr_limit = 8 * 1024 * 1024,
         .pgid_out = &active_pgid,
         .wait_for_group = true,
         .exec_error = true,
-    }) catch |err| {
-        if (receivedSignal() != null) return error.Canceled;
-        return err;
+    };
+    const ran = blk: {
+        if (try common.proc.resolveExecutable(aa, "module", child_env.get("PATH"))) |mod_exe| {
+            break :blk common.proc.run(aa, mod_exe, &.{ mod_exe, "--terse", "avail" }, envp, run_opts) catch |err| {
+                if (receivedSignal() != null) return error.Canceled;
+                return err;
+            };
+        }
+        if (child_env.get("LMOD_CMD")) |lmod_cmd| {
+            if (lmod_cmd.len > 0) {
+                const lmod_exe = (try common.proc.resolveExecutable(aa, lmod_cmd, child_env.get("PATH"))) orelse return error.ModuleNotFound;
+                break :blk common.proc.run(aa, lmod_exe, &.{ lmod_exe, "bash", "--terse", "avail" }, envp, run_opts) catch |err| {
+                    if (receivedSignal() != null) return error.Canceled;
+                    return err;
+                };
+            }
+        }
+        return error.ModuleNotFound;
     };
     if (receivedSignal() != null) return error.Canceled;
     switch (ran.term) {

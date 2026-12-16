@@ -19,9 +19,10 @@ module() {
 }
 '''
 
-EB = r'''#!/bin/sh
-printf 'BASH_ENV=%s\nENV=%s\nSHELLOPTS=%s\nBASHOPTS=%s\n' \
-    "${BASH_ENV-unset}" "${ENV-unset}" "${SHELLOPTS-unset}" "${BASHOPTS-unset}"
+EB = r'''#!/usr/bin/env python3
+import os
+for key in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"):
+    print(f"{key}={os.environ.get(key, 'unset')}")
 '''
 
 

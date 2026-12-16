@@ -38,6 +38,13 @@ pub const Fixture = struct {
         var env = try std.testing.environ.createMap(a);
         // The shell doubles are not part of this harness.
         _ = env.swapRemove("BASH_ENV");
+        // Strip inherited SLURM_* variables so tests running inside srun/sbatch
+        // do not leak host cluster state into workstation-mode cases.
+        var slurm_keys: std.ArrayList([]const u8) = .empty;
+        for (env.keys()) |k| {
+            if (std.mem.startsWith(u8, k, "SLURM_")) try slurm_keys.append(a, k);
+        }
+        for (slurm_keys.items) |k| _ = env.swapRemove(k);
         for ([_][]const u8{
             "EESSI_USER_INSTALL",
             "EESSI_PROJECT_INSTALL",
@@ -174,12 +181,14 @@ pub const Fixture = struct {
     pub fn runToolClean(self: *Fixture, args: []const []const u8, overrides: []const [2][]const u8) !Run {
         var env = try self.env.clone(self.a);
         const cleared = [_][]const u8{
-            "PERL5LIB",                  "PYTHONPATH",              "R_LIBS",
-            "R_LIBS_USER",               "CMAKE_PREFIX_PATH",       "PKG_CONFIG_PATH",
-            "LD_LIBRARY_PATH",           "LD_PRELOAD",              "LD_AUDIT",
-            "JULIA_LOAD_PATH",           "JULIA_DEPOT_PATH",        "NODE_PATH",
-            "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "R_MAKEVARS_USER",
-            "R_MAKEVARS_SITE",           "RUSTFLAGS",
+            "PERL5LIB",                    "PYTHONPATH",                   "R_LIBS",
+            "R_LIBS_USER",                 "CMAKE_PREFIX_PATH",            "PKG_CONFIG_PATH",
+            "LD_LIBRARY_PATH",             "LD_PRELOAD",                   "LD_AUDIT",
+            "JULIA_LOAD_PATH",             "JULIA_DEPOT_PATH",             "NODE_PATH",
+            "CARGO_BUILD_RUSTC_WRAPPER",   "RUSTC_WORKSPACE_WRAPPER",      "RUSTC_WRAPPER",
+            "CCACHE_DIR",                  "SCCACHE_DIR",                  "CMAKE_C_COMPILER_LAUNCHER",
+            "CMAKE_CXX_COMPILER_LAUNCHER", "CMAKE_CUDA_COMPILER_LAUNCHER", "R_MAKEVARS_USER",
+            "R_MAKEVARS_SITE",             "RUSTFLAGS",
         };
         for (cleared) |name| try env.put(name, "");
         var cargo: std.ArrayList([]const u8) = .empty;

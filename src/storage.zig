@@ -344,44 +344,129 @@ pub fn ownWorkspace(job_root: []const u8, path: []const u8, uid: linux.uid_t) bo
 }
 
 /// Remove `path` and everything under it that is on `dev`. A mount point,
-/// whose device differs, is left in place, as `rm --one-file-system` does.
+/// whose device or `STATX_MNT_ID` differs (including same-device bind mounts),
+/// is left in place, as `rm --one-file-system` does.
 /// Symbolic links are removed, not followed.
 pub fn removeTreeDevice(a: Allocator, path: []const u8, dev: u64) (fsx.Error || Allocator.Error)!void {
-    try removeOnDevice(a, fsx.cwd, path, dev);
+    const st = try fsx.statAt(fsx.cwd, path, false);
+    if (st.dev != dev) return;
+    try removeOnMount(a, fsx.cwd, path, st, true);
 }
 
 /// Remove `path` and everything under it on its own file system, as
-/// `removeTreeDevice` does for the device `path` is on.
+/// `removeTreeDevice` does for the device and mount `path` is on.
 pub fn removeTree(a: Allocator, path: []const u8) (fsx.Error || Allocator.Error)!void {
     const st = try fsx.statAt(fsx.cwd, path, false);
-    try removeTreeDevice(a, path, st.dev);
+    try removeOnMount(a, fsx.cwd, path, st, true);
 }
 
-fn removeOnDevice(a: Allocator, dir: sys.fd_t, name: []const u8, dev: u64) (fsx.Error || Allocator.Error)!void {
+fn sameMount(a: fsx.Stat, b: fsx.Stat) bool {
+    if (comptime @hasDecl(fsx.Stat, "sameMount")) return a.sameMount(b);
+    return a.dev == b.dev;
+}
+
+fn isMountRoot(st: fsx.Stat) bool {
+    if (comptime @hasField(fsx.Stat, "mount_root")) return st.mount_root;
+    return false;
+}
+
+fn chmodNoFollowLocal(dir: sys.fd_t, name: []const u8, mode: linux.mode_t) void {
+    if (comptime @hasDecl(fsx, "chmodNoFollow")) {
+        fsx.chmodNoFollow(dir, name, mode) catch {};
+        return;
+    }
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, name) catch return;
+    const rc = linux.fchmodat2(dir, z.ptr, mode, linux.AT.SYMLINK_NOFOLLOW);
+    switch (linux.errno(rc)) {
+        .SUCCESS => return,
+        .NOSYS, .OPNOTSUPP, .INVAL => {},
+        else => return,
+    }
+    const pfd = sys.openat(dir, name, .{ .PATH = true, .NOFOLLOW = true }, 0) catch return;
+    defer sys.close(pfd);
+    const st = fsx.fstat(pfd) catch return;
+    if (st.isLink()) return;
+    var proc_buf: [32:0]u8 = undefined;
+    const proc_path = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{pfd}, 0) catch return;
+    _ = linux.fchmodat(linux.AT.FDCWD, proc_path.ptr, mode);
+}
+
+fn removeOnMount(a: Allocator, dir: sys.fd_t, name: []const u8, root_st: fsx.Stat, is_root: bool) (fsx.Error || Allocator.Error)!void {
     const st = try fsx.statAt(dir, name, false);
-    if (st.dev != dev) return;
+    if (!sameMount(st, root_st)) return;
+    if (!is_root and isMountRoot(st)) return;
     if (!st.isDir()) {
         try sys.unlinkat(dir, name, 0);
         return;
     }
+    var batch = common.uring.BatchStat.initForProfile(common.fsprofile.probeFd(a, dir) catch common.fsprofile.defaultsFor(.unknown));
+    defer batch.deinit();
+    try removeDirOnMount(a, dir, name, st, root_st, is_root, &batch);
+}
+
+fn removeDirOnMount(
+    a: Allocator,
+    dir: sys.fd_t,
+    name: []const u8,
+    st: fsx.Stat,
+    root_st: fsx.Stat,
+    is_root: bool,
+    batch: *common.uring.BatchStat,
+) (fsx.Error || Allocator.Error)!void {
     const fd = fsx.openDir(dir, name, false) catch |e| blk: {
         if (e == error.AccessDenied and st.uid == linux.getuid()) {
-            var zb: [sys.path_max:0]u8 = undefined;
-            if (sys.z(&zb, name)) |zp| {
-                _ = linux.fchmodat(dir, zp.ptr, @intCast((st.mode & 0o7777) | 0o700));
-            } else |_| {}
+            chmodNoFollowLocal(dir, name, @intCast((st.mode & 0o7777) | 0o700));
             break :blk try fsx.openDir(dir, name, false);
         }
         return e;
     };
-    if (st.uid == linux.getuid() and (st.mode & 0o700) != 0o700) {
-        sys.fchmod(fd, @intCast((st.mode & 0o7777) | 0o700)) catch {};
+    const fd_st = fsx.fstat(fd) catch |e| {
+        sys.close(fd);
+        return e;
+    };
+    if (!sameMount(fd_st, root_st) or (!is_root and isMountRoot(fd_st))) {
+        sys.close(fd);
+        return;
+    }
+    if (fd_st.uid == linux.getuid() and (fd_st.mode & 0o700) != 0o700) {
+        sys.fchmod(fd, @intCast((fd_st.mode & 0o7777) | 0o700)) catch {};
     }
     {
         defer sys.close(fd);
+        var names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (names.items) |n| a.free(n);
+            names.deinit(a);
+        }
         var it = try fsx.DirIter.init(a, fd);
         defer it.deinit(a);
-        while (try it.next()) |e| try removeOnDevice(a, fd, e.name, dev);
+        while (try it.next()) |e| {
+            try names.append(a, try a.dupe(u8, e.name));
+        }
+        if (names.items.len > 0) {
+            const name_slices: []const []const u8 = @ptrCast(names.items);
+            const stats = try a.alloc(common.uring.StatOutcome, names.items.len);
+            defer a.free(stats);
+            const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.STATX_DONT_SYNC;
+            const mask = linux.STATX{ .TYPE = true, .MODE = true, .UID = true, .MNT_ID = true };
+            try batch.statxAllWithFlags(a, fd, name_slices, flags, mask, stats);
+            for (names.items, stats) |child_name, outcome| {
+                const child_st = switch (outcome) {
+                    .ok => |cst| cst,
+                    .err => |err| switch (err) {
+                        error.NotFound => continue,
+                        else => return err,
+                    },
+                };
+                if (!sameMount(child_st, root_st) or isMountRoot(child_st)) continue;
+                if (!child_st.isDir()) {
+                    try sys.unlinkat(fd, child_name, 0);
+                } else {
+                    try removeDirOnMount(a, fd, child_name, child_st, root_st, false, batch);
+                }
+            }
+        }
     }
     try sys.unlinkat(dir, name, linux.AT.REMOVEDIR);
 }
@@ -499,20 +584,7 @@ test "a file system that does not count inodes is not full at zero free inodes" 
     try testing.expect(!(Capacity{ .bytes = 4096, .inodes = 1 }).exhausted());
 }
 
-const StatFs = extern struct {
-    fs_type: i64,
-    block_size: i64,
-    blocks: u64,
-    blocks_free: u64,
-    blocks_available: u64,
-    files: u64,
-    files_free: u64,
-    fsid: [2]i32,
-    name_max: i64,
-    fragment_size: i64,
-    flags: i64,
-    spare: [4]i64,
-};
+const StatFs = fsx.StatFs;
 
 /// Free bytes and inodes from one `statfs` result.
 /// Available blocks are a signed long. A used-up quota is negative, and
@@ -593,12 +665,7 @@ test "a negative available-block count is no free bytes for every signed pattern
 
 /// Free bytes and inodes on the file system containing `path`.
 pub fn capacity(path: []const u8) sys.Error!Capacity {
-    var path_buf: [sys.path_max:0]u8 = undefined;
-    const zpath = try sys.z(&path_buf, path);
-    var stat: StatFs = undefined;
-    const rc = linux.syscall2(.statfs, @intFromPtr(zpath.ptr), @intFromPtr(&stat));
-    _ = try sys.result(rc);
-    return capacityOf(stat);
+    return capacityOf(try fsx.statfs(path));
 }
 
 /// Whether a mount option is present as one whole comma-separated word.
@@ -608,16 +675,30 @@ pub fn hasMountOption(options: []const u8, wanted: []const u8) bool {
     return false;
 }
 
-/// Operational storage class for a workspace. Configured shared roots and
-/// network file systems are shared; other file systems are node-local.
+/// Operational storage class for a workspace. Configured shared roots,
+/// network/parallel file systems (GPFS, Lustre, BeeGFS, CephFS, WekaFS, NFS,
+/// CIFS/SMB, CVMFS, SSHFS, GlusterFS, VirtioFS, 9p, AFS), and desktop virtual
+/// FUSE mounts (GVFS) are classified as `"shared"` so they are never treated
+/// as node-local scratch disks.
 pub fn workspaceClass(path: []const u8, fstype: []const u8, shared_roots: []const []const u8) []const u8 {
     for (shared_roots) |root| if (under(path, root)) return "shared";
-    const shared_types = [_][]const u8{
-        "9p",   "afs",    "beegfs", "ceph", "cifs",  "cvmfs", "fuse.sshfs",
-        "gpfs", "lustre", "nfs",    "nfs4", "panfs", "smb3",
-    };
-    for (shared_types) |kind| if (std.mem.eql(u8, fstype, kind)) return "shared";
-    return "node-local";
+    const kind = common.fsprofile.classifyMount(fstype, "", path);
+    const prof = common.fsprofile.defaultsFor(kind);
+    return if (prof.isShared() or prof.locality == .virtual_desktop_fuse) "shared" else "node-local";
+}
+
+test "workspaceClass classifies parallel, network, CVMFS, and GVFS mounts as shared" {
+    try testing.expectEqualStrings("shared", workspaceClass("/scratch/u", "gpfs", &.{}));
+    try testing.expectEqualStrings("shared", workspaceClass("/lustre/u", "lustre", &.{}));
+    try testing.expectEqualStrings("shared", workspaceClass("/mnt/weka", "fuse.wekafs", &.{}));
+    try testing.expectEqualStrings("shared", workspaceClass("/mnt/ceph", "fuse.ceph", &.{}));
+    try testing.expectEqualStrings("shared", workspaceClass("/cvmfs/software.eessi.io", "fuse.cvmfs", &.{}));
+    try testing.expectEqualStrings("shared", workspaceClass("/run/user/1000/gvfs/sftp:host=x", "fuse.gvfsd-fuse", &.{}));
+    try testing.expectEqualStrings("shared", workspaceClass("/mnt/vm", "virtiofs", &.{}));
+    try testing.expectEqualStrings("shared", workspaceClass("/mnt/smb", "smb2", &.{}));
+    try testing.expectEqualStrings("node-local", workspaceClass("/local/u.42", "xfs", &.{}));
+    try testing.expectEqualStrings("node-local", workspaceClass("/tmp/work", "ext4", &.{}));
+    try testing.expectEqualStrings("shared", workspaceClass("/shared/work", "xfs", &.{"/shared"}));
 }
 
 /// Result of creating, writing, renaming, executing and removing one probe.
@@ -662,6 +743,12 @@ pub fn probeWorkspace(
     current = renamed;
     result.renamed = true;
     result.executed = execute_result orelse blk: {
+        // Fast-path: check kernel mount flags via fstatfs(2) ST_NOEXEC
+        // before spawning any child process.
+        if (fsx.fstatfs(dir)) |sfs| {
+            const flags: u64 = @bitCast(sfs.flags);
+            if ((flags & common.fsprofile.ST.noexec) != 0) break :blk false;
+        } else |_| {}
         const empty_env: common.proc.Envp = &[_:null]?[*:0]const u8{};
         const ran = common.proc.run(a, absolute, &.{absolute}, empty_env, .{
             .stdout_limit = 4096,
