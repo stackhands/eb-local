@@ -1,0 +1,8 @@
+easyblock = 'PythonPackage'
+name = 'numpy'
+version = '1.26.4'
+versionsuffix = '-Python-3.11.3'
+homepage = 'https://example.org/numpy'
+description = "Fixture with a version suffix."
+toolchain = SYSTEM
+moduleclass = 'lang'

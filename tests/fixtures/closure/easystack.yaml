@@ -1,0 +1,4 @@
+easyconfigs:
+- numpy-1.26.4.eb
+- SciPy-bundle-2024.05.eb
+- GCCcore-15.2.0.eb

@@ -1,0 +1,10 @@
+eb-stack 0.10.0 wrote order.txt, hashes.txt and easystack.yaml.
+The archive sha256 is
+79a2d38c570a2950f160a541b75be6519d6bbeef00c348b716deb331ba7d65c7.
+The command was eb-stack stack order, with easyconfigs
+tests/fixtures/closure/ecs, roots GCCcore==15.2.0, SciPy-bundle==2024.05
+and numpy==1.26.4, hashes-out tests/fixtures/closure/hashes.txt, out
+tests/fixtures/closure/order.txt and easystack-out
+tests/fixtures/closure/easystack.yaml.
+EASYBUILD_FILTER_DEPS was unset, and the filter-deps option was not
+passed.

@@ -1,12 +1,12 @@
 .{
     .name = .eb_local,
-    .version = "3.15.1",
+    .version = "3.16.0",
     .fingerprint = 0x512ce9ad65023f55,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zig_common = .{
-            .url = "git+https://github.com/stackhands/zig-common?ref=v0.19.1#9c6758ad16ee06b82e0b882146f5c88ca48703bd",
-            .hash = "zig_common-0.19.1-kBaPeQzLEwBhjKYssjxX6BOgzk_G_GOPvo_ZTY8X_C90",
+            .url = "git+https://github.com/stackhands/zig-common?ref=v0.20.0#b4e952aaafa098ffbc1a90f9136b8a60da0e6ccc",
+            .hash = "zig_common-0.20.0-kBaPeXFNFgBWi1kSE4Fp44sFVfddkwnd4u2OXrv5FcEQ",
         },
     },
     .paths = .{
