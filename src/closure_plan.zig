@@ -155,6 +155,7 @@ pub fn discoverTrees(a: Allocator, prefix: []const u8) ![]TreeRef {
     if (fsx.openDir(fsx.cwd, versions_dir, true)) |vfd| {
         defer sys.close(vfd);
         var vit = try fsx.DirIter.init(a, vfd);
+        defer vit.deinit(a);
         while (try vit.next()) |ve| {
             const ver_abs = try std.fs.path.join(a, &.{ versions_dir, ve.name });
             const vst = fsx.statAt(vfd, ve.name, false) catch continue;
@@ -171,6 +172,7 @@ pub fn discoverTrees(a: Allocator, prefix: []const u8) ![]TreeRef {
     if (fsx.openDir(fsx.cwd, dev_dir, true)) |dfd| {
         defer sys.close(dfd);
         var dit = try fsx.DirIter.init(a, dfd);
+        defer dit.deinit(a);
         while (try dit.next()) |de| {
             const ver_abs = try std.fs.path.join(a, &.{ dev_dir, de.name });
             const dst = fsx.statAt(dfd, de.name, false) catch continue;
@@ -233,6 +235,7 @@ fn walkTargetRoots(
     }
 
     var it = try fsx.DirIter.init(a, dfd);
+    defer it.deinit(a);
     while (try it.next()) |e| {
         if (std.mem.eql(u8, e.name, "software") or std.mem.eql(u8, e.name, "modules")) continue;
         // No component of a CPU target starts with a dot. A hidden
@@ -256,6 +259,7 @@ pub fn listTreeModules(a: Allocator, tree: TreeRef) ![][]const u8 {
     defer sys.close(dfd);
 
     var it = try fsx.DirIter.init(a, dfd);
+    defer it.deinit(a);
     while (try it.next()) |ne| {
         if (ne.name.len == 0 or ne.name[0] == '.') continue;
         const st = fsx.statAt(dfd, ne.name, false) catch continue;
@@ -263,6 +267,7 @@ pub fn listTreeModules(a: Allocator, tree: TreeRef) ![][]const u8 {
         const sub = fsx.openDir(dfd, ne.name, false) catch continue;
         defer sys.close(sub);
         var vit = try fsx.DirIter.init(a, sub);
+        defer vit.deinit(a);
         while (try vit.next()) |ve| {
             if (!std.mem.endsWith(u8, ve.name, ".lua")) continue;
             if (ve.name[0] == '.') continue;
@@ -285,6 +290,7 @@ pub fn findCategoryLinks(a: Allocator, tree: TreeRef, mod_name: []const u8, mod_
     defer sys.close(dfd);
 
     var it = try fsx.DirIter.init(a, dfd);
+    defer it.deinit(a);
     const lua_file = try std.fmt.allocPrint(a, "{s}.lua", .{mod_ver});
     while (try it.next()) |ce| {
         if (ce.name.len == 0 or ce.name[0] == '.' or std.mem.eql(u8, ce.name, "all")) continue;
@@ -488,6 +494,7 @@ pub fn hashModuleTreeNormalized(
         const dfd = try fsx.openDir(fsx.cwd, dir.abs, false);
         defer sys.close(dfd);
         var it = try fsx.DirIter.init(a, dfd);
+        defer it.deinit(a);
         while (try it.next()) |e| {
             const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
             const c_rel = if (dir.rel.len == 0) try a.dupe(u8, e.name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.rel, e.name });
@@ -647,6 +654,7 @@ pub fn checkRestricted(a: Allocator, s: config.Settings, mod_name: []const u8, s
     const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch return null;
     defer sys.close(dfd);
     var it = try fsx.DirIter.init(a, dfd);
+    defer it.deinit(a);
     while (try it.next()) |e| {
         if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
         const f = fsx.openRegular(dfd, e.name, false) catch continue;
@@ -680,6 +688,7 @@ pub fn hasRestrictedSourceRecipe(a: Allocator, s: config.Settings, mod_name: []c
     const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch return false;
     defer sys.close(dfd);
     var it = fsx.DirIter.init(a, dfd) catch return false;
+    defer it.deinit(a);
     while (it.next() catch null) |e| {
         if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
         const f = fsx.openRegular(dfd, e.name, false) catch continue;
@@ -893,6 +902,7 @@ fn tryEbStackOrder(
         const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch continue;
         defer sys.close(dfd);
         var it = fsx.DirIter.init(a, dfd) catch continue;
+        defer it.deinit(a);
         while (it.next() catch null) |e| {
             if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
             if (eb_to_mod.contains(e.name)) continue;
@@ -1211,6 +1221,7 @@ fn scanModuleElfGraph(
         const dfd = fsx.openDir(fsx.cwd, dir.abs, false) catch continue;
         defer sys.close(dfd);
         var it = try fsx.DirIter.init(a, dfd);
+        defer it.deinit(a);
         while (try it.next()) |e| {
             const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
             const c_rel = if (dir.rel.len == 0) try a.dupe(u8, e.name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.rel, e.name });
@@ -1622,6 +1633,8 @@ fn resolveEbDepModule(
     var owned_best: ?[]const u8 = null;
     var owned_tier: u8 = 9;
     var owned_fallback: ?[]const u8 = null;
+    errdefer if (owned_best) |p| a.free(p);
+    errdefer if (owned_fallback) |p| a.free(p);
     const base_dir = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}", .{ base_cvmfs, tree.rel_root, dep.name });
     defer a.free(base_dir);
     if (fsx.openDir(fsx.cwd, base_dir, true)) |dfd| {
@@ -1698,6 +1711,7 @@ fn collectDirectModuleDeps(
     if (fsx.openDir(fsx.cwd, eb_dir, false)) |dfd| {
         defer sys.close(dfd);
         var it = try fsx.DirIter.init(a, dfd);
+        defer it.deinit(a);
         while (try it.next()) |e| {
             if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
             const f = fsx.openRegular(dfd, e.name, false) catch continue;
@@ -1844,6 +1858,7 @@ fn collectMatchingSources(
         const dfd = fsx.openDir(fsx.cwd, pkg_dir, false) catch continue;
         defer sys.close(dfd);
         var it = try fsx.DirIter.init(a, dfd);
+        defer it.deinit(a);
         while (try it.next()) |e| {
             const st = fsx.statAt(dfd, e.name, false) catch continue;
             if (!st.isReg()) continue;
@@ -2420,6 +2435,45 @@ test "resolveEbDepModule frees the exact buffer on a borrowed return" {
     try std.testing.expect(refused == null);
 }
 
+test "resolveEbDepModule frees owned base ids when allocation fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-walk-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const tree = try scratchTree(setup, root);
+    // Two toolchain ids and two other ids, plus one unrelated file.
+    // Whichever entry is last, both owned ids are already set, so the
+    // allocation of that entry's id fails while both are still owned.
+    const planted = [_][]const u8{
+        "Foo/1.0-GCCcore-13.2.0",
+        "Foo/1.0-GCCcore-13.2.0-Python-3.11.3",
+        "Foo/1.0-foss-2023a",
+        "Foo/1.0-gompi-2023a",
+        "Foo/2.0",
+    };
+    for (planted) |id| try plantLua(setup, root, tree, id);
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+
+    var index: usize = 0;
+    while (index < 10000) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
+        var inst = std.StringHashMap(void).init(failing.allocator());
+        defer inst.deinit();
+        if (resolveEbDepModule(failing.allocator(), tree, root, foo, &.{}, &inst, gcc)) |got| {
+            if (!failing.has_induced_failure) {
+                const id = got orelse return error.TestUnexpectedResult;
+                try std.testing.expect(std.mem.startsWith(u8, id, "Foo/1.0-GCCcore-13.2.0"));
+            }
+            if (got) |id| failing.allocator().free(id);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
+}
+
 test "the first installed id in one tier wins" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2442,6 +2496,7 @@ fn firstBaseTier(a: Allocator, root: []const u8, tree: TreeRef, dep: EbDepTuple,
     const dfd = try fsx.openDir(fsx.cwd, base_dir, true);
     defer sys.close(dfd);
     var it = try fsx.DirIter.init(a, dfd);
+    defer it.deinit(a);
     var count: usize = 0;
     var first: ?[]const u8 = null;
     while (try it.next()) |e| {
