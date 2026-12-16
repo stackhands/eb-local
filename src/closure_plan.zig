@@ -2474,6 +2474,35 @@ test "resolveEbDepModule frees owned base ids when allocation fails" {
     } else return error.TestUnexpectedResult;
 }
 
+test "resolveEbDepModule frees a tier-4 base id when allocation fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-walk4-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const tree = try scratchTree(setup, root);
+    // No toolchain id is planted, so the walk ends with only the
+    // fallback owned and the sweep reaches the base_exact allocation.
+    try plantLua(setup, root, tree, "Foo/1.0-foss-2023a");
+    const gcc = EbDepTuple{ .name = "GCCcore", .version = "13.2.0" };
+    const foo = EbDepTuple{ .name = "Foo", .version = "1.0" };
+
+    var index: usize = 0;
+    while (index < 10000) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
+        var inst = std.StringHashMap(void).init(failing.allocator());
+        defer inst.deinit();
+        if (resolveEbDepModule(failing.allocator(), tree, root, foo, &.{}, &inst, gcc)) |got| {
+            const id = got orelse return error.TestUnexpectedResult;
+            defer failing.allocator().free(id);
+            if (!failing.has_induced_failure) try std.testing.expectEqualStrings("Foo/1.0-foss-2023a", id);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
+}
+
 /// Counts the live allocations as long as a `DirIter` buffer. The walks
 /// run on an arena, which hides a buffer nobody frees from the leak check.
 const IterBufs = struct {
