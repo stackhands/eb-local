@@ -13,6 +13,7 @@ const fsx = common.fsx;
 const proc = common.proc;
 const config = @import("config.zig");
 const storage = @import("storage.zig");
+const closure_plan = @import("closure_plan.zig");
 const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 
@@ -535,6 +536,7 @@ fn redactDir(a: Allocator, dir: sys.fd_t, path: []const u8, since: i64, values: 
         }
     }
     var it = try fsx.DirIter.init(a, dir);
+    defer it.deinit(a);
     while (true) {
         const e = (it.next() catch |err| {
             try report.unchecked.append(a, .{ .path = path, .why = storage.describeError(err) });
@@ -1049,4 +1051,24 @@ test "replace restores previous SIGXFSZ disposition on every path and reports EF
     const small_fd = try fsx.openRegular(fsx.cwd, small, false);
     defer sys.close(small_fd.fd);
     try testing.expectEqualStrings("s <secret TOKEN removed by eb-local>\n", try fsx.readAll(a, small_fd.fd, 4096));
+}
+
+test "log redaction frees its iterator buffers" {
+    var s = try Scratch.init();
+    defer s.deinit();
+    const setup = s.arena.allocator();
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ s.root, "logs", "sub" }));
+    const log = try s.write("logs/sub/easybuild.log", "export TOKEN=s3cret-value\n", 0o640);
+    _ = try s.write("logs/clean.log", "nothing here\n", 0o644);
+    const values = [_]Resolved{.{ .name = "TOKEN", .value = "s3cret-value" }};
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    const a = bufs.allocator();
+    var report: RedactReport = .{};
+    try redactTree(a, try std.fs.path.join(setup, &.{ s.root, "logs" }), 0, &values, .all, .{ .path = "", .envp = no_env }, &report);
+    try testing.expectEqual(@as(usize, 0), bufs.live);
+    try testing.expectEqual(@as(usize, 1), report.files);
+    const opened = try fsx.openRegular(fsx.cwd, log, false);
+    defer sys.close(opened.fd);
+    try testing.expect(std.mem.indexOf(u8, try fsx.readAll(setup, opened.fd, 4096), "s3cret-value") == null);
 }
