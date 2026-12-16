@@ -374,6 +374,7 @@ pub fn forwardersOf(a: Allocator, st: Stack, t: Tree) []const Forwarder {
     defer sys.close(sfd);
     var names: std.ArrayList([]const u8) = .empty;
     var it = fsx.DirIter.init(a, sfd) catch return out.items;
+    defer it.deinit(a);
     while (it.next() catch null) |e| {
         if (e.name.len == 0 or e.name[0] == '.') continue;
         const s1 = fsx.statAt(sfd, e.name, false) catch continue;
@@ -388,6 +389,7 @@ pub fn forwardersOf(a: Allocator, st: Stack, t: Tree) []const Forwarder {
         const nfd = fsx.openDir(sfd, name, false) catch continue;
         defer sys.close(nfd);
         var vit = fsx.DirIter.init(a, nfd) catch continue;
+        defer vit.deinit(a);
         var versions: std.ArrayList([]const u8) = .empty;
         while (vit.next() catch null) |v| {
             if (v.name.len == 0 or v.name[0] == '.') continue;
@@ -423,6 +425,7 @@ pub fn baseModulesOf(a: Allocator, st: Stack, version: []const u8, target: []con
     const dfd = fsx.openDir(fsx.cwd, dir, false) catch return out.items;
     defer sys.close(dfd);
     var it = fsx.DirIter.init(a, dfd) catch return out.items;
+    defer it.deinit(a);
     while (it.next() catch null) |e| {
         if (e.name.len == 0 or e.name[0] == '.') continue;
         const s1 = fsx.statAt(dfd, e.name, true) catch continue;
@@ -444,11 +447,13 @@ pub fn treeHasInstalls(a: Allocator, tree_root: []const u8) bool {
     const sfd = fsx.openDir(fsx.cwd, software, false) catch return false;
     defer sys.close(sfd);
     var it = fsx.DirIter.init(a, sfd) catch return false;
+    defer it.deinit(a);
     while (it.next() catch null) |e| {
         if (e.name.len == 0 or e.name[0] == '.') continue;
         const nfd = fsx.openDir(sfd, e.name, false) catch continue;
         defer sys.close(nfd);
         var vit = fsx.DirIter.init(a, nfd) catch continue;
+        defer vit.deinit(a);
         while (vit.next() catch null) |v| {
             if (v.name.len == 0 or v.name[0] == '.') continue;
             const s2 = fsx.statAt(nfd, v.name, false) catch continue;
@@ -822,6 +827,7 @@ pub fn scanTree(a: Allocator, st: Stack, tree: []const u8, module: []const u8) [
     if (fsx.openDir(fsx.cwd, eb_dir, false)) |efd| {
         defer sys.close(efd);
         var eit = fsx.DirIter.init(a, efd) catch return finish(a, out, names);
+        defer eit.deinit(a);
         while (eit.next() catch null) |e| {
             if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
             const path = std.fs.path.join(a, &.{ eb_dir, e.name }) catch continue;
@@ -969,6 +975,7 @@ pub fn fingerprint(a: Allocator, tree: []const u8, module: []const u8, kind: Key
         const dfd = fsx.openDir(fsx.cwd, dir, false) catch continue;
         defer sys.close(dfd);
         var it = fsx.DirIter.init(a, dfd) catch continue;
+        defer it.deinit(a);
         while (it.next() catch null) |e| {
             const top = std.mem.eql(u8, dir, self_root);
             const s1 = fsx.statAt(dfd, e.name, false) catch continue;
@@ -1005,6 +1012,7 @@ fn efingerprint(a: Allocator, self_root_dir: []const u8, fold: *[32]u8, count: *
     const dfd = fsx.openDir(fsx.cwd, eb, false) catch return;
     defer sys.close(dfd);
     var it = fsx.DirIter.init(a, dfd) catch return;
+    defer it.deinit(a);
     while (it.next() catch null) |e| {
         if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
         const s1 = fsx.statAt(dfd, e.name, false) catch continue;
@@ -1219,6 +1227,7 @@ pub fn gather(a: Allocator, st: Stack, filter: Filter, only_multiple: bool) []En
             const dfd = fsx.openDir(fsx.cwd, dir, false) catch continue;
             defer sys.close(dfd);
             var it = fsx.DirIter.init(a, dfd) catch continue;
+            defer it.deinit(a);
             while (it.next() catch null) |e| {
                 if (!std.mem.endsWith(u8, e.name, ".lua") or e.name[0] == '.') continue;
                 check.append(a, std.fmt.allocPrint(a, "{s}/{s}", .{ n, e.name[0 .. e.name.len - 4] }) catch continue) catch {};
@@ -2129,4 +2138,57 @@ test "a library that loads through a forwarder says so, and one that names the b
     const broken = missingFinding(a, &l, t.subject(loose), "libaway.so.2", &away_dirs).?;
     try std.testing.expectEqual(FindingKind.broken_forwarder, broken.kind);
     try std.testing.expect(!broken.forwarder.?.target_present);
+}
+
+test "provider directory walks free their iterator buffers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const top = try fsx.mkdtemp(setup, "/tmp", "eb-local-prov-walk-");
+    defer fsx.deleteTree(setup, fsx.cwd, top) catch {};
+    const target = "x86_64/amd/zen4";
+    const tree = try std.fmt.allocPrint(setup, "{s}/versions/2026.06/software/linux/{s}", .{ top, target });
+    try testText(try std.fmt.allocPrint(setup, "{s}/software/Foo/1.0/bin/note.txt", .{tree}), "n");
+    try testText(try std.fmt.allocPrint(setup, "{s}/software/Foo/1.0/easybuild/Foo-1.0.eb", .{tree}), "dependencies = [('Bar', '2.0')]\n");
+    try testText(try std.fmt.allocPrint(setup, "{s}/modules/all/Foo/1.0.lua", .{tree}), "-- module\n");
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    const a = bufs.allocator();
+    const st: Stack = .{
+        .repo = top,
+        .sources = &.{},
+        .extra_bases = &.{.{ .version = "2026.06", .target = target }},
+    };
+    const t: Tree = .{
+        .source = .{ .path = top, .layer = .user },
+        .abs_root = tree,
+        .target = target,
+        .version = "2026.06",
+    };
+
+    _ = forwardersOf(a, st, t);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    const base = baseModulesOf(a, st, "2026.06", target, "Foo");
+    try std.testing.expectEqual(@as(usize, 1), base.len);
+    try std.testing.expectEqualStrings("Foo/1.0", base[0]);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    try std.testing.expect(treeHasInstalls(a, tree));
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    const binds = scanTree(a, st, tree, "Foo/1.0");
+    var declared = false;
+    for (binds) |b| {
+        if (std.mem.eql(u8, b.module, "Bar/2.0")) declared = true;
+    }
+    try std.testing.expect(declared);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    _ = fingerprint(a, tree, "Foo/1.0", .record);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    const got = gather(a, st, .{ .names = &.{"Foo"} }, false);
+    try std.testing.expect(got.len >= 1);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
 }

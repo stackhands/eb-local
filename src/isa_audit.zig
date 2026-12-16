@@ -13,6 +13,7 @@ const fsx = common.fsx;
 const proc = common.proc;
 const cli = common.cli;
 const jsonout = @import("jsonout.zig");
+const closure_plan = @import("closure_plan.zig");
 const Allocator = std.mem.Allocator;
 
 const x86_tsv = @embedFile("isa/x86_features.tsv");
@@ -565,6 +566,7 @@ fn walk(a: Allocator, dir_path: []const u8, files: *std.ArrayList([]const u8), u
     defer sys.close(fd);
     var names: std.ArrayList([]const u8) = .empty;
     var it = fsx.DirIter.init(a, fd) catch oom();
+    defer it.deinit(a);
     while (true) {
         const entry = it.next() catch |e| {
             unreadable.append(a, .{ .path = dir_path, .message = sys.describe(e) }) catch oom();
@@ -1156,4 +1158,28 @@ test "the allow list names packages and features" {
     const custom = try parseAllow(a, db, "Foo avx512f,nosuchfeature  # reason\n# comment\n\n");
     try std.testing.expectEqual(@as(usize, 1), custom.len);
     try std.testing.expect(allowed(custom, "/a/software/Foo/1/lib/x.so", db.idOf("avx512f").?));
+}
+
+test "the audit walk frees its iterator buffers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-isa-walk-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    for ([_][]const u8{ "top.txt", "lib/sub/deep.txt" }) |rel| {
+        const path = try std.fs.path.join(setup, &.{ root, rel });
+        try common.atomic.makedirs(std.fs.path.dirname(path).?);
+        const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "x");
+    }
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    const a = bufs.allocator();
+    var files: std.ArrayList([]const u8) = .empty;
+    var errors: std.ArrayList(Problem) = .empty;
+    walk(a, root, &files, &errors, 0);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqual(@as(usize, 0), errors.items.len);
 }

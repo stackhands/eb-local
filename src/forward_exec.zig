@@ -32,6 +32,7 @@ const cli = common.cli;
 const proc = common.proc;
 const atomic = common.atomic;
 const mirror = @import("mirror.zig");
+const closure_plan = @import("closure_plan.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -280,6 +281,7 @@ fn join(a: Allocator, st: State, binds: []const mirror.BindOver, want: []const I
 /// Remove the state files of other keys whose members are all gone.
 fn prune(a: Allocator, dir: sys.fd_t, keep: []const u8) void {
     var it = fsx.DirIter.init(a, dir) catch return;
+    defer it.deinit(a);
     var names: std.ArrayList([]const u8) = .empty;
     while (it.next() catch null) |e| {
         if (!std.mem.endsWith(u8, e.name, ".ns") or std.mem.eql(u8, e.name, keep)) continue;
@@ -432,4 +434,25 @@ test "a share key is a plain file name" {
     try testing.expect(!validKey("a b"));
     const long: [101]u8 = @splat('x');
     try testing.expect(!validKey(&long));
+}
+
+test "pruning state files frees its iterator buffer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-prune-walk-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    for ([_][]const u8{ "gone.ns", "keep.ns" }) |name| {
+        const fd = try sys.openat(fsx.cwd, try std.fs.path.join(setup, &.{ root, name }), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "not a state file\n");
+    }
+    const dfd = try fsx.openDir(fsx.cwd, root, false);
+    defer sys.close(dfd);
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    prune(bufs.allocator(), dfd, "keep.ns");
+    try testing.expectEqual(@as(usize, 0), bufs.live);
+    try testing.expectError(error.NotFound, fsx.statAt(dfd, "gone.ns", false));
+    _ = try fsx.statAt(dfd, "keep.ns", false);
 }
