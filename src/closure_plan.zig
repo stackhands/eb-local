@@ -2474,6 +2474,139 @@ test "resolveEbDepModule frees owned base ids when allocation fails" {
     } else return error.TestUnexpectedResult;
 }
 
+/// Counts the live allocations as long as a `DirIter` buffer. The walks
+/// run on an arena, which hides a buffer nobody frees from the leak check.
+const IterBufs = struct {
+    child: Allocator,
+    len: usize,
+    live: usize = 0,
+
+    fn init(child: Allocator) !IterBufs {
+        var probe = try fsx.DirIter.init(child, fsx.cwd);
+        defer probe.deinit(child);
+        return .{ .child = child, .len = probe.buf.len };
+    }
+
+    fn allocator(self: *IterBufs) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn track(self: *IterBufs, old_len: usize, new_len: usize) void {
+        if (old_len == self.len) self.live -= 1;
+        if (new_len == self.len) self.live += 1;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *IterBufs = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.track(0, len);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *IterBufs = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.track(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *IterBufs = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.track(memory.len, new_len);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *IterBufs = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.track(memory.len, 0);
+    }
+};
+
+test "the closure-plan directory walks free their buffers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-walkbuf-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const tree = try scratchTree(setup, root);
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "dev", "2026.06", "x86_64", "modules", "all" }));
+    try plantLua(setup, root, tree, "Foo/1.0");
+    try plantLua(setup, root, tree, "Bar/2.0");
+    const cat = try std.fs.path.join(setup, &.{ tree.abs_root, "modules", "tools", "Foo" });
+    try common.atomic.makedirs(cat);
+    var zt: [sys.path_max:0]u8 = undefined;
+    var zl: [sys.path_max:0]u8 = undefined;
+    const link = try std.fs.path.join(setup, &.{ cat, "1.0.lua" });
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, "../../all/Foo/1.0.lua")).ptr, linux.AT.FDCWD, (try sys.z(&zl, link)).ptr });
+    const sw = try std.fs.path.join(setup, &.{ tree.abs_root, "software", "Foo", "1.0" });
+    const eb_dir = try std.fs.path.join(setup, &.{ sw, "easybuild" });
+    try common.atomic.makedirs(eb_dir);
+    try writeBytes(try std.fs.path.join(setup, &.{ eb_dir, "Foo-1.0.eb" }),
+        \\name = 'Foo'
+        \\version = '1.0'
+        \\dependencies = [('Bar', '2.0')]
+        \\
+    );
+    const sources = try std.fs.path.join(setup, &.{ root, "sources" });
+    const pkg = try std.fs.path.join(setup, &.{ sources, "f", "Foo" });
+    try common.atomic.makedirs(pkg);
+    try writeBytes(try std.fs.path.join(setup, &.{ pkg, "foo-1.0.tar.gz" }), "x");
+    const mf = try std.fs.path.join(setup, &.{ tree.abs_root, "modules", "all", "Foo", "1.0.lua" });
+    const s: config.Settings = .{};
+
+    var bufs = try IterBufs.init(setup);
+    const a = bufs.allocator();
+
+    const trees = try discoverTrees(a, root);
+    try std.testing.expectEqual(@as(usize, 2), trees.len);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    const mods = try listTreeModules(a, tree);
+    try std.testing.expectEqual(@as(usize, 2), mods.len);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    const links = try findCategoryLinks(a, tree, "Foo", "1.0");
+    try std.testing.expectEqual(@as(usize, 1), links.len);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    var tb: u64 = 0;
+    var tf: usize = 0;
+    _ = try hashModuleTreeNormalized(a, sw, mf, null, &tb, &tf);
+    try std.testing.expectEqual(@as(usize, 2), tf);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    try std.testing.expect(try checkRestricted(a, s, "Foo", sw) == null);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    try std.testing.expect(!hasRestrictedSourceRecipe(a, s, "Foo", sw));
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    const installed = [_][]const u8{"Foo/1.0"};
+    var inst = std.StringHashMap(void).init(setup);
+    for (installed) |id| try inst.put(id, {});
+    const deps = try collectDirectModuleDeps(a, root, root, tree, "Foo/1.0", sw, "/no/such/module.lua", &installed, &inst);
+    try std.testing.expectEqual(@as(usize, 1), deps.len);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+
+    const node = ModuleNode{
+        .name = "Foo",
+        .version = "1.0",
+        .id = "Foo/1.0",
+        .eessi_version = tree.eessi_version,
+        .target = tree.target,
+        .rel_tree = tree.rel_root,
+        .software_abs = sw,
+        .modulefile_abs = mf,
+        .tree_sha256 = "",
+    };
+    var srcs: std.ArrayList([]const u8) = .empty;
+    try collectMatchingSources(a, s, sources, &.{node}, &srcs);
+    try std.testing.expectEqual(@as(usize, 1), srcs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+}
+
 test "the first installed id in one tier wins" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2598,7 +2731,9 @@ test "tryEbStackOrder maps recipes and keeps installed, root and hashes" {
     const requested = [_][]const u8{"Foo/1.0"};
     const log_on = try std.fs.path.join(a, &.{ root, "on.log" });
     var env_on = try orderEnv(a, log_on);
-    const on = tryEbStackOrder(a, tree, &installed, &requested, with_mods, bin_dir, &env_on.buf) orelse return error.TestUnexpectedResult;
+    var bufs = try IterBufs.init(a);
+    const on = tryEbStackOrder(bufs.allocator(), tree, &installed, &requested, with_mods, bin_dir, &env_on.buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
     try std.testing.expectEqual(@as(usize, 1), on.order.len);
     try std.testing.expectEqualStrings("Foo/1.0", on.order[0]);
     const want_hash = try hashLine(a, "Foo-1.0.eb");
