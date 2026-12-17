@@ -3304,8 +3304,26 @@ test "closure directory walks free their iterator buffers" {
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     // Each index fails one allocation.
-    // An error after the iterator exists must still leave zero live
-    // buffers.
+    // collectDirTarEntries borrows a stack buffer for its directory iterator,
+    // so every OOM must unwind with zero live heap iterator buffers.
+    var saw_collect_oom = false;
+    var index: usize = 0;
+    while (index < 10000) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+        var swept: std.ArrayList(closure_tar.Entry) = .empty;
+        if (collectDirTarEntries(failing.allocator(), tree, "mod", false, &.{}, &swept)) |_| {
+            try std.testing.expectEqual(@as(usize, 0), bufs.live);
+            if (!failing.has_induced_failure) break;
+        } else |walk_err| {
+            try std.testing.expectEqual(@as(usize, 0), bufs.live);
+            try std.testing.expectEqual(error.OutOfMemory, walk_err);
+            saw_collect_oom = true;
+        }
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(saw_collect_oom);
+
+    // An error after a heap-allocated iterator exists (auditStagedElfs) must
+    // still leave zero live buffers.
     const Gate = struct {
         child: Allocator,
         bufs: *closure_plan.IterBufs,
@@ -3345,12 +3363,11 @@ test "closure directory walks free their iterator buffers" {
         }
     };
     var saw_error_after_iter = false;
-    var index: usize = 0;
+    index = 0;
     while (index < 10000) : (index += 1) {
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
         var gate: Gate = .{ .child = failing.allocator(), .bufs = &bufs };
-        var swept: std.ArrayList(closure_tar.Entry) = .empty;
-        if (collectDirTarEntries(gate.allocator(), tree, "mod", false, &.{}, &swept)) |_| {
+        if (auditStagedElfs(gate.allocator(), stage, "/old", "/new")) |_| {
             try std.testing.expectEqual(@as(usize, 0), bufs.live);
             if (!failing.has_induced_failure) break;
         } else |walk_err| {
