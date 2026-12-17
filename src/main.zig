@@ -19,6 +19,7 @@ pub const secrets = @import("secrets.zig");
 pub const sites = @import("sites.zig");
 /// Where a build may write: the allocation's node-local mount and the prefix.
 pub const storage = @import("storage.zig");
+const testscratch = @import("testscratch.zig");
 /// The RPATH wrappers `dev` writes for compilers without a build environment.
 pub const rpath = @import("rpath.zig");
 /// `eb-local check`: what a program needs, and where it finds it.
@@ -75,7 +76,7 @@ const Allocator = std.mem.Allocator;
 
 const tool = "eb-local";
 /// The version `eb-local --version` prints, and the release it is.
-pub const version = "3.16.0";
+pub const version = "3.17.0";
 
 const usage_text =
     \\eb-local: install and build software on top of EESSI 2026.06, into a
@@ -1175,11 +1176,10 @@ test "runLines cleans temporary directory and descriptors on failure and success
     defer arena.deinit();
     const a = arena.allocator();
 
+    const scratch = try testscratch.dir(a, "runlines");
+    defer storage.removeTree(a, scratch) catch {};
     var cwd_buf: [sys.path_max]u8 = undefined;
     const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const scratch = try std.fmt.allocPrint(a, "{s}/.zig-cache/runlines-{d}", .{ cwd, linux.getpid() });
-    try common.atomic.makedirs(scratch);
-    defer storage.removeTree(a, scratch) catch {};
 
     var map: std.process.Environ.Map = .init(a);
     try map.put("PATH", "/usr/bin:/bin");
@@ -10583,9 +10583,7 @@ test "a forced collision keeps both retained submit scripts" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/submit-collision-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "submit-collision");
     defer fsx.deleteTree(std.testing.allocator, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);
     const preferred = try std.fmt.allocPrint(a, "{s}/1700000000.42-cpu-recipe.sh", .{root});
@@ -10604,9 +10602,7 @@ test "a candidate created between the stat and the exclusive create is not submi
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/submit-race-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "submit-race");
     defer fsx.deleteTree(std.testing.allocator, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);
     const preferred = try std.fmt.allocPrint(a, "{s}/1700000000.42-cpu-recipe.sh", .{root});
@@ -10630,9 +10626,7 @@ test "failure after reservation leaves no reserved files" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/submit-reserve-fail-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "submit-reserve-fail");
     defer fsx.deleteTree(std.testing.allocator, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);
     const keep = try std.fmt.allocPrint(a, "{s}/keep.txt", .{root});
@@ -10657,9 +10651,7 @@ test "rollback with a foreign file in a newly created directory keeps that file 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/submit-rollback-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "submit-rollback");
     defer fsx.deleteTree(std.testing.allocator, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);
     const jobs = try std.fmt.allocPrint(a, "{s}/fresh/jobs", .{root});
@@ -12598,8 +12590,7 @@ test "extendEnvironment always populates the selected install variable" {
     {
         var cwd_buf: [sys.path_max]u8 = undefined;
         const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-        const proj = try std.fmt.allocPrint(a, "{s}/.zig-cache/extend-env-project-{d}", .{ cwd, linux.getpid() });
-        try common.atomic.makedirs(proj);
+        const proj = try testscratch.dir(a, "extend-env-project");
         defer storage.removeTree(a, proj) catch {};
         var zb: [sys.path_max:0]u8 = undefined;
         const zp = try sys.z(&zb, proj);
@@ -12712,10 +12703,7 @@ test "Guard.run does not launch child when a guarded signal already arrived" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/guard-prefork-{d}", .{ cwd, linux.getpid() });
-    try common.atomic.makedirs(root);
+    const root = try testscratch.dir(a, "guard-prefork");
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     const marker = try std.fs.path.join(a, &.{ root, "ran" });
 

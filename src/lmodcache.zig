@@ -418,12 +418,14 @@ fn isDirEntry(dir: sys.fd_t, entry_name: []const u8, raw_type: u8) bool {
     const t = effectiveType(raw_type);
     if (t == fsx.DT.DIR) return true;
     if (t != fsx.DT.UNKNOWN) return false;
-    const st = fsx.statAt(dir, entry_name, false) catch return false;
+    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
+    const st = fsx.statAtFlags(dir, entry_name, flags, fsx.type_statx_mask) catch return false;
     return st.isDir();
 }
 
 fn isDir(path: []const u8) bool {
-    return if (fsx.statAt(fsx.cwd, path, true)) |st| st.isDir() else |_| false;
+    const st = fsx.statAtFlags(fsx.cwd, path, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return false;
+    return st.isDir();
 }
 
 const storage = @import("storage.zig");
@@ -671,35 +673,61 @@ pub fn modulepathForArch(a: std.mem.Allocator, archdir: []const u8, accel_alls: 
     return joined;
 }
 
+const dent_buf_len: usize = 64 * 1024;
+
 fn findAccelModuleAll(a: std.mem.Allocator, root: []const u8, depth: usize, out: *std.ArrayList([]const u8)) !void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    try findAccelModuleAllBuf(a, root, depth, out, &dent_buf);
+}
+
+fn findAccelModuleAllBuf(a: std.mem.Allocator, root: []const u8, depth: usize, out: *std.ArrayList([]const u8), dent_buf: []align(8) u8) !void {
     if (depth > accel_walk_max) return;
     const fd = fsx.openDir(fsx.cwd, root, false) catch return;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(a, fd) catch return;
-    defer it.deinit(a);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| a.free(n);
+        names.deinit(a);
+    }
+    var it = fsx.DirIter.initBorrowed(fd, dent_buf);
     while (it.next() catch null) |e| {
         if (!isDirEntry(fd, e.name, e.type)) continue;
-        if (std.mem.eql(u8, e.name, "modules")) {
-            const all = try std.fs.path.join(a, &.{ root, e.name, "all" });
+        try names.append(a, try a.dupe(u8, e.name));
+    }
+    for (names.items) |name| {
+        if (std.mem.eql(u8, name, "modules")) {
+            const all = try std.fs.path.join(a, &.{ root, name, "all" });
             defer a.free(all);
             if (isDir(all)) try out.append(a, try a.dupe(u8, all));
             continue;
         }
-        const child = try std.fs.path.join(a, &.{ root, e.name });
+        const child = try std.fs.path.join(a, &.{ root, name });
         defer a.free(child);
-        try findAccelModuleAll(a, child, depth + 1, out);
+        try findAccelModuleAllBuf(a, child, depth + 1, out, dent_buf);
     }
 }
 
 fn findArchdirs(a: std.mem.Allocator, root: []const u8, depth: usize, out: *std.ArrayList([]const u8)) !void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    try findArchdirsBuf(a, root, depth, out, &dent_buf);
+}
+
+fn findArchdirsBuf(a: std.mem.Allocator, root: []const u8, depth: usize, out: *std.ArrayList([]const u8), dent_buf: []align(8) u8) !void {
     if (depth > walk_max) return;
     const fd = fsx.openDir(fsx.cwd, root, false) catch return;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(a, fd) catch return;
-    defer it.deinit(a);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| a.free(n);
+        names.deinit(a);
+    }
+    var it = fsx.DirIter.initBorrowed(fd, dent_buf);
     while (it.next() catch null) |e| {
         if (!isDirEntry(fd, e.name, e.type)) continue;
-        if (std.mem.eql(u8, e.name, "modules")) {
+        try names.append(a, try a.dupe(u8, e.name));
+    }
+    for (names.items) |name| {
+        if (std.mem.eql(u8, name, "modules")) {
             const archdir = root;
             if (!dirHasAll(archdir)) continue;
             var duped = false;
@@ -712,9 +740,9 @@ fn findArchdirs(a: std.mem.Allocator, root: []const u8, depth: usize, out: *std.
             if (!duped) try out.append(a, try a.dupe(u8, archdir));
             continue;
         }
-        const child = try std.fs.path.join(a, &.{ root, e.name });
+        const child = try std.fs.path.join(a, &.{ root, name });
         defer a.free(child);
-        try findArchdirs(a, child, depth + 1, out);
+        try findArchdirsBuf(a, child, depth + 1, out, dent_buf);
     }
 }
 
@@ -739,8 +767,8 @@ fn softwareRoots(a: std.mem.Allocator, prefix: []const u8, version: []const u8) 
         }
         const fd = fsx.openDir(fsx.cwd, versions, false) catch return try roots.toOwnedSlice(a);
         defer sys.close(fd);
-        var it = fsx.DirIter.init(a, fd) catch return try roots.toOwnedSlice(a);
-        defer it.deinit(a);
+        var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+        var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
         while (it.next() catch null) |e| {
             if (!isDirEntry(fd, e.name, e.type)) continue;
             const sw = try std.fs.path.join(a, &.{ versions, e.name, "software" });

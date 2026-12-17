@@ -70,8 +70,10 @@ jobs:
           trap 'rm -f "$log"' EXIT
           zig build unit --summary all 2>&1 | tee "$log"
           ! grep -Fq 'virtiofsd is not installed' "$log"
-      - run: zig build -Dtest-ops=true
-      - run: EB_LOCAL_REQUIRE_TOOLS=1 zig build -Dtest-ops=true cli --summary all
+      # One test-ops graph installs zig-out/bin/eb-local and runs the Zig CLI
+      # suite. A second `zig build -Dtest-ops` only repeated that compile.
+      - name: Install the test-ops binary and run the Zig command-line suite
+        run: EB_LOCAL_REQUIRE_TOOLS=1 zig build -Dtest-ops=true install cli --summary all
       # tests/site is not a package, so this discover leaves out
       # tests/site/test_dev_locked_eessi.py. The live-eessi job runs
       # that file. A missing mount fails the file.

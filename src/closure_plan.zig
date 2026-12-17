@@ -15,6 +15,13 @@ const closure_sig = @import("closure_sig.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 
+const dent_buf_len: usize = 64 * 1024;
+
+fn statType(dir: sys.fd_t, path: []const u8) !fsx.Stat {
+    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
+    return fsx.statAtFlags(dir, path, flags, fsx.type_statx_mask);
+}
+
 /// One discovered EESSI software/module target subtree under a prefix.
 pub const TreeRef = struct {
     eessi_version: []const u8,
@@ -154,11 +161,11 @@ pub fn discoverTrees(a: Allocator, prefix: []const u8) ![]TreeRef {
     const versions_dir = try std.fs.path.join(a, &.{ prefix, "versions" });
     if (fsx.openDir(fsx.cwd, versions_dir, true)) |vfd| {
         defer sys.close(vfd);
-        var vit = try fsx.DirIter.init(a, vfd);
-        defer vit.deinit(a);
+        var vbuf: [dent_buf_len]u8 align(8) = undefined;
+        var vit = fsx.DirIter.initBorrowed(vfd, &vbuf);
         while (try vit.next()) |ve| {
             const ver_abs = try std.fs.path.join(a, &.{ versions_dir, ve.name });
-            const vst = fsx.statAt(vfd, ve.name, false) catch continue;
+            const vst = statType(vfd, ve.name) catch continue;
             if (!vst.isDir()) continue;
             const linux_dir = try std.fs.path.join(a, &.{ ver_abs, "software", "linux" });
             const lfd = fsx.openDir(fsx.cwd, linux_dir, false) catch continue;
@@ -171,11 +178,11 @@ pub fn discoverTrees(a: Allocator, prefix: []const u8) ![]TreeRef {
     const dev_dir = try std.fs.path.join(a, &.{ prefix, "dev" });
     if (fsx.openDir(fsx.cwd, dev_dir, true)) |dfd| {
         defer sys.close(dfd);
-        var dit = try fsx.DirIter.init(a, dfd);
-        defer dit.deinit(a);
+        var dbuf: [dent_buf_len]u8 align(8) = undefined;
+        var dit = fsx.DirIter.initBorrowed(dfd, &dbuf);
         while (try dit.next()) |de| {
             const ver_abs = try std.fs.path.join(a, &.{ dev_dir, de.name });
-            const dst = fsx.statAt(dfd, de.name, false) catch continue;
+            const dst = statType(dfd, de.name) catch continue;
             if (!dst.isDir()) continue;
             try walkTargetRoots(a, prefix, de.name, ver_abs, "", "dev", false, 0, &out);
         }
@@ -200,24 +207,40 @@ fn walkTargetRoots(
     depth: usize,
     out: *std.ArrayList(TreeRef),
 ) !void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    try walkTargetRootsBuf(a, prefix, eessi_ver, abs_dir, rel_target, root_kind, has_software_linux, depth, out, &dent_buf);
+}
+
+fn walkTargetRootsBuf(
+    a: Allocator,
+    prefix: []const u8,
+    eessi_ver: []const u8,
+    abs_dir: []const u8,
+    rel_target: []const u8,
+    root_kind: []const u8,
+    has_software_linux: bool,
+    depth: usize,
+    out: *std.ArrayList(TreeRef),
+    dent_buf: []align(8) u8,
+) !void {
     if (depth > 8) return;
     const dfd = fsx.openDir(fsx.cwd, abs_dir, false) catch return;
     defer sys.close(dfd);
 
     var has_modules_all = false;
     var has_software = false;
-    if (fsx.statAt(dfd, "modules", false)) |st| {
+    if (statType(dfd, "modules")) |st| {
         if (st.isDir()) {
             const mfd = fsx.openDir(dfd, "modules", false) catch -1;
             if (mfd >= 0) {
                 defer sys.close(mfd);
-                if (fsx.statAt(mfd, "all", false)) |ast| {
+                if (statType(mfd, "all")) |ast| {
                     if (ast.isDir()) has_modules_all = true;
                 } else |_| {}
             }
         }
     } else |_| {}
-    if (fsx.statAt(dfd, "software", false)) |st| {
+    if (statType(dfd, "software")) |st| {
         if (st.isDir()) has_software = true;
     } else |_| {}
 
@@ -234,19 +257,26 @@ fn walkTargetRoots(
         });
     }
 
-    var it = try fsx.DirIter.init(a, dfd);
-    defer it.deinit(a);
+    var kids: std.ArrayList([]u8) = .empty;
+    defer {
+        for (kids.items) |n| a.free(n);
+        kids.deinit(a);
+    }
+    var it = fsx.DirIter.initBorrowed(dfd, dent_buf);
     while (try it.next()) |e| {
         if (std.mem.eql(u8, e.name, "software") or std.mem.eql(u8, e.name, "modules")) continue;
         // No component of a CPU target starts with a dot. A hidden
         // directory holds a tool's state, and a rebuild generation in it
         // has a `software` directory of its own.
         if (e.name.len == 0 or e.name[0] == '.') continue;
-        const st = fsx.statAt(dfd, e.name, false) catch continue;
+        const st = statType(dfd, e.name) catch continue;
         if (!st.isDir()) continue;
-        const child_abs = try std.fs.path.join(a, &.{ abs_dir, e.name });
-        const child_rel = if (rel_target.len == 0) try a.dupe(u8, e.name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ rel_target, e.name });
-        try walkTargetRoots(a, prefix, eessi_ver, child_abs, child_rel, root_kind, has_software_linux, depth + 1, out);
+        try kids.append(a, try a.dupe(u8, e.name));
+    }
+    for (kids.items) |name| {
+        const child_abs = try std.fs.path.join(a, &.{ abs_dir, name });
+        const child_rel = if (rel_target.len == 0) try a.dupe(u8, name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ rel_target, name });
+        try walkTargetRootsBuf(a, prefix, eessi_ver, child_abs, child_rel, root_kind, has_software_linux, depth + 1, out, dent_buf);
     }
 }
 
@@ -258,22 +288,31 @@ pub fn listTreeModules(a: Allocator, tree: TreeRef) ![][]const u8 {
     const dfd = fsx.openDir(fsx.cwd, all_dir, false) catch return out.toOwnedSlice(a);
     defer sys.close(dfd);
 
-    var it = try fsx.DirIter.init(a, dfd);
-    defer it.deinit(a);
-    while (try it.next()) |ne| {
-        if (ne.name.len == 0 or ne.name[0] == '.') continue;
-        const st = fsx.statAt(dfd, ne.name, false) catch continue;
-        if (!st.isDir()) continue;
-        const sub = fsx.openDir(dfd, ne.name, false) catch continue;
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| a.free(n);
+        names.deinit(a);
+    }
+    {
+        var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
+        while (try it.next()) |ne| {
+            if (ne.name.len == 0 or ne.name[0] == '.') continue;
+            const st = statType(dfd, ne.name) catch continue;
+            if (!st.isDir()) continue;
+            try names.append(a, try a.dupe(u8, ne.name));
+        }
+    }
+    for (names.items) |name| {
+        const sub = fsx.openDir(dfd, name, false) catch continue;
         defer sys.close(sub);
-        var vit = try fsx.DirIter.init(a, sub);
-        defer vit.deinit(a);
+        var vit = fsx.DirIter.initBorrowed(sub, &dent_buf);
         while (try vit.next()) |ve| {
             if (!std.mem.endsWith(u8, ve.name, ".lua")) continue;
             if (ve.name[0] == '.') continue;
             const ver = ve.name[0 .. ve.name.len - ".lua".len];
             if (ver.len == 0) continue;
-            try out.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ ne.name, ver }));
+            try out.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ name, ver }));
         }
     }
     std.mem.sort([]const u8, out.items, {}, lessThanStr);
@@ -289,12 +328,12 @@ pub fn findCategoryLinks(a: Allocator, tree: TreeRef, mod_name: []const u8, mod_
     const dfd = fsx.openDir(fsx.cwd, mods_dir, false) catch return out.toOwnedSlice(a);
     defer sys.close(dfd);
 
-    var it = try fsx.DirIter.init(a, dfd);
-    defer it.deinit(a);
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
     const lua_file = try std.fmt.allocPrint(a, "{s}.lua", .{mod_ver});
     while (try it.next()) |ce| {
         if (ce.name.len == 0 or ce.name[0] == '.' or std.mem.eql(u8, ce.name, "all")) continue;
-        const st = fsx.statAt(dfd, ce.name, false) catch continue;
+        const st = statType(dfd, ce.name) catch continue;
         if (!st.isDir()) continue;
         const link_abs = try std.fs.path.join(a, &.{ mods_dir, ce.name, mod_name, lua_file });
         const lst = fsx.statAt(fsx.cwd, link_abs, false) catch continue;

@@ -3,6 +3,7 @@ const std = @import("std");
 const common = @import("zig_common");
 const jsonout = @import("jsonout.zig");
 const storage = @import("storage.zig");
+const testscratch = @import("testscratch.zig");
 const build_options = @import("build_options");
 
 /// One `module_alias` directive.
@@ -257,10 +258,7 @@ test "reading a FIFO .modulerc.lua fails instead of blocking" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [common.sys.path_max]u8 = undefined;
-    const cwd = try common.fsx.realpath(common.fsx.cwd, ".", &cwd_buf);
-    const dir = try std.fmt.allocPrint(a, "{s}/.zig-cache/modulerc-fifo-{d}", .{ cwd, std.os.linux.getpid() });
-    try common.atomic.makedirs(dir);
+    const dir = try testscratch.dir(a, "modulerc-fifo");
     defer common.fsx.deleteTree(a, common.fsx.cwd, dir) catch {};
     const fifo = try std.fs.path.join(a, &.{ dir, ".modulerc.lua" });
     var zbuf: [common.sys.path_max:0]u8 = undefined;

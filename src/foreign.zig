@@ -18,6 +18,7 @@ const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
 const mount_table = @import("mountinfo.zig");
+const testscratch = @import("testscratch.zig");
 const Allocator = std.mem.Allocator;
 
 /// Path-list variables doctor inspects, besides every `R_LIBS*`.
@@ -633,9 +634,7 @@ test "a symlink inside an approved prefix pointing outside is rejected" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/foreign-sym-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "foreign-sym");
     const approved = try std.fs.path.join(a, &.{ root, "approved" });
     const real_sub = try std.fs.path.join(a, &.{ approved, "real" });
     const outside = try std.fs.path.join(a, &.{ root, "outside" });
@@ -664,9 +663,7 @@ test "an approved symlink prefix keeps its contents and rejects escapes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/foreign-sym-prefix-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "foreign-sym-prefix");
     const real_target = try std.fs.path.join(a, &.{ root, "target" });
     const real_lib = try std.fs.path.join(a, &.{ real_target, "lib" });
     const outside = try std.fs.path.join(a, &.{ root, "outside" });
