@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.17.0 (2026-12-16)
+
+### Features
+
+- Directory cleanup now batches `unlinkat` and sorts directory entries by inode before `statx`, reuses one directory buffer across a tree walk, and treats a `fuse.cvmfs` mountrepo the same way as a namespace mount.
+
+
 ## 3.16.0 (2026-12-16)
 
 ### Features
