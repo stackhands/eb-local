@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 3.17.2 (2026-12-17)
+
+### Fixes
+
+- Update the closure directory-walk iterator-buffer unit test to cover both stack-borrowed `collectDirTarEntries` OOM unwinding and heap-allocated `auditStagedElfs` buffer cleanup, and update the release number in `docs/orgmode/howto/install.org`.
+
+
 ## 3.17.1 (2026-12-17)
 
 ### Fixes

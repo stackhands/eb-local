@@ -1,1 +1,0 @@
-Update the closure directory-walk iterator-buffer unit test to cover both stack-borrowed `collectDirTarEntries` OOM unwinding and heap-allocated `auditStagedElfs` buffer cleanup, and update the release number in `docs/orgmode/howto/install.org`.
