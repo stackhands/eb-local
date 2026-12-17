@@ -694,90 +694,23 @@ fn clearCapabilities() void {
     _ = linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data));
 }
 
-fn writeProcLine(path: [*:0]const u8, text: []const u8) linux.E {
-    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-    const e = linux.errno(rc);
-    if (e != .SUCCESS) return e;
-    const fd: sys.fd_t = @intCast(rc);
-    defer _ = linux.close(fd);
-    var off: usize = 0;
-    while (off < text.len) {
-        const w = linux.write(fd, text[off..].ptr, text.len - off);
-        const we = linux.errno(w);
-        if (we == .INTR) continue;
-        if (we != .SUCCESS) return we;
-        if (w == 0) return .IO;
-        off += w;
-    }
-    return .SUCCESS;
-}
-
 fn enterMaskNamespace() ?linux.E {
-    if (comptime @hasDecl(common, "userns")) {
-        if (common.userns.enter(.{ .map_uid = null, .map_gid = null, .make_root_private = true })) |f| {
-            common.cli.err("eb-local: __mask-ns: {s}{s}{s}: {s}\n", .{
-                f.step,
-                if (f.path.len > 0) " " else "",
-                f.path,
-                sys.describeErrno(f.errno),
-            });
-            return f.errno;
-        }
-        return null;
-    }
-    const uid = linux.getuid();
-    const gid = linux.getgid();
-    const urc = linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS);
-    if (linux.errno(urc) != .SUCCESS) {
-        const e = linux.errno(urc);
-        common.cli.err("eb-local: __mask-ns: unshare: {s}\n", .{sys.describeErrno(e)});
-        return e;
-    }
-    const sg = writeProcLine("/proc/self/setgroups", "deny");
-    if (sg != .SUCCESS and sg != .NOENT) {
-        common.cli.err("eb-local: __mask-ns: /proc/self/setgroups: {s}\n", .{sys.describeErrno(sg)});
-        return sg;
-    }
-    var buf: [64]u8 = undefined;
-    const uline = std.fmt.bufPrint(&buf, "{d} {d} 1\n", .{ uid, uid }) catch unreachable;
-    const ue = writeProcLine("/proc/self/uid_map", uline);
-    if (ue != .SUCCESS) {
-        common.cli.err("eb-local: __mask-ns: /proc/self/uid_map: {s}\n", .{sys.describeErrno(ue)});
-        return ue;
-    }
-    const gline = std.fmt.bufPrint(&buf, "{d} {d} 1\n", .{ gid, gid }) catch unreachable;
-    const ge = writeProcLine("/proc/self/gid_map", gline);
-    if (ge != .SUCCESS) {
-        common.cli.err("eb-local: __mask-ns: /proc/self/gid_map: {s}\n", .{sys.describeErrno(ge)});
-        return ge;
-    }
-    const priv = linux.mount("none", "/", null, linux.MS.REC | linux.MS.PRIVATE, 0);
-    if (linux.errno(priv) != .SUCCESS) {
-        const e = linux.errno(priv);
-        common.cli.err("eb-local: __mask-ns: make / private: {s}\n", .{sys.describeErrno(e)});
-        return e;
+    if (common.userns.enter(.{ .map_uid = null, .map_gid = null, .make_root_private = true })) |f| {
+        common.cli.err("eb-local: __mask-ns: {s}{s}{s}: {s}\n", .{
+            f.step,
+            if (f.path.len > 0) " " else "",
+            f.path,
+            sys.describeErrno(f.errno),
+        });
+        return f.errno;
     }
     return null;
 }
 
 fn bindMountCpuinfo(fake: []const u8) ?linux.E {
-    if (comptime @hasDecl(common, "userns")) {
-        if (common.userns.bindMount(fake, "/proc/cpuinfo", false)) |f| {
-            common.cli.err("eb-local: __mask-ns: bind {s} -> /proc/cpuinfo: {s}\n", .{ fake, sys.describeErrno(f.errno) });
-            return f.errno;
-        }
-        return null;
-    }
-    var sb: [sys.path_max:0]u8 = undefined;
-    const zs = sys.z(&sb, fake) catch {
-        common.cli.err("eb-local: __mask-ns: bind {s} -> /proc/cpuinfo: File name too long\n", .{fake});
-        return .NAMETOOLONG;
-    };
-    const rc = linux.mount(zs.ptr, "/proc/cpuinfo", null, linux.MS.BIND, 0);
-    if (linux.errno(rc) != .SUCCESS) {
-        const e = linux.errno(rc);
-        common.cli.err("eb-local: __mask-ns: bind {s} -> /proc/cpuinfo: {s}\n", .{ fake, sys.describeErrno(e) });
-        return e;
+    if (common.userns.bindMount(fake, "/proc/cpuinfo", false)) |f| {
+        common.cli.err("eb-local: __mask-ns: bind {s} -> /proc/cpuinfo: {s}\n", .{ fake, sys.describeErrno(f.errno) });
+        return f.errno;
     }
     return null;
 }

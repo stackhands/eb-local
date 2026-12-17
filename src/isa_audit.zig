@@ -13,7 +13,11 @@ const fsx = common.fsx;
 const proc = common.proc;
 const cli = common.cli;
 const jsonout = @import("jsonout.zig");
+const simd = common.simd;
 const Allocator = std.mem.Allocator;
+
+const dent_buf_len: usize = 64 * 1024;
+const type_flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
 
 const x86_tsv = @embedFile("isa/x86_features.tsv");
 const aarch64_tsv = @embedFile("isa/aarch64_rules.tsv");
@@ -533,12 +537,8 @@ pub fn renderText(a: Allocator, r: Report) Allocator.Error![]const u8 {
 
 const Tool = struct { exe: []const u8, gnu: bool };
 
-fn lessStr(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.lessThan(u8, x, y);
-}
-
 fn elfMachine(path: []const u8, follow: bool) ?u16 {
-    const f = fsx.openRegular(fsx.cwd, path, follow) catch return null;
+    const f = fsx.openRegularNoAtime(fsx.cwd, path, follow) catch return null;
     defer sys.close(f.fd);
     var head: [20]u8 = undefined;
     var n: usize = 0;
@@ -554,6 +554,21 @@ fn elfMachine(path: []const u8, follow: bool) ?u16 {
 const walk_depth_max = 64;
 
 fn walk(a: Allocator, dir_path: []const u8, files: *std.ArrayList([]const u8), unreadable: *std.ArrayList(Problem), depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var batch = common.uring.BatchStat.init(32);
+    defer batch.deinit();
+    walkBuf(a, dir_path, files, unreadable, depth, &dent_buf, &batch);
+}
+
+fn walkBuf(
+    a: Allocator,
+    dir_path: []const u8,
+    files: *std.ArrayList([]const u8),
+    unreadable: *std.ArrayList(Problem),
+    depth: usize,
+    dent_buf: []align(8) u8,
+    batch: *common.uring.BatchStat,
+) void {
     if (depth > walk_depth_max) {
         unreadable.append(a, .{ .path = dir_path, .message = "too deep to audit" }) catch oom();
         return;
@@ -563,25 +578,43 @@ fn walk(a: Allocator, dir_path: []const u8, files: *std.ArrayList([]const u8), u
         return;
     };
     defer sys.close(fd);
-    var names: std.ArrayList([]const u8) = .empty;
-    var it = fsx.DirIter.init(a, fd) catch oom();
-    while (true) {
-        const entry = it.next() catch |e| {
-            unreadable.append(a, .{ .path = dir_path, .message = sys.describe(e) }) catch oom();
-            break;
-        } orelse break;
-        names.append(a, a.dupe(u8, entry.name) catch oom()) catch oom();
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| a.free(n);
+        names.deinit(a);
     }
-    std.mem.sort([]const u8, names.items, {}, lessStr);
-    for (names.items) |name| {
-        const st = fsx.statAt(fd, name, false) catch |e| {
-            unreadable.append(a, .{ .path = std.fs.path.join(a, &.{ dir_path, name }) catch oom(), .message = sys.describe(e) }) catch oom();
-            continue;
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (true) {
+            const entry = it.next() catch |e| {
+                unreadable.append(a, .{ .path = dir_path, .message = sys.describe(e) }) catch oom();
+                break;
+            } orelse break;
+            names.append(a, a.dupe(u8, entry.name) catch oom()) catch oom();
+        }
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lt(_: void, x: []u8, y: []u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    if (names.items.len == 0) return;
+    const name_slices: []const []const u8 = @ptrCast(names.items);
+    const stats = a.alloc(common.uring.StatOutcome, names.items.len) catch oom();
+    defer a.free(stats);
+    batch.statxAllWithFlags(a, fd, name_slices, type_flags, fsx.type_statx_mask, stats) catch oom();
+    for (names.items, stats) |name, outcome| {
+        const st = switch (outcome) {
+            .ok => |cst| cst,
+            .err => |e| {
+                unreadable.append(a, .{ .path = std.fs.path.join(a, &.{ dir_path, name }) catch oom(), .message = sys.describe(e) }) catch oom();
+                continue;
+            },
         };
         if (st.isLink()) continue;
         const path = std.fs.path.join(a, &.{ dir_path, name }) catch oom();
         if (st.isDir()) {
-            walk(a, path, files, unreadable, depth + 1);
+            walkBuf(a, path, files, unreadable, depth + 1, dent_buf, batch);
         } else if (st.isReg()) {
             files.append(a, path) catch oom();
         }
@@ -608,7 +641,7 @@ fn supports(a: Allocator, exe: []const u8, arch: Arch, envp: proc.Envp) ?bool {
                 .x86_64 => "elf64-x86-64",
                 .aarch64 => "elf64-littleaarch64",
             };
-            return if (std.mem.find(u8, r.stdout, needle) != null) true else false;
+            return simd.Finder.init(needle).contains(r.stdout);
         }
     }
     const r = runCapture(a, exe, &.{"--version"}, envp) orelse return null;
@@ -648,54 +681,11 @@ fn disassemble(a: Allocator, tool: Tool, arch: Arch, file: []const u8, out_path:
         argv.append(a, "--x86-asm-syntax=intel") catch oom();
     }
     argv.append(a, file) catch oom();
-    if (comptime @hasField(proc.Options, "stdout_fd")) {
-        const r = proc.run(a, tool.exe, argv.items, envp, .{ .stdout_fd = out_fd, .stderr_limit = 4096, .timeout_ms = 3_600_000 }) catch |e|
-            return std.fmt.allocPrint(a, "objdump did not run ({s})", .{@errorName(e)}) catch oom();
-        if (r.term == .exited and r.term.exited == 0) return null;
-        const first = std.mem.sliceTo(trimSpace(r.stderr), '\n');
-        return std.fmt.allocPrint(a, "objdump failed ({d}): {s}", .{ r.term.code(), first }) catch oom();
-    } else {
-        // Direct fork+dup2+execve without /bin/sh when zig-common < 0.20.0.
-        const zexe = a.dupeSentinel(u8, tool.exe, 0) catch oom();
-        const zargv = a.allocSentinel(?[*:0]const u8, argv.items.len, null) catch oom();
-        for (argv.items, 0..) |arg, idx| zargv[idx] = a.dupeSentinel(u8, arg, 0) catch oom();
-        var err_pipe: [2]sys.fd_t = undefined;
-        _ = sys.call(linux.pipe2, .{ &err_pipe, linux.O{ .CLOEXEC = true } }) catch |e|
-            return std.fmt.allocPrint(a, "objdump pipe failed ({s})", .{sys.describe(e)}) catch oom();
-        defer sys.close(err_pipe[0]);
-        const fork_rc = sys.call(linux.fork, .{}) catch |e| {
-            sys.close(err_pipe[1]);
-            return std.fmt.allocPrint(a, "objdump fork failed ({s})", .{sys.describe(e)}) catch oom();
-        };
-        if (fork_rc == 0) {
-            sys.close(err_pipe[0]);
-            const dn = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY }, 0);
-            if (linux.errno(dn) == .SUCCESS) {
-                _ = linux.dup2(@intCast(dn), 0);
-                if (dn > 2) _ = linux.close(@intCast(dn));
-            }
-            if (linux.errno(linux.dup2(out_fd, 1)) != .SUCCESS) linux.exit_group(127);
-            if (linux.errno(linux.dup2(err_pipe[1], 2)) != .SUCCESS) linux.exit_group(127);
-            if (out_fd > 2) _ = linux.close(out_fd);
-            if (err_pipe[1] > 2) _ = linux.close(err_pipe[1]);
-            _ = linux.execve(zexe.ptr, zargv.ptr, envp);
-            linux.exit_group(127);
-        }
-        sys.close(err_pipe[1]);
-        const stderr_bytes = fsx.readAll(a, err_pipe[0], 4096) catch "";
-        var status: i32 = 0;
-        const pid: linux.pid_t = @intCast(fork_rc);
-        while (true) {
-            const wrc = linux.waitpid(pid, &status, 0);
-            if (linux.errno(wrc) == .INTR) continue;
-            break;
-        }
-        const raw_st: u32 = @bitCast(status);
-        if (linux.W.IFEXITED(raw_st) and linux.W.EXITSTATUS(raw_st) == 0) return null;
-        const code: u32 = if (linux.W.IFEXITED(raw_st)) linux.W.EXITSTATUS(raw_st) else 128 + @as(u32, @backingInt(linux.W.TERMSIG(raw_st)));
-        const first = std.mem.sliceTo(trimSpace(stderr_bytes), '\n');
-        return std.fmt.allocPrint(a, "objdump failed ({d}): {s}", .{ code, first }) catch oom();
-    }
+    const r = proc.run(a, tool.exe, argv.items, envp, .{ .stdout_fd = out_fd, .stderr_limit = 4096, .timeout_ms = 3_600_000 }) catch |e|
+        return std.fmt.allocPrint(a, "objdump did not run ({s})", .{@errorName(e)}) catch oom();
+    if (r.term == .exited and r.term.exited == 0) return null;
+    const first = std.mem.sliceTo(trimSpace(r.stderr), '\n');
+    return std.fmt.allocPrint(a, "objdump failed ({d}): {s}", .{ r.term.code(), first }) catch oom();
 }
 
 const FileStats = struct {
@@ -744,15 +734,18 @@ const Scan = struct {
     }
 
     fn file(s: *Scan, path: []const u8) !void {
-        const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY }, 0);
-        defer sys.close(fd);
+        const fd = try fsx.openReadOnlyNoAtime(fsx.cwd, path, false);
+        defer {
+            fsx.adviseDontNeed(fd);
+            sys.close(fd);
+        }
         const buf = try s.a.alloc(u8, 1 << 22);
         var len: usize = 0;
         while (true) {
             const n = try sys.read(fd, buf[len..]);
             len += n;
             var start: usize = 0;
-            while (std.mem.findScalar(u8, buf[start..len], '\n')) |nl| {
+            while (simd.findByte(buf[start..len], '\n')) |nl| {
                 s.line(buf[start .. start + nl]);
                 start += nl + 1;
             }

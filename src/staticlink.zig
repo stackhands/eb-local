@@ -12,6 +12,7 @@ const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
 const rpath = @import("rpath.zig");
+const testscratch = @import("testscratch.zig");
 const Allocator = std.mem.Allocator;
 
 /// `off` leaves `dev` as it is. `exec` passes `-static`. `pie` passes
@@ -1010,9 +1011,9 @@ test "one musl object per uname stays inside that cpu" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const dir = ".zig-cache/mcpu-test";
-    common.atomic.makedirs(dir) catch return error.TestUnexpectedResult;
-    const src = dir ++ "/t.c";
+    const dir = try testscratch.dir(a, "mcpu-test");
+    defer fsx.deleteTree(a, fsx.cwd, dir) catch {};
+    const src = try std.fmt.allocPrint(a, "{s}/t.c", .{dir});
     const fd = try sys.openat(fsx.cwd, src, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     defer sys.close(fd);
     try sys.writeAll(fd, "int pick(int a, int b) { return a < b ? a : b; }\nfloat addf(float a, float b) { return a + b; }\n");
@@ -1164,9 +1165,7 @@ test "a shim write returns the write error and refuses a symlink or directory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/static-shim-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "static-shim");
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);
     const link = try std.fs.path.join(a, &.{ root, "gcc" });
@@ -1248,9 +1247,7 @@ test "cleanPath strips marked shim and wrapper directories so ccache cannot recu
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/static-clean-path-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "static-clean-path");
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     const shim_dir = try std.fs.path.join(a, &.{ root, "static" });
     const rpath_dir = try std.fs.path.join(a, &.{ root, "rpath" });
@@ -1383,9 +1380,7 @@ test "gcc keeps clang remarks and ld drops every -R word" {
 
 test "a response file drops a split, continued, or NUL-truncated run path" {
     const a = std.testing.allocator;
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/static-rsp-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "static-rsp");
     defer a.free(root);
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);

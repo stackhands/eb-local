@@ -12,6 +12,7 @@ const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
+const testscratch = @import("testscratch.zig");
 const Allocator = std.mem.Allocator;
 
 /// The install EESSI-extend makes, chosen by which install variable is set:
@@ -469,10 +470,7 @@ const Run = struct {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
-        var cwd_buf: [sys.path_max]u8 = undefined;
-        const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-        const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/extend-test-{d}-{d}", .{ cwd, linux.getpid(), seq.fetchAdd(1, .monotonic) });
-        try common.atomic.makedirs(root);
+        const root = try testscratch.dir(a, "extend-test");
         var env = std.process.Environ.Map.init(testing.allocator);
         errdefer env.deinit();
         const home = try std.fs.path.join(a, &.{ root, "home" });
@@ -563,8 +561,6 @@ const Run = struct {
         });
     }
 };
-
-var seq: std.atomic.Value(u32) = .init(0);
 
 fn envBlock(a: Allocator, map: *const std.process.Environ.Map) Allocator.Error!proc.Envp {
     var lines: std.ArrayList([:0]u8) = .empty;
