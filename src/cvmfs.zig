@@ -8,6 +8,7 @@ const fsx = common.fsx;
 const proc = common.proc;
 const elfcheck = @import("elfcheck.zig");
 const mount_table = @import("mountinfo.zig");
+const testscratch = @import("testscratch.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -261,11 +262,7 @@ fn reapOk(pid: i32) bool {
 const testing = std.testing;
 
 fn scratch(a: Allocator) ![]u8 {
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/cvmfs-{d}-{d}", .{ cwd, linux.getpid(), @intFromPtr(&cwd_buf) });
-    try common.atomic.makedirs(root);
-    return root;
+    return testscratch.dir(a, "cvmfs");
 }
 
 fn writeAt(path: []const u8, text: []const u8) !void {
@@ -466,14 +463,27 @@ pub const Compat = struct {
     missing: bool = false,
 };
 
+fn statType(path: []const u8, follow: bool) ?fsx.Stat {
+    const flags: u32 = linux.AT.STATX_DONT_SYNC | (if (follow) @as(u32, 0) else linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT);
+    return fsx.statAtFlags(fsx.cwd, path, flags, fsx.type_statx_mask) catch null;
+}
+
 fn isDir(path: []const u8) bool {
-    const st = fsx.statAt(fsx.cwd, path, false) catch return false;
+    const st = statType(path, false) orelse return false;
     return st.isDir();
 }
 
 fn isReg(path: []const u8) bool {
-    const st = fsx.statAt(fsx.cwd, path, true) catch return false;
+    const st = statType(path, true) orelse return false;
     return st.isReg();
+}
+
+fn isCvmfsFuse(fstype: []const u8, source: []const u8) bool {
+    return (std.mem.eql(u8, fstype, "fuse") and std.mem.eql(u8, source, "cvmfs2")) or std.mem.eql(u8, fstype, "fuse.cvmfs");
+}
+
+fn isMountrepoFuse(fstype: []const u8) bool {
+    return std.mem.eql(u8, fstype, "fuse") or std.mem.eql(u8, fstype, "fuse.cvmfs");
 }
 
 fn underCvmfs(path: []const u8) bool {
@@ -518,18 +528,16 @@ pub fn classify(a: Allocator, repo: Repo, mount: Mount, mountinfo: []const u8, u
     const at_cvmfs = try std.fmt.allocPrint(a, "/cvmfs/{s}", .{repo.name});
     const namespace = !identityUidMap(uid_map) and envSet(env, "CVMFSMOUNT") and envSet(env, "CVMFSUMOUNT") and envSet(env, "CVMFSEXEC_CMDFD");
     if (namespace) for (entries) |e| {
-        const is_cvmfs_fuse = (std.mem.eql(u8, e.fstype, "fuse") and std.mem.eql(u8, e.source, "cvmfs2")) or
-            std.mem.eql(u8, e.fstype, "fuse.cvmfs");
-        if (std.mem.eql(u8, e.target, at_cvmfs) and is_cvmfs_fuse)
+        if (std.mem.eql(u8, e.target, at_cvmfs) and isCvmfsFuse(e.fstype, e.source))
             return .{ .kind = .namespace, .at = at_cvmfs };
     };
     const suffix = try std.fmt.allocPrint(a, "/dist/cvmfs/{s}", .{repo.name});
     for (entries) |e| {
-        if (!std.mem.eql(u8, e.fstype, "fuse")) continue;
+        if (!isMountrepoFuse(e.fstype)) continue;
         if (std.mem.endsWith(u8, e.target, suffix) and isDir(e.target)) return .{ .kind = .mountrepo, .at = e.target };
     }
     if (!underCvmfs(repo.path)) for (entries) |e| {
-        if (std.mem.eql(u8, e.target, repo.path) and std.mem.eql(u8, e.fstype, "fuse") and isDir(repo.path))
+        if (std.mem.eql(u8, e.target, repo.path) and isMountrepoFuse(e.fstype) and isDir(repo.path))
             return .{ .kind = .mountrepo, .at = repo.path };
     };
     if (underCvmfs(repo.path) and mount != .absent) return .{ .kind = .system, .at = repo.path };
@@ -540,7 +548,7 @@ pub fn classify(a: Allocator, repo: Repo, mount: Mount, mountinfo: []const u8, u
 /// Read `bash` and its `PT_INTERP`. A missing file, or a file that is not
 /// ELF, is not a missing interpreter: the caller keeps working.
 pub fn compatInterpreter(a: Allocator, bash: []const u8) Compat {
-    const opened = fsx.openRegular(fsx.cwd, bash, true) catch return .{};
+    const opened = fsx.openRegularNoAtime(fsx.cwd, bash, true) catch return .{};
     defer sys.close(opened.fd);
     const elf = elfcheck.parse(a, opened.fd) catch return .{ .bash = bash };
     const interp = elf.interp orelse return .{ .bash = bash };
@@ -595,4 +603,12 @@ test "classify names a mountrepo fuse mount outside /cvmfs" {
     const view = try classify(a, repo, .absent, info, "0 0 4294967295\n", &env);
     try testing.expectEqual(Kind.mountrepo, view.kind);
     try testing.expectEqualStrings(at, view.at);
+
+    const cvmfs_at = try std.fs.path.join(a, &.{ root, "dist", "cvmfs", "fuse.example" });
+    try common.atomic.makedirs(cvmfs_at);
+    const cvmfs_repo: Repo = .{ .path = "/cvmfs/fuse.example", .name = "fuse.example" };
+    const cvmfs_info = try std.fmt.allocPrint(a, "41 1 0:41 / {s} rw - fuse.cvmfs cvmfs2 rw\n", .{cvmfs_at});
+    const cvmfs_view = try classify(a, cvmfs_repo, .absent, cvmfs_info, "0 0 4294967295\n", &env);
+    try testing.expectEqual(Kind.mountrepo, cvmfs_view.kind);
+    try testing.expectEqualStrings(cvmfs_at, cvmfs_view.at);
 }

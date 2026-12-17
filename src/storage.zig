@@ -9,7 +9,24 @@ const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
 const mount_table = @import("mountinfo.zig");
+const testscratch = @import("testscratch.zig");
 const Allocator = std.mem.Allocator;
+
+const dent_buf_len: usize = 64 * 1024;
+/// lstat-equivalent flags: do not follow, do not trigger autofs, do not
+/// flush cached attributes. Paired with `fsx.meta_statx_mask` so a cleanup
+/// walk does not ask a metadata server for size or timestamps.
+const stat_walk_flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
+
+const Dent = struct {
+    name: []u8,
+    ino: u64,
+};
+
+fn lessIno(_: void, x: Dent, y: Dent) bool {
+    if (x.ino != y.ino) return x.ino < y.ino;
+    return std.mem.lessThan(u8, x.name, y.name);
+}
 
 /// Why a path was refused: in `message`, what was refused and why, as one
 /// clause; in `fix`, what changes that, naming the setting, variable or
@@ -360,49 +377,18 @@ pub fn removeTree(a: Allocator, path: []const u8) (fsx.Error || Allocator.Error)
     try removeOnMount(a, fsx.cwd, path, st, true);
 }
 
-fn sameMount(a: fsx.Stat, b: fsx.Stat) bool {
-    if (comptime @hasDecl(fsx.Stat, "sameMount")) return a.sameMount(b);
-    return a.dev == b.dev;
-}
-
-fn isMountRoot(st: fsx.Stat) bool {
-    if (comptime @hasField(fsx.Stat, "mount_root")) return st.mount_root;
-    return false;
-}
-
-fn chmodNoFollowLocal(dir: sys.fd_t, name: []const u8, mode: linux.mode_t) void {
-    if (comptime @hasDecl(fsx, "chmodNoFollow")) {
-        fsx.chmodNoFollow(dir, name, mode) catch {};
-        return;
-    }
-    var zb: [sys.path_max:0]u8 = undefined;
-    const z = sys.z(&zb, name) catch return;
-    const rc = linux.fchmodat2(dir, z.ptr, mode, linux.AT.SYMLINK_NOFOLLOW);
-    switch (linux.errno(rc)) {
-        .SUCCESS => return,
-        .NOSYS, .OPNOTSUPP, .INVAL => {},
-        else => return,
-    }
-    const pfd = sys.openat(dir, name, .{ .PATH = true, .NOFOLLOW = true }, 0) catch return;
-    defer sys.close(pfd);
-    const st = fsx.fstat(pfd) catch return;
-    if (st.isLink()) return;
-    var proc_buf: [32:0]u8 = undefined;
-    const proc_path = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{pfd}, 0) catch return;
-    _ = linux.fchmodat(linux.AT.FDCWD, proc_path.ptr, mode);
-}
-
 fn removeOnMount(a: Allocator, dir: sys.fd_t, name: []const u8, root_st: fsx.Stat, is_root: bool) (fsx.Error || Allocator.Error)!void {
     const st = try fsx.statAt(dir, name, false);
-    if (!sameMount(st, root_st)) return;
-    if (!is_root and isMountRoot(st)) return;
+    if (!st.sameMount(root_st)) return;
+    if (!is_root and st.mount_root) return;
     if (!st.isDir()) {
         try sys.unlinkat(dir, name, 0);
         return;
     }
+    var dir_buf: [dent_buf_len]u8 align(8) = undefined;
     var batch = common.uring.BatchStat.initForProfile(common.fsprofile.probeFd(a, dir) catch common.fsprofile.defaultsFor(.unknown));
     defer batch.deinit();
-    try removeDirOnMount(a, dir, name, st, root_st, is_root, &batch);
+    try removeDirOnMount(a, dir, name, st, root_st, is_root, &batch, &dir_buf);
 }
 
 fn removeDirOnMount(
@@ -413,10 +399,11 @@ fn removeDirOnMount(
     root_st: fsx.Stat,
     is_root: bool,
     batch: *common.uring.BatchStat,
+    dir_buf: []align(8) u8,
 ) (fsx.Error || Allocator.Error)!void {
     const fd = fsx.openDir(dir, name, false) catch |e| blk: {
         if (e == error.AccessDenied and st.uid == linux.getuid()) {
-            chmodNoFollowLocal(dir, name, @intCast((st.mode & 0o7777) | 0o700));
+            fsx.chmodNoFollow(dir, name, @intCast((st.mode & 0o7777) | 0o700)) catch {};
             break :blk try fsx.openDir(dir, name, false);
         }
         return e;
@@ -425,7 +412,7 @@ fn removeDirOnMount(
         sys.close(fd);
         return e;
     };
-    if (!sameMount(fd_st, root_st) or (!is_root and isMountRoot(fd_st))) {
+    if (!fd_st.sameMount(root_st) or (!is_root and fd_st.mount_root)) {
         sys.close(fd);
         return;
     }
@@ -434,24 +421,34 @@ fn removeDirOnMount(
     }
     {
         defer sys.close(fd);
-        var names: std.ArrayList([]u8) = .empty;
+        var dents: std.ArrayList(Dent) = .empty;
         defer {
-            for (names.items) |n| a.free(n);
-            names.deinit(a);
+            for (dents.items) |d| a.free(d.name);
+            dents.deinit(a);
         }
-        var it = try fsx.DirIter.init(a, fd);
-        defer it.deinit(a);
-        while (try it.next()) |e| {
-            try names.append(a, try a.dupe(u8, e.name));
+        // Drain the iterator before any recursive call: one buffer is shared
+        // for the whole walk.
+        {
+            var it = fsx.DirIter.initBorrowed(fd, dir_buf);
+            while (try it.next()) |e| {
+                try dents.append(a, .{ .name = try a.dupe(u8, e.name), .ino = e.ino });
+            }
         }
-        if (names.items.len > 0) {
-            const name_slices: []const []const u8 = @ptrCast(names.items);
-            const stats = try a.alloc(common.uring.StatOutcome, names.items.len);
+        if (dents.items.len > 0) {
+            std.mem.sort(Dent, dents.items, {}, lessIno);
+            const name_slices = try a.alloc([]const u8, dents.items.len);
+            defer a.free(name_slices);
+            for (dents.items, name_slices) |d, *slot| slot.* = d.name;
+            const stats = try a.alloc(common.uring.StatOutcome, dents.items.len);
             defer a.free(stats);
-            const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.STATX_DONT_SYNC;
-            const mask = linux.STATX{ .TYPE = true, .MODE = true, .UID = true, .MNT_ID = true };
-            try batch.statxAllWithFlags(a, fd, name_slices, flags, mask, stats);
-            for (names.items, stats) |child_name, outcome| {
+            try batch.statxAllWithFlags(a, fd, name_slices, stat_walk_flags, fsx.meta_statx_mask, stats);
+
+            var files: std.ArrayList([]const u8) = .empty;
+            defer files.deinit(a);
+            const DirChild = struct { name: []const u8, st: fsx.Stat };
+            var dirs: std.ArrayList(DirChild) = .empty;
+            defer dirs.deinit(a);
+            for (dents.items, stats) |dent, outcome| {
                 const child_st = switch (outcome) {
                     .ok => |cst| cst,
                     .err => |err| switch (err) {
@@ -459,16 +456,62 @@ fn removeDirOnMount(
                         else => return err,
                     },
                 };
-                if (!sameMount(child_st, root_st) or isMountRoot(child_st)) continue;
-                if (!child_st.isDir()) {
-                    try sys.unlinkat(fd, child_name, 0);
+                if (!child_st.sameMount(root_st) or child_st.mount_root) continue;
+                if (child_st.isDir()) {
+                    try dirs.append(a, .{ .name = dent.name, .st = child_st });
                 } else {
-                    try removeDirOnMount(a, fd, child_name, child_st, root_st, false, batch);
+                    try files.append(a, dent.name);
                 }
+            }
+            if (files.items.len > 0) try unlinkFiles(a, fd, fd_st, files.items, batch);
+            for (dirs.items) |child| {
+                try removeDirOnMount(a, fd, child.name, child.st, root_st, false, batch, dir_buf);
             }
         }
     }
     try sys.unlinkat(dir, name, linux.AT.REMOVEDIR);
+}
+
+/// Batched `unlinkat` of non-directory children. `NotFound` is a race with a
+/// name that vanished after `statx`. `AccessDenied` widens the directory once
+/// and retries those names, matching the chmod-on-EACCES open path.
+fn unlinkFiles(
+    a: Allocator,
+    fd: sys.fd_t,
+    fd_st: fsx.Stat,
+    names: []const []const u8,
+    batch: *common.uring.BatchStat,
+) (fsx.Error || Allocator.Error)!void {
+    const outcomes = try a.alloc(common.uring.UnlinkOutcome, names.len);
+    defer a.free(outcomes);
+    try batch.unlinkAtAll(a, fd, names, 0, outcomes);
+    for (outcomes) |outcome| switch (outcome) {
+        .ok => {},
+        .err => |err| switch (err) {
+            error.NotFound, error.AccessDenied => {},
+            else => return err,
+        },
+    };
+    var widened = false;
+    for (names, outcomes) |child_name, outcome| {
+        switch (outcome) {
+            .ok => {},
+            .err => |err| switch (err) {
+                error.NotFound => {},
+                error.AccessDenied => {
+                    if (!widened) {
+                        sys.fchmod(fd, @intCast((fd_st.mode & 0o7777) | 0o700)) catch {};
+                        widened = true;
+                    }
+                    sys.unlinkat(fd, child_name, 0) catch |e2| switch (e2) {
+                        error.NotFound => {},
+                        else => return e2,
+                    };
+                },
+                else => unreachable,
+            },
+        }
+    }
 }
 
 /// A new eb-local.XXXXXXXX directory, mode 0700, in `job_root`.
@@ -1400,9 +1443,7 @@ test "acquireBoundedLock uses state.lockExclusive with bounded timeout" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/bounded-lock-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "bounded-lock");
     try common.atomic.makedirs(root);
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
 
@@ -1477,9 +1518,7 @@ test "shared and exclusive bounded locks coordinate and targetLockKey encodes ta
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/shared-lock-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "shared-lock");
     try common.atomic.makedirs(root);
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
 
@@ -1658,9 +1697,7 @@ test "canonical paths" {
     try testing.expectEqualStrings("/no/such/place", try canonical(a, "/no/such/./x/../place", "/"));
     try testing.expectEqualStrings("/tmp/a/b", try canonical(a, "a/b", "/tmp"));
     // link/.. is the parent of the link's target, as readlink -m has it.
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/canonical-test-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "canonical-test");
     try common.atomic.makedirs(try std.fmt.allocPrint(a, "{s}/deep/target", .{root}));
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     var zt: [sys.path_max:0]u8 = undefined;
@@ -1679,9 +1716,7 @@ test "canonical matches readlink -m, including a link whose target is missing" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/canonical-m-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "canonical-m");
     try common.atomic.makedirs(try std.fmt.allocPrint(a, "{s}/deep/target", .{root}));
     try common.atomic.makedirs(try std.fmt.allocPrint(a, "{s}/scratch/real", .{root}));
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
@@ -1734,9 +1769,7 @@ test "a workspace is private even when the umask clears every bit" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/umask-ws-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "umask-ws");
     try common.atomic.makedirs(root);
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     const old: linux.mode_t = @intCast(linux.syscall1(.umask, 0o777));
@@ -1749,9 +1782,7 @@ test "a workspace that cannot be made says why, and leaves the umask as it was" 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/no-ws-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "no-ws");
     try common.atomic.makedirs(root);
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     const old: linux.mode_t = @intCast(linux.syscall1(.umask, 0o027));
@@ -1770,9 +1801,7 @@ test "removeTree stays on one device" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/one-fs-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "one-fs");
     const nested = try std.fmt.allocPrint(a, "{s}/sub", .{root});
     const file = try std.fmt.allocPrint(a, "{s}/sub/f", .{root});
     try common.atomic.makedirs(nested);
@@ -1790,9 +1819,7 @@ test "the job mount is refused when another user owns it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const nodes = try std.fmt.allocPrint(a, "{s}/.zig-cache/storage-test-{d}", .{ cwd, linux.getpid() });
+    const nodes = try testscratch.dir(a, "storage-test");
     const job = try std.fmt.allocPrint(a, "{s}/u.42", .{nodes});
     try common.atomic.makedirs(job);
     defer fsx.deleteTree(a, fsx.cwd, nodes) catch {};
@@ -1813,9 +1840,7 @@ test "a refused job mount says what, why, and the setting that changes it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const nodes = try std.fmt.allocPrint(a, "{s}/.zig-cache/refusal-test-{d}", .{ cwd, linux.getpid() });
+    const nodes = try testscratch.dir(a, "refusal-test");
     const job = try std.fmt.allocPrint(a, "{s}/u.42", .{nodes});
     try common.atomic.makedirs(job);
     defer fsx.deleteTree(a, fsx.cwd, nodes) catch {};
@@ -1886,9 +1911,7 @@ test "removeTree removes read-only subdirectories owned by the caller" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/ro-tree-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "ro-tree");
     const ro_dir = try std.fmt.allocPrint(a, "{s}/sub dir", .{root});
     const file = try std.fmt.allocPrint(a, "{s}/read-only.txt", .{ro_dir});
     try common.atomic.makedirs(ro_dir);

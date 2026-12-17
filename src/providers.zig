@@ -15,8 +15,30 @@ const elfcheck = @import("elfcheck.zig");
 const closure_plan = @import("closure_plan.zig");
 const cpumask = @import("cpumask.zig");
 const storage = @import("storage.zig");
+const testscratch = @import("testscratch.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+
+const dent_buf_len: usize = 64 * 1024;
+const finger_mask: linux.STATX = .{
+    .TYPE = true,
+    .MODE = true,
+    .SIZE = true,
+    .MTIME = true,
+    .CTIME = true,
+};
+
+fn typeFlags(follow: bool) u32 {
+    return linux.AT.STATX_DONT_SYNC | (if (follow) @as(u32, 0) else linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT);
+}
+
+fn statType(dir: sys.fd_t, path: []const u8, follow: bool) !fsx.Stat {
+    return fsx.statAtFlags(dir, path, typeFlags(follow), fsx.type_statx_mask);
+}
+
+fn statFinger(dir: sys.fd_t, path: []const u8, follow: bool) !fsx.Stat {
+    return fsx.statAtFlags(dir, path, typeFlags(follow), finger_mask);
+}
 
 /// Version of `eb-local-bindings.json`, of the scan cache and of the JSON
 /// `providers` and `consumers` print.
@@ -373,11 +395,14 @@ pub fn forwardersOf(a: Allocator, st: Stack, t: Tree) []const Forwarder {
     const sfd = fsx.openDir(fsx.cwd, software, false) catch return out.items;
     defer sys.close(sfd);
     var names: std.ArrayList([]const u8) = .empty;
-    var it = fsx.DirIter.init(a, sfd) catch return out.items;
-    while (it.next() catch null) |e| {
-        if (e.name.len == 0 or e.name[0] == '.') continue;
-        const s1 = fsx.statAt(sfd, e.name, false) catch continue;
-        if (s1.isDir()) names.append(a, a.dupe(u8, e.name) catch continue) catch {};
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    {
+        var it = fsx.DirIter.initBorrowed(sfd, &dent_buf);
+        while (it.next() catch null) |e| {
+            if (e.name.len == 0 or e.name[0] == '.') continue;
+            const s1 = statType(sfd, e.name, false) catch continue;
+            if (s1.isDir()) names.append(a, a.dupe(u8, e.name) catch continue) catch {};
+        }
     }
     std.mem.sort([]const u8, names.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
@@ -387,12 +412,14 @@ pub fn forwardersOf(a: Allocator, st: Stack, t: Tree) []const Forwarder {
     for (names.items) |name| {
         const nfd = fsx.openDir(sfd, name, false) catch continue;
         defer sys.close(nfd);
-        var vit = fsx.DirIter.init(a, nfd) catch continue;
         var versions: std.ArrayList([]const u8) = .empty;
-        while (vit.next() catch null) |v| {
-            if (v.name.len == 0 or v.name[0] == '.') continue;
-            const s2 = fsx.statAt(nfd, v.name, false) catch continue;
-            if (s2.isLink()) versions.append(a, a.dupe(u8, v.name) catch continue) catch {};
+        {
+            var vit = fsx.DirIter.initBorrowed(nfd, &dent_buf);
+            while (vit.next() catch null) |v| {
+                if (v.name.len == 0 or v.name[0] == '.') continue;
+                const s2 = statType(nfd, v.name, false) catch continue;
+                if (s2.isLink()) versions.append(a, a.dupe(u8, v.name) catch continue) catch {};
+            }
         }
         std.mem.sort([]const u8, versions.items, {}, struct {
             fn lt(_: void, x: []const u8, y: []const u8) bool {
@@ -422,10 +449,11 @@ pub fn baseModulesOf(a: Allocator, st: Stack, version: []const u8, target: []con
     const dir = std.fmt.allocPrint(a, "{s}/versions/{s}/software/linux/{s}/software/{s}", .{ st.repo, version, target, name }) catch return out.items;
     const dfd = fsx.openDir(fsx.cwd, dir, false) catch return out.items;
     defer sys.close(dfd);
-    var it = fsx.DirIter.init(a, dfd) catch return out.items;
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
     while (it.next() catch null) |e| {
         if (e.name.len == 0 or e.name[0] == '.') continue;
-        const s1 = fsx.statAt(dfd, e.name, true) catch continue;
+        const s1 = statType(dfd, e.name, true) catch continue;
         if (!s1.isDir()) continue;
         out.append(a, std.fmt.allocPrint(a, "{s}/{s}", .{ name, e.name }) catch continue) catch {};
     }
@@ -443,15 +471,26 @@ pub fn treeHasInstalls(a: Allocator, tree_root: []const u8) bool {
     const software = std.fs.path.join(a, &.{ tree_root, "software" }) catch return false;
     const sfd = fsx.openDir(fsx.cwd, software, false) catch return false;
     defer sys.close(sfd);
-    var it = fsx.DirIter.init(a, sfd) catch return false;
-    while (it.next() catch null) |e| {
-        if (e.name.len == 0 or e.name[0] == '.') continue;
-        const nfd = fsx.openDir(sfd, e.name, false) catch continue;
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| a.free(n);
+        names.deinit(a);
+    }
+    {
+        var it = fsx.DirIter.initBorrowed(sfd, &dent_buf);
+        while (it.next() catch null) |e| {
+            if (e.name.len == 0 or e.name[0] == '.') continue;
+            names.append(a, a.dupe(u8, e.name) catch continue) catch {};
+        }
+    }
+    for (names.items) |name| {
+        const nfd = fsx.openDir(sfd, name, false) catch continue;
         defer sys.close(nfd);
-        var vit = fsx.DirIter.init(a, nfd) catch continue;
+        var vit = fsx.DirIter.initBorrowed(nfd, &dent_buf);
         while (vit.next() catch null) |v| {
             if (v.name.len == 0 or v.name[0] == '.') continue;
-            const s2 = fsx.statAt(nfd, v.name, false) catch continue;
+            const s2 = statType(nfd, v.name, false) catch continue;
             if (s2.isDir()) return true;
         }
     }
@@ -719,8 +758,11 @@ fn dependsMatch(have: []const u8, dep_name: []const u8, dep_version: []const u8)
 }
 
 fn readSmall(a: Allocator, path: []const u8) ?[]u8 {
-    const f = fsx.openRegular(fsx.cwd, path, false) catch return null;
-    defer sys.close(f.fd);
+    const f = fsx.openRegularNoAtime(fsx.cwd, path, false) catch return null;
+    defer {
+        fsx.adviseDontNeed(f.fd);
+        sys.close(f.fd);
+    }
     return fsx.readAll(a, f.fd, @intCast(max_text)) catch null;
 }
 
@@ -751,17 +793,18 @@ pub fn scanTree(a: Allocator, st: Stack, tree: []const u8, module: []const u8) [
     var acc: Acc = .{ .arena = sa, .self_root = self_root };
 
     var stack: std.ArrayList([]const u8) = .empty;
-    if (fsx.statAt(fsx.cwd, self_root, false)) |s0| {
+    if (statType(fsx.cwd, self_root, false)) |s0| {
         if (s0.isDir()) stack.append(sa, self_root) catch {};
     } else |_| {}
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     while (stack.pop()) |dir| {
         const dfd = fsx.openDir(fsx.cwd, dir, false) catch continue;
         defer sys.close(dfd);
-        var it = fsx.DirIter.init(sa, dfd) catch continue;
+        var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
         while (it.next() catch null) |e| {
             if (std.mem.eql(u8, dir, self_root) and std.mem.eql(u8, e.name, "easybuild")) continue;
             const abs = std.fs.path.join(sa, &.{ dir, e.name }) catch continue;
-            const s1 = fsx.statAt(dfd, e.name, false) catch continue;
+            const s1 = statFinger(dfd, e.name, false) catch continue;
             _ = file_arena.reset(.retain_capacity);
             var fs: FileSet = .{ .a = file_arena.allocator() };
             if (s1.isDir()) {
@@ -770,8 +813,11 @@ pub fn scanTree(a: Allocator, st: Stack, tree: []const u8, module: []const u8) [
             } else if (s1.isLink()) {
                 linkRefs(&acc, &fs, abs);
             } else if (s1.isReg() and s1.size >= 4) {
-                const rf = fsx.openRegular(dfd, e.name, false) catch continue;
-                defer sys.close(rf.fd);
+                const rf = fsx.openRegularNoAtime(dfd, e.name, false) catch continue;
+                defer {
+                    fsx.adviseDontNeed(rf.fd);
+                    sys.close(rf.fd);
+                }
                 var hdr: [4]u8 = undefined;
                 const n = sys.read(rf.fd, &hdr) catch continue;
                 if (n == 4 and std.mem.eql(u8, &hdr, "\x7fELF")) {
@@ -821,7 +867,8 @@ pub fn scanTree(a: Allocator, st: Stack, tree: []const u8, module: []const u8) [
     const eb_dir = std.fs.path.join(a, &.{ self_root, "easybuild" }) catch return out.items;
     if (fsx.openDir(fsx.cwd, eb_dir, false)) |efd| {
         defer sys.close(efd);
-        var eit = fsx.DirIter.init(a, efd) catch return finish(a, out, names);
+        var eb_buf: [dent_buf_len]u8 align(8) = undefined;
+        var eit = fsx.DirIter.initBorrowed(efd, &eb_buf);
         while (eit.next() catch null) |e| {
             if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
             const path = std.fs.path.join(a, &.{ eb_dir, e.name }) catch continue;
@@ -965,13 +1012,14 @@ pub fn fingerprint(a: Allocator, tree: []const u8, module: []const u8, kind: Key
     const self_root = std.fs.path.join(a, &.{ tree, "software", module }) catch return std.mem.zeroes([64]u8);
     var stack: std.ArrayList([]const u8) = .empty;
     stack.append(a, self_root) catch {};
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     while (stack.pop()) |dir| {
         const dfd = fsx.openDir(fsx.cwd, dir, false) catch continue;
         defer sys.close(dfd);
-        var it = fsx.DirIter.init(a, dfd) catch continue;
+        var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
         while (it.next() catch null) |e| {
             const top = std.mem.eql(u8, dir, self_root);
-            const s1 = fsx.statAt(dfd, e.name, false) catch continue;
+            const s1 = statFinger(dfd, e.name, false) catch continue;
             if (top and std.mem.eql(u8, e.name, "easybuild")) {
                 efingerprint(a, dir, &fold, &count, kind);
                 continue;
@@ -987,7 +1035,7 @@ pub fn fingerprint(a: Allocator, tree: []const u8, module: []const u8, kind: Key
         }
     }
     if (std.fmt.allocPrint(a, "{s}/modules/all/{s}.lua", .{ tree, module })) |mf| {
-        if (fsx.statAt(fsx.cwd, mf, true)) |ms| {
+        if (statFinger(fsx.cwd, mf, true)) |ms| {
             mix(&fold, "MODULE", ms, kind, "");
             count += 1;
         } else |_| {}
@@ -1004,10 +1052,11 @@ fn efingerprint(a: Allocator, self_root_dir: []const u8, fold: *[32]u8, count: *
     const eb = std.fs.path.join(a, &.{ self_root_dir, "easybuild" }) catch return;
     const dfd = fsx.openDir(fsx.cwd, eb, false) catch return;
     defer sys.close(dfd);
-    var it = fsx.DirIter.init(a, dfd) catch return;
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
     while (it.next() catch null) |e| {
         if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
-        const s1 = fsx.statAt(dfd, e.name, false) catch continue;
+        const s1 = statFinger(dfd, e.name, false) catch continue;
         var rel: [sys.path_max]u8 = undefined;
         const name = std.fmt.bufPrint(&rel, "easybuild/{s}", .{e.name}) catch continue;
         mix(fold, name, s1, kind, "");
@@ -1218,7 +1267,8 @@ pub fn gather(a: Allocator, st: Stack, filter: Filter, only_multiple: bool) []En
             const dir = std.fmt.allocPrint(a, "{s}/modules/all/{s}", .{ tree, n }) catch continue;
             const dfd = fsx.openDir(fsx.cwd, dir, false) catch continue;
             defer sys.close(dfd);
-            var it = fsx.DirIter.init(a, dfd) catch continue;
+            var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+            var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
             while (it.next() catch null) |e| {
                 if (!std.mem.endsWith(u8, e.name, ".lua") or e.name[0] == '.') continue;
                 check.append(a, std.fmt.allocPrint(a, "{s}/{s}", .{ n, e.name[0 .. e.name.len - 4] }) catch continue) catch {};
@@ -1772,9 +1822,7 @@ test "a forwarder written through a link to the mount is still the tree's genera
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/forwarder-alias-test-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "forwarder-alias-test");
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     const tree = try std.fmt.allocPrint(a, "{s}/real/prefix", .{root});
     const repo = try std.fmt.allocPrint(a, "{s}/real/repo", .{root});
