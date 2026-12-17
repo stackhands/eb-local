@@ -10,6 +10,7 @@ const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
 const storage = @import("storage.zig");
+const testscratch = @import("testscratch.zig");
 const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 
@@ -625,9 +626,7 @@ test "a wrapper that cannot be written frees the reason" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-put-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "rpath-put");
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);
     const link = try std.fs.path.join(a, &.{ root, "clang" });
@@ -642,9 +641,7 @@ test "failed wrapper write leaves no marker or newly created directory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-clean-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "rpath-clean");
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);
 
@@ -686,9 +683,7 @@ test "a compiler is unwrapped unless a wrapper of eb-local's or EasyBuild's come
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-test-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "rpath-test");
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     const files = [_][]const u8{
         "llvm/bin/clang",                        "llvm/bin/ld.lld",
@@ -745,9 +740,7 @@ test "a shared object whose file name does not start with lib adds no run path" 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-soname-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "rpath-soname");
     defer fsx.deleteTree(std.testing.allocator, fsx.cwd, root) catch {};
     const wrap = try std.fs.path.join(a, &.{ root, "wrap" });
     const real = try std.fs.path.join(a, &.{ root, "real" });
@@ -788,9 +781,7 @@ test "write rolls back newly created parent on makedirs failure and keeps dangli
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-makedirs-rb-{d}", .{ here, linux.getpid() });
+    const root = try testscratch.dir(a, "rpath-makedirs-rb");
     try common.atomic.makedirs(root);
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
 
@@ -1172,9 +1163,7 @@ test "wl fields split a linker list and keep empty fields" {
 
 test "expandAtFiles reads a nested response file and keeps a missing one" {
     const a = std.testing.allocator;
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-rsp-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "rpath-rsp");
     defer a.free(root);
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);
@@ -1220,9 +1209,7 @@ test "expandAtFiles reads a nested response file and keeps a missing one" {
 
 test "a response file past 8MiB is still read" {
     const a = std.testing.allocator;
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-big-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "rpath-big");
     defer a.free(root);
     defer fsx.deleteTree(a, fsx.cwd, root) catch {};
     try common.atomic.makedirs(root);
@@ -1250,9 +1237,7 @@ test "wrapper strips its own directory from PATH so a shim like ccache does not 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/rpath-ccache-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "rpath-ccache");
     defer fsx.deleteTree(std.testing.allocator, fsx.cwd, root) catch {};
     const wrap = try std.fs.path.join(a, &.{ root, "wrap" });
     const ccache_dir = try std.fs.path.join(a, &.{ root, "ccache" });

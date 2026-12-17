@@ -6,6 +6,7 @@ const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
+const testscratch = @import("testscratch.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -217,11 +218,7 @@ pub fn sharedCpu(ranks: []const Rank) bool {
 const testing = std.testing;
 
 fn scratch(a: Allocator) ![]u8 {
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/mpi-{d}-{d}", .{ cwd, std.os.linux.getpid(), @intFromPtr(&cwd_buf) });
-    try common.atomic.makedirs(root);
-    return root;
+    return testscratch.dir(a, "mpi");
 }
 
 fn install(path: []const u8, text: []const u8) !void {

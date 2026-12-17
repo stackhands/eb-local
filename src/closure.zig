@@ -13,11 +13,13 @@ const state = common.state;
 const relocate = common.relocate;
 const swap = common.swap;
 const dirseal = common.dirseal;
+const simd = common.simd;
 const config = @import("config.zig");
 const secrets = @import("secrets.zig");
 const elfcheck = @import("elfcheck.zig");
 const mirror = @import("mirror.zig");
 const jsonout = @import("jsonout.zig");
+const testscratch = @import("testscratch.zig");
 const closure_tar = @import("closure_tar.zig");
 const closure_sig = @import("closure_sig.zig");
 const closure_ledger = @import("closure_ledger.zig");
@@ -893,6 +895,8 @@ fn collectDirTarEntries(
 
     var zb: [sys.path_max:0]u8 = undefined;
     var lbuf: [sys.path_max]u8 = undefined;
+    var dent_buf: [64 * 1024]u8 align(8) = undefined;
+    const type_flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
 
     while (stack.pop()) |dir| {
         const dfd = fsx.openDir(fsx.cwd, dir.abs, false) catch continue;
@@ -903,11 +907,11 @@ fn collectDirTarEntries(
             .kind = .dir,
             .mode = dst.perm() & 0o777,
         });
-        var it = try fsx.DirIter.init(a, dfd);
+        var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
         while (try it.next()) |e| {
             const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
             const c_arc = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.arc, e.name });
-            const st = fsx.statAt(dfd, e.name, false) catch continue;
+            const st = fsx.statAtFlags(dfd, e.name, type_flags, fsx.type_statx_mask) catch continue;
             if (st.isDir()) {
                 try stack.append(a, .{ .abs = c_abs, .arc = c_arc });
             } else if (st.isLink()) {
@@ -923,8 +927,11 @@ fn collectDirTarEntries(
                 // Skip EasyBuild build logs unless --include-logs was requested.
                 const is_eb_log = isEasyBuildLog(c_arc);
                 if (is_eb_log and !include_logs) continue;
-                const rf = try fsx.openRegular(dfd, e.name, false);
-                defer sys.close(rf.fd);
+                const rf = try fsx.openRegularNoAtime(dfd, e.name, false);
+                defer {
+                    fsx.adviseDontNeed(rf.fd);
+                    sys.close(rf.fd);
+                }
                 var data = try fsx.readAll(a, rf.fd, 512 * 1024 * 1024);
                 if (is_eb_log) {
                     data = try closure_plan.scrubLogBytes(a, data, configured_secrets);
@@ -941,7 +948,7 @@ fn collectDirTarEntries(
 }
 
 fn isEasyBuildLog(arc_path: []const u8) bool {
-    if (std.mem.indexOf(u8, arc_path, "/easybuild/") == null) return false;
+    if (!simd.Finder.init("/easybuild/").contains(arc_path)) return false;
     const base = std.fs.path.basename(arc_path);
     return std.mem.startsWith(u8, base, "easybuild-") and
         (std.mem.endsWith(u8, base, ".log") or std.mem.endsWith(u8, base, ".log.gz") or
@@ -1586,11 +1593,15 @@ fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) 
     var unsafe_receipt: ?[]const u8 = null;
     if (fsx.openDir(fsx.cwd, dir, false)) |dfd| {
         defer sys.close(dfd);
-        var it = fsx.DirIter.init(a, dfd) catch return oom();
+        var dent_buf: [64 * 1024]u8 align(8) = undefined;
+        var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
         while (it.next() catch null) |e| {
             if (!std.mem.endsWith(u8, e.name, ".json")) continue;
-            const f = fsx.openRegular(dfd, e.name, false) catch continue;
-            defer sys.close(f.fd);
+            const f = fsx.openRegularNoAtime(dfd, e.name, false) catch continue;
+            defer {
+                fsx.adviseDontNeed(f.fd);
+                sys.close(f.fd);
+            }
             const raw = fsx.readAll(a, f.fd, 4 * 1024 * 1024) catch continue;
             const parsed = std.json.parseFromSlice(Receipt, a, raw, .{ .ignore_unknown_fields = true }) catch continue;
             const rec = parsed.value;
@@ -1882,7 +1893,7 @@ fn ensureGroupPerms(a: Allocator, path: []const u8, gid: u32) void {
     stack.append(a, path) catch return;
 
     while (stack.pop()) |cur| {
-        const st = fsx.statAt(fsx.cwd, cur, false) catch continue;
+        const st = fsx.statAtFlags(fsx.cwd, cur, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch continue;
         if (st.isLink()) continue;
         if (sys.z(&zb, cur)) |z| {
             _ = linux.fchownat(linux.AT.FDCWD, z.ptr, std.math.maxInt(u32), gid, linux.AT.SYMLINK_NOFOLLOW);
@@ -1895,7 +1906,8 @@ fn ensureGroupPerms(a: Allocator, path: []const u8, gid: u32) void {
             } else |_| {}
             const dfd = fsx.openDir(fsx.cwd, cur, false) catch continue;
             defer sys.close(dfd);
-            var it = fsx.DirIter.init(a, dfd) catch continue;
+            var dent_buf: [64 * 1024]u8 align(8) = undefined;
+            var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
             while (it.next() catch null) |e| {
                 const child = std.fs.path.join(a, &.{ cur, e.name }) catch continue;
                 stack.append(a, child) catch continue;
@@ -3103,9 +3115,7 @@ test "moveDirectory moves a read-only directory to another parent and keeps its 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/eb-local-move-{d}", .{ cwd, linux.getpid() });
+    const root = try testscratch.dir(a, "eb-local-move");
     const src = try std.fmt.allocPrint(a, "{s}/stage/eOn/1.0", .{root});
     const dst_parent = try std.fmt.allocPrint(a, "{s}/dest/eOn", .{root});
     const dst = try std.fmt.allocPrint(a, "{s}/1.0", .{dst_parent});
