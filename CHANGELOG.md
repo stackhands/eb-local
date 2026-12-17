@@ -2,6 +2,14 @@
 
 <!-- towncrier release notes start -->
 
+## 3.17.1 (2026-12-17)
+
+### Fixes
+
+- Every directory walk frees its directory buffer, except one scan whose
+  arena already drops its buffer.
+
+
 ## 3.17.0 (2026-12-16)
 
 ### Features
