@@ -456,3 +456,146 @@ test "pruning state files frees its iterator buffer" {
     try testing.expectError(error.NotFound, fsx.statAt(dfd, "gone.ns", false));
     _ = try fsx.statAt(dfd, "keep.ns", false);
 }
+
+test "prune frees its directory buffer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-prune-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const writeFile = struct {
+        fn go(path: []const u8, text: []const u8) !void {
+            if (std.fs.path.dirname(path)) |dir| try atomic.makedirs(dir);
+            const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+            defer sys.close(fd);
+            try sys.writeAll(fd, text);
+        }
+    }.go;
+    const gone = [_][]const u8{ "gone-a.ns", "gone-b.ns", "gone-c.ns" };
+    const plant = struct {
+        fn go(write: anytype, a: Allocator, dir: []const u8, drop: []const []const u8) !void {
+            try write(try std.fs.path.join(a, &.{ dir, "keep.ns" }), "not a state file\n");
+            try write(try std.fs.path.join(a, &.{ dir, "note.txt" }), "leave me\n");
+            for (drop) |name| try write(try std.fs.path.join(a, &.{ dir, name }), "not a state file\n");
+        }
+    }.go;
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    try plant(writeFile, setup, root, &gone);
+    {
+        const fd = try fsx.openDir(fsx.cwd, root, false);
+        defer sys.close(fd);
+        prune(bufs.allocator(), fd, "keep.ns");
+    }
+    try testing.expectEqual(@as(usize, 0), bufs.live);
+    try testing.expect(bufs.peak >= 1);
+    try testing.expect((try fsx.statAt(fsx.cwd, try std.fs.path.join(setup, &.{ root, "keep.ns" }), false)).isReg());
+    try testing.expect((try fsx.statAt(fsx.cwd, try std.fs.path.join(setup, &.{ root, "note.txt" }), false)).isReg());
+    for (gone) |name| try testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fs.path.join(setup, &.{ root, name }), false));
+
+    const Gate = struct {
+        child: Allocator,
+        bufs: *closure_plan.IterBufs,
+        err_after_iter: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            } };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawAlloc(len, alignment, ret_addr) orelse {
+                if (self.bufs.live > 0) self.err_after_iter = true;
+                return null;
+            };
+            return p;
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    // Fail one allocation at each index.
+    // The buffer is free again after a failure and after success.
+    var saw_error_after_iter = false;
+    var index: usize = 0;
+    while (index < 10000) : (index += 1) {
+        try plant(writeFile, setup, root, &gone);
+        var failing = std.testing.FailingAllocator.init(bufs.allocator(), .{ .fail_index = index });
+        var gate: Gate = .{ .child = failing.allocator(), .bufs = &bufs };
+        const fd = try fsx.openDir(fsx.cwd, root, false);
+        defer sys.close(fd);
+        prune(gate.allocator(), fd, "keep.ns");
+        try testing.expectEqual(@as(usize, 0), bufs.live);
+        if (gate.err_after_iter) saw_error_after_iter = true;
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(saw_error_after_iter);
+}
+
+test "prune copies a name before the next directory read" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-prune-long-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const dfd = try fsx.openDir(fsx.cwd, root, false);
+    defer sys.close(dfd);
+    const keep_fd = try sys.openat(dfd, "keep.ns", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(keep_fd);
+    try sys.writeAll(keep_fd, "not a state file\n");
+
+    // A directory read fills 64 KiB.
+    // A 188 byte name fills about 208 bytes of that buffer.
+    // 400 names take a second read, which overwrites the first.
+    const n: usize = 400;
+    const nameOf = struct {
+        fn go(buf: *[188]u8, i: usize) []const u8 {
+            @memset(buf, 'x');
+            buf[0] = 'g';
+            buf[1] = '0' + @as(u8, @intCast(i / 100));
+            buf[2] = '0' + @as(u8, @intCast((i / 10) % 10));
+            buf[3] = '0' + @as(u8, @intCast(i % 10));
+            buf[4] = '-';
+            buf[185] = '.';
+            buf[186] = 'n';
+            buf[187] = 's';
+            return buf;
+        }
+    }.go;
+
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        var buf: [188]u8 = undefined;
+        const fd = try sys.openat(dfd, nameOf(&buf, i), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "not a state file\n");
+    }
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    prune(bufs.allocator(), dfd, "keep.ns");
+    try testing.expectEqual(@as(usize, 0), bufs.live);
+    _ = try fsx.statAt(dfd, "keep.ns", false);
+    i = 0;
+    while (i < n) : (i += 1) {
+        var buf: [188]u8 = undefined;
+        try testing.expectError(error.NotFound, fsx.statAt(dfd, nameOf(&buf, i), false));
+    }
+}

@@ -3411,3 +3411,23 @@ test "closure directory walks free their iterator buffers" {
     try std.testing.expectEqual(status_failed, verifyInstalledClosures(rc, null, false));
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 }
+
+test "auditStagedElfs refuses a damaged ELF file and frees its buffers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-audit-bad-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const stage = try std.fs.path.join(setup, &.{ root, "stage" });
+    const lib = try std.fs.path.join(setup, &.{ stage, "lib" });
+    try common.atomic.makedirs(lib);
+    var damaged = std.mem.zeroes([64]u8);
+    @memcpy(damaged[0..4], "\x7fELF");
+    const fd = try sys.openat(fsx.cwd, try std.fs.path.join(setup, &.{ lib, "bad.so" }), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, &damaged);
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    try std.testing.expectError(error.ElfCheckFailed, auditStagedElfs(bufs.allocator(), stage, "/old", "/new"));
+    try std.testing.expectEqual(@as(usize, 0), bufs.live);
+}
