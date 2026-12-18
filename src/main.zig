@@ -13731,9 +13731,9 @@ test "originPlan frees the scratch of a planned file" {
         }
         fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            // The recorded limit is a plant that reads the random tail
-            // back from the file. That read is equivalent to holding the file.
-            // a plant that reads PadDigest.key by name in the same test.
+            // Two plants pass this check and are recorded limits. One reads
+            // the random tail back from the file, which is equivalent to
+            // holding the file. The other reads PadDigest.key by name.
             if (self.file_len != 0 and PadDigest.hit(self.file_len, self.digest, memory)) self.saw_file = true;
             self.child.rawFree(memory, alignment, ret_addr);
             self.note(-@as(isize, @intCast(memory.len)));
