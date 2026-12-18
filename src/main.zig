@@ -8655,9 +8655,20 @@ const OriginFile = struct { path: []const u8, bytes: []const u8, dir_dev: u64, d
 /// walk leaves out what the relocation leaves out: a directory named
 /// `easybuild` and Python bytecode.
 fn originPlan(a: Allocator, root: []const u8, base: []const u8, link: []const u8, why: *[]const u8) ?[]const OriginFile {
+    return originPlanOn(a, std.heap.page_allocator, root, base, link, why);
+}
+
+/// Same walk as `originPlan`. `pages` backs the directory buffers and the
+/// scratch arena. The caller keeps one copy of each planned path and its bytes.
+fn originPlanOn(a: Allocator, pages: Allocator, root: []const u8, base: []const u8, link: []const u8, why: *[]const u8) ?[]const OriginFile {
     var out: std.ArrayList(OriginFile) = .empty;
+    // A path or directory buffer on the caller stays until that arena dies.
+    // The iterator is freed for real. Paths that are not kept die with scratch.
+    var scratch = std.heap.ArenaAllocator.init(pages);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
     var stack: std.ArrayList([]const u8) = .empty;
-    stack.append(a, root) catch oom();
+    stack.append(sa, root) catch oom();
     while (stack.pop()) |dir| {
         const dfd = fsx.openDir(fsx.cwd, dir, false) catch |e| {
             why.* = str(a, "cannot open {s} ({s})", .{ dir, sys.describe(e) });
@@ -8668,19 +8679,22 @@ fn originPlan(a: Allocator, root: []const u8, base: []const u8, link: []const u8
             why.* = str(a, "cannot read {s} ({s})", .{ dir, sys.describe(e) });
             return null;
         };
-        var it = fsx.DirIter.init(a, dfd) catch oom();
-        defer it.deinit(a);
+        var it = fsx.DirIter.init(pages, dfd) catch oom();
+        defer it.deinit(pages);
         while (it.next() catch null) |e| {
-            const abs = std.fs.path.join(a, &.{ dir, e.name }) catch oom();
+            const abs = std.fs.path.join(sa, &.{ dir, e.name }) catch oom();
             const st = fsx.statAt(dfd, e.name, false) catch continue;
             if (st.isDir()) {
-                if (!std.mem.eql(u8, e.name, "easybuild")) stack.append(a, abs) catch oom();
+                if (!std.mem.eql(u8, e.name, "easybuild")) stack.append(sa, abs) catch oom();
                 continue;
             }
             if (!st.isReg() or st.size < 4 or common.relocate.isPycachePath(e.name)) continue;
             const rf = fsx.openRegular(dfd, e.name, false) catch continue;
             defer sys.close(rf.fd);
-            const data = fsx.readAll(a, rf.fd, rebind_relocate.max_bytes) catch |err| {
+            var file_arena = std.heap.ArenaAllocator.init(pages);
+            defer file_arena.deinit();
+            const fa = file_arena.allocator();
+            const data = fsx.readAll(fa, rf.fd, rebind_relocate.max_bytes) catch |err| {
                 why.* = str(a, "cannot read {s} ({s})", .{ abs, @errorName(err) });
                 return null;
             };
@@ -8690,14 +8704,16 @@ fn originPlan(a: Allocator, root: []const u8, base: []const u8, link: []const u8
                 return null;
             }
             var file_why: []const u8 = "";
-            const bytes = rebind_origin.originRunPath(a, data, dir, base, link, &file_why) catch |err| switch (err) {
+            const planned = rebind_origin.originRunPath(fa, data, dir, base, link, &file_why) catch |err| switch (err) {
                 error.OutOfMemory => oom(),
                 error.Refused => {
                     why.* = str(a, "{s}: {s}", .{ abs, file_why });
                     return null;
                 },
             } orelse continue;
-            out.append(a, .{ .path = abs, .bytes = bytes, .dir_dev = dir_st.dev, .dir_ino = dir_st.ino }) catch oom();
+            const path = a.dupe(u8, abs) catch oom();
+            const bytes = a.dupe(u8, planned) catch oom();
+            out.append(a, .{ .path = path, .bytes = bytes, .dir_dev = dir_st.dev, .dir_ino = dir_st.ino }) catch oom();
         }
     }
     return out.items;
@@ -13333,4 +13349,465 @@ test "command directory walks free their iterator buffers" {
 
     removeEmptyDirs(c, try std.fs.path.join(setup, &.{ root, "empties" }), (try fsx.statAt(fsx.cwd, try std.fs.path.join(setup, &.{ root, "empties" }), false)).dev, 0);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
+}
+
+test "originPlan drops file bytes that do not name the base" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-origin-grow-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const n: usize = 8;
+    const file_len: usize = 256 * 1024;
+    var chunk: [64 * 1024]u8 = undefined;
+    @memset(&chunk, 'x');
+    for (0..n) |i| {
+        const path = try std.fmt.allocPrint(a, "{s}/blob-{d}", .{ root, i });
+        const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        defer sys.close(fd);
+        var wrote: usize = 0;
+        while (wrote < file_len) : (wrote += chunk.len) try sys.writeAll(fd, &chunk);
+    }
+    var why: []const u8 = "";
+    const origin = originPlan(a, root, "___no_such_base___", "link", &why) orelse {
+        std.debug.print("origin plan: {s}\n", .{why});
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqual(@as(usize, 0), origin.len);
+    const cap = arena.queryCapacity();
+    // The result holds no file contents.
+    // The bound is 256 KiB, far below eight files of 256 KiB.
+    const bound: usize = 256 * 1024;
+    if (cap >= bound) std.debug.print("origin plan kept {d} bytes\n", .{cap});
+    try std.testing.expect(cap < bound);
+}
+
+test "originPlan rewrites one run path and keeps those bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-origin-elf-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const elf_bytes = struct {
+        fn go() [512]u8 {
+            const dynstr = "\x00/home/alice/eessi/lib/libfoo.so\x00";
+            var buf = std.mem.zeroes([512]u8);
+            @memcpy(buf[0..4], "\x7fELF");
+            buf[4] = 2;
+            buf[5] = 1;
+            std.mem.writeInt(u16, buf[16..18], 3, .little);
+            std.mem.writeInt(u16, buf[18..20], 62, .little);
+            std.mem.writeInt(u64, buf[32..40], 64, .little);
+            std.mem.writeInt(u16, buf[54..56], 56, .little);
+            std.mem.writeInt(u16, buf[56..58], 2, .little);
+            std.mem.writeInt(u32, buf[64..68], 1, .little);
+            std.mem.writeInt(u64, buf[64 + 8 ..][0..8], 0, .little);
+            std.mem.writeInt(u64, buf[64 + 16 ..][0..8], 0, .little);
+            std.mem.writeInt(u64, buf[64 + 32 ..][0..8], buf.len, .little);
+            std.mem.writeInt(u32, buf[120..124], 2, .little);
+            std.mem.writeInt(u64, buf[120 + 8 ..][0..8], 176, .little);
+            std.mem.writeInt(u64, buf[120 + 32 ..][0..8], 64, .little);
+            std.mem.writeInt(u64, buf[176..184], 5, .little);
+            std.mem.writeInt(u64, buf[184..192], 256, .little);
+            std.mem.writeInt(u64, buf[192..200], 10, .little);
+            std.mem.writeInt(u64, buf[200..208], dynstr.len, .little);
+            std.mem.writeInt(u64, buf[208..216], 15, .little);
+            std.mem.writeInt(u64, buf[216..224], 1, .little);
+            @memcpy(buf[256 .. 256 + dynstr.len], dynstr);
+            return buf;
+        }
+    }.go();
+    const path = try std.fs.path.join(a, &.{ root, "lib.so" });
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, &elf_bytes);
+    const base = "/home/alice/eessi";
+    var why: []const u8 = "";
+    const origin = originPlan(a, root, base, root, &why) orelse {
+        std.debug.print("origin plan: {s}\n", .{why});
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqual(@as(usize, 1), origin.len);
+    try std.testing.expect(std.mem.endsWith(u8, origin[0].path, "/lib.so"));
+    try std.testing.expectEqual(elf_bytes.len, origin[0].bytes.len);
+    try std.testing.expect(std.mem.indexOf(u8, origin[0].bytes, "$ORIGIN") != null);
+    try std.testing.expect(std.mem.indexOf(u8, origin[0].bytes, base) == null);
+    var sum: usize = 0;
+    for (origin[0].bytes) |c| sum +%= c;
+    try std.testing.expect(sum != 0);
+}
+
+test "originPlan keeps a refusal after the file is released" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-origin-refuse-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const path = try std.fs.path.join(a, &.{ root, "outside.txt" });
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    const base = "/opt/base/val";
+    try sys.writeAll(fd, "not an elf /opt/base/val/lib\x00");
+    var why: []const u8 = "";
+    try std.testing.expect(originPlan(a, root, base, "/live/val", &why) == null);
+    var sum: usize = 0;
+    for (why) |c| sum +%= c;
+    try std.testing.expect(sum != 0);
+    try std.testing.expect(std.mem.indexOf(u8, why, "outside.txt") != null);
+    try std.testing.expect(std.mem.endsWith(u8, why, "it names the base directory and is not an ELF file this program reads"));
+}
+
+test "originPlan frees the scratch of a planned file" {
+    const elf_bytes = struct {
+        fn go() [512]u8 {
+            const dynstr = "\x00/home/alice/eessi/lib/libfoo.so\x00";
+            var buf = std.mem.zeroes([512]u8);
+            @memcpy(buf[0..4], "\x7fELF");
+            buf[4] = 2;
+            buf[5] = 1;
+            std.mem.writeInt(u16, buf[16..18], 3, .little);
+            std.mem.writeInt(u16, buf[18..20], 62, .little);
+            std.mem.writeInt(u64, buf[32..40], 64, .little);
+            std.mem.writeInt(u16, buf[54..56], 56, .little);
+            std.mem.writeInt(u16, buf[56..58], 2, .little);
+            std.mem.writeInt(u32, buf[64..68], 1, .little);
+            std.mem.writeInt(u64, buf[64 + 8 ..][0..8], 0, .little);
+            std.mem.writeInt(u64, buf[64 + 16 ..][0..8], 0, .little);
+            std.mem.writeInt(u64, buf[64 + 32 ..][0..8], buf.len, .little);
+            std.mem.writeInt(u32, buf[120..124], 2, .little);
+            std.mem.writeInt(u64, buf[120 + 8 ..][0..8], 176, .little);
+            std.mem.writeInt(u64, buf[120 + 32 ..][0..8], 64, .little);
+            std.mem.writeInt(u64, buf[176..184], 5, .little);
+            std.mem.writeInt(u64, buf[184..192], 256, .little);
+            std.mem.writeInt(u64, buf[192..200], 10, .little);
+            std.mem.writeInt(u64, buf[200..208], dynstr.len, .little);
+            std.mem.writeInt(u64, buf[208..216], 15, .little);
+            std.mem.writeInt(u64, buf[216..224], 1, .little);
+            @memcpy(buf[256 .. 256 + dynstr.len], dynstr);
+            return buf;
+        }
+    }.go();
+    const writeFile = struct {
+        fn go(path: []const u8, text: []const u8) !void {
+            if (std.fs.path.dirname(path)) |dir| try common.atomic.makedirs(dir);
+            const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+            defer sys.close(fd);
+            try sys.writeAll(fd, text);
+        }
+    }.go;
+    var setup_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup_arena.deinit();
+    const setup = setup_arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-origin-scratch-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const base = "/home/alice/eessi";
+    try writeFile(try std.fs.path.join(setup, &.{ root, "lib.so" }), &elf_bytes);
+    try writeFile(try std.fs.path.join(setup, &.{ root, "a", "lib.so" }), &elf_bytes);
+    try writeFile(try std.fs.path.join(setup, &.{ root, "b", "c", "lib.so" }), &elf_bytes);
+    const pad_len: usize = 256 * 1024;
+    // The rolling hash is only a prefilter. A window counts when its
+    // HMAC-SHA256 matches the digest Count stores. The multiplier, the
+    // mix word, the prefilter target and the key are wiped on every
+    // return, including a failed expect.
+    const PadDigest = struct {
+        var mul: u64 = 0;
+        var mix: u64 = 0;
+        var key: u64 = 0;
+        var gate: u64 = 0;
+        var check_ns: u64 = 0;
+        var check_len: usize = 0;
+        var matches: usize = 0;
+        fn arm(k: u64) void {
+            key = k;
+            mul = std.hash.Wyhash.hash(k, "dir-sweep-mul") | 1;
+            mix = std.hash.Wyhash.hash(k, "dir-sweep-mix");
+        }
+        fn wipe() void {
+            std.crypto.secureZero(u8, @volatileCast(std.mem.asBytes(&mul)));
+            std.crypto.secureZero(u8, @volatileCast(std.mem.asBytes(&mix)));
+            std.crypto.secureZero(u8, @volatileCast(std.mem.asBytes(&key)));
+            std.crypto.secureZero(u8, @volatileCast(std.mem.asBytes(&gate)));
+            mul = 0;
+            mix = 0;
+            key = 0;
+            gate = 0;
+        }
+        fn polyOf(body: []const u8) u64 {
+            var h: u64 = 0;
+            for (body) |byte| h = h *% mul +% byte;
+            return h ^ mix;
+        }
+        fn macOf(body: []const u8) [32]u8 {
+            var out: [32]u8 = undefined;
+            var key_bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &key_bytes, key, .little);
+            std.crypto.auth.hmac.sha2.HmacSha256.create(&out, body, &key_bytes);
+            std.crypto.secureZero(u8, &key_bytes);
+            return out;
+        }
+        fn confirm(window: []const u8, want: [32]u8) bool {
+            const got = macOf(window);
+            return std.crypto.timing_safe.eql([32]u8, got, want);
+        }
+        fn pow(factor: u64, exp: usize) u64 {
+            var result: u64 = 1;
+            var b = factor;
+            var e = exp;
+            while (e != 0) {
+                if (e & 1 == 1) result *%= b;
+                b *%= b;
+                e >>= 1;
+            }
+            return result;
+        }
+        fn now() i128 {
+            var ts: linux.timespec = undefined;
+            const rc = linux.clock_gettime(.MONOTONIC, &ts);
+            if (linux.errno(rc) != .SUCCESS) return 0;
+            return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+        }
+        fn hit(file_len: usize, want: [32]u8, memory: []const u8) bool {
+            if (file_len == 0 or memory.len <= file_len) return false;
+            const started = now();
+            const high = pow(mul, file_len - 1);
+            var h: u64 = 0;
+            for (memory[0..file_len]) |byte| h = h *% mul +% byte;
+            var matched = false;
+            if ((h ^ mix) == gate and confirm(memory[0..file_len], want)) matched = true;
+            var i: usize = file_len;
+            while (i < memory.len) : (i += 1) {
+                const leave = memory[i - file_len];
+                h = (h -% (leave *% high)) *% mul +% memory[i];
+                if ((h ^ mix) == gate and confirm(memory[i - file_len + 1 .. i + 1], want)) matched = true;
+            }
+            const dt = now() - started;
+            const elapsed: u64 = if (dt > 0) @intCast(dt) else 0;
+            if (matched) {
+                matches += 1;
+                check_len = memory.len;
+                check_ns = elapsed;
+            }
+            return matched;
+        }
+    };
+    defer PadDigest.wipe();
+    // The draw, both generators and the mask live in the noinline call
+    // below. That call wipes those locals and returns only the HMAC.
+    // The scrub is a second noinline function. It runs after the call,
+    // so its buffer reoccupies the frame the call just left. A scrub
+    // from inside the call sits below that frame. Both placements were
+    // tried. The buffer is an ordinary array. The saved frame pointer
+    // and the return address are not written.
+    // A 128 KiB paint of 0xA5 measured the seal call on Zig 0.17.1.
+    // Debug depths include 17125, 17136, 17143, 17144 and 17183.
+    // ReleaseSafe depths include 13224, 13240 and 13247.
+    // They also include 13263, 13264 and 13271.
+    // The size is measured, not derived.
+    // The reported figure is the paint depth.
+    // A 16 KiB buffer leaves the HMAC inner pad on the Debug stack.
+    // The deepest Debug depth in that set is 17183 bytes.
+    // 32 KiB leaves 15585 bytes past that depth.
+    // ReleaseSafe leaves the confirm HMAC outer pad on the stack.
+    // A second scrub runs after the plan returns.
+    // One runner measured that pad 67792 bytes down.
+    // No panel seat reproduced that depth.
+    // Other panel runners measured it much shallower.
+    // That scrub is a separate 128 KiB function.
+    // 131072 minus 67792 leaves 63280 bytes.
+    const StackScrub = struct {
+        noinline fn go() void {
+            var buf: [32 * 1024]u8 = undefined;
+            std.crypto.secureZero(u8, &buf);
+        }
+    };
+    const PlanScrub = struct {
+        noinline fn go() void {
+            var buf: [128 * 1024]u8 = undefined;
+            std.crypto.secureZero(u8, &buf);
+        }
+    };
+    const Seal = struct {
+        noinline fn go(elf: []const u8, path: []const u8) ![32]u8 {
+            // Page allocator, not the setup arena, so the free unmaps the tail.
+            const padded = try std.heap.page_allocator.alloc(u8, pad_len);
+            defer {
+                std.crypto.secureZero(u8, @volatileCast(padded));
+                std.heap.page_allocator.free(padded);
+            }
+            @memcpy(padded[0..elf.len], elf);
+            // Fixed-seed fill, then a mask drawn from getrandom.
+            // The tail is not a function of constants in the test.
+            var tail_prng = std.Random.DefaultPrng.init(0xD1A5EE12);
+            tail_prng.random().bytes(padded[elf.len..]);
+            var draw: [16]u8 = undefined;
+            var filled: usize = 0;
+            while (filled < draw.len) {
+                const nrand = linux.getrandom(draw[filled..].ptr, draw.len - filled, 0);
+                if (linux.errno(nrand) == .INTR) continue;
+                if (linux.errno(nrand) != .SUCCESS or nrand == 0) {
+                    std.crypto.secureZero(u8, &draw);
+                    std.crypto.secureZero(u8, @volatileCast(std.mem.asBytes(&tail_prng)));
+                    std.debug.print("tail mask getrandom failed\n", .{});
+                    return error.TestUnexpectedResult;
+                }
+                filled += nrand;
+            }
+            var mask_seed = std.mem.readInt(u64, draw[0..8], .little);
+            var hash_key = std.mem.readInt(u64, draw[8..16], .little);
+            var mix_prng = std.Random.DefaultPrng.init(mask_seed);
+            var mask: [8]u8 = undefined;
+            var off: usize = elf.len;
+            while (off < padded.len) {
+                const n = @min(mask.len, padded.len - off);
+                mix_prng.random().bytes(mask[0..n]);
+                for (padded[off..][0..n], mask[0..n]) |*byte, m| byte.* ^= m;
+                off += n;
+            }
+            PadDigest.arm(hash_key);
+            errdefer PadDigest.wipe();
+            PadDigest.gate = PadDigest.polyOf(padded);
+            const mac = PadDigest.macOf(padded);
+            std.crypto.secureZero(u8, &draw);
+            std.crypto.secureZero(u8, @volatileCast(std.mem.asBytes(&mask_seed)));
+            std.crypto.secureZero(u8, @volatileCast(std.mem.asBytes(&hash_key)));
+            std.crypto.secureZero(u8, @volatileCast(std.mem.asBytes(&tail_prng)));
+            std.crypto.secureZero(u8, @volatileCast(std.mem.asBytes(&mix_prng)));
+            std.crypto.secureZero(u8, &mask);
+            try writeFile(path, padded);
+            return mac;
+        }
+    };
+    const big_path = try std.fs.path.join(setup, &.{ root, "big", "lib.so" });
+    const body_mac = try Seal.go(&elf_bytes, big_path);
+    StackScrub.go();
+    var miss: [4096]u8 = undefined;
+    @memset(&miss, 'x');
+    try writeFile(try std.fs.path.join(setup, &.{ root, "miss.dat" }), &miss);
+    try writeFile(try std.fs.path.join(setup, &.{ root, "tiny" }), "ab");
+    try writeFile(try std.fs.path.join(setup, &.{ root, "easybuild", "hidden.so" }), &elf_bytes);
+    // Unkept names longer than the slack. A path joined onto the caller
+    // then sits past the byte bound. The bodies do not name the base.
+    var unkept_name: [200]u8 = undefined;
+    @memset(&unkept_name, 'n');
+    for (0..24) |i| {
+        unkept_name[198] = 'a' + @as(u8, @intCast(i / 16));
+        unkept_name[199] = 'a' + @as(u8, @intCast(i % 16));
+        try writeFile(try std.fs.path.join(setup, &.{ root, &unkept_name }), "xxxx");
+    }
+
+    // Counts bytes the plan asks for. Arena node size depends on directory
+    // order, so the byte bound is what the caller keeps, not queryCapacity.
+    const Count = struct {
+        child: Allocator,
+        live: usize = 0,
+        peak: usize = 0,
+        file_len: usize = 0,
+        digest: [32]u8 = std.mem.zeroes([32]u8),
+        saw_file: bool = false,
+        fn note(self: *@This(), delta: isize) void {
+            if (delta >= 0) self.live += @intCast(delta) else self.live -= @intCast(-delta);
+            self.peak = @max(self.peak, self.live);
+        }
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawAlloc(n, alignment, ret_addr) orelse return null;
+            self.note(@intCast(n));
+            return p;
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            if (new_len >= memory.len) self.note(@intCast(new_len - memory.len)) else self.note(-@as(isize, @intCast(memory.len - new_len)));
+            return true;
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            if (new_len >= memory.len) self.note(@intCast(new_len - memory.len)) else self.note(-@as(isize, @intCast(memory.len - new_len)));
+            return p;
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            // Two plants pass this check and are recorded limits. One reads
+            // the random tail back from the file, which is equivalent to
+            // holding the file. The other reads PadDigest.key by name.
+            if (self.file_len != 0 and PadDigest.hit(self.file_len, self.digest, memory)) self.saw_file = true;
+            self.child.rawFree(memory, alignment, ret_addr);
+            self.note(-@as(isize, @intCast(memory.len)));
+        }
+    };
+    comptime {
+        if (@offsetOf(Count, "file_len") != 32) @compileError("file_len moved");
+        if (@offsetOf(Count, "digest") != 40) @compileError("digest moved");
+    }
+    var backing = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer backing.deinit();
+    var count = Count{ .child = backing.allocator() };
+    const a = count.allocator();
+    var page_count = Count{ .child = std.testing.allocator, .file_len = pad_len, .digest = body_mac };
+    var why: []const u8 = "";
+    const origin = originPlanOn(a, page_count.allocator(), root, base, root, &why) orelse {
+        std.debug.print("origin plan: {s}\n", .{why});
+        return error.TestUnexpectedResult;
+    };
+    PlanScrub.go();
+    if (page_count.live != 0) std.debug.print("origin plan pages kept {d}\n", .{page_count.live});
+    try std.testing.expectEqual(@as(usize, 0), page_count.live);
+    if (page_count.peak < pad_len) std.debug.print("origin plan pages peak {d}\n", .{page_count.peak});
+    try std.testing.expect(page_count.peak >= pad_len);
+    if (!page_count.saw_file) std.debug.print("origin plan pages did not free the file bytes\n", .{});
+    try std.testing.expect(page_count.saw_file);
+    var digest_hex: [64]u8 = undefined;
+    const digest_digits = "0123456789abcdef";
+    for (body_mac, 0..) |byte, i| {
+        digest_hex[i * 2] = digest_digits[byte >> 4];
+        digest_hex[i * 2 + 1] = digest_digits[byte & 0xf];
+    }
+    std.debug.print("origin plan tail digest {s}\n", .{&digest_hex});
+    std.debug.print("origin plan file check {d} bytes in {d} us matches {d}\n", .{ PadDigest.check_len, PadDigest.check_ns / 1000, PadDigest.matches });
+    try std.testing.expectEqual(@as(usize, 4), origin.len);
+    var planned: usize = 0;
+    var paths: usize = 0;
+    for (origin) |file| {
+        try std.testing.expect(std.mem.indexOf(u8, file.bytes, "$ORIGIN") != null);
+        try std.testing.expect(std.mem.indexOf(u8, file.bytes, base) == null);
+        try std.testing.expect(std.mem.startsWith(u8, file.path, root));
+        planned += file.bytes.len;
+        paths += file.path.len;
+    }
+    try std.testing.expectEqual(pad_len + 3 * elf_bytes.len, planned);
+    // One copy of the planned bytes and their paths, plus the result list.
+    // The list fits in 4 KiB. A second copy of the padded file does not.
+    const bound = planned + paths + 4096;
+    if (count.live < planned + paths or count.live >= bound) std.debug.print("origin plan kept {d} bytes\n", .{count.live});
+    try std.testing.expect(count.live >= planned + paths);
+    try std.testing.expect(count.live < bound);
+    // `live` subtracts on free, even when the arena keeps the block.
+    // Measured caller capacity is 399978.
+    // The bound in the expect is 527360, two copies of 263680 planned bytes.
+    const cap = backing.queryCapacity();
+    if (cap >= planned * 2) std.debug.print("origin plan capacity {d}\n", .{cap});
+    try std.testing.expect(cap < planned * 2);
+    // The public entry uses the page allocator for those buffers.
+    // Passing the caller there leaves the same kind of node.
+    var public_backing = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer public_backing.deinit();
+    var public_count = Count{ .child = public_backing.allocator() };
+    var public_why: []const u8 = "";
+    const via = originPlan(public_count.allocator(), root, base, root, &public_why) orelse {
+        std.debug.print("origin plan: {s}\n", .{public_why});
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqual(@as(usize, 4), via.len);
+    if (public_count.live >= bound) std.debug.print("origin plan public kept {d} bytes\n", .{public_count.live});
+    try std.testing.expect(public_count.live < bound);
+    const public_cap = public_backing.queryCapacity();
+    if (public_cap >= planned * 2) std.debug.print("origin plan public capacity {d}\n", .{public_cap});
+    try std.testing.expect(public_cap < planned * 2);
+    std.debug.print("origin plan account peak {d} live {d} held {d} caller {d} public_live {d} public_cap {d} planned {d} paths {d}\n", .{
+        page_count.peak, page_count.live, count.live, cap, public_count.live, public_cap, planned, paths,
+    });
 }
