@@ -1295,6 +1295,80 @@ test "the audit walk frees its iterator buffers" {
     var errors: std.ArrayList(Problem) = .empty;
     walk(a, root, &files, &errors, 0);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
+    // The dent buffer is borrowed, so the caller holds no iterator buffer.
+    try std.testing.expectEqual(@as(usize, 0), bufs.peak);
     try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    for (files.items) |f| try std.testing.expect(std.mem.startsWith(u8, f, root));
     try std.testing.expectEqual(@as(usize, 0), errors.items.len);
+}
+
+const Count = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn note(self: *@This(), delta: isize) void {
+        if (delta >= 0) self.live += @intCast(delta) else self.live -= @intCast(-delta);
+        self.peak = @max(self.peak, self.live);
+    }
+
+    fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(n, alignment, ret_addr) orelse return null;
+        self.note(@intCast(n));
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        if (new_len >= memory.len) self.note(@intCast(new_len - memory.len)) else self.note(-@as(isize, @intCast(memory.len - new_len)));
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        if (new_len >= memory.len) self.note(@intCast(new_len - memory.len)) else self.note(-@as(isize, @intCast(memory.len - new_len)));
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.note(-@as(isize, @intCast(memory.len)));
+    }
+};
+
+test "the audit walk reclaims its buffer on an arena" {
+    var setup_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup_arena.deinit();
+    const setup = setup_arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-isa-arena-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    for (0..8) |i| {
+        const dir = try std.fmt.allocPrint(setup, "{s}/d{d}", .{ root, i });
+        try common.atomic.makedirs(dir);
+        const path = try std.fmt.allocPrint(setup, "{s}/f.txt", .{dir});
+        const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "x");
+    }
+    var count = Count{ .child = std.heap.page_allocator };
+    var arena = std.heap.ArenaAllocator.init(count.allocator());
+    defer arena.deinit();
+    var files: std.ArrayList([]const u8) = .empty;
+    var errors: std.ArrayList(Problem) = .empty;
+    walk(arena.allocator(), root, &files, &errors, 0);
+    try std.testing.expectEqual(@as(usize, 8), files.items.len);
+    for (files.items) |f| try std.testing.expect(std.mem.startsWith(u8, f, root));
+    try std.testing.expectEqual(@as(usize, 0), errors.items.len);
+    // The retained node stays under the bound.
+    const bound: usize = 200_000;
+    if (count.live >= bound) std.debug.print("audit walk kept {d} bytes\n", .{count.live});
+    try std.testing.expect(count.live < bound);
 }

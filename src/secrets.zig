@@ -1194,3 +1194,145 @@ test "log redaction frees its iterator buffers" {
     defer sys.close(opened.fd);
     try testing.expect(std.mem.indexOf(u8, try fsx.readAll(setup, opened.fd, 4096), "s3cret-value") == null);
 }
+
+test "redactTree frees its directory buffers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-redact-bufs-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+    const writeFile = struct {
+        fn go(path: []const u8, text: []const u8) !void {
+            if (std.fs.path.dirname(path)) |dir| try common.atomic.makedirs(dir);
+            const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+            defer sys.close(fd);
+            try sys.writeAll(fd, text);
+        }
+    }.go;
+    const logs = try std.fs.path.join(setup, &.{ root, "logs" });
+    const secret = try std.fs.path.join(setup, &.{ logs, "a", "b", "secret.log" });
+    const plain = try std.fs.path.join(setup, &.{ logs, "a", "c", "plain.log" });
+    const other = try std.fs.path.join(setup, &.{ logs, "d", "e", "other.log" });
+    try writeFile(secret, "token s3cret-value\n");
+    try writeFile(plain, "nothing\n");
+    try writeFile(other, "also s3cret-value\n");
+
+    // The directory buffer is unmapped when it is freed.
+    // A free before the read then faults.
+    const Split = struct {
+        arena: Allocator,
+        buf_len: usize,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            } };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const child = if (len == self.buf_len) std.heap.page_allocator else self.arena;
+            return child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const child = if (memory.len == self.buf_len) std.heap.page_allocator else self.arena;
+            return child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const child = if (memory.len == self.buf_len) std.heap.page_allocator else self.arena;
+            return child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const child = if (memory.len == self.buf_len) std.heap.page_allocator else self.arena;
+            child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    var split: Split = .{ .arena = setup, .buf_len = 64 * 1024 };
+    var bufs = try closure_plan.IterBufs.init(split.allocator());
+    try testing.expectEqual(@as(usize, 64 * 1024), bufs.len);
+
+    const values = [_]Resolved{.{ .name = "TOKEN", .value = "s3cret-value" }};
+    var report: RedactReport = .{};
+    try redactTree(bufs.allocator(), logs, 0, &values, .all, .{ .path = "", .envp = no_env }, &report);
+    try testing.expectEqual(@as(usize, 2), report.files);
+    try testing.expectEqual(@as(usize, 0), bufs.live);
+    const secret_fd = try fsx.openRegular(fsx.cwd, secret, false);
+    defer sys.close(secret_fd.fd);
+    const secret_text = try fsx.readAll(setup, secret_fd.fd, 4096);
+    try testing.expect(std.mem.indexOf(u8, secret_text, "s3cret-value") == null);
+    try testing.expect(std.mem.indexOf(u8, secret_text, "<secret TOKEN removed by eb-local>") != null);
+    const plain_fd = try fsx.openRegular(fsx.cwd, plain, false);
+    defer sys.close(plain_fd.fd);
+    try testing.expectEqualStrings("nothing\n", try fsx.readAll(setup, plain_fd.fd, 4096));
+    const other_fd = try fsx.openRegular(fsx.cwd, other, false);
+    defer sys.close(other_fd.fd);
+    const other_text = try fsx.readAll(setup, other_fd.fd, 4096);
+    try testing.expect(std.mem.indexOf(u8, other_text, "s3cret-value") == null);
+
+    const Gate = struct {
+        child: Allocator,
+        bufs: *closure_plan.IterBufs,
+        err_after_iter: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            } };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.child.rawAlloc(len, alignment, ret_addr) orelse {
+                if (self.bufs.live > 0) self.err_after_iter = true;
+                return null;
+            };
+            return p;
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    // Fail one allocation at each index.
+    // An error after the iterator exists leaves zero live buffers.
+    var saw_error_after_iter = false;
+    var index: usize = 0;
+    while (index < 10000) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(bufs.allocator(), .{ .fail_index = index });
+        var gate: Gate = .{ .child = failing.allocator(), .bufs = &bufs };
+        var swept: RedactReport = .{};
+        if (redactTree(gate.allocator(), logs, 0, &values, .all, .{ .path = "", .envp = no_env }, &swept)) |_| {
+            try testing.expectEqual(@as(usize, 0), bufs.live);
+            if (!failing.has_induced_failure) break;
+        } else |err| {
+            try testing.expectEqual(@as(usize, 0), bufs.live);
+            try testing.expectEqual(error.OutOfMemory, err);
+            if (gate.err_after_iter) saw_error_after_iter = true;
+        }
+    } else return error.TestUnexpectedResult;
+    try testing.expect(saw_error_after_iter);
+}
