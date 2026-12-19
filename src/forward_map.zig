@@ -59,8 +59,16 @@ pub const Table = struct {
     }
 };
 
-/// `path` is `dir` or lies below it.
+/// True when `path` has a `.` or `..` component.
+fn hasDotComponent(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return true;
+    return false;
+}
+
+/// True when `path` is `dir` or a path below it, and neither has `.` or `..`.
 pub fn covers(dir: []const u8, path: []const u8) bool {
+    if (hasDotComponent(path) or hasDotComponent(dir)) return false;
     if (path.len < dir.len) return false;
     if (!std.mem.eql(u8, path[0..dir.len], dir)) return false;
     return path.len == dir.len or path[dir.len] == '/';
@@ -71,6 +79,7 @@ pub fn covers(dir: []const u8, path: []const u8) bool {
 pub fn usable(path: []const u8) bool {
     if (path.len < 2 or path.len >= max_path) return false;
     if (path[0] != '/' or path[path.len - 1] == '/') return false;
+    if (hasDotComponent(path)) return false;
     for (path) |ch| if (ch == '\t' or ch == '\n' or ch == '\r' or ch == 0) return false;
     return true;
 }

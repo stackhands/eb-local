@@ -98,12 +98,23 @@ fn envpOf(a: std.mem.Allocator, map: *const std.process.Environ.Map) !common.pro
     return @ptrCast(slice.ptr);
 }
 
+/// Deepest path this process may create under `path`. Only `NotFound` counts
+/// as absence. A symlink, `EIO`, `ESTALE`, or `EACCES` returns null so cleanup
+/// does not delete a live ancestor.
 fn firstMissingAncestor(path: []const u8) ?[]const u8 {
     var missing: ?[]const u8 = null;
     var probe = path;
-    while (probe.len > 1 and !isDir(probe)) {
-        missing = probe;
-        probe = std.fs.path.dirname(probe) orelse break;
+    while (probe.len > 1) {
+        if (fsx.statAt(fsx.cwd, probe, false)) |st| {
+            if (st.isLink() or !st.isDir()) return null;
+            break;
+        } else |err| switch (err) {
+            error.NotFound => {
+                missing = probe;
+                probe = std.fs.path.dirname(probe) orelse break;
+            },
+            else => return null,
+        }
     }
     return missing;
 }
@@ -424,8 +435,8 @@ fn isDirEntry(dir: sys.fd_t, entry_name: []const u8, raw_type: u8) bool {
 }
 
 fn isDir(path: []const u8) bool {
-    const st = fsx.statAtFlags(fsx.cwd, path, linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch return false;
-    return st.isDir();
+    const st = fsx.statAt(fsx.cwd, path, false) catch return false;
+    return st.isDir() and !st.isLink();
 }
 
 const storage = @import("storage.zig");
@@ -491,12 +502,21 @@ fn reRaiseWriterSignal(g: *WriterCancelGuard, sig: linux.SIG) u8 {
     return 128 +| @as(u8, @intCast(@min(@backingInt(sig), 127)));
 }
 
-fn existingAncestor(path: []const u8) []const u8 {
+fn existingAncestor(path: []const u8) error{LockFailed}![]const u8 {
     var probe = path;
-    while (probe.len > 1 and !isDir(probe)) {
+    while (probe.len > 1) {
+        if (fsx.statAt(fsx.cwd, probe, false)) |st| {
+            if (st.isDir() and !st.isLink()) return probe;
+        } else |err| switch (err) {
+            error.NotFound => {},
+            else => return error.LockFailed,
+        }
         probe = std.fs.path.dirname(probe) orelse break;
     }
-    return if (probe.len == 0) "/" else probe;
+    if (probe.len == 0) return "/";
+    const st = fsx.statAt(fsx.cwd, probe, false) catch return error.LockFailed;
+    if (!st.isDir() or st.isLink()) return error.LockFailed;
+    return probe;
 }
 
 const DirHold = struct {
@@ -571,11 +591,11 @@ const DirHold = struct {
     }
 
     fn lockExistingDir(self: *DirHold, path: []const u8, timeout_ms: u32) error{ Canceled, TimedOut, LockFailed }!void {
-        if (self.len >= self.fds.len) return;
+        if (self.len >= self.fds.len) return error.LockFailed;
         var tries: usize = 0;
         while (tries < 8) : (tries += 1) {
             if (writer_lock_cancel.load(.seq_cst)) return error.Canceled;
-            const dir_path = existingAncestor(path);
+            const dir_path = try existingAncestor(path);
             const raw_fd = fsx.openDir(fsx.cwd, dir_path, true) catch |err| {
                 if (err == error.NotFound) continue;
                 fail("cannot open {s}: {s}", .{ dir_path, sys.describe(err) });
@@ -607,7 +627,7 @@ const DirHold = struct {
                 },
                 else => |se| {
                     sys.close(fd);
-                    if (storage.flockUnsupported(se)) return;
+                    if (storage.flockUnsupported(se)) return error.LockFailed;
                     fail("cannot lock {s}: {s}", .{ dir_path, sys.describe(se) });
                     return error.LockFailed;
                 },
@@ -634,11 +654,12 @@ const DirHold = struct {
             self.len += 1;
             return;
         }
+        return error.LockFailed;
     }
 
     fn lockPairOrdered(self: *DirHold, first_path: []const u8, second_path: []const u8, timeout_ms: u32) error{ Canceled, TimedOut, LockFailed }!void {
-        const a_dir = existingAncestor(first_path);
-        const b_dir = existingAncestor(second_path);
+        const a_dir = try existingAncestor(first_path);
+        const b_dir = try existingAncestor(second_path);
         const st_a = fsx.statAt(fsx.cwd, a_dir, true) catch null;
         const st_b = fsx.statAt(fsx.cwd, b_dir, true) catch null;
         if (st_a != null and st_b != null) {
@@ -911,6 +932,51 @@ pub fn runUpdate(io: std.Io, a: std.mem.Allocator, update_cmd: []const u8, targe
     return 0;
 }
 
+fn ensureRealDir(path: []const u8) error{LockFailed}!void {
+    if (path.len < 2 or path[0] != '/') return error.LockFailed;
+    var fd = fsx.openDir(fsx.cwd, "/", false) catch return error.LockFailed;
+    var start: usize = 1;
+    while (start <= path.len) {
+        while (start < path.len and path[start] == '/') start += 1;
+        if (start >= path.len) break;
+        var end = start;
+        while (end < path.len and path[end] != '/') end += 1;
+        const part = path[start..end];
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
+            sys.close(fd);
+            return error.LockFailed;
+        }
+        if (fsx.openDir(fd, part, false)) |next| {
+            sys.close(fd);
+            fd = next;
+        } else |err| switch (err) {
+            error.NotFound => {
+                var zbuf: [sys.path_max:0]u8 = undefined;
+                const zpart = sys.z(&zbuf, part) catch {
+                    sys.close(fd);
+                    return error.LockFailed;
+                };
+                if (linux.errno(linux.mkdirat(fd, zpart.ptr, 0o755)) != .SUCCESS) {
+                    sys.close(fd);
+                    return error.LockFailed;
+                }
+                const next = fsx.openDir(fd, part, false) catch {
+                    sys.close(fd);
+                    return error.LockFailed;
+                };
+                sys.close(fd);
+                fd = next;
+            },
+            else => {
+                sys.close(fd);
+                return error.LockFailed;
+            },
+        }
+        start = end + 1;
+    }
+    sys.close(fd);
+}
+
 fn runPrefix(io: std.Io, a: std.mem.Allocator, opts: Options) u8 {
     if (opts.spider.len != 0) {
         fail("--spider applies only with --modulepath, --cache-dir and --timestamp", .{});
@@ -972,6 +1038,11 @@ fn runPrefix(io: std.Io, a: std.mem.Allocator, opts: Options) u8 {
         var target_hold: DirHold = .{};
         defer target_hold.releaseAfterError();
         var cancel_guard = WriterCancelGuard.hold();
+        ensureRealDir(t.cache_dir) catch {
+            cancel_guard.release();
+            fail("cannot create {s} without following a symbolic link", .{t.cache_dir});
+            return 1;
+        };
         target_hold.lockExistingDir(t.cache_dir, storage.default_lock_timeout_ms) catch |err| switch (err) {
             error.Canceled => return reRaiseWriterSignal(&cancel_guard, cancel_guard.received() orelse .TERM),
             error.TimedOut, error.LockFailed => {
@@ -1004,13 +1075,12 @@ fn validMarker(marker: []const u8) bool {
 }
 
 /// Lmod prints a modulerc alias as `name(@target)` with no spaces.
-fn terseAliasName(token: []const u8) ?[]const u8 {
+fn terseAliasTarget(token: []const u8) ?[]const u8 {
     const at = std.mem.indexOf(u8, token, "(@") orelse return null;
     if (at == 0 or token[token.len - 1] != ')') return null;
-    const alias = token[0..at];
     const target = token[at + 2 .. token.len - 1];
-    if (!config.validModule(alias) or !config.validModule(target)) return null;
-    return alias;
+    if (!config.validModule(token[0..at]) or !config.validModule(target)) return null;
+    return target;
 }
 
 /// Module names from `module --terse avail`, sorted and deduplicated.
@@ -1025,19 +1095,30 @@ fn normalizeInventory(a: std.mem.Allocator, text: []const u8) InventoryError![]c
         if (line.len > 1 and line[line.len - 1] == '/' and config.validModule(line[0 .. line.len - 1])) continue;
         var fields = std.mem.tokenizeAny(u8, line, " \t");
         const token = fields.next() orelse continue;
-        const name = terseAliasName(token) orelse token;
+        const alias_target = terseAliasTarget(token);
+        const name = if (alias_target) |_| token[0 .. std.mem.indexOf(u8, token, "(@") orelse token.len] else token;
         if (!config.validModule(name)) return error.InvalidInventory;
-        var saw_alias = false;
+        var saw_alias = alias_target != null;
+        var arrow: ?[]const u8 = alias_target;
+        var is_default = false;
         while (fields.next()) |marker| {
             if (!saw_alias and std.mem.eql(u8, marker, "->")) {
                 const target = fields.next() orelse return error.InvalidInventory;
                 if (!config.validModule(target)) return error.InvalidInventory;
                 saw_alias = true;
+                arrow = target;
                 continue;
             }
             if (!validMarker(marker)) return error.InvalidInventory;
+            if (std.mem.indexOfScalar(u8, marker, 'D') != null) is_default = true;
         }
-        try names.append(a, try a.dupe(u8, name));
+        const record = if (arrow) |target|
+            try std.fmt.allocPrint(a, "{s}{s}->{s}", .{ name, if (is_default) "(D)" else "", target })
+        else if (is_default)
+            try std.fmt.allocPrint(a, "{s}(D)", .{name})
+        else
+            try a.dupe(u8, name);
+        try names.append(a, record);
     }
     std.mem.sort([]const u8, names.items, {}, inventoryLess);
     var write: usize = 0;
@@ -1377,15 +1458,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
             return 1;
         },
     };
-    var first_missing: ?[]const u8 = null;
-    {
-        var probe: []const u8 = opts.cache_dir;
-        while (probe.len > 1) {
-            if (fsx.statAt(fsx.cwd, probe, false)) |_| break else |_| {}
-            first_missing = probe;
-            probe = std.fs.path.dirname(probe) orelse break;
-        }
-    }
+    const first_missing = firstMissingAncestor(opts.cache_dir);
     common.atomic.makedirs(opts.cache_dir) catch |err| {
         fail("cannot create {s}: {s}", .{ opts.cache_dir, @errorName(err) });
         if (first_missing) |dir| fsx.deleteTree(a, fsx.cwd, dir) catch {};
@@ -1836,8 +1909,8 @@ test "normalizeInventory skips directory headers and accepts loaded and alias li
     );
     try std.testing.expectEqual(@as(usize, 4), items.len);
     try std.testing.expectEqualStrings("GSL/2.7", items[0]);
-    try std.testing.expectEqualStrings("GSL/2.8", items[1]);
-    try std.testing.expectEqualStrings("GSL/default", items[2]);
+    try std.testing.expectEqualStrings("GSL/2.8(D)", items[1]);
+    try std.testing.expectEqualStrings("GSL/default->GSL/2.8", items[2]);
     try std.testing.expectEqualStrings("pigz/2.8", items[3]);
     try std.testing.expectError(error.InvalidInventory, normalizeInventory(a, "Lmod has detected the following error:\n"));
     try std.testing.expectError(error.InvalidInventory, normalizeInventory(a, "GSL/default ->\n"));
@@ -1853,8 +1926,8 @@ test "normalizeInventory accepts Lmod terse modulerc alias lines" {
     );
     try std.testing.expectEqual(@as(usize, 3), items.len);
     try std.testing.expectEqualStrings("GSL/2.8", items[0]);
-    try std.testing.expectEqualStrings("GSL/default", items[1]);
-    try std.testing.expectEqualStrings("a13", items[2]);
+    try std.testing.expectEqualStrings("GSL/default->GSL/2.8", items[1]);
+    try std.testing.expectEqualStrings("a13->a/13.2.345", items[2]);
     try std.testing.expectError(error.InvalidInventory, normalizeInventory(a, "GSL/default(@\n"));
     try std.testing.expectError(error.InvalidInventory, normalizeInventory(a, "(@GSL/2.8)\n"));
 }

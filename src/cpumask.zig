@@ -76,6 +76,18 @@ pub const Resolved = union(enum) {
     refused: []const u8,
 };
 
+/// True when every `/`-separated piece is a directory name. Empty, `.` and
+/// `..` walk out of the EESSI prefix once the string is joined and opened.
+fn subdirComponentsOk(subdir: []const u8) bool {
+    var it = std.mem.splitScalar(u8, subdir, '/');
+    var any = false;
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        any = true;
+    }
+    return any;
+}
+
 /// The subdirectory `text` names: a full subdirectory, or a short name that
 /// one known subdirectory ends in.
 pub fn resolveTarget(a: Allocator, text: []const u8) Resolved {
@@ -83,6 +95,7 @@ pub fn resolveTarget(a: Allocator, text: []const u8) Resolved {
     if (t.len == 0) return .{ .refused = "--cpu-target needs a CPU target such as x86_64/amd/zen4 or zen4" };
     for (t) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '/' or ch == '_' or ch == '-' or ch == '.'))
         return .{ .refused = "a CPU target holds letters, digits, '/', '_', '-' and '.' only" };
+    if (!subdirComponentsOk(t)) return .{ .refused = "a CPU target cannot contain an empty, '.' or '..' component" };
     for (known_subdirs) |k| if (std.mem.eql(u8, k, t)) return .{ .subdir = k };
     if (std.mem.indexOfScalar(u8, t, '/') != null) {
         if (std.mem.startsWith(u8, t, "x86_64/") or std.mem.startsWith(u8, t, "aarch64/"))
@@ -149,7 +162,12 @@ pub fn parseProfiles(a: Allocator, text: []const u8) []Profile {
                 p.rules = rules.toOwnedSlice(a) catch @panic("out of memory");
                 out.append(a, p.*) catch @panic("out of memory");
             }
-            cur = .{ .subdir = line[1 .. line.len - 1], .arch = .x86_64 };
+            const name = line[1 .. line.len - 1];
+            if (!subdirComponentsOk(name)) {
+                cur = null;
+                continue;
+            }
+            cur = .{ .subdir = name, .arch = .x86_64 };
             continue;
         }
         const p = &(cur orelse continue);
@@ -452,11 +470,21 @@ pub fn preflight(a: Allocator, p: Profile, route: Route, obs: Observed) []const 
     const want_gcc = if (p.arch == .x86_64) p.gcc_march else p.gcc_cpu;
     const gcc_what = if (p.arch == .x86_64) "-march" else "-mcpu";
     if (obs.gcc) |gcc_full| {
-        // aarch64 GCC appends the extensions it enables: neoverse-n1+crc+crypto.
-        const g = if (p.arch == .aarch64) gcc_full[0 .. std.mem.indexOfScalar(u8, gcc_full, '+') orelse gcc_full.len] else gcc_full;
-        if (std.mem.eql(u8, g, want_gcc)) {
+        if (p.arch == .aarch64) {
+            var parts = std.mem.splitScalar(u8, gcc_full, '+');
+            const base = parts.next() orelse gcc_full;
+            var disabled = false;
+            while (parts.next()) |ext| if (std.mem.startsWith(u8, ext, "no")) {
+                disabled = true;
+            };
+            if (std.mem.eql(u8, base, want_gcc) and !disabled) {
+                add(&out, a, true, "gcc {s}=native is {s}", .{ gcc_what, want_gcc });
+            } else if (!std.mem.eql(u8, base, want_gcc)) {
+                add(&out, a, false, "gcc {s}=native is '{s}', not {s}", .{ gcc_what, base, want_gcc });
+            } else add(&out, a, false, "gcc {s}=native is '{s}', not {s}", .{ gcc_what, gcc_full, want_gcc });
+        } else if (std.mem.eql(u8, gcc_full, want_gcc)) {
             add(&out, a, true, "gcc {s}=native is {s}", .{ gcc_what, want_gcc });
-        } else add(&out, a, false, "gcc {s}=native is '{s}', not {s}", .{ gcc_what, g, want_gcc });
+        } else add(&out, a, false, "gcc {s}=native is '{s}', not {s}", .{ gcc_what, gcc_full, want_gcc });
     } else add(&out, a, false, "gcc gave no {s}=native value", .{gcc_what});
     if (p.arch == .x86_64) {
         if (obs.vendor) |v| {
@@ -495,12 +523,12 @@ pub fn cpuinfoField(text: []const u8, key: []const u8) ?[]const u8 {
 }
 
 /// Whether the kernel lets this process turn on CPUID faulting.
+/// `ARCH_GET_CPUID` reads the feature. Writing `ARCH_SET_CPUID` would clear
+/// an inherited mask and can leave faulting on if the restore fails.
 pub fn faultingAvailable() bool {
     if (builtin.cpu.arch != .x86_64) return false;
-    const set_cpuid = 0x1012;
-    if (linux.errno(linux.syscall2(.arch_prctl, set_cpuid, 0)) != .SUCCESS) return false;
-    _ = linux.syscall2(.arch_prctl, set_cpuid, 1);
-    return true;
+    const arch_get_cpuid: usize = 0x1011;
+    return linux.errno(linux.syscall2(.arch_prctl, arch_get_cpuid, 0)) == .SUCCESS;
 }
 
 /// Whether /dev/kvm can be opened for reading and writing.
@@ -517,13 +545,82 @@ pub fn readFile(a: Allocator, path: []const u8, limit: usize) ?[]const u8 {
 
 /// This machine as the route choice sees it. `subdir` is the detected EESSI
 /// subdirectory of the host, `vm_helper` whether `__vm-run` exists.
+fn affinityMask(buf: []usize) []const usize {
+    const rc = linux.syscall3(.sched_getaffinity, 0, buf.len * @sizeOf(usize), @intFromPtr(buf.ptr));
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return buf[0..0];
+    const nbytes: usize = @intCast(rc);
+    const word_count = @min(buf.len, nbytes / @sizeOf(usize));
+    return buf[0..word_count];
+}
+
+fn cpuAllowed(mask: []const usize, cpu: usize) bool {
+    if (mask.len == 0) return true;
+    const bits = @bitSizeOf(usize);
+    const word = cpu / bits;
+    if (word >= mask.len) return false;
+    return mask[word] & (@as(usize, 1) << @intCast(cpu % bits)) != 0;
+}
+
+fn wordsShare(hay: []const u8, word: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, hay, " \t");
+    while (it.next()) |w| if (std.mem.eql(u8, w, word)) return true;
+    return false;
+}
+
+fn intersectWords(a: Allocator, acc: []const u8, next: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, acc, " \t");
+    var first = true;
+    while (it.next()) |w| {
+        if (!wordsShare(next, w)) continue;
+        if (!first) out.append(a, ' ') catch return "";
+        out.appendSlice(a, w) catch return "";
+        first = false;
+    }
+    return out.toOwnedSlice(a) catch "";
+}
+
+/// Flags present on every CPU in `mask`. An empty mask means every processor
+/// record in `text`. The first record alone is not the host.
+fn intersectCpuFlags(a: Allocator, text: []const u8, key: []const u8, mask: []const usize) []const u8 {
+    var acc: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var cpu: usize = 0;
+    var seen_cpu = false;
+    var use = mask.len == 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) {
+            seen_cpu = false;
+            use = mask.len == 0;
+            continue;
+        }
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const field = std.mem.trim(u8, line[0..colon], " \t");
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.mem.eql(u8, field, "processor")) {
+            cpu = std.fmt.parseInt(usize, value, 10) catch 0;
+            seen_cpu = true;
+            use = cpuAllowed(mask, cpu);
+            continue;
+        }
+        if (!use or !std.mem.eql(u8, field, key)) continue;
+        if (!seen_cpu and mask.len != 0) continue;
+        acc = if (acc) |prev| intersectWords(a, prev, value) else (a.dupe(u8, value) catch "");
+    }
+    return acc orelse "";
+}
+
+/// This machine's CPU vendor and the flags common to every allowed processor.
 pub fn readHost(a: Allocator, subdir: ?[]const u8, vm_helper: bool) ?Host {
     const arch = Arch.host() orelse return null;
-    const text = readFile(a, "/proc/cpuinfo", 4 << 20) orelse "";
+    const text = readFile(a, "/proc/cpuinfo", 16 << 20) orelse "";
+    var mask_buf: [512]usize = undefined;
+    const mask = affinityMask(&mask_buf);
+    const key: []const u8 = if (arch == .x86_64) "flags" else "Features";
     return .{
         .arch = arch,
         .vendor = cpuinfoField(text, "vendor_id") orelse "",
-        .flags = cpuinfoField(text, if (arch == .x86_64) "flags" else "Features") orelse "",
+        .flags = intersectCpuFlags(a, text, key, mask),
         .subdir = subdir,
         .faulting = faultingAvailable(),
         .kvm = kvmUsable(),
@@ -864,6 +961,9 @@ test "a short name that two targets share, and unknown names, are refused" {
     try testing.expect(resolveTarget(a, "x86_64/amd/zen4; rm").refused.len > 0);
     try testing.expect(resolveTarget(a, "riscv64/generic").refused.len > 0);
     try testing.expectEqualStrings("x86_64/amd/zen9", resolveTarget(a, "x86_64/amd/zen9").subdir);
+    try testing.expect(resolveTarget(a, "x86_64/../aarch64/generic").refused.len > 0);
+    try testing.expect(resolveTarget(a, "aarch64/../..").refused.len > 0);
+    try testing.expect(resolveTarget(a, "x86_64/./generic").refused.len > 0);
 }
 
 test "the shipped profiles parse and cover the supported targets" {
@@ -1183,6 +1283,9 @@ test "the archspec opt-in reaches the guest variables and relaxes only the archs
     try testing.expect(!refused(preflight(a, n1, .tcg, allowed)));
     allowed.gcc = "neoverse-n1+crc+crypto";
     try testing.expect(!refused(preflight(a, n1, .tcg, allowed)));
+    allowed.gcc = "neoverse-n1+nosve";
+    try testing.expect(refused(preflight(a, n1, .tcg, allowed)));
+    allowed.gcc = "neoverse-n1+crc+crypto";
     allowed.gcc = "neoverse-v1+crc";
     try testing.expect(refused(preflight(a, n1, .tcg, allowed)));
     allowed.gcc = "neoverse-v1";

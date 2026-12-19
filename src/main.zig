@@ -4199,6 +4199,9 @@ const SettleProbe = struct {
 };
 
 var settle_probe: ?*SettleProbe = null;
+/// While this is the unreaped leader, `nextWait` does not reap it, so its
+/// process-group id cannot be reused by `kill(-pgid)`.
+var held_leader: linux.pid_t = 0;
 var settle_entered_fd: i32 = -1;
 
 fn noteSettleEntered() void {
@@ -4287,10 +4290,64 @@ fn probeRead(probe: *SettleProbe) WaitRead {
     };
 }
 
+fn waitExceptLeader(pgid: linux.pid_t, raw: *i32) WaitRead {
+    var info: linux.siginfo_t = undefined;
+    const rc = linux.waitid(.PGID, @intCast(pgid), &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
+    switch (linux.errno(rc)) {
+        .CHILD => return .{ .reap = .empty },
+        .INTR => return .retry,
+        .SUCCESS => {},
+        else => |e| return .{ .reap = .{ .unknown = e } },
+    }
+    const zpid = info.fields.common.first.piduid.pid;
+    if (zpid == 0 or zpid == held_leader) {
+        // waitid keeps returning the unreaped leader. Another zombie in the
+        // group is reaped by pid; a live member stays until it exits.
+        if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, 0, null));
+        return if (proc.groupAlive(pgid)) .{ .reap = .live } else .{ .reap = .empty };
+    }
+    return readWait(linux.wait4(zpid, raw, 0, null));
+}
+
+/// A zombie in `pgid` other than `leader`, or null when the scan finds none.
+fn otherGroupZombie(pgid: linux.pid_t, leader: linux.pid_t) ?linux.pid_t {
+    const dir = sys.openat(linux.AT.FDCWD, "/proc", .{ .DIRECTORY = true, .CLOEXEC = true }, 0) catch return null;
+    defer sys.close(dir);
+    var dents: [16 * 1024]u8 align(8) = undefined;
+    while (true) {
+        const n = linux.getdents64(dir, &dents, @intCast(dents.len));
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS or n == 0) return null;
+        var pos: usize = 0;
+        while (pos < n) {
+            const rec = fsx.direntAt(&dents, pos, n) catch return null;
+            pos = rec.next;
+            const name = rec.name;
+            if (name.len == 0 or !std.ascii.isDigit(name[0])) continue;
+            const pid = std.fmt.parseInt(linux.pid_t, name, 10) catch continue;
+            if (pid == leader) continue;
+            var path_buf: [64]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch continue;
+            const fd = sys.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0) catch continue;
+            var buf: [512]u8 = undefined;
+            const got = sys.read(fd, &buf) catch 0;
+            sys.close(fd);
+            const stat = buf[0..got];
+            const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
+            var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
+            const state = fields.next() orelse continue;
+            _ = fields.next();
+            const pgrp = std.fmt.parseInt(linux.pid_t, fields.next() orelse continue, 10) catch continue;
+            if (pgrp == pgid and (state[0] == 'Z' or state[0] == 'X')) return pid;
+        }
+    }
+}
+
 fn nextWait(pgid: linux.pid_t, raw: *i32) WaitRead {
     if (comptime build_options.test_ops) {
         if (settle_probe) |probe| return probeRead(probe);
     }
+    if (held_leader > 0) return waitExceptLeader(pgid, raw);
     return readWait(linux.wait4(-pgid, raw, linux.W.NOHANG, null));
 }
 
@@ -4701,16 +4758,36 @@ const Guard = struct {
         // Waited for without reaping, so that its pid cannot be reused
         // before the handler forgets it.
         var info: linux.siginfo_t = undefined;
+        var child_seen = false;
         while (true) {
             const rc = linux.waitid(.PID, @intCast(pid), &info, linux.W.EXITED | linux.W.NOWAIT, null);
             switch (linux.errno(rc)) {
-                .SUCCESS => break,
+                .SUCCESS => {
+                    child_seen = true;
+                    break;
+                },
                 .INTR => continue,
                 else => break,
             }
         }
         waited_pid.store(0, .seq_cst);
         waited_pgroup.store(false, .seq_cst);
+        if (own_group and child_seen) {
+            // Settle while the leader is still a zombie. Its pid is not
+            // reusable, so kill(-pgid) cannot hit a process that reused it.
+            held_leader = @intCast(pid);
+            const clean_exit = info.code == @backingInt(linux.CLD.EXITED) and g.received() == null;
+            const end: ?GroupEnd = if (!clean_exit) settleGroup(@intCast(pid)) else blk: {
+                _ = reapGroupState(@intCast(pid));
+                break :blk null;
+            };
+            held_leader = 0;
+            if (end == .timed_out) {
+                var discarded: i32 = 0;
+                while (linux.errno(linux.wait4(@intCast(pid), &discarded, linux.W.NOHANG, null)) == .INTR) {}
+                return .unreaped;
+            }
+        }
         var raw: i32 = 0;
         while (true) {
             const rc = linux.wait4(@intCast(pid), &raw, 0, null);
@@ -4721,15 +4798,6 @@ const Guard = struct {
             }
         }
         const status: u32 = @bitCast(raw);
-        if (own_group) {
-            if (g.received() != null or !linux.W.IFEXITED(status)) {
-                // A timeout is not a reaped group. Returning the child's
-                // status here would let the caller clean logs anyway.
-                if (settleGroup(@intCast(pid)) == .timed_out) return .unreaped;
-            } else {
-                _ = reapGroupState(@intCast(pid));
-            }
-        }
         if (linux.W.IFEXITED(status)) return .{ .exit = linux.W.EXITSTATUS(status) };
         if (linux.W.IFSIGNALED(status)) return .{ .signal = linux.W.TERMSIG(status) };
         return .{ .exit = 1 };
@@ -5513,7 +5581,7 @@ fn cmdClean(c: Ctx, s: config.Settings, g: Global, o: CleanOpts, json: bool) u8 
             if (fsx.statAt(fsx.cwd, local, false)) |st| {
                 if (st.isDir()) roots.append(a, .{ .path = local }) catch oom();
             } else |_| {}
-        } else if (roots.items.len == 0) {
+        } else if (roots.items.len == 0 and nonEmpty(c.env.get("SLURM_JOB_ID")) != null) {
             die("clean --workspaces found no recorded workstation roots and is not inside a Slurm job that made workspaces; nothing was removed.", .{});
         }
     }
@@ -5742,10 +5810,13 @@ const build_script_head = "set -eo pipefail\n" ++ (if (build_options.test_ops) t
     \\# A load that works fills stderr with the modules' own messages; one that
     \\# fails leaves Lmod's reason there, so only a failed load shows it.
     \\load() {
-    \\    local err="${saved[TMPDIR]}/module-load.err" line
-    \\    module load "$1" >/dev/null 2>"$err" && return
+    \\    local err line
+    \\    err=$(mktemp "${saved[EASYBUILD_TMPDIR]}/module-load.err.XXXXXX") || exit 1
+    \\    chmod 600 "$err" || exit 1
+    \\    if module load "$1" >/dev/null 2>"$err"; then rm -f "$err"; return; fi
     \\    echo "eb-local: could not load $1:" >&2
     \\    while IFS= read -r line; do echo "${line:+  $line}" >&2; done < "$err"
+    \\    rm -f "$err"
     \\    exit 1
     \\}
     \\
@@ -5807,7 +5878,31 @@ const build_script_tail_a =
     \\    fi
     \\done
     \\installpath=${EASYBUILD_INSTALLPATH-}
-    \\if [[ $installpath != "$prefix"/versions/?* || /$installpath/ == */../* ]]; then
+    \\if [[ /$installpath/ == */../* || $installpath != "$prefix"/versions/?* ]]; then
+    \\    echo "eb-local: loading $extend set the install path to ${installpath:-nothing}, outside $prefix/versions, the tree eb-local checked; nothing was built." >&2
+    \\    echo "  $install_var did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. $see" >&2
+    \\    exit 2
+    \\fi
+    \\eb_local_link=$prefix
+    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
+    \\    if [[ -L $eb_local_link ]]; then
+    \\        echo "eb-local: the install path ${installpath} or ${prefix} is a symbolic link; nothing was built." >&2
+    \\        exit 2
+    \\    fi
+    \\    eb_local_link=${eb_local_link%/*}
+    \\done
+    \\eb_local_link=$installpath
+    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
+    \\    if [[ -L $eb_local_link ]]; then
+    \\        echo "eb-local: the install path ${installpath} or ${prefix} is a symbolic link; nothing was built." >&2
+    \\        exit 2
+    \\    fi
+    \\    eb_local_link=${eb_local_link%/*}
+    \\done
+    \\unset eb_local_link
+    \\prefix_real=$(readlink -m -- "$prefix" 2>/dev/null || true)
+    \\install_real=$(readlink -m -- "$installpath" 2>/dev/null || true)
+    \\if [[ -z $prefix_real || -z $install_real || $install_real != "$prefix_real"/versions/?* ]]; then
     \\    echo "eb-local: loading $extend set the install path to ${installpath:-nothing}, outside $prefix/versions, the tree eb-local checked; nothing was built." >&2
     \\    echo "  $install_var did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. $see" >&2
     \\    exit 2
@@ -5828,6 +5923,10 @@ const build_script_tail_a =
     \\# appended, so only that easyconfig is built with the variant's flags and
     \\# its module version ends in the variant's name.
     \\if [ -n "${EB_LOCAL_VARIANT:-}" ]; then
+    \\    case $EB_LOCAL_VARIANT in
+    \\        *[!A-Za-z0-9._+-]*|""|-*|.*) echo "eb-local: variant name must be one path component" >&2; exit 2 ;;
+    \\    esac
+    \\    [ "${#EB_LOCAL_VARIANT}" -le 32 ] || { echo "eb-local: variant name must be one path component" >&2; exit 2; }
     \\    vdir="${saved[EASYBUILD_BUILDPATH]%/build}/variant"
     \\    mkdir -p "$vdir"
     \\    ec=$1
@@ -5878,6 +5977,17 @@ const build_script_tail_a =
     \\            ;;
     \\    esac
     \\fi
+    \\eb_local_plan_check=${EB_LOCAL_PLAN_CHECK:-}
+    \\if [[ -n $eb_local_plan_check ]]; then
+    \\    case "$eb_local_plan_check" in
+    \\        /*) ;;
+    \\        *) echo "eb-local: EB_LOCAL_PLAN_CHECK must be an absolute path; nothing was built." >&2; exit 2 ;;
+    \\    esac
+    \\    case "$eb_local_plan_check" in
+    \\        *..*) echo "eb-local: EB_LOCAL_PLAN_CHECK must not contain ..; nothing was built." >&2; exit 2 ;;
+    \\    esac
+    \\fi
+    \\readonly eb_local_plan_check
     \\
 ;
 
@@ -6363,12 +6473,6 @@ fn installedSince(c: Ctx, prefix: []const u8, subdir: ?[]const u8, started: i64)
     return out.items;
 }
 
-fn setMode(path: []const u8, mode: u32) void {
-    var zb: [sys.path_max:0]u8 = undefined;
-    const z = sys.z(&zb, path) catch return;
-    _ = linux.fchmodat(linux.AT.FDCWD, z.ptr, @as(linux.mode_t, @intCast(mode)));
-}
-
 /// After a successful `--cpu-target` build: audit what it installed for
 /// instructions the target lacks, and write the provenance record into each
 /// installed directory. Returns false when the audit fails.
@@ -6410,10 +6514,18 @@ fn maskAfterBuild(c: Ctx, g: Global, plan: MaskPlan, prefix: []const u8, started
             .audit = audit,
         });
         // EasyBuild leaves an installation read-only; the record goes in and the mode goes back.
-        const old_mode: ?u32 = if (fsx.statAt(fsx.cwd, eb_dir, false)) |st| st.perm() else |_| null;
-        if (old_mode) |m| setMode(eb_dir, m | 0o200);
+        const eb_fd = sys.openat(fsx.cwd, eb_dir, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch {
+            warn("cannot open {s} to record the build mode; it is not a directory", .{eb_dir});
+            continue;
+        };
+        defer sys.close(eb_fd);
+        const old_mode: ?u32 = if (fsx.fstat(eb_fd)) |st| st.perm() else |_| null;
+        if (old_mode) |m| if (linux.errno(linux.fchmod(eb_fd, @intCast(m | 0o200))) != .SUCCESS) {
+            warn("cannot write the build-mode record in {s}", .{eb_dir});
+            continue;
+        };
         if (!cpumask.writeProvenance(a, eb_dir, text)) warn("cannot write the build-mode record in {s}", .{eb_dir});
-        if (old_mode) |m| setMode(eb_dir, m);
+        if (old_mode) |m| _ = linux.fchmod(eb_fd, @intCast(m));
     }
     return !failed;
 }
@@ -6770,7 +6882,13 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
         };
         if (values.len > 0) {
             // Logs may hold a secret until they are cleaned after the build.
-            _ = sys.call(linux.fchmodat, .{ linux.AT.FDCWD, zl.ptr, @as(linux.mode_t, 0o700) }) catch |e| {
+            // chmod the directory fd so a swapped symlink is not the target.
+            const logs_fd = sys.openat(fsx.cwd, d.logs, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |e| {
+                if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
+                die("cannot make {s} private before a build with secrets ({s})", .{ d.logs, storage.describeError(e) });
+            };
+            defer sys.close(logs_fd);
+            sys.fchmod(logs_fd, 0o700) catch |e| {
                 if (storage.ownWorkspace(job_root, work, callerUid(c))) storage.removeTree(a, work) catch {};
                 die("cannot make {s} private before a build with secrets ({s})", .{ d.logs, storage.describeError(e) });
             };
@@ -8081,6 +8199,8 @@ fn doctorHook(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), lin
         note(a, out, lines, "warn", "the loader hook {s} is missing ({s}); consumers that reach a forwarded module through a base library get the base copy. Write it with: {s}", .{ files.lib, why, hook_write });
     } else if (hookLoadFault(c, files.lib)) |fault| {
         note(a, out, lines, "warn", "the loader hook {s} cannot be loaded ({s}): {s}. Write it again with: {s}", .{ files.lib, why, fault, hook_write });
+    } else if (hookRefusal(c, files)) |r| {
+        note(a, out, lines, "warn", "the loader hook {s} is not trusted ({s}): {s}. {s}", .{ files.lib, why, r.text, hookRemedy(r) });
     } else if (!h.lib_current) {
         note(a, out, lines, "info", "the loader hook {s} is not the one this eb-local carries; {s} replaces it", .{ files.lib, hook_write });
     }
@@ -8118,11 +8238,17 @@ fn doctorHook(c: Ctx, s: config.Settings, p: Place, out: *std.ArrayList(u8), lin
 /// be made.
 fn hookLoadFault(c: Ctx, lib: []const u8) ?[]const u8 {
     const a = c.a;
-    const probe = (proc.which(a, "true", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse return null;
-    var env = c.env.clone(a) catch oom();
+    const fd = sys.openat(fsx.cwd, lib, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch return "the loader hook cannot be opened";
+    defer sys.close(fd);
+    const st = fsx.fstat(fd) catch return "the loader hook cannot be inspected";
+    if (!st.isReg() or st.size != forward_hook_so.len) return "the loader hook is not the file this eb-local carries";
+    const body = fsx.readAll(a, fd, forward_hook_so.len) catch return "the loader hook cannot be read";
+    if (!std.mem.eql(u8, body, forward_hook_so)) return "the loader hook is not the file this eb-local carries";
+    const probe = "/bin/true";
+    var env = std.process.Environ.Map.init(a);
+    env.put("PATH", "/usr/bin:/bin") catch oom();
     env.put("LD_AUDIT", lib) catch oom();
-    _ = env.swapRemove(forward_map.env_name);
-    const r = proc.run(a, probe, &.{probe}, envpOf(a, &env), .{ .stdout_limit = 4096, .stderr_limit = 8192, .timeout_ms = 10_000 }) catch return null;
+    const r = proc.run(a, probe, &.{probe}, envpOf(a, &env), .{ .stdout_limit = 4096, .stderr_limit = 8192, .timeout_ms = 10_000 }) catch return "the loader probe could not be run";
     const text = std.mem.trim(u8, r.stderr, " \n");
     if (std.mem.indexOf(u8, text, lib) == null) return null;
     return a.dupe(u8, text) catch oom();
@@ -8728,10 +8854,17 @@ fn writeOriginFile(a: Allocator, file: OriginFile, why: *[]const u8) bool {
     const sealed = dstat.perm() & 0o200 == 0;
     if (sealed) sys.fchmod(dfd, @intCast(dstat.perm() | 0o200)) catch {};
     defer if (sealed) sys.fchmod(dfd, @intCast(dstat.perm())) catch {};
-    const pinned = str(a, "/proc/self/fd/{d}/{s}", .{ dfd, std.fs.path.basename(file.path) });
+    const base = std.fs.path.basename(file.path);
+    const named = fsx.statAt(dfd, base, false) catch |e| {
+        why.* = str(a, "cannot replace {s}: {s}", .{ file.path, storage.describeError(e) });
+        return false;
+    };
     var w: common.atomic.Why = .{};
-    common.atomic.atomicWrite(a, pinned, file.bytes, .{}, &w) catch {
-        why.* = str(a, "cannot replace {s}: {s}", .{ file.path, w.msg });
+    // Write through the directory descriptor. `/proc/self/fd/N/name` is not a
+    // directory open: the fd symlink is the directory, and a path open of it
+    // with NOFOLLOW returns ENOTDIR.
+    common.atomic.atomicWriteAtWhy(a, dfd, base, file.bytes, named.perm(), &w) catch {
+        why.* = str(a, "cannot replace {s}: {s}", .{ file.path, if (w.msg.len > 0) w.msg else storage.describeError(error.Unexpected) });
         return false;
     };
     return true;

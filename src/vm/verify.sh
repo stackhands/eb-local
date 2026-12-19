@@ -16,6 +16,10 @@ case $EBVM_ARCH in
 esac
 [ "$vendor" = "$EBVM_VENDOR" ] || refuse "the CPU vendor reads '$vendor', $EBVM_TARGET needs '$EBVM_VENDOR'"
 unset EESSI_SOFTWARE_SUBDIR_OVERRIDE EESSI_SOFTWARE_SUBDIR EESSI_PREFIX EESSI_VERSION_OVERRIDE
+case ${EBVM_EESSI_VERSION-} in
+  [0-9][0-9][0-9][0-9].[0-9][0-9]) ;;
+  *) refuse "EBVM_EESSI_VERSION must look like 2026.06" ;;
+esac
 init=/cvmfs/software.eessi.io/versions/$EBVM_EESSI_VERSION/init/bash
 [ -r "$init" ] || refuse "EESSI $EBVM_EESSI_VERSION is not readable at $init"
 source "$init" > /dev/null 2>&1
@@ -37,7 +41,15 @@ case $EBVM_ARCH in
 esac
 rm -rf "$tmp"
 gcc_ok=
-for want in $EBVM_GCC; do [ "$march" = "$want" ] && gcc_ok=1; done
+case ${EBVM_GCC-} in
+  *'*'*|*'?'*|*'['*) refuse "EBVM_GCC must be a list of march names" ;;
+esac
+[ -n "${march-}" ] || refuse "gcc native reads nothing, $EBVM_TARGET needs one of: ${EBVM_GCC-}"
+read -ra wants <<< "${EBVM_GCC-}"
+for want in "${wants[@]}"; do
+  [ -n "$want" ] || continue
+  [ "$march" = "$want" ] && gcc_ok=1
+done
 [ -n "$gcc_ok" ] || refuse "gcc native reads '$march' (compiler: $(command -v "$EBVM_GCC_BIN" || echo none)), $EBVM_TARGET needs one of: $EBVM_GCC"
 module load EasyBuild > /dev/null 2>&1
 spec=$(python3 -c 'import archspec.cpu as c; print(c.host().name)' 2> /dev/null)

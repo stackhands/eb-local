@@ -112,7 +112,7 @@ jobs:
       - name: generate completion and manpage assets
         run: |
           python3 tools/cli_assets.py --out out/share --tool "eb-local::./out/bin/eb-local"
-          test -s out/share/man/eb-local.1
+          test -s out/share/man/man1/eb-local.1
   live-eessi:
     runs-on: ubuntu-latest
     timeout-minutes: 45

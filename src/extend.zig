@@ -134,21 +134,45 @@ fn appendQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.
 /// Drop the launcher switch, so a build that itself runs eb-local does not
 /// enter this mode again. Install variables are left as the caller set them.
 pub fn apply(env: *std.process.Environ.Map) void {
-    _ = env.swapRemove("EB_LOCAL_EESSI_EXTEND");
+    const drop = [_][]const u8{ "EB_LOCAL_EESSI_EXTEND", "BASH_ENV", "ENV", "SHELLOPTS", "PS4", "BASHOPTS", "LD_PRELOAD", "LD_AUDIT" };
+    for (drop) |name| _ = env.swapRemove(name);
 }
 
 /// The EESSI init the script sources, with the script's defaults for an
 /// unset or empty `EESSI_CVMFS_REPO` and `EESSI_VERSION`.
+fn singleSegment(v: []const u8) bool {
+    if (v.len == 0 or std.mem.indexOf(u8, v, "..") != null) return false;
+    for (v) |c| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '.', '_', '-' => {},
+        else => return false,
+    };
+    return true;
+}
+
+fn repoOk(path: []const u8) bool {
+    if (path.len < 2 or path[0] != '/') return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    var first = true;
+    while (it.next()) |part| {
+        if (first) {
+            first = false;
+            if (part.len == 0) continue;
+        }
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+/// Path of the EESSI Lmod init for `EESSI_CVMFS_REPO` and `EESSI_VERSION`.
 pub fn initPath(a: Allocator, env: *const std.process.Environ.Map) Allocator.Error![]const u8 {
     const repo = env.get("EESSI_CVMFS_REPO") orelse "";
     const ver = env.get("EESSI_VERSION") orelse "";
     var base_repo = if (repo.len > 0) repo else "/cvmfs/software.eessi.io";
     while (base_repo.len > 1 and base_repo[base_repo.len - 1] == '/') base_repo = base_repo[0 .. base_repo.len - 1];
+    if (!repoOk(base_repo)) base_repo = "/cvmfs/software.eessi.io";
     const prefix = if (std.mem.eql(u8, base_repo, "/")) "" else base_repo;
-    return std.fmt.allocPrint(a, "{s}/versions/{s}/init/lmod/bash", .{
-        prefix,
-        if (ver.len > 0) ver else "2026.06",
-    });
+    const version = if (singleSegment(ver)) ver else "2026.06";
+    return std.fmt.allocPrint(a, "{s}/versions/{s}/init/lmod/bash", .{ prefix, version });
 }
 
 /// Lines that drop a host Cargo linker and point Cargo at `${CC:-gcc}`
@@ -167,12 +191,12 @@ pub const host_ca_bundle = @embedFile("host-ca-bundle.sh");
 /// scanning, run-path filter extension, `eb -D` execution, and forwarder
 /// policy checks natively in Zig.
 pub const forwarder_guard =
-    \\if [ ! -x "${EB_LOCAL_PLAN_CHECK:-}" ]; then
+    \\if [ ! -x "${eb_local_plan_check:-}" ]; then
     \\    if [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ] || [ -n "${EB_LOCAL_FWDCHECK_NAMES:-}" ] || [ -d "$installpath/software" ]; then
     \\        eb_local_need=
     \\        [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ] || [ -n "${EB_LOCAL_FWDCHECK_NAMES:-}" ] && eb_local_need=1
     \\        if [ -z "$eb_local_need" ]; then
-    \\            for eb_local_dir in "$installpath"/software/* "$installpath"/software/*/*; do
+    \\            for eb_local_dir in "$installpath"/software "$installpath"/modules "$installpath"/software/* "$installpath"/software/*/*; do
     \\                if [ -L "$eb_local_dir" ]; then eb_local_need=1; break; fi
     \\            done
     \\        fi
@@ -182,7 +206,7 @@ pub const forwarder_guard =
     \\        fi
     \\    fi
     \\else
-    \\    eb_local_filter=$("$EB_LOCAL_PLAN_CHECK" __plan-check --guard --installpath "$installpath" -- "$@") || exit $?
+    \\    eb_local_filter=$("$eb_local_plan_check" __plan-check --guard --installpath "$installpath" -- "$@") || exit $?
     \\    if [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ]; then
     \\        export EASYBUILD_RPATH_FILTER=$eb_local_filter
     \\    fi
@@ -203,6 +227,12 @@ const script_before =
     \\repo=${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}
     \\while [[ $repo == */ ]]; do repo=${repo%/}; done
     \\ver=${EESSI_VERSION:-2026.06}
+    \\case "$ver" in
+    \\  *[!A-Za-z0-9._-]*|*..*) echo "eb-local: EESSI_VERSION must be one version segment; eb was not run." >&2; exit 2 ;;
+    \\esac
+    \\case "$repo" in
+    \\  *..*) echo "eb-local: EESSI_CVMFS_REPO must not contain ..; eb was not run." >&2; exit 2 ;;
+    \\esac
     \\init=${repo}/versions/${ver}/init/lmod/bash
     \\if [[ ! -e $init ]]; then
     \\  echo "eb-local: missing ${init}, the EESSI init; eb was not run." >&2
@@ -212,7 +242,19 @@ const script_before =
     \\  echo "eb-local: cannot read ${init}, the EESSI init; eb was not run." >&2
     \\  echo "  Set EESSI_CVMFS_REPO or EESSI_VERSION if EESSI is elsewhere." >&2
     \\  exit 2
+    \\elif [[ -L $init ]]; then
+    \\  echo "eb-local: ${init} is a symbolic link; eb was not run." >&2
+    \\  exit 2
     \\fi
+    \\init_real=$(readlink -f -- "$init" 2>/dev/null) || init_real=
+    \\if [[ -z $init_real || $init_real != "$init" ]]; then
+    \\  echo "eb-local: ${init} does not resolve to itself inside the EESSI repository; eb was not run." >&2
+    \\  exit 2
+    \\fi
+    \\case "$init_real" in
+    \\  "$repo"/versions/*/init/lmod/bash) ;;
+    \\  *) echo "eb-local: ${init} is not an EESSI init; eb was not run." >&2; exit 2 ;;
+    \\esac
     \\# shellcheck disable=SC1090
     \\source "$init"
     \\# The command supplies the configured prefix's durable source directory
@@ -236,6 +278,18 @@ const script_before =
     \\# and does not require that directory yet. An empty value is set, so
     \\# it is not this default, and there is no path to create.
     \\if [[ $mode == user && -n ${EESSI_USER_INSTALL:-} ]]; then
+    \\  if [[ -L $EESSI_USER_INSTALL ]]; then
+    \\    echo "eb-local: EESSI_USER_INSTALL=${EESSI_USER_INSTALL} is a symbolic link; eb was not run." >&2
+    \\    exit 2
+    \\  fi
+    \\  eb_local_anc=$EESSI_USER_INSTALL
+    \\  while [[ -n $eb_local_anc && $eb_local_anc != / ]]; do
+    \\    if [[ -L $eb_local_anc ]]; then
+    \\      echo "eb-local: EESSI_USER_INSTALL=${EESSI_USER_INSTALL} has a symbolic link at ${eb_local_anc}; eb was not run." >&2
+    \\      exit 2
+    \\    fi
+    \\    eb_local_anc=${eb_local_anc%/*}
+    \\  done
     \\  if [[ -e $EESSI_USER_INSTALL && ! -d $EESSI_USER_INSTALL ]]; then
     \\    echo "eb-local: EESSI_USER_INSTALL=${EESSI_USER_INSTALL} is not a directory; eb was not run." >&2
     \\    exit 2
@@ -266,6 +320,11 @@ const script_after_head =
     \\esac
     \\while [[ $root == *//* ]]; do root=${root//\/\//\/}; done
     \\[[ $root == / ]] || root=${root%/}
+    \\readonly root from
+    \\if [[ -n $root && -L $root ]]; then
+    \\  echo "eb-local: ${from}=${root} is a symbolic link; eb was not run." >&2
+    \\  exit 2
+    \\fi
     \\see='See "Where EESSI-extend installs": https://stackhands.github.io/eb-local/explanation/install-variables.html'
     \\for v in EASYBUILD_INSTALLPATH_SOFTWARE EASYBUILD_INSTALLPATH_MODULES; do
     \\  if [[ -n ${!v+set} ]]; then
@@ -287,6 +346,26 @@ const script_after_head =
     \\# Load the configured EESSI-extend by its full name, with Lmod's
     \\# default matching: a site that sets LMOD_EXACT_MATCH=yes refuses a
     \\# bare name, and EESSI-extend loads EasyBuild by one.
+    \\eb_local_plan_check=${EB_LOCAL_PLAN_CHECK:-}
+    \\if [[ -n $eb_local_plan_check ]]; then
+    \\  case "$eb_local_plan_check" in
+    \\    /*) ;;
+    \\    *) echo "eb-local: EB_LOCAL_PLAN_CHECK must be an absolute path; eb was not run." >&2; exit 2 ;;
+    \\  esac
+    \\  case "$eb_local_plan_check" in
+    \\    *..*) echo "eb-local: EB_LOCAL_PLAN_CHECK must not contain ..; eb was not run." >&2; exit 2 ;;
+    \\  esac
+    \\fi
+    \\readonly eb_local_plan_check
+    \\eb_frozen=
+    \\eb_seen=$(command -v eb 2>/dev/null || true)
+    \\case "$eb_seen" in
+    \\  /*)
+    \\    eb_real=$(readlink -f -- "$eb_seen" 2>/dev/null || true)
+    \\    if [[ -n $eb_real && -f $eb_real && -x $eb_real ]]; then eb_frozen=$eb_real; fi
+    \\    ;;
+    \\esac
+    \\readonly eb_frozen
     \\export LMOD_EXACT_MATCH=no
     \\module load "$extend_module"
     \\# An install variable a load hook sets acts only on the next load, so
@@ -318,6 +397,29 @@ const script_after_head =
     \\  echo "  The install variable did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. ${see}" >&2
     \\  exit 2
     \\fi
+    \\eb_local_link=$root
+    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
+    \\  if [[ -L $eb_local_link ]]; then
+    \\    echo "eb-local: the install path ${installpath} or ${root} is a symbolic link; nothing was built." >&2
+    \\    exit 2
+    \\  fi
+    \\  eb_local_link=${eb_local_link%/*}
+    \\done
+    \\eb_local_link=$installpath
+    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
+    \\  if [[ -L $eb_local_link ]]; then
+    \\    echo "eb-local: the install path ${installpath} or ${root} is a symbolic link; nothing was built." >&2
+    \\    exit 2
+    \\  fi
+    \\  eb_local_link=${eb_local_link%/*}
+    \\done
+    \\unset eb_local_link
+    \\root_real=$(readlink -m -- "$root" 2>/dev/null || true)
+    \\install_real=$(readlink -m -- "$installpath" 2>/dev/null || true)
+    \\if [[ -z $root_real || -z $install_real || ( $install_real != "$root_real" && $install_real != "$root_real"/* ) ]]; then
+    \\  echo "eb-local: the install path ${installpath:-nothing} resolves outside ${root}; nothing was built." >&2
+    \\  exit 2
+    \\fi
     \\
 ;
 
@@ -335,11 +437,29 @@ const script_after_tail =
     \\  fi
     \\fi
     \\trap - INT
+    \\eb_exec=${eb_frozen:-}
+    \\if [[ -z $eb_exec ]]; then
+    \\  eb_now=$(command -v eb 2>/dev/null || true)
+    \\  case "$eb_now" in
+    \\    /*)
+    \\      eb_real=$(readlink -f -- "$eb_now" 2>/dev/null || true)
+    \\      if [[ -n $eb_real && -f $eb_real && -x $eb_real ]]; then
+    \\        case "$eb_real" in
+    \\          "$root"/*|"$root_real"/*|"$repo"/versions/*) eb_exec=$eb_real ;;
+    \\          *) echo "eb-local: eb resolves to ${eb_real}, outside ${root} and the EESSI repository; nothing was built." >&2; exit 2 ;;
+    \\        esac
+    \\      fi
+    \\      ;;
+    \\  esac
+    \\fi
     \\# eb-local closure publish replaces a published module: the same checked
     \\# install path, with eb-staged-rebuild building beside the live tree.
     \\if [ -n "${EB_LOCAL_STAGED_REBUILD-}" ]; then
     \\  unset EB_LOCAL_STAGED_REBUILD
     \\  exec eb-staged-rebuild run --software "$installpath/software" --modules "$installpath/modules" "$@"
+    \\fi
+    \\if [[ -n ${eb_exec:-} ]]; then
+    \\  exec "$eb_exec" "$@"
     \\fi
     \\exec eb "$@"
 ;

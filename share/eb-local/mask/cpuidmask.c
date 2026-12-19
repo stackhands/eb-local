@@ -121,7 +121,10 @@ static void on_segv(int sig, siginfo_t *si, void *ctx)
     uint32_t leaf = (uint32_t)g[REG_RAX], sub = (uint32_t)g[REG_RCX];
     uint32_t r[4];
     set_cpuid(1);
-    __cpuid_count(leaf, sub, r[EAX], r[EBX], r[ECX], r[EDX]);
+    __asm__ __volatile__("cpuid"
+                         : "=a"(r[EAX]), "=b"(r[EBX]), "=c"(r[ECX]), "=d"(r[EDX])
+                         : "a"(leaf), "c"(sub)
+                         : "memory");
     set_cpuid(0);
     for (size_t i = 0; i < nrules; i++) {
         const struct rule *ru = &rules[i];
@@ -186,9 +189,14 @@ __attribute__((constructor)) static void cpuidmask_init(void)
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_segv;
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
-    sigemptyset(&sa.sa_mask);
-    real_sigaction(SIGSEGV, &sa, NULL);
+    sa.sa_flags = SA_SIGINFO;
+    sigfillset(&sa.sa_mask);
+    {
+        struct sigaction prev;
+        memset(&prev, 0, sizeof prev);
+        if (real_sigaction(SIGSEGV, &sa, &prev) == 0)
+            user_segv = prev;
+    }
     armed = 1;
     if (set_cpuid(0) != 0) {
         /* No CPUID faulting (AMD: Linux 6.17, or a kernel with the backport):

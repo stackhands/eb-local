@@ -293,6 +293,14 @@ fn trimLine(line: []const u8) []const u8 {
     return std.mem.trimEnd(u8, std.mem.trimStart(u8, line, " \t"), " \t\r");
 }
 
+fn lineAssigns(line: []const u8, name: []const u8) bool {
+    const t = std.mem.trimStart(u8, line, " \t");
+    if (!std.mem.startsWith(u8, t, name)) return false;
+    const rest = std.mem.trimStart(u8, t[name.len..], " \t");
+    if (std.mem.startsWith(u8, rest, "+=")) return true;
+    return rest.len > 0 and rest[0] == '=' and (rest.len == 1 or rest[1] != '=');
+}
+
 fn lineSetsParameter(line: []const u8, name: []const u8) bool {
     const t = trimLine(line);
     if (t.len <= name.len) return false;
@@ -357,11 +365,57 @@ const PyLineState = struct {
     }
 };
 
+/// A backslash continues a line only in code, not inside a comment.
 fn endsWithBackslash(line: []const u8) bool {
-    const trimmed = std.mem.trimEnd(u8, line, "\r");
+    var i: usize = 0;
+    var quote: ?u8 = null;
+    var triple = false;
+    var code_end: usize = 0;
+    while (i < line.len) {
+        if (quote) |q| {
+            if (triple) {
+                if (i + 2 < line.len and line[i] == q and line[i + 1] == q and line[i + 2] == q) {
+                    quote = null;
+                    triple = false;
+                    i += 3;
+                    code_end = i;
+                    continue;
+                }
+                i += 1;
+                code_end = i;
+                continue;
+            }
+            if (line[i] == '\\' and i + 1 < line.len) {
+                i += 2;
+                code_end = i;
+                continue;
+            }
+            if (line[i] == q) quote = null;
+            i += 1;
+            code_end = i;
+            continue;
+        }
+        if (line[i] == '#') break;
+        if ((line[i] == '\'' or line[i] == '"') and i + 2 < line.len and line[i + 1] == line[i] and line[i + 2] == line[i]) {
+            quote = line[i];
+            triple = true;
+            i += 3;
+            code_end = i;
+            continue;
+        }
+        if (line[i] == '\'' or line[i] == '"') {
+            quote = line[i];
+            i += 1;
+            code_end = i;
+            continue;
+        }
+        i += 1;
+        code_end = i;
+    }
+    var end = code_end;
+    while (end > 0 and (line[end - 1] == ' ' or line[end - 1] == '\t' or line[end - 1] == '\r')) end -= 1;
     var bs: usize = 0;
-    var i = trimmed.len;
-    while (i > 0 and trimmed[i - 1] == '\\') : (i -= 1) bs += 1;
+    while (end > 0 and line[end - 1] == '\\') : (end -= 1) bs += 1;
     return bs % 2 == 1;
 }
 
@@ -546,6 +600,14 @@ fn appendToArray(a: Allocator, text: []const u8, key: []const u8, entry: []const
         try out.appendSlice(a, text[close..]);
         return out.toOwnedSlice(a);
     }
+    var seen = false;
+    var state: PyLineState = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (state.isTopLevel() and lineAssigns(line, key)) seen = true;
+        state.advanceLine(line);
+    }
+    if (seen) return fail(a, d, "easyconfig {s} list could not be extended", .{key});
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, text);
     if (text.len > 0 and text[text.len - 1] != '\n') try out.append(a, '\n');
@@ -554,8 +616,27 @@ fn appendToArray(a: Allocator, text: []const u8, key: []const u8, entry: []const
     return out.toOwnedSlice(a);
 }
 
-fn patchEntry(a: Allocator, p: Patch) ![]const u8 {
-    return std.fmt.allocPrint(a, "('{s}', '{s}')", .{ p.name, p.file });
+fn appendQuotedPy(a: Allocator, out: *std.ArrayList(u8), value: []const u8) Error!void {
+    if (std.mem.indexOfAny(u8, value, "\r\n") != null) return error.Invalid;
+    try out.append(a, '\'');
+    for (value) |ch| switch (ch) {
+        '\'' => try out.appendSlice(a, "\\'"),
+        '\\' => try out.appendSlice(a, "\\\\"),
+        0...8, 11...31, 127 => try out.print(a, "\\x{x:0>2}", .{ch}),
+        else => try out.append(a, ch),
+    };
+    try out.append(a, '\'');
+}
+
+fn patchEntry(a: Allocator, p: Patch) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.append(a, '(');
+    try appendQuotedPy(a, &out, p.name);
+    try out.appendSlice(a, ", ");
+    try appendQuotedPy(a, &out, p.file);
+    try out.append(a, ')');
+    return out.toOwnedSlice(a);
 }
 
 fn skipPyString(text: []const u8, start: usize) usize {
@@ -951,7 +1032,19 @@ pub fn runMaterialize(io: std.Io, a: Allocator, opts: MaterializeOptions) u8 {
     {
         var probe: []const u8 = out_dir;
         while (probe.len > 0 and !std.mem.eql(u8, probe, ".") and !std.mem.eql(u8, probe, "/")) {
-            if (common.fsx.statAt(common.fsx.cwd, probe, false)) |_| break else |_| {}
+            if (common.fsx.statAt(common.fsx.cwd, probe, false)) |st| {
+                if (st.isLink()) {
+                    failMsg("{s} is a symbolic link; refusing to write through it", .{probe});
+                    return 2;
+                }
+                break;
+            } else |err| switch (err) {
+                error.NotFound => {},
+                else => {
+                    failMsg("cannot read {s}: {s}", .{ probe, @errorName(err) });
+                    return 1;
+                },
+            }
             first_missing = probe;
             probe = std.fs.path.dirname(probe) orelse break;
         }

@@ -53,10 +53,96 @@ fn parseError(e: elfinfo.Error) ParseError {
     };
 }
 
+fn readWord(endian: std.builtin.Endian, buf: []const u8) u64 {
+    if (buf.len >= 8) return std.mem.readInt(u64, buf[0..8], endian);
+    return std.mem.readInt(u32, buf[0..4], endian);
+}
+
+fn cstrAt(table: []const u8, off: u64) ParseError![]const u8 {
+    if (off >= table.len) return error.Damaged;
+    const rest = table[@intCast(off)..];
+    const window = rest[0..@min(rest.len, elfinfo.max_string_len + 1)];
+    const end = std.mem.findScalar(u8, window, 0) orelse return error.Damaged;
+    return rest[0..end];
+}
+
+/// Bytes of a string table. A virtual address that a `PT_LOAD` covers is read
+/// from that mapping. One that no `PT_LOAD` covers is a file offset, which is
+/// how a header that was not given its own load segment names its strings.
+fn strtabBytes(img: elfinfo.Image, va: u64, sz: u64) ParseError![]const u8 {
+    if (sz > 16 * 1024 * 1024) return error.Damaged;
+    return img.sliceVaddr(va, sz) catch |e| switch (e) {
+        error.Unmapped => {
+            const end = std.math.add(u64, va, sz) catch return error.Damaged;
+            if (end > img.bytes.len) return error.Truncated;
+            return img.bytes[@intCast(va)..][0..@intCast(sz)];
+        },
+        else => |other| return parseError(other),
+    };
+}
+
+/// `PT_DYNAMIC` whose `p_vaddr` is not inside a `PT_LOAD`. The file offset is
+/// `p_offset`. A `p_vaddr` that a load segment maps to a different offset is
+/// `error.Damaged` and is not read here: that is a different table from the
+/// one the loader walks.
+fn fillUnmappedDynamic(a: Allocator, elf: *Elf, img: elfinfo.Image) ParseError!void {
+    const ph = (img.findProgramHeader(elfinfo.pt.dynamic) catch |e| return parseError(e)) orelse return;
+    const off = img.vaddrToOffset(ph.vaddr, ph.filesz) catch |e| switch (e) {
+        error.Unmapped => ph.offset,
+        else => |other| return parseError(other),
+    };
+    if (off != ph.offset) return error.Damaged;
+    if (ph.filesz > elfinfo.max_dynamic_entries * 16) return error.Damaged;
+    const end = std.math.add(u64, off, ph.filesz) catch return error.Damaged;
+    if (end > img.bytes.len) return error.Truncated;
+    const table = img.bytes[@intCast(off)..][0..@intCast(ph.filesz)];
+    const ws: usize = if (img.class == .elf64) 8 else 4;
+    const step = ws * 2;
+    if (table.len < step) return;
+    var strtab_va: ?u64 = null;
+    var strsz: ?u64 = null;
+    var needed_off: std.ArrayList(u64) = .empty;
+    defer needed_off.deinit(a);
+    var soname_off: ?u64 = null;
+    var rpath_off: ?u64 = null;
+    var runpath_off: ?u64 = null;
+    var i: usize = 0;
+    var ntags: usize = 0;
+    while (i + step <= table.len) : (i += step) {
+        ntags += 1;
+        if (ntags > elfinfo.max_dynamic_entries) return error.Damaged;
+        const tag = readWord(img.endian, table[i..][0..ws]);
+        const val = readWord(img.endian, table[i + ws ..][0..ws]);
+        switch (tag) {
+            elfinfo.dt.end => break,
+            elfinfo.dt.needed => try needed_off.append(a, val),
+            elfinfo.dt.strtab => strtab_va = val,
+            elfinfo.dt.strsz => strsz = val,
+            elfinfo.dt.soname => soname_off = val,
+            elfinfo.dt.rpath => rpath_off = val,
+            elfinfo.dt.runpath => runpath_off = val,
+            else => {},
+        }
+    }
+    const va = strtab_va orelse return;
+    const sz = strsz orelse return;
+    const strtab = try strtabBytes(img, va, sz);
+    var needed: std.ArrayList([]const u8) = .empty;
+    errdefer needed.deinit(a);
+    for (needed_off.items) |name_off| {
+        const s = try cstrAt(strtab, name_off);
+        try needed.append(a, try a.dupe(u8, s));
+    }
+    elf.needed = try needed.toOwnedSlice(a);
+    if (soname_off) |name_off| elf.soname = try a.dupe(u8, try cstrAt(strtab, name_off));
+    if (rpath_off) |name_off| elf.rpath = try a.dupe(u8, try cstrAt(strtab, name_off));
+    if (runpath_off) |name_off| elf.runpath = try a.dupe(u8, try cstrAt(strtab, name_off));
+}
+
 /// Parse the regular file open on `fd`. The strings of the result are
 /// copies owned by `a`.
 pub fn parse(a: Allocator, fd: sys.fd_t) ParseError!Elf {
-    const mapped = elfinfo.mapFile(a, fd, std.math.maxInt(usize)) catch |e| switch (e) {
+    const mapped = elfinfo.mapFile(a, fd, 512 << 20) catch |e| switch (e) {
         error.TooBig => return error.Damaged,
         else => |other| return other,
     };
@@ -75,15 +161,25 @@ pub fn parseBytes(a: Allocator, bytes: []const u8) ParseError!Elf {
         .machine = img.machine,
     };
     if (img.interpreter() catch |e| return parseError(e)) |s| elf.interp = try a.dupe(u8, s);
-    const dyn = (img.dynamic() catch |e| return parseError(e)) orelse return elf;
+    const dyn = img.dynamic() catch |e| switch (e) {
+        // A dynamic segment the load segments do not cover is still the table
+        // at its file offset. A mapped address that disagrees with that offset
+        // stays `Damaged`.
+        error.Unmapped => {
+            try fillUnmappedDynamic(a, &elf, img);
+            return elf;
+        },
+        else => |other| return parseError(other),
+    };
+    const present = dyn orelse return elf;
     var needed: std.ArrayList([]const u8) = .empty;
     errdefer needed.deinit(a);
-    var it = dyn.needed();
+    var it = present.needed();
     while (it.next() catch |e| return parseError(e)) |name| try needed.append(a, try a.dupe(u8, name));
     elf.needed = try needed.toOwnedSlice(a);
-    if (dyn.soname() catch |e| return parseError(e)) |s| elf.soname = try a.dupe(u8, s);
-    if (dyn.rpath() catch |e| return parseError(e)) |s| elf.rpath = try a.dupe(u8, s);
-    if (dyn.runpath() catch |e| return parseError(e)) |s| elf.runpath = try a.dupe(u8, s);
+    if (present.soname() catch |e| return parseError(e)) |s| elf.soname = try a.dupe(u8, s);
+    if (present.rpath() catch |e| return parseError(e)) |s| elf.rpath = try a.dupe(u8, s);
+    if (present.runpath() catch |e| return parseError(e)) |s| elf.runpath = try a.dupe(u8, s);
     return elf;
 }
 
@@ -355,7 +451,142 @@ pub const isHostPath = impl.isHostPath;
 /// Parse `/etc/ld.so.conf` entries and `include` directives.
 pub const parseLdSoConf = impl.parseLdSoConf;
 /// Inspect a statically linked ELF binary for watched symbols and markers.
-pub const staticNotes = impl.staticNotes;
+/// A file larger than 64 MiB is not scanned byte by byte. Its symbol table is
+/// read by position when that table itself stays within 64 MiB, so a section
+/// header past the scan cap is still a symbol check.
+pub fn staticNotes(a: Allocator, fd: sys.fd_t) ParseError!StaticNotes {
+    const st = fsx.fstat(fd) catch return error.Damaged;
+    if (!st.isReg()) return error.Damaged;
+    if (st.size <= 64 * 1024 * 1024) return impl.staticNotes(a, fd);
+    return staticNotesBeyond(a, fd, st.size);
+}
+
+const static_piece_cap: u64 = 64 * 1024 * 1024;
+
+fn preadExact(fd: sys.fd_t, buf: []u8, off: u64) ParseError!void {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const at = std.math.add(u64, off, done) catch return error.Damaged;
+        if (at > std.math.maxInt(i64)) return error.Damaged;
+        const rc = linux.pread(fd, buf[done..].ptr, buf.len - done, @intCast(at));
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.Damaged,
+        }
+        if (rc == 0) return error.Truncated;
+        done += rc;
+    }
+}
+
+fn staticNotesBeyond(a: Allocator, fd: sys.fd_t, file_len: u64) ParseError!StaticNotes {
+    var eh: [64]u8 = undefined;
+    try preadExact(fd, eh[0..16], 0);
+    if (!std.mem.eql(u8, eh[0..4], "\x7fELF")) return error.NotElf;
+    const wide = switch (eh[4]) {
+        1 => false,
+        2 => true,
+        else => return error.Unsupported,
+    };
+    const endian: std.builtin.Endian = switch (eh[5]) {
+        1 => .little,
+        2 => .big,
+        else => return error.Unsupported,
+    };
+    if (eh[6] != 1) return error.Unsupported;
+    const ehsize: usize = if (wide) 64 else 52;
+    try preadExact(fd, eh[16..ehsize], 16);
+    const hdr = eh[0..ehsize];
+    const shoff = readWord(endian, hdr[(if (wide) @as(usize, 40) else 32)..][0..(if (wide) @as(usize, 8) else 4)]);
+    const shentsize = std.mem.readInt(u16, hdr[(if (wide) @as(usize, 58) else 46)..][0..2], endian);
+    const shnum = std.mem.readInt(u16, hdr[(if (wide) @as(usize, 60) else 48)..][0..2], endian);
+    const sh_min: u16 = if (wide) 64 else 40;
+    var notes: StaticNotes = .{};
+    if (shoff == 0 or shnum == 0 or shentsize < sh_min) return notes;
+    const table_bytes = std.math.mul(u64, shnum, shentsize) catch return error.Damaged;
+    if (table_bytes > static_piece_cap) return error.Damaged;
+    const table_end = std.math.add(u64, shoff, table_bytes) catch return error.Damaged;
+    if (table_end > file_len) return error.Damaged;
+    const hdr_len: usize = if (wide) 64 else 40;
+    const sym_min: u64 = if (wide) 24 else 16;
+    var sym_off: u64 = 0;
+    var sym_size: u64 = 0;
+    var sym_entsize: u64 = sym_min;
+    var str_index: u32 = 0;
+    var found = false;
+    var i: u64 = 0;
+    while (i < shnum) : (i += 1) {
+        var sh: [64]u8 = undefined;
+        const at = std.math.add(u64, shoff, std.math.mul(u64, i, shentsize) catch return error.Damaged) catch return error.Damaged;
+        try preadExact(fd, sh[0..hdr_len], at);
+        const kind = std.mem.readInt(u32, sh[4..8], endian);
+        if (kind != 2) continue;
+        const off_at: usize = if (wide) 24 else 16;
+        const size_at: usize = if (wide) 32 else 20;
+        const link_at: usize = if (wide) 40 else 24;
+        const ent_at: usize = if (wide) 56 else 36;
+        const word: usize = if (wide) 8 else 4;
+        sym_off = readWord(endian, sh[off_at..][0..word]);
+        sym_size = readWord(endian, sh[size_at..][0..word]);
+        str_index = std.mem.readInt(u32, sh[link_at..][0..4], endian);
+        const ent = readWord(endian, sh[ent_at..][0..word]);
+        if (ent != 0) sym_entsize = ent;
+        found = true;
+        break;
+    }
+    if (!found) return notes;
+    if (str_index >= shnum or sym_entsize < sym_min) return error.Damaged;
+    if (sym_size > static_piece_cap) return error.Damaged;
+    var strh: [64]u8 = undefined;
+    const str_hdr_at = std.math.add(u64, shoff, std.math.mul(u64, str_index, shentsize) catch return error.Damaged) catch return error.Damaged;
+    try preadExact(fd, strh[0..hdr_len], str_hdr_at);
+    const word: usize = if (wide) 8 else 4;
+    const str_off = readWord(endian, strh[(if (wide) @as(usize, 24) else 16)..][0..word]);
+    const str_size = readWord(endian, strh[(if (wide) @as(usize, 32) else 20)..][0..word]);
+    if (str_size > static_piece_cap) return error.Damaged;
+    const str_end = std.math.add(u64, str_off, str_size) catch return error.Damaged;
+    const sym_end = std.math.add(u64, sym_off, sym_size) catch return error.Damaged;
+    if (str_end > file_len or sym_end > file_len) return error.Damaged;
+    const str_n: usize = std.math.cast(usize, str_size) orelse return error.Damaged;
+    const sym_n: usize = std.math.cast(usize, sym_size) orelse return error.Damaged;
+    const strtab = try a.alloc(u8, str_n);
+    defer a.free(strtab);
+    const sym = try a.alloc(u8, sym_n);
+    defer a.free(sym);
+    if (str_n > 0) try preadExact(fd, strtab, str_off);
+    if (sym_n > 0) try preadExact(fd, sym, sym_off);
+    var symbols: std.ArrayList([]const u8) = .empty;
+    errdefer symbols.deinit(a);
+    var pos: u64 = 0;
+    var copied: usize = 0;
+    while (true) {
+        const ent_end = std.math.add(u64, pos, sym_min) catch return error.Damaged;
+        if (ent_end > sym_size) break;
+        const ent_at: usize = std.math.cast(usize, pos) orelse return error.Damaged;
+        if (ent_at + 4 > sym.len) return error.Damaged;
+        const name_off = std.mem.readInt(u32, sym[ent_at..][0..4], endian);
+        if (name_off < strtab.len) {
+            const rest = strtab[name_off..];
+            const end = std.mem.findScalar(u8, rest, 0) orelse return error.Damaged;
+            const name = rest[0..end];
+            const bare = if (std.mem.indexOfScalar(u8, name, '@')) |cut| name[0..cut] else name;
+            copied = std.math.add(usize, copied, bare.len) catch return error.Damaged;
+            if (copied > static_piece_cap) return error.Damaged;
+            for (watched_symbols) |want| if (std.mem.eql(u8, bare, want)) {
+                var got = false;
+                for (symbols.items) |old| if (std.mem.eql(u8, old, want)) {
+                    got = true;
+                    break;
+                };
+                if (!got) try symbols.append(a, want);
+            };
+        }
+        pos = std.math.add(u64, pos, sym_entsize) catch return error.Damaged;
+    }
+    notes.symtab = true;
+    notes.symbols = try symbols.toOwnedSlice(a);
+    return notes;
+}
 
 test "parseLdSoConf" {
     const a = std.testing.allocator;

@@ -50,15 +50,43 @@ pub const Parallel = struct {
     code: u32 = 0,
 };
 
-/// `EESSI_CVMFS_REPO` when it is absolute, otherwise the public EESSI repository.
+/// True when `path` has an empty, `.`, or `..` component after the leading slash.
+/// The kernel resolves those during `openat` and `stat`, so a prefix check on the
+/// raw string is not a containment check.
+fn repoPathUnsafe(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    var first = true;
+    while (it.next()) |part| {
+        if (first) {
+            first = false;
+            if (part.len == 0) continue;
+        }
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return true;
+    }
+    return false;
+}
+
+fn repoNameOk(name: []const u8) bool {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |c| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '.', '_', '-' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// `EESSI_CVMFS_REPO` when it is absolute and has no `.` or `..` component,
+/// otherwise the public EESSI repository. A `..` component is not kept: `open`
+/// and `stat` would resolve it outside `/cvmfs`.
 pub fn repository(env: *const std.process.Environ.Map) Repo {
     const fallback = "/cvmfs/software.eessi.io";
-    const raw = env.get("EESSI_CVMFS_REPO") orelse fallback;
-    var path: []const u8 = if (raw.len > 0 and raw[0] == '/') raw else fallback;
+    const fallback_name = "software.eessi.io";
+    const raw = env.get("EESSI_CVMFS_REPO") orelse return .{ .path = fallback, .name = fallback_name };
+    var path: []const u8 = if (raw.len > 0 and raw[0] == '/') raw else return .{ .path = fallback, .name = fallback_name };
     while (path.len > 1 and path[path.len - 1] == '/') path = path[0 .. path.len - 1];
+    if (repoPathUnsafe(path)) return .{ .path = fallback, .name = fallback_name };
     var name = std.fs.path.basename(path);
-    if (name.len == 0 or std.mem.eql(u8, name, "/") or std.mem.indexOfScalar(u8, name, '/') != null)
-        name = "software.eessi.io";
+    if (!repoNameOk(name)) name = fallback_name;
     return .{ .path = path, .name = name };
 }
 
@@ -71,13 +99,14 @@ pub fn mountState(path: []const u8, forced: ?[]const u8) Mount {
         if (std.mem.eql(u8, name, "ABSENT")) return .absent;
         return .eio;
     }
-    if (fsx.statAt(fsx.cwd, path, false)) |st| {
+    const walk: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT;
+    if (fsx.statAtFlags(fsx.cwd, path, walk, fsx.type_statx_mask)) |st| {
         return if (st.isDir()) .ok else .absent;
     } else |_| {}
     var buf: [sys.path_max:0]u8 = undefined;
     const z = sys.z(&buf, path) catch return .absent;
     var x: linux.Statx = undefined;
-    const rc = linux.statx(linux.AT.FDCWD, z.ptr, 0, .{ .TYPE = true }, &x);
+    const rc = linux.statx(linux.AT.FDCWD, z.ptr, walk, .{ .TYPE = true }, &x);
     return switch (linux.errno(rc)) {
         .SUCCESS => if (x.mode & fsx.S.IFMT == fsx.S.IFDIR) .ok else .absent,
         .NOENT, .NOTDIR => .absent,
@@ -184,10 +213,12 @@ pub fn runTool(a: Allocator, exe: ?[]const u8, argv: []const []const u8, envp: p
 /// Read repository metadata from `tasks` processes. `srun`, when its path is
 /// set, runs `srun -n N stat <repo>`. Otherwise this process forks.
 /// A stale mount and a shell outside an allocation are not probed.
+/// A `.` or `..` component is not opened. Forked readers are killed after 20s.
 pub fn parallelProbe(a: Allocator, repo: []const u8, tasks: u8, in_job: bool, stale: bool, srun: ?[]const u8, envp: proc.Envp) Parallel {
     if (tasks == 0) return .{};
     if (stale) return .{ .kind = .stale, .tasks = tasks };
     if (!in_job) return .{ .kind = .outside, .tasks = tasks };
+    if (repoPathUnsafe(repo)) return .{ .kind = .fork_fail, .tasks = tasks, .code = 1 };
     if (srun) |exe| {
         const n = std.fmt.allocPrint(a, "{d}", .{tasks}) catch return .{ .kind = .srun_fail, .tasks = tasks, .code = 127 };
         const tool = runTool(a, exe, &.{ exe, "-n", n, "stat", repo }, envp);
@@ -195,12 +226,13 @@ pub fn parallelProbe(a: Allocator, repo: []const u8, tasks: u8, in_job: bool, st
         if (tool.code == 0) return .{ .kind = .srun_ok, .tasks = tasks };
         return .{ .kind = .srun_fail, .tasks = tasks, .code = tool.code };
     }
-    const failed = forkReads(repo, tasks);
-    if (failed == 0) return .{ .kind = .fork_ok, .tasks = tasks };
-    return .{ .kind = .fork_fail, .tasks = tasks, .code = failed };
+    const read = forkReads(repo, tasks);
+    if (read.timed_out or read.failed != 0) return .{ .kind = .fork_fail, .tasks = tasks, .code = if (read.failed == 0) 1 else read.failed };
+    return .{ .kind = .fork_ok, .tasks = tasks };
 }
 
 fn oneRead(path: []const u8) u8 {
+    if (repoPathUnsafe(path)) return 1;
     var buf: [sys.path_max:0]u8 = undefined;
     const z = sys.z(&buf, path) catch return 1;
     const opened = linux.openat(linux.AT.FDCWD, z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
@@ -217,46 +249,128 @@ fn oneRead(path: []const u8) u8 {
     return 0;
 }
 
-fn forkReads(path: []const u8, n: u8) u32 {
-    var failed: u32 = 0;
-    var pids: [8]i32 = undefined;
+const wnohang: i32 = 1;
+const fork_budget_ms: i64 = 20_000;
+
+const ForkRead = struct { failed: u32 = 0, timed_out: bool = false };
+const Child = struct { pid: i32, pidfd: i32 };
+const Wait = enum { running, ok, bad };
+
+fn openPidfd(pid: i32) i32 {
+    const rc = linux.pidfd_open(pid, 0);
+    return if (linux.errno(rc) == .SUCCESS) @intCast(rc) else -1;
+}
+
+fn closePidfd(fd: i32) void {
+    if (fd >= 0) _ = linux.close(fd);
+}
+
+fn killViaPidfd(fd: i32) void {
+    if (fd < 0) return;
+    _ = linux.pidfd_send_signal(fd, .KILL, null, 0);
+}
+
+fn waitChild(pid: i32) Wait {
+    while (true) {
+        var raw: i32 = 0;
+        const rc = linux.wait4(pid, &raw, wnohang, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return .running;
+                const status: u32 = @bitCast(raw);
+                if (linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) == 0) return .ok;
+                return .bad;
+            },
+            .INTR => continue,
+            else => return .bad,
+        }
+    }
+}
+
+fn settleOne(kid: Child, settled: *bool, open: *usize, failed: *u32) void {
+    if (settled.*) return;
+    switch (waitChild(kid.pid)) {
+        .running => {},
+        .ok => {
+            settled.* = true;
+            open.* -= 1;
+            closePidfd(kid.pidfd);
+        },
+        .bad => {
+            settled.* = true;
+            open.* -= 1;
+            failed.* += 1;
+            closePidfd(kid.pidfd);
+        },
+    }
+}
+
+fn reapBatch(kids: []const Child, left_ms: *i64) ForkRead {
+    var out: ForkRead = .{};
+    var settled: [8]bool = @splat(false);
+    var open: usize = kids.len;
+    while (open > 0) {
+        for (kids, 0..) |kid, i| settleOne(kid, &settled[i], &open, &out.failed);
+        if (open == 0 or left_ms.* <= 0) break;
+        const step: i64 = if (left_ms.* > 20) 20 else left_ms.*;
+        var ts: linux.timespec = .{ .sec = 0, .nsec = @as(isize, @intCast(step)) * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+        left_ms.* -= step;
+    }
+    if (open == 0) return out;
+    out.timed_out = true;
+    for (kids, 0..) |kid, i| {
+        if (!settled[i]) killViaPidfd(kid.pidfd);
+    }
+    var grace: i64 = 200;
+    while (open > 0 and grace > 0) {
+        for (kids, 0..) |kid, i| settleOne(kid, &settled[i], &open, &out.failed);
+        if (open == 0) break;
+        var gts: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&gts, null);
+        grace -= 20;
+    }
+    for (kids, 0..) |kid, i| {
+        if (settled[i]) continue;
+        out.failed += 1;
+        closePidfd(kid.pidfd);
+    }
+    return out;
+}
+
+fn forkReads(path: []const u8, n: u8) ForkRead {
+    var out: ForkRead = .{};
+    var kids: [8]Child = undefined;
     var started: usize = 0;
+    var left_ms: i64 = fork_budget_ms;
     var i: u8 = 0;
     while (i < n) : (i += 1) {
-        if (started == pids.len) {
-            for (pids[0..started]) |pid| {
-                if (!reapOk(pid)) failed += 1;
-            }
+        if (left_ms <= 0) {
+            out.timed_out = true;
+            out.failed += 1;
+            continue;
+        }
+        if (started == kids.len) {
+            const batch = reapBatch(kids[0..started], &left_ms);
+            out.failed += batch.failed;
+            if (batch.timed_out) out.timed_out = true;
             started = 0;
+            if (out.timed_out) return out;
         }
         const pid: isize = @bitCast(linux.fork());
         if (pid == 0) linux.exit_group(oneRead(path));
         if (pid < 0) {
-            failed += 1;
+            out.failed += 1;
             continue;
         }
-        pids[started] = @intCast(pid);
+        const id: i32 = @intCast(pid);
+        kids[started] = .{ .pid = id, .pidfd = openPidfd(id) };
         started += 1;
     }
-    for (pids[0..started]) |pid| {
-        if (!reapOk(pid)) failed += 1;
-    }
-    return failed;
-}
-
-fn reapOk(pid: i32) bool {
-    var raw: i32 = 0;
-    while (true) {
-        const rc = linux.wait4(pid, &raw, 0, null);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                const status: u32 = @bitCast(raw);
-                return linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) == 0;
-            },
-            .INTR => continue,
-            else => return false,
-        }
-    }
+    const batch = reapBatch(kids[0..started], &left_ms);
+    out.failed += batch.failed;
+    if (batch.timed_out) out.timed_out = true;
+    return out;
 }
 
 const testing = std.testing;
@@ -284,6 +398,12 @@ test "the repository is EESSI unless EESSI_CVMFS_REPO is an absolute path" {
     const named = repository(&env);
     try testing.expectEqualStrings("/cvmfs/software.example", named.path);
     try testing.expectEqualStrings("software.example", named.name);
+    try env.put("EESSI_CVMFS_REPO", "/cvmfs/software.eessi.io/../../etc");
+    try testing.expectEqualStrings("/cvmfs/software.eessi.io", repository(&env).path);
+    try env.put("EESSI_CVMFS_REPO", "/cvmfs/..");
+    try testing.expectEqualStrings("software.eessi.io", repository(&env).name);
+    try env.put("EESSI_CVMFS_REPO", "/cvmfs/./software.eessi.io");
+    try testing.expectEqualStrings("/cvmfs/software.eessi.io", repository(&env).path);
 }
 
 test "a stat names a directory, a missing path and a forced stale mount" {
@@ -424,6 +544,8 @@ test "a parallel read uses srun when it is on PATH, and forks when it is not" {
     const many = parallelProbe(a, repo, 11, true, false, null, no_env);
     try testing.expectEqual(ParallelKind.fork_ok, many.kind);
     try testing.expectEqual(@as(u8, 11), many.tasks);
+    const escaped = parallelProbe(a, "/cvmfs/../etc", 1, true, false, null, no_env);
+    try testing.expectEqual(ParallelKind.fork_fail, escaped.kind);
 }
 
 test "readProxy ignores a FIFO client config file instead of blocking" {
@@ -482,8 +604,8 @@ fn isCvmfsFuse(fstype: []const u8, source: []const u8) bool {
     return (std.mem.eql(u8, fstype, "fuse") and std.mem.eql(u8, source, "cvmfs2")) or std.mem.eql(u8, fstype, "fuse.cvmfs");
 }
 
-fn isMountrepoFuse(fstype: []const u8) bool {
-    return std.mem.eql(u8, fstype, "fuse") or std.mem.eql(u8, fstype, "fuse.cvmfs");
+fn isMountrepoFuse(fstype: []const u8, source: []const u8) bool {
+    return isCvmfsFuse(fstype, source) or (std.mem.eql(u8, fstype, "fuse") and std.mem.eql(u8, source, "/dev/fuse"));
 }
 
 fn underCvmfs(path: []const u8) bool {
@@ -524,6 +646,7 @@ pub fn readTelemetry(a: Allocator, repo_path: []const u8) ?common.fsprofile.Cvmf
 /// ends in `/dist/cvmfs/<name>`, or the repository path itself when that
 /// path is outside `/cvmfs` and the mount table calls it fuse.
 pub fn classify(a: Allocator, repo: Repo, mount: Mount, mountinfo: []const u8, uid_map: []const u8, env: *const std.process.Environ.Map) Allocator.Error!View {
+    if (repoPathUnsafe(repo.path) or !repoNameOk(repo.name)) return .{ .kind = .other };
     const entries = try mount_table.entries(a, mountinfo);
     const at_cvmfs = try std.fmt.allocPrint(a, "/cvmfs/{s}", .{repo.name});
     const namespace = !identityUidMap(uid_map) and envSet(env, "CVMFSMOUNT") and envSet(env, "CVMFSUMOUNT") and envSet(env, "CVMFSEXEC_CMDFD");
@@ -533,14 +656,18 @@ pub fn classify(a: Allocator, repo: Repo, mount: Mount, mountinfo: []const u8, u
     };
     const suffix = try std.fmt.allocPrint(a, "/dist/cvmfs/{s}", .{repo.name});
     for (entries) |e| {
-        if (!isMountrepoFuse(e.fstype)) continue;
+        if (!isMountrepoFuse(e.fstype, e.source)) continue;
         if (std.mem.endsWith(u8, e.target, suffix) and isDir(e.target)) return .{ .kind = .mountrepo, .at = e.target };
     }
     if (!underCvmfs(repo.path)) for (entries) |e| {
-        if (std.mem.eql(u8, e.target, repo.path) and isMountrepoFuse(e.fstype) and isDir(repo.path))
+        if (std.mem.eql(u8, e.target, repo.path) and isMountrepoFuse(e.fstype, e.source) and isDir(repo.path))
             return .{ .kind = .mountrepo, .at = repo.path };
     };
-    if (underCvmfs(repo.path) and mount != .absent) return .{ .kind = .system, .at = repo.path };
+    // A live directory under `/cvmfs` is the system repository. A readable
+    // mount table is not required: the table can be empty or unreadable in a
+    // user namespace. `ENOTCONN` and `EIO` stay `.other`, so a stale mount is
+    // not reported as a healthy system repo.
+    if (underCvmfs(repo.path) and mount == .ok) return .{ .kind = .system, .at = repo.path };
     if (mount == .absent) return .{ .kind = .absent };
     return .{ .kind = .other, .at = repo.path };
 }
@@ -584,6 +711,12 @@ test "classify names a namespace only when the mount, the map and the variables 
     var bare = std.process.Environ.Map.init(a);
     const no_vars = try classify(a, repo, .ok, info, "1000 0 1\n", &bare);
     try testing.expectEqual(Kind.system, no_vars.kind);
+
+    const stale_mount = try classify(a, repo, .enotconn, info, "0 0 4294967295\n", &bare);
+    try testing.expectEqual(Kind.other, stale_mount.kind);
+    const dotdot: Repo = .{ .path = "/cvmfs/../etc", .name = "etc" };
+    const escaped = try classify(a, dotdot, .ok, info, "0 0 4294967295\n", &bare);
+    try testing.expectEqual(Kind.other, escaped.kind);
 
     const gone = try classify(a, repo, .absent, "", "0 0 4294967295\n", &bare);
     try testing.expectEqual(Kind.absent, gone.kind);

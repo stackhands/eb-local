@@ -180,9 +180,15 @@ pub fn run(io: std.Io, a: std.mem.Allocator, opts: Options) u8 {
     {
         var probe: []const u8 = opts.tree;
         while (probe.len > 1) {
-            if (common.fsx.statAt(common.fsx.cwd, probe, false)) |_| break else |_| {}
-            first_missing = probe;
-            probe = std.fs.path.dirname(probe) orelse break;
+            if (common.fsx.statAt(common.fsx.cwd, probe, false)) |_| {
+                break;
+            } else |err| switch (err) {
+                error.NotFound => {
+                    first_missing = probe;
+                    probe = std.fs.path.dirname(probe) orelse break;
+                },
+                else => break,
+            }
         }
     }
     common.atomic.makedirs(opts.tree) catch |err| {

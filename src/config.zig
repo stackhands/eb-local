@@ -205,6 +205,19 @@ pub const Settings = struct {
     closure_allowed_signers: Setting([]const u8) = .{ .value = "" },
     /// Path to a trusted Ed25519 ledger public key file for `closure verify --ledger`.
     closure_ledger_pubkeys: Setting([]const u8) = .{ .value = "" },
+    /// Set when the site layer assigned the matching key. Later layers cannot widen it.
+    site_build_secrets: bool = false,
+    site_clear_foreign: bool = false,
+    site_shadows: ?Shadows = null,
+    site_forward_names: bool = false,
+    site_forward_missing: ?ForwardMissing = null,
+    site_forward_hook: ?ForwardHook = null,
+    site_closure_signers: bool = false,
+    site_closure_ledger: bool = false,
+    site_nimvault_program: bool = false,
+    site_nimvault_vault: bool = false,
+    site_staged_rebuild: bool = false,
+    site_dev_zig: bool = false,
     eessi: std.ArrayList(EessiVar) = .empty,
 };
 
@@ -498,6 +511,23 @@ fn hasParentComponent(path: []const u8) bool {
     return false;
 }
 
+/// Newline, CR, or NUL still break an eval line after shell quoting.
+/// Quotes, `$`, and spaces do not: the value is passed through `shellQuote`.
+fn safeEvalText(s: []const u8) bool {
+    return std.mem.indexOfAny(u8, s, "\n\r\x00") == null;
+}
+
+fn namesIn(have: []const []const u8, want: []const []const u8) bool {
+    for (want) |name| {
+        var found = false;
+        for (have) |old| if (std.mem.eql(u8, old, name)) {
+            found = true;
+        };
+        if (!found) return false;
+    }
+    return true;
+}
+
 /// True when removing empty and `.` components leaves `/`. `foreign` drops
 /// such a prefix, so `/.` and `/./.` would approve nothing while naming the root.
 fn isRootEquivalent(path: []const u8) bool {
@@ -575,10 +605,12 @@ const Loader = struct {
             if (std.mem.eql(u8, k, "prefix")) {
                 const v = try l.string(src, e, "prefix");
                 if (v.len == 0) return l.fail("{s}:{d}: prefix cannot be empty", .{ src.path, e.line });
+                if (!safeEvalText(v)) return l.fail("{s}:{d}: prefix contains a character that would change an eval line", .{ src.path, e.line });
                 l.s.prefix = .{ .value = v, .from = from };
             } else if (std.mem.eql(u8, k, "project")) {
                 const v = try l.string(src, e, "project");
                 if (v.len == 0) return l.fail("{s}:{d}: project cannot be empty", .{ src.path, e.line });
+                if (!safeEvalText(v)) return l.fail("{s}:{d}: project contains a character that would change an eval line", .{ src.path, e.line });
                 l.s.project = .{ .value = v, .from = from };
             } else if (std.mem.eql(u8, k, "stack")) {
                 const sub = try l.table(src, e, "stack");
@@ -615,9 +647,11 @@ const Loader = struct {
                         const mode = staticlink.parseMode(v) orelse return l.fail("{s}:{d}: dev.static is off, exec, pie or musl", .{ src.path, f.line });
                         l.s.dev_static = .{ .value = mode, .from = ff };
                     } else if (std.mem.eql(u8, f.key, "zig")) {
+                        if (l.s.site_dev_zig) continue;
                         const v = try l.string(src, f, "dev.zig");
                         if (v.len > 0 and !validAbsolute(v)) return l.fail("{s}:{d}: dev.zig must be an absolute path", .{ src.path, f.line });
                         l.s.dev_zig = .{ .value = v, .from = ff };
+                        if (src.layer == .site and profile == null and v.len > 0) l.s.site_dev_zig = true;
                     } else return l.fail("{s}:{d}: unknown key dev.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "build")) {
@@ -625,7 +659,9 @@ const Loader = struct {
                 var node_types_line: ?usize = null;
                 for (sub.entries.items) |*f| {
                     if (std.mem.eql(u8, f.key, "allocation_hint")) {
-                        l.s.allocation_hint = .{ .value = try l.string(src, f, "build.allocation_hint"), .from = try l.where(src, f.line, profile) };
+                        const v = try l.string(src, f, "build.allocation_hint");
+                        if (!safeEvalText(v)) return l.fail("{s}:{d}: build.allocation_hint contains a character that would change an eval line", .{ src.path, f.line });
+                        l.s.allocation_hint = .{ .value = v, .from = try l.where(src, f.line, profile) };
                     } else if (std.mem.eql(u8, f.key, "site_toolchains")) {
                         if (src.layer != .site or profile != null)
                             return l.fail("{s}:{d}: build.site_toolchains is a site setting; a user file or a profile cannot change it", .{ src.path, f.line });
@@ -656,9 +692,19 @@ const Loader = struct {
                         const v = try l.stringList(src, f, "build.secrets");
                         for (v) |name| if (!validSecretName(name))
                             return l.fail("{s}:{d}: build.secrets: {s} is not a variable name a secret may set", .{ src.path, f.line, name });
+                        if (l.s.site_build_secrets) {
+                            const site = l.s.build_secrets.value orelse &.{};
+                            if (!namesIn(site, v))
+                                return l.fail("{s}:{d}: build.secrets cannot add a name the site file did not list", .{ src.path, f.line });
+                        }
                         l.s.build_secrets = .{ .value = v, .from = try l.where(src, f.line, profile) };
+                        if (src.layer == .site and profile == null) l.s.site_build_secrets = true;
                     } else if (std.mem.eql(u8, f.key, "clear_foreign_prefixes")) {
-                        l.s.clear_foreign_prefixes = .{ .value = try l.boolean(src, f, "build.clear_foreign_prefixes"), .from = try l.where(src, f.line, profile) };
+                        const on = try l.boolean(src, f, "build.clear_foreign_prefixes");
+                        if (!(l.s.site_clear_foreign and !on)) {
+                            l.s.clear_foreign_prefixes = .{ .value = on, .from = try l.where(src, f.line, profile) };
+                            if (src.layer == .site and profile == null and on) l.s.site_clear_foreign = true;
+                        }
                     } else return l.fail("{s}:{d}: unknown key build.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "doctor")) {
@@ -717,7 +763,9 @@ const Loader = struct {
                     if (std.mem.eql(u8, f.key, "shadows")) {
                         const v = try l.string(src, f, "env.shadows");
                         const sh = std.meta.stringToEnum(Shadows, v) orelse return l.fail("{s}:{d}: env.shadows is ignore, warn or fail", .{ src.path, f.line });
+                        if (l.s.site_shadows) |floor| if (@backingInt(sh) < @backingInt(floor)) continue;
                         l.s.env_shadows = .{ .value = sh, .from = ff };
+                        if (src.layer == .site and profile == null) l.s.site_shadows = sh;
                     } else return l.fail("{s}:{d}: unknown key env.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "forwarders")) {
@@ -725,17 +773,23 @@ const Loader = struct {
                 for (sub.entries.items) |*f| {
                     const ff = try l.where(src, f.line, profile);
                     if (std.mem.eql(u8, f.key, "names")) {
+                        if (l.s.site_forward_names) continue;
                         const v = try l.stringList(src, f, "forwarders.names");
                         for (v) |n| if (!validForwardEntry(n)) return l.fail("{s}:{d}: forwarders.names: '{s}' is not NAME, NAME/VERSION-PREFIX or NAME/VERSION", .{ src.path, f.line, n });
                         l.s.forwarders_names = .{ .value = v, .from = ff };
+                        if (src.layer == .site and profile == null) l.s.site_forward_names = true;
                     } else if (std.mem.eql(u8, f.key, "missing")) {
                         const v = try l.string(src, f, "forwarders.missing");
                         const m = std.meta.stringToEnum(ForwardMissing, v) orelse return l.fail("{s}:{d}: forwarders.missing is ignore, warn or fail", .{ src.path, f.line });
+                        if (l.s.site_forward_missing) |floor| if (@backingInt(m) < @backingInt(floor)) continue;
                         l.s.forwarders_missing = .{ .value = m, .from = ff };
+                        if (src.layer == .site and profile == null) l.s.site_forward_missing = m;
                     } else if (std.mem.eql(u8, f.key, "hook")) {
                         const v = try l.string(src, f, "forwarders.hook");
                         const h = std.meta.stringToEnum(ForwardHook, v) orelse return l.fail("{s}:{d}: forwarders.hook is off or env", .{ src.path, f.line });
+                        if (l.s.site_forward_hook == .off and h == .env) continue;
                         l.s.forwarders_hook = .{ .value = h, .from = ff };
+                        if (src.layer == .site and profile == null) l.s.site_forward_hook = h;
                     } else return l.fail("{s}:{d}: unknown key forwarders.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "tools")) {
@@ -743,9 +797,11 @@ const Loader = struct {
                 for (sub.entries.items) |*f| {
                     const ff = try l.where(src, f.line, profile);
                     if (std.mem.eql(u8, f.key, "eb_staged_rebuild")) {
+                        if (l.s.site_staged_rebuild) continue;
                         const v = try l.string(src, f, "tools.eb_staged_rebuild");
                         if (v.len > 0 and !validAbsolute(v)) return l.fail("{s}:{d}: tools.eb_staged_rebuild must be an absolute path", .{ src.path, f.line });
                         l.s.tools_eb_staged_rebuild = .{ .value = v, .from = ff };
+                        if (src.layer == .site and profile == null and v.len > 0) l.s.site_staged_rebuild = true;
                     } else return l.fail("{s}:{d}: unknown key tools.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "nimvault")) {
@@ -753,13 +809,17 @@ const Loader = struct {
                 for (sub.entries.items) |*f| {
                     const ff = try l.where(src, f.line, profile);
                     if (std.mem.eql(u8, f.key, "program")) {
+                        if (l.s.site_nimvault_program) continue;
                         const v = try l.string(src, f, "nimvault.program");
                         if (!validAbsolute(v)) return l.fail("{s}:{d}: nimvault.program must be an absolute path", .{ src.path, f.line });
                         l.s.nimvault_program = .{ .value = v, .from = ff };
+                        if (src.layer == .site and profile == null) l.s.site_nimvault_program = true;
                     } else if (std.mem.eql(u8, f.key, "vault")) {
+                        if (l.s.site_nimvault_vault) continue;
                         const v = try l.string(src, f, "nimvault.vault");
                         if (!validHomePath(v)) return l.fail("{s}:{d}: nimvault.vault must be an absolute path or start with ~/", .{ src.path, f.line });
                         l.s.nimvault_vault = .{ .value = v, .from = ff };
+                        if (src.layer == .site and profile == null) l.s.site_nimvault_vault = true;
                     } else return l.fail("{s}:{d}: unknown key nimvault.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "secrets")) {
@@ -861,15 +921,21 @@ const Loader = struct {
                             return l.fail("{s}:{d}: closure.restricted_sources takes non-empty patterns", .{ src.path, f.line });
                         l.s.closure_restricted_sources = .{ .value = v, .from = try l.where(src, f.line, null) };
                     } else if (std.mem.eql(u8, f.key, "allowed_signers")) {
+                        if (src.layer != .site or profile != null)
+                            return l.fail("{s}:{d}: closure.allowed_signers is a site setting; a user file or a profile cannot change it", .{ src.path, f.line });
                         const v = try l.string(src, f, "closure.allowed_signers");
                         if (v.len > 0 and !validHomePath(v))
                             return l.fail("{s}:{d}: closure.allowed_signers must be an absolute path or start with ~/", .{ src.path, f.line });
-                        l.s.closure_allowed_signers = .{ .value = v, .from = ff };
+                        l.s.closure_allowed_signers = .{ .value = v, .from = try l.where(src, f.line, null) };
+                        l.s.site_closure_signers = true;
                     } else if (std.mem.eql(u8, f.key, "ledger_pubkeys")) {
+                        if (src.layer != .site or profile != null)
+                            return l.fail("{s}:{d}: closure.ledger_pubkeys is a site setting; a user file or a profile cannot change it", .{ src.path, f.line });
                         const v = try l.string(src, f, "closure.ledger_pubkeys");
                         if (v.len > 0 and !validHomePath(v))
                             return l.fail("{s}:{d}: closure.ledger_pubkeys must be an absolute path or start with ~/", .{ src.path, f.line });
-                        l.s.closure_ledger_pubkeys = .{ .value = v, .from = ff };
+                        l.s.closure_ledger_pubkeys = .{ .value = v, .from = try l.where(src, f.line, null) };
+                        l.s.site_closure_ledger = true;
                     } else return l.fail("{s}:{d}: unknown key closure.{s}", .{ src.path, f.line, f.key });
                 }
             } else if (std.mem.eql(u8, k, "default_profile") or std.mem.eql(u8, k, "profile")) {
@@ -935,7 +1001,8 @@ pub fn load(
     for (sources, tables.items) |src, t| {
         if (try defaultProfile(&l, src, t)) |p| file_default = p;
     }
-    var profile: ?[]const u8 = cli.profile orelse env.get("EB_LOCAL_PROFILE") orelse file_default;
+    const cli_profile = if (cli.profile) |p| (if (p.len == 0) null else p) else null;
+    var profile: ?[]const u8 = cli_profile orelse env.get("EB_LOCAL_PROFILE") orelse file_default;
     if (profile) |p| {
         if (p.len == 0) profile = null;
     }
@@ -1010,11 +1077,12 @@ pub fn load(
         const mode = staticlink.parseMode(v) orelse return l.fail("EB_LOCAL_DEV_STATIC is off, exec, pie or musl", .{});
         s.dev_static = .{ .value = mode, .from = "environment EB_LOCAL_DEV_STATIC" };
     };
-    if (env.get("EB_LOCAL_DEV_ZIG")) |v| if (v.len > 0) {
+    if (env.get("EB_LOCAL_DEV_ZIG")) |v| if (v.len > 0 and !s.site_dev_zig) {
         if (!validAbsolute(v)) return l.fail("EB_LOCAL_DEV_ZIG must be an absolute path", .{});
         s.dev_zig = .{ .value = v, .from = "environment EB_LOCAL_DEV_ZIG" };
     };
     if (env.get("EB_LOCAL_BUILD_ALLOCATION_HINT")) |v| {
+        if (!safeEvalText(v)) return l.fail("EB_LOCAL_BUILD_ALLOCATION_HINT contains a character that would change an eval line", .{});
         s.allocation_hint = .{ .value = v, .from = "environment EB_LOCAL_BUILD_ALLOCATION_HINT" };
     }
     // EB_LOCAL_TRASH is the 1.x name.
@@ -1026,7 +1094,8 @@ pub fn load(
     }
     if (env.get("EB_LOCAL_ENV_SHADOWS")) |v| if (v.len > 0) {
         const sh = std.meta.stringToEnum(Shadows, v) orelse return l.fail("EB_LOCAL_ENV_SHADOWS is ignore, warn or fail", .{});
-        s.env_shadows = .{ .value = sh, .from = "environment EB_LOCAL_ENV_SHADOWS" };
+        const keep = if (s.site_shadows) |floor| @backingInt(sh) >= @backingInt(floor) else true;
+        if (keep) s.env_shadows = .{ .value = sh, .from = "environment EB_LOCAL_ENV_SHADOWS" };
     };
     // An empty EB_LOCAL_FORWARDERS_NAMES empties the list, as an empty
     // EB_LOCAL_DEV_MODULES empties its own.
@@ -1037,6 +1106,8 @@ pub fn load(
             if (!validForwardEntry(n)) return l.fail("EB_LOCAL_FORWARDERS_NAMES: '{s}' is not NAME, NAME/VERSION-PREFIX or NAME/VERSION", .{n});
             try out.append(a, n);
         }
+        // The environment is the operator's override of the site file, including
+        // an empty list. A user config file still cannot replace the site list.
         s.forwarders_names = .{ .value = out.items, .from = "environment EB_LOCAL_FORWARDERS_NAMES" };
     }
     if (env.get("EB_LOCAL_FORWARDERS_MISSING")) |v| if (v.len > 0) {
@@ -1045,7 +1116,7 @@ pub fn load(
     };
     if (env.get("EB_LOCAL_FORWARDERS_HOOK")) |v| if (v.len > 0) {
         const h = std.meta.stringToEnum(ForwardHook, v) orelse return l.fail("EB_LOCAL_FORWARDERS_HOOK is off or env", .{});
-        s.forwarders_hook = .{ .value = h, .from = "environment EB_LOCAL_FORWARDERS_HOOK" };
+        if (!(s.site_forward_hook == .off and h == .env)) s.forwarders_hook = .{ .value = h, .from = "environment EB_LOCAL_FORWARDERS_HOOK" };
     };
     if (env.get("EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS")) |v| if (v.len > 0) {
         const n = std.fmt.parseInt(u32, v, 10) catch return l.fail("EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS must be a number of days", .{});
@@ -1053,18 +1124,18 @@ pub fn load(
         s.logs_older_than_days = .{ .value = n, .from = "environment EB_LOCAL_CLEAN_LOGS_OLDER_THAN_DAYS" };
     };
 
-    if (env.get("EB_LOCAL_TOOLS_EB_STAGED_REBUILD")) |v| {
+    if (env.get("EB_LOCAL_TOOLS_EB_STAGED_REBUILD")) |v| if (!s.site_staged_rebuild) {
         if (v.len > 0 and !validAbsolute(v)) return l.fail("EB_LOCAL_TOOLS_EB_STAGED_REBUILD must be an absolute path", .{});
         s.tools_eb_staged_rebuild = .{ .value = v, .from = "environment EB_LOCAL_TOOLS_EB_STAGED_REBUILD" };
-    }
-    if (env.get("EB_LOCAL_NIMVAULT_PROGRAM")) |v| {
+    };
+    if (env.get("EB_LOCAL_NIMVAULT_PROGRAM")) |v| if (!s.site_nimvault_program) {
         if (v.len > 0 and !validAbsolute(v)) return l.fail("EB_LOCAL_NIMVAULT_PROGRAM must be an absolute path", .{});
         s.nimvault_program = .{ .value = v, .from = "environment EB_LOCAL_NIMVAULT_PROGRAM" };
-    }
-    if (env.get("EB_LOCAL_NIMVAULT_VAULT")) |v| {
+    };
+    if (env.get("EB_LOCAL_NIMVAULT_VAULT")) |v| if (!s.site_nimvault_vault) {
         if (v.len > 0 and !validHomePath(v)) return l.fail("EB_LOCAL_NIMVAULT_VAULT must be an absolute path or start with ~/", .{});
         s.nimvault_vault = .{ .value = v, .from = "environment EB_LOCAL_NIMVAULT_VAULT" };
-    }
+    };
     // EB_LOCAL_SECRET_NAME=SOURCE adds or replaces the secret NAME, in name
     // order so the result does not depend on the order of the environment.
     {
@@ -1101,13 +1172,16 @@ pub fn load(
             if (!validSecretName(name)) return l.fail("EB_LOCAL_BUILD_SECRETS: {s} is not a variable name a secret may set", .{name});
             try names.append(a, name);
         }
-        s.build_secrets = .{ .value = names.items, .from = "environment EB_LOCAL_BUILD_SECRETS" };
+        if (s.site_build_secrets) {
+            const site = s.build_secrets.value orelse &.{};
+            if (namesIn(site, names.items)) s.build_secrets = .{ .value = names.items, .from = "environment EB_LOCAL_BUILD_SECRETS" };
+        } else s.build_secrets = .{ .value = names.items, .from = "environment EB_LOCAL_BUILD_SECRETS" };
     }
     if (env.get("EB_LOCAL_BUILD_CLEAR_FOREIGN_PREFIXES")) |v| if (v.len > 0) {
         const on = std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true");
         const off = std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "false");
         if (!on and !off) return l.fail("EB_LOCAL_BUILD_CLEAR_FOREIGN_PREFIXES is true or false", .{});
-        s.clear_foreign_prefixes = .{ .value = on, .from = "environment EB_LOCAL_BUILD_CLEAR_FOREIGN_PREFIXES" };
+        if (!(s.site_clear_foreign and !on)) s.clear_foreign_prefixes = .{ .value = on, .from = "environment EB_LOCAL_BUILD_CLEAR_FOREIGN_PREFIXES" };
     };
     if (env.get("EB_LOCAL_DOCTOR_CVMFS_PARALLEL")) |v| if (v.len > 0) {
         const n = std.fmt.parseInt(u8, v, 10) catch return l.fail("EB_LOCAL_DOCTOR_CVMFS_PARALLEL is an integer from 0 to 8", .{});
@@ -1122,14 +1196,16 @@ pub fn load(
         const parsed = std.meta.stringToEnum(ClosureMode, v) orelse return l.fail("EB_LOCAL_CLOSURE_IMPORT_MODE is auto, rewrite or rebuild", .{});
         s.closure_import_mode = .{ .value = parsed, .from = "environment EB_LOCAL_CLOSURE_IMPORT_MODE" };
     };
-    if (env.get("EB_LOCAL_CLOSURE_ALLOWED_SIGNERS")) |v| {
+    if (env.get("EB_LOCAL_CLOSURE_ALLOWED_SIGNERS")) |v| if (!s.site_closure_signers) {
         if (v.len > 0 and !validHomePath(v)) return l.fail("EB_LOCAL_CLOSURE_ALLOWED_SIGNERS must be an absolute path or start with ~/", .{});
+        if (v.len == 0) return l.fail("EB_LOCAL_CLOSURE_ALLOWED_SIGNERS cannot clear a trust root; set it in the site file", .{});
         s.closure_allowed_signers = .{ .value = v, .from = "environment EB_LOCAL_CLOSURE_ALLOWED_SIGNERS" };
-    }
-    if (env.get("EB_LOCAL_CLOSURE_LEDGER_PUBKEYS")) |v| {
+    };
+    if (env.get("EB_LOCAL_CLOSURE_LEDGER_PUBKEYS")) |v| if (!s.site_closure_ledger) {
         if (v.len > 0 and !validHomePath(v)) return l.fail("EB_LOCAL_CLOSURE_LEDGER_PUBKEYS must be an absolute path or start with ~/", .{});
+        if (v.len == 0) return l.fail("EB_LOCAL_CLOSURE_LEDGER_PUBKEYS cannot clear a trust root; set it in the site file", .{});
         s.closure_ledger_pubkeys = .{ .value = v, .from = "environment EB_LOCAL_CLOSURE_LEDGER_PUBKEYS" };
-    }
+    };
     // A present empty value clears an [eessi] setting. `config --env` exports
     // that empty value so a profile's clear survives where the files are
     // still read and no profile is selected. Unset leaves the file value.
@@ -1147,8 +1223,14 @@ pub fn load(
             secret_env_prefix ++ "{s}=SOURCE", .{ s.build_secrets.from, name, name, name });
     };
 
-    if (cli.prefix) |v| s.prefix = .{ .value = v, .from = "option" };
-    if (cli.project) |v| s.project = .{ .value = v, .from = "option --project" };
+    if (cli.prefix) |v| if (v.len > 0) {
+        if (!safeEvalText(v)) return l.fail("prefix contains a character that would change an eval line", .{});
+        s.prefix = .{ .value = v, .from = "option" };
+    };
+    if (cli.project) |v| if (v.len > 0) {
+        if (!safeEvalText(v)) return l.fail("project contains a character that would change an eval line", .{});
+        s.project = .{ .value = v, .from = "option --project" };
+    };
     if (cli.buildenv) |v| {
         if (!validModule(v)) return l.fail("--buildenv: '{s}' is not a module name", .{v});
         s.dev_buildenv = .{ .value = v, .from = "option --buildenv" };
@@ -1685,8 +1767,8 @@ test "clear_foreign_prefixes is off unless set, and approved prefixes are site-o
 
     try t.env.put("EB_LOCAL_BUILD_CLEAR_FOREIGN_PREFIXES", "false");
     s = try t.load(&.{.{ .path = "site.toml", .text = site, .layer = .site }}, .{});
-    try std.testing.expect(!s.clear_foreign_prefixes.value);
-    try std.testing.expectEqualStrings("environment EB_LOCAL_BUILD_CLEAR_FOREIGN_PREFIXES", s.clear_foreign_prefixes.from);
+    try std.testing.expect(s.clear_foreign_prefixes.value);
+    try std.testing.expectEqualStrings("site site.toml:2", s.clear_foreign_prefixes.from);
 
     try t.refuse(&.{.{ .path = "user.toml", .text = "[doctor]\napproved_prefixes = [\"/opt/host\"]\n", .layer = .user }}, "site setting");
     try t.refuse(&.{.{ .path = "site.toml", .text = "[doctor]\napproved_prefixes = [\"/opt/host/\"]\n", .layer = .site }}, "trailing slash");
@@ -1828,7 +1910,8 @@ test "forwarders names and missing are layered, validated and set by the environ
         .{ .path = "site.toml", .text = site, .layer = .site },
         .{ .path = "user.toml", .text = "[forwarders]\nnames = [\"zlib/1.3.1\"]\n", .layer = .user },
     }, .{});
-    try std.testing.expectEqual(@as(usize, 1), s.forwarders_names.value.len);
+    try std.testing.expectEqual(@as(usize, 2), s.forwarders_names.value.len);
+    try std.testing.expectEqualStrings("OpenSSL/3", s.forwarders_names.value[1]);
     try std.testing.expectEqual(ForwardMissing.fail, s.forwarders_missing.value);
 
     try t.env.put("EB_LOCAL_FORWARDERS_NAMES", "GSL zlib/1");
@@ -1840,6 +1923,7 @@ test "forwarders names and missing are layered, validated and set by the environ
     try t.env.put("EB_LOCAL_FORWARDERS_NAMES", "");
     s = try t.load(&.{.{ .path = "site.toml", .text = site, .layer = .site }}, .{});
     try std.testing.expectEqual(@as(usize, 0), s.forwarders_names.value.len);
+    try std.testing.expectEqualStrings("environment EB_LOCAL_FORWARDERS_NAMES", s.forwarders_names.from);
 
     try t.env.put("EB_LOCAL_FORWARDERS_NAMES", "GSL/");
     try t.refuse(&none, "not NAME, NAME/VERSION-PREFIX or NAME/VERSION");

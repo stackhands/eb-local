@@ -49,7 +49,7 @@ class CliAssets(unittest.TestCase):
             fish = (out / "completions" / "eb-local.fish").read_text(encoding="utf-8")
             self.assertNotIn("'the'", zsh)
             self.assertNotIn("complete -c eb-local -f -a the\n", fish)
-            self.assertTrue((out / "man" / "eb-local.1").is_file())
+            self.assertTrue((out / "man" / "man1" / "eb-local.1").is_file())
 
     def test_help_and_version_raw_bytes_and_repro(self):
         h = subprocess.run([binary.ZIG, "--help"], capture_output=True, text=False)
@@ -82,7 +82,7 @@ class CliAssets(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(cp.returncode, 0, cp.stderr)
-            man = (out / "man" / "fake.1").read_text(encoding="utf-8")
+            man = (out / "man" / "man1" / "fake.1").read_text(encoding="utf-8")
             self.assertIn(r"\&.modulerc.lua", man)
             self.assertIn(r"\&'quoted", man)
 
@@ -141,7 +141,7 @@ class CliAssets(unittest.TestCase):
             self.assertNotIn("Traceback", cp_dir.stderr)
             self.assertIn("cli_assets:", cp_dir.stderr)
 
-            for rel in ("completions/eb-local.bash", "man/eb-local.1"):
+            for rel in ("completions/eb-local.bash", "man/man1/eb-local.1"):
                 with self.subTest(rel=rel):
                     out_sym = root / f"sym-{rel.replace('/', '-')}"
                     link_path = out_sym / rel
@@ -159,7 +159,7 @@ class CliAssets(unittest.TestCase):
                     self.assertNotIn("Traceback", cp_sym.stderr)
                     self.assertIn("symlink", cp_sym.stderr)
                     self.assertFalse(outside.exists())
-                    if rel == "man/eb-local.1":
+                    if rel == "man/man1/eb-local.1":
                         self.assertFalse((out_sym / "completions").exists())
 
     def test_enospc_on_the_generator_write_keeps_destination_clean(self):

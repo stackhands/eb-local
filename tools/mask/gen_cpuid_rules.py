@@ -51,28 +51,45 @@ def option_features(isas_h):
 
 
 def feature_bits(cpuinfo_h):
-    """FEATURE_X -> list of (leaf, sub, reg, bit_name), from get_available_features."""
+    """FEATURE_X -> list of (leaf, sub, reg, bit_name), from get_available_features.
+
+    A GNU-style brace on the line after `if` does not drop the pending bit.
+    `__cpuid` does not match inside `__cpuid_count`. A non-literal subleaf is
+    recorded as None so the caller can refuse a subleaf-0 rule.
+    """
     text = open(cpuinfo_h).read()
-    # the definition starts at the beginning of a line (GNU style)
     start = re.search(r"^get_available_features\b", text, re.M).start()
     leaf, sub = 1, 0
     found, pending = {}, None
     for line in text[start:].splitlines():
         call = re.search(r"__cpuid_count\s*\(\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*(0x[0-9a-fA-F]+|\d+)", line)
-        call1 = re.search(r"__cpuid\s*\(\s*(0x[0-9a-fA-F]+|\d+)\s*,", line)
+        call_var = re.search(r"__cpuid_count\s*\(", line)
+        call1 = re.search(r"__cpuid(?!_count)\s*\(\s*(0x[0-9a-fA-F]+|\d+)\s*,", line)
         if call:
             leaf, sub = int(call.group(1), 0), int(call.group(2), 0)
+            pending = None
+        elif call_var:
+            mleaf = re.search(r"__cpuid_count\s*\(\s*(0x[0-9a-fA-F]+|\d+)", line)
+            if mleaf:
+                leaf = int(mleaf.group(1), 0)
+            sub = None
+            pending = None
         elif call1:
             leaf, sub = int(call1.group(1), 0), 0
-        test = re.search(r"\bif\s*\(\s*(eax|ebx|ecx|edx)\s*&\s*(bit_\w+)\s*\)", line)
-        if test:
+            pending = None
+        test = re.search(r"\bif\s*\(\s*(eax|ebx|ecx|edx)\s*&\s*(bit_\w+)\b", line)
+        if test and sub is not None:
             pending = (leaf, sub, test.group(1), test.group(2))
+        elif test:
+            pending = None
         setf = re.search(r"set_feature\s*\(\s*(FEATURE_\w+)", line)
         if setf and pending:
             found.setdefault(setf.group(1), []).append(pending)
             pending = None
-        elif not test and line.strip() and not setf:
-            pending = None
+        else:
+            stripped = line.strip()
+            if stripped and stripped not in ("{", "}") and not stripped.startswith(("//", "/*", "*")) and not setf and not test:
+                pending = None
         if line.startswith("}"):
             break
     return found

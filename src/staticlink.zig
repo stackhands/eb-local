@@ -168,7 +168,7 @@ const real_tail =
     \\            continue
     \\        fi
     \\        case $_eb_local_ent in
-    \\            */rpath_wrappers/"$_eb_local_name"_wrapper) continue ;;
+    \\            */rpath_wrappers/"$_eb_local_name"_wrapper|*/rpath_wrappers/"$_eb_local_name"_wrapper/*) continue ;;
     \\        esac
     \\        if [ -f "$_eb_local_ent/$_eb_local_name" ] && [ -x "$_eb_local_ent/$_eb_local_name" ]; then
     \\            printf '%s\n' "$_eb_local_ent/$_eb_local_name"
@@ -229,14 +229,8 @@ const exec_flags =
     \\    *) LDFLAGS="${LDFLAGS:+$LDFLAGS }-static" ;;
     \\esac
     \\export LDFLAGS
-    \\case " ${CMAKE_ARGS-} " in
-    \\    *" -DBUILD_SHARED_LIBS="*) ;;
-    \\    *) CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DBUILD_SHARED_LIBS=OFF" ;;
-    \\esac
-    \\case " ${CMAKE_ARGS-} " in
-    \\    *" -DCMAKE_EXE_LINKER_FLAGS="*) ;;
-    \\    *) CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_EXE_LINKER_FLAGS=-static" ;;
-    \\esac
+    \\CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DBUILD_SHARED_LIBS=OFF"
+    \\CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_EXE_LINKER_FLAGS=-static"
     \\export CMAKE_ARGS
     \\
 ;
@@ -267,23 +261,14 @@ const pie_flags =
     \\    *) LDFLAGS="${LDFLAGS:+$LDFLAGS }-fPIE -static-pie" ;;
     \\esac
     \\export LDFLAGS
-    \\case " ${CMAKE_ARGS-} " in
-    \\    *" -DBUILD_SHARED_LIBS="*) ;;
-    \\    *) CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DBUILD_SHARED_LIBS=OFF" ;;
-    \\esac
-    \\case " ${CMAKE_ARGS-} " in
-    \\    *" -DCMAKE_EXE_LINKER_FLAGS="*) ;;
-    \\    *) CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_EXE_LINKER_FLAGS=-fPIE;-static-pie" ;;
-    \\esac
+    \\CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DBUILD_SHARED_LIBS=OFF"
+    \\CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DCMAKE_EXE_LINKER_FLAGS=-fPIE;-static-pie"
     \\export CMAKE_ARGS
     \\
 ;
 
 const musl_cmake =
-    \\case " ${CMAKE_ARGS-} " in
-    \\    *" -DBUILD_SHARED_LIBS="*) ;;
-    \\    *) CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DBUILD_SHARED_LIBS=OFF" ;;
-    \\esac
+    \\CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DBUILD_SHARED_LIBS=OFF"
     \\export CMAKE_ARGS
     \\
 ;
@@ -629,21 +614,41 @@ pub fn install(a: Allocator, env: *const std.process.Environ.Map) (rpath.Error |
     const cache = try rpath.cacheHome(a, env);
     const parent = try std.fs.path.join(a, &.{ cache, "eb-local" });
     const dir = try std.fmt.allocPrint(a, "{s}/static-{s}", .{ parent, @tagName(mode) });
-    if (pathIsLink(parent) or pathIsLink(dir)) return error.Symlink;
+    if (try pathIsLink(parent) or try pathIsLink(dir)) return error.Symlink;
+    try privateAncestor(parent);
     try ensureDir(dir);
+    try privateAncestor(parent);
     var exe_buf: [sys.path_max]u8 = undefined;
     const exe = fsx.selfExe(&exe_buf) orelse return error.Unsafe;
     const exe_q = try common.pytext.shellQuote(a, exe);
+    try putShim(a, try std.fs.path.join(a, &.{ dir, marker }), "", 0o600);
     for (shim_names) |name| {
         const text = try std.fmt.allocPrint(a, "#!/bin/sh\nexec {s} __static-link {s} \"$@\"\n", .{ exe_q, name });
         try putShim(a, try std.fs.path.join(a, &.{ dir, name }), text, 0o700);
     }
-    try putShim(a, try std.fs.path.join(a, &.{ dir, marker }), "", 0o600);
 }
 
-fn pathIsLink(path: []const u8) bool {
-    const st = fsx.statAt(fsx.cwd, path, false) catch return false;
+fn pathIsLink(path: []const u8) (rpath.Error || Fault)!bool {
+    const st = fsx.statAt(fsx.cwd, path, false) catch |e| switch (e) {
+        error.NotFound => return false,
+        else => return error.Unsafe,
+    };
     return st.isLink();
+}
+
+fn privateAncestor(path: []const u8) (rpath.Error || Fault)!void {
+    const st = fsx.statAt(fsx.cwd, path, false) catch |e| switch (e) {
+        error.NotFound => return,
+        else => return error.Unsafe,
+    };
+    if (directoryFault(st)) |e| return e;
+    if (st.perm() & 0o022 == 0) return;
+    const fd = fsx.openDir(fsx.cwd, path, false) catch return error.Unsafe;
+    defer sys.close(fd);
+    sys.fchmod(fd, 0o700) catch |e| return e;
+    const again = fsx.fstat(fd) catch |e| return e;
+    if (directoryFault(again)) |fault| return fault;
+    if (again.perm() & 0o022 != 0) return error.Unsafe;
 }
 
 fn directoryFault(st: anytype) ?Fault {
@@ -659,13 +664,12 @@ fn ensureDir(dir: []const u8) (rpath.Error || Fault)!void {
     } else |_| {
         common.atomic.makedirs(dir) catch |e| return e;
     }
-    const st = try fsx.statAt(fsx.cwd, dir, false);
+    const fd = try fsx.openDir(fsx.cwd, dir, false);
+    defer sys.close(fd);
+    try sys.fchmod(fd, 0o700);
+    const st = try fsx.fstat(fd);
     if (directoryFault(st)) |e| return e;
-    var zb: [sys.path_max:0]u8 = undefined;
-    const zp = try sys.z(&zb, dir);
-    // The kernel errno, the same I/O error a failed write reports. A symlink,
-    // a regular file or another user's directory was returned above.
-    _ = try sys.call(linux.fchmodat, .{ linux.AT.FDCWD, zp.ptr, @as(linux.mode_t, 0o700) });
+    if (st.perm() & 0o022 != 0) return error.Unsafe;
 }
 
 fn putShim(a: Allocator, path: []const u8, bytes: []const u8, mode: u32) (rpath.Error || Fault || common.atomic.Error)!void {
@@ -729,8 +733,14 @@ fn filterOrStop(a: Allocator, tool: []const u8, args: []const []const u8) []cons
     };
 }
 
+fn refusesStatic(arg: []const u8) bool {
+    if (std.mem.eql(u8, arg, "-shared") or std.mem.eql(u8, arg, "-Bdynamic") or std.mem.eql(u8, arg, "-Wl,-shared") or std.mem.eql(u8, arg, "-Wl,-Bdynamic")) return true;
+    return std.mem.startsWith(u8, arg, "-Wl,") and std.mem.indexOf(u8, arg, "-Bdynamic") != null;
+}
+
 fn appendMode(a: Allocator, mode: Mode, tool: []const u8, args: []const []const u8) []const []const u8 {
     if (std.mem.eql(u8, tool, "ld") or mode != .exec and mode != .pie) return args;
+    for (args) |arg| if (refusesStatic(arg)) stop(2, "a static link refuses -shared or -Bdynamic");
     const extra: []const []const u8 = if (mode == .pie) &.{ "-fPIE", "-static-pie" } else &.{"-static"};
     const out = a.alloc([]const u8, args.len + extra.len) catch stop(2, "out of memory");
     @memcpy(out[0..args.len], args);

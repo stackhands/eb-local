@@ -44,6 +44,10 @@ pub const AllowedSigner = struct {
     principal: []const u8,
     pubkey: [32]u8,
     namespaces: ?[]const u8 = null,
+    /// Unix time. The key is not accepted before this instant.
+    valid_after: ?i64 = null,
+    /// Unix time. The key is not accepted at or after this instant.
+    valid_before: ?i64 = null,
 };
 
 /// Principal and public-key hex confirmed by signature verification.
@@ -128,7 +132,8 @@ pub fn parseSshSig(a: Allocator, armored: []const u8) Error!ParsedSig {
     const pk_blob = try readSshString(blob, &pos);
     const pubkey = try parseSshEd25519KeyBlob(pk_blob);
     const namespace = try readSshString(blob, &pos);
-    _ = try readSshString(blob, &pos); // reserved
+    const reserved = try readSshString(blob, &pos);
+    if (reserved.len != 0) return error.InvalidFormat;
     const hash_alg = try readSshString(blob, &pos);
     const sig_blob = try readSshString(blob, &pos);
     if (pos != blob.len) return error.InvalidFormat;
@@ -206,7 +211,52 @@ fn nextAllowedSignersField(line: []const u8, pos: *usize) ?[]const u8 {
     return line[start..pos.*];
 }
 
-fn extractNamespacesOption(opts: []const u8) ?[]const u8 {
+fn optionValue(item: []const u8, name: []const u8) ?[]const u8 {
+    const head = name.len + 1;
+    if (item.len < head or !std.mem.startsWith(u8, item, name) or item[name.len] != '=') return null;
+    var val = item[head..];
+    if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') val = val[1 .. val.len - 1];
+    return val;
+}
+
+/// OpenSSH `valid-before` / `valid-after`: `YYYYMMDD` or `YYYYMMDDHHMMSS`, UTC.
+fn parseOpenSshTime(s: []const u8) ?i64 {
+    if (s.len != 8 and s.len != 14) return null;
+    for (s) |c| if (!std.ascii.isDigit(c)) return null;
+    const year = std.fmt.parseInt(i32, s[0..4], 10) catch return null;
+    const month = std.fmt.parseInt(i32, s[4..6], 10) catch return null;
+    const day = std.fmt.parseInt(u32, s[6..8], 10) catch return null;
+    var hour: u32 = 0;
+    var minute: u32 = 0;
+    var sec: u32 = 0;
+    if (s.len == 14) {
+        hour = std.fmt.parseInt(u32, s[8..10], 10) catch return null;
+        minute = std.fmt.parseInt(u32, s[10..12], 10) catch return null;
+        sec = std.fmt.parseInt(u32, s[12..14], 10) catch return null;
+    }
+    if (month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or sec > 60) return null;
+    var y = year;
+    const m: u32 = @intCast(month);
+    if (m <= 2) y -= 1;
+    const era: i32 = if (y >= 0) @divFloor(y, 400) else @divFloor(y - 399, 400);
+    const yoe: u32 = @intCast(y - era * 400);
+    const m_adj: u32 = if (m > 2) m - 3 else m + 9;
+    const doy: u32 = (153 * m_adj + 2) / 5 + day - 1;
+    const doe: u32 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const days: i64 = @as(i64, era) * 146097 + @as(i64, doe) - 719468;
+    return days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + sec;
+}
+
+const SignerOptions = struct {
+    namespaces: ?[]const u8 = null,
+    valid_after: ?i64 = null,
+    valid_before: ?i64 = null,
+    cert_authority: bool = false,
+    bad: bool = false,
+};
+
+fn parseSignerOptions(opts: []const u8) SignerOptions {
+    var out: SignerOptions = .{};
     var i: usize = 0;
     while (i < opts.len) {
         while (i < opts.len and opts[i] == ',') : (i += 1) {}
@@ -217,15 +267,23 @@ fn extractNamespacesOption(opts: []const u8) ?[]const u8 {
             if (opts[i] == '"') in_quotes = !in_quotes else if (!in_quotes and opts[i] == ',') break;
         }
         const item = opts[start..i];
-        if (std.mem.startsWith(u8, item, "namespaces=")) {
-            var val = item["namespaces=".len..];
-            if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
-                val = val[1 .. val.len - 1];
-            }
-            return val;
+        if (std.mem.eql(u8, item, "cert-authority")) {
+            out.cert_authority = true;
+        } else if (optionValue(item, "namespaces")) |val| {
+            out.namespaces = val;
+        } else if (optionValue(item, "valid-before")) |val| {
+            out.valid_before = parseOpenSshTime(val) orelse {
+                out.bad = true;
+                return out;
+            };
+        } else if (optionValue(item, "valid-after")) |val| {
+            out.valid_after = parseOpenSshTime(val) orelse {
+                out.bad = true;
+                return out;
+            };
         }
     }
-    return null;
+    return out;
 }
 
 fn namespaceMatchesList(ns_list: []const u8, target: []const u8) bool {
@@ -251,15 +309,22 @@ pub fn parseAllowedSigners(a: Allocator, text: []const u8) Error![]AllowedSigner
         var pos: usize = 0;
         const principal = nextAllowedSignersField(line, &pos) orelse continue;
         var ktype = nextAllowedSignersField(line, &pos) orelse continue;
-        var namespaces: ?[]const u8 = null;
+        var opt: SignerOptions = .{};
         if (!isKeyType(ktype)) {
-            namespaces = extractNamespacesOption(ktype);
+            opt = parseSignerOptions(ktype);
+            if (opt.bad or opt.cert_authority) continue;
             ktype = nextAllowedSignersField(line, &pos) orelse continue;
         }
         if (!std.mem.eql(u8, ktype, "ssh-ed25519")) continue;
         const b64 = nextAllowedSignersField(line, &pos) orelse continue;
         const pk = parseSshEd25519Base64(a, b64) catch continue;
-        try out.append(a, .{ .principal = principal, .pubkey = pk, .namespaces = namespaces });
+        try out.append(a, .{
+            .principal = principal,
+            .pubkey = pk,
+            .namespaces = opt.namespaces,
+            .valid_after = opt.valid_after,
+            .valid_before = opt.valid_before,
+        });
     }
     return out.toOwnedSlice(a);
 }
@@ -273,8 +338,11 @@ pub fn verifyAllowed(
     allowed: []const AllowedSigner,
 ) Error!VerifiedSigner {
     const pk = try verifySshSig(a, armored, message, expected_namespace);
+    const now = common.time.realtimeSec();
     for (allowed) |entry| {
         if (std.mem.eql(u8, &entry.pubkey, &pk)) {
+            if (entry.valid_after) |t| if (now < t) continue;
+            if (entry.valid_before) |t| if (now >= t) continue;
             if (entry.namespaces) |ns_list| {
                 if (!namespaceMatchesList(ns_list, expected_namespace)) continue;
             }
@@ -335,8 +403,22 @@ pub fn signRaw(a: Allocator, kp: Ed25519.KeyPair, message: []const u8, namespace
     return armored.toOwnedSlice(a);
 }
 
-/// Format an Ed25519 public key as an OpenSSH `allowed_signers` line.
-pub fn formatAllowedSignerLine(a: Allocator, principal: []const u8, pubkey: [32]u8) Allocator.Error![]u8 {
+/// A short token an `allowed_signers` principal may contain.
+fn principalOk(p: []const u8) bool {
+    if (p.len == 0 or p.len > 128) return false;
+    for (p) |c| {
+        if (std.ascii.isAlphanumeric(c)) continue;
+        switch (c) {
+            '_', '-', '.', '@', '+', '/', '=' => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// One OpenSSH `allowed_signers` line for `principal` and an Ed25519 `pubkey`.
+pub fn formatAllowedSignerLine(a: Allocator, principal: []const u8, pubkey: [32]u8) (error{BadPrincipal} || Allocator.Error)![]u8 {
+    if (!principalOk(principal)) return error.BadPrincipal;
     var pk_blob: std.ArrayList(u8) = .empty;
     defer pk_blob.deinit(a);
     try appendSshString(&pk_blob, a, "ssh-ed25519");

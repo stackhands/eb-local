@@ -1,3 +1,16 @@
+# A prefix that is a path list, or that contains a newline, would add a
+# directory the caller did not name. Skip the exports. Do not return: these
+# lines run inside eb_local_apply, and a return would leave the rest of that
+# function unrun.
+eb_local_dev_prefix_ok=1
+case ${EB_LOCAL_DEV_PREFIX-} in
+  *:*) eb_local_dev_prefix_ok= ;;
+esac
+case ${EB_LOCAL_DEV_PREFIX-} in
+  *'
+'*) eb_local_dev_prefix_ok= ;;
+esac
+if [ -n "${eb_local_dev_prefix_ok}" ]; then
 # A caller who set either variable, even to empty, keeps that value.
 # ${name+x} and ${name-} do not trip nounset when the variable is unset.
 if [ -z "${JULIA_DEPOT_PATH+x}" ] && [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
@@ -32,3 +45,5 @@ if [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
   if [ -n "${GOMODCACHE+x}" ]; then export GOMODCACHE; fi
   export EB_LOCAL_DEV_GO_PREFIX="${EB_LOCAL_DEV_PREFIX}"
 fi
+fi
+unset eb_local_dev_prefix_ok

@@ -93,6 +93,10 @@ pub fn run(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, c
         return status_refused;
     };
     const version = nonEmpty(env.get("EESSI_VERSION")) orelse default_version;
+    if (!validVersion(version)) {
+        err("EESSI_VERSION must be one segment such as {s} (letters, digits, '.', '_', '-'), not a path", .{default_version});
+        return status_refused;
+    }
     const action = args[0];
     const rest = args[1..];
     if (std.mem.eql(u8, action, "plan")) return cmdPlan(a, env, cwd, repo, version, rest);
@@ -119,6 +123,18 @@ pub fn repository(env: *const std.process.Environ.Map) ?[]const u8 {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return null;
     }
     return path;
+}
+
+/// A version is one file name, such as `2026.06`. `plan` executes
+/// `{repo}/versions/<version>/compat/.../lmod`, so a slash or `..` runs a
+/// program outside the repository.
+pub fn validVersion(v: []const u8) bool {
+    if (v.len == 0 or std.mem.eql(u8, v, ".") or std.mem.indexOf(u8, v, "..") != null) return false;
+    for (v) |c| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '.', '_', '-' => {},
+        else => return false,
+    };
+    return true;
 }
 
 // ---------------------------------------------------------------- options
@@ -567,6 +583,27 @@ fn writeList(a: Allocator, cwd: []const u8, output: ?[]const u8, text: []const u
 
 // ---------------------------------------------------------------- sync
 
+/// True when a non-final component of `rel` under `repo` is a symlink, or
+/// the walk cannot tell. A missing component is not an escape.
+fn intermediateSymlink(repo: []const u8, rel: []const u8) bool {
+    var fd = fsx.openDir(fsx.cwd, repo, false) catch return true;
+    defer sys.close(fd);
+    var it = std.mem.splitScalar(u8, rel, '/');
+    var pending: ?[]const u8 = null;
+    while (it.next()) |part| {
+        if (part.len == 0) return true;
+        if (pending) |prev| {
+            const st = fsx.statAt(fd, prev, false) catch |e| return e != error.NotFound;
+            if (st.isLink() or !st.isDir()) return true;
+            const next = fsx.openDir(fd, prev, false) catch return true;
+            sys.close(fd);
+            fd = next;
+        }
+        pending = part;
+    }
+    return false;
+}
+
 /// True for a line a plan may hold: relative, without `.` or `..`
 /// components or empty ones, so a copy stays inside the repository, and
 /// not starting with `-`, which GNU tar reads as an option in a list of
@@ -665,7 +702,16 @@ const CopyRoot = struct {
 /// itself, as sync copies it.
 fn copyHas(root: CopyRoot, rel: []const u8) bool {
     const full = std.fmt.allocPrint(root.a, "{s}/{s}", .{ root.dir, rel }) catch return false;
-    _ = fsx.statAt(fsx.cwd, full, false) catch return false;
+    const st = fsx.statAt(fsx.cwd, full, false) catch return false;
+    return st.isLink() or st.isDir() or st.isReg();
+}
+
+fn rsyncDestOk(d: []const u8) bool {
+    if (d.len == 0 or std.mem.eql(u8, d, "/")) return false;
+    if (std.mem.indexOfScalar(u8, d, ':')) |colon| {
+        if (colon + 1 == d.len) return false;
+        if (std.mem.eql(u8, d[colon + 1 ..], "/")) return false;
+    }
     return true;
 }
 
@@ -743,7 +789,15 @@ fn cmdSync(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, r
         err("sync: name a destination directory, an rsync destination, or - for a tar stream", .{});
         return status_refused;
     };
+    if (!std.mem.eql(u8, d, "-") and !rsyncDestOk(d)) {
+        err("sync: the destination must be a non-empty path, not the filesystem root", .{});
+        return status_refused;
+    }
     const plan = readPlan(a, pf, "sync") orelse return status_refused;
+    for (plan) |rel| if (intermediateSymlink(repo, rel)) {
+        err("sync: {s} leaves the repository through a symbolic link", .{rel});
+        return status_refused;
+    };
     // tar and rsync read the lines this process checked, from a descriptor
     // they inherit: the plan file is not opened a second time, so a file
     // replaced after the check changes nothing.
@@ -915,7 +969,7 @@ fn remountTree(a: Allocator, target: []const u8) ?Failure {
     const opened = fsx.openRegular(fsx.cwd, "/proc/self/mountinfo", false) catch |e|
         return fail("read", "/proc/self/mountinfo", failureErrno(e));
     defer sys.close(opened.fd);
-    const text = fsx.readAll(a, opened.fd, 4 << 20) catch |e|
+    const text = fsx.readAll(a, opened.fd, 16 << 20) catch |e|
         return fail("read", "/proc/self/mountinfo", failureErrno(e));
     const points = mountsUnder(a, text, target) catch return fail("read", "/proc/self/mountinfo", .NOMEM);
     if (points.len == 0) return fail("read-only remount", target, .NOENT);
