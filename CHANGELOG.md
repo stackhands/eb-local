@@ -2,6 +2,14 @@
 
 <!-- towncrier release notes start -->
 
+## 3.17.3 (2026-12-19)
+
+### Fixes
+
+- Harden `eb-local` storage, workspace, CVMFS, closure/ledger, ELF/RPATH, forwarding, hook-trust, mirror, secret, and VM boundaries: pin `zig-common` to `v0.22.3`, enforce `openat2`/`AT_NO_AUTOMOUNT`/`O_NOFOLLOW` containment and mount-id checks across storage and cleanup paths, harden mask C libraries (`armmask.c`, `cpuidmask.c`) and VM verification scripts, and tighten `.github/workflows/zig.yml`.
+- `tools/cli_assets.py` now writes generated section-1 manual pages under `man/man1/<tool>.1` (matching `MANPATH=<prefix>/share/man` lookup) instead of `man/<tool>.1`.
+
+
 ## 3.17.2 (2026-12-17)
 
 ### Fixes
