@@ -186,12 +186,14 @@ def write_tool_assets(
     words = gather_words(tool)
     words_str = " ".join(words)
     comps = out_dir / "completions"
-    man = out_dir / "man"
+    man_root = out_dir / "man"
+    man = man_root / "man1"
     local_history: list[tuple[pathlib.Path, bytes | None]] = [] if history is None else history
     local_dirs: list[pathlib.Path] = [] if created_dirs is None else created_dirs
 
     try:
         ensure_dir(comps, local_dirs)
+        ensure_dir(man_root, local_dirs)
         ensure_dir(man, local_dirs)
 
         fn_name = "_" + re.sub(r"[^a-zA-Z0-9_]", "_", tool.name)

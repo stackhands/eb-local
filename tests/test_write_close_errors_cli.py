@@ -57,6 +57,13 @@ class WriteCloseErrors(StorageFixture):
             "module() { export LOADEDMODULES=EESSI/2026.06:demo/1.0; }\n",
             encoding="utf-8",
         )
+        # Host Lmod's init warns that MODULEPATH is undefined and then
+        # defines `module`, so the fake init above would never run.
+        pkg = self.root / "fake-lmod"
+        pkg_init = pkg / "init" / "bash"
+        pkg_init.parent.mkdir(parents=True)
+        pkg_init.write_text(init_file.read_text(encoding="utf-8"), encoding="utf-8")
+        self.lmod_pkg = pkg
         return repo
 
     def test_dev_envrc_reports_a_failed_close_of_a_new_envrc(self):
@@ -73,7 +80,7 @@ class WriteCloseErrors(StorageFixture):
 
     def test_dev_lock_reports_a_failed_close_of_a_new_lock_file(self):
         repo = self.fake_eessi()
-        extra = {"SLURM_JOB_ID": "", "EESSI_CVMFS_REPO": str(repo), "BASH_ENV": ""}
+        extra = {"SLURM_JOB_ID": "", "EESSI_CVMFS_REPO": str(repo), "BASH_ENV": "", "LMOD_PKG": str(self.lmod_pkg)}
         control = self.fresh_dir("lock-control")
         ok = self.run_bin(["dev", "--lock", "demo/1.0"], cwd=control, **extra)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
@@ -88,7 +95,7 @@ class WriteCloseErrors(StorageFixture):
         # A lost sync or close must not leave a lock `dev --locked` can read.
         # A new file stays absent. A replacement keeps the bytes already there.
         repo = self.fake_eessi()
-        extra = {"SLURM_JOB_ID": "", "EESSI_CVMFS_REPO": str(repo), "BASH_ENV": ""}
+        extra = {"SLURM_JOB_ID": "", "EESSI_CVMFS_REPO": str(repo), "BASH_ENV": "", "LMOD_PKG": str(self.lmod_pkg)}
         cwd = self.fresh_dir("lock-durable")
         first = self.run_bin(["dev", "--lock", "demo/1.0"], cwd=cwd, **extra)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)

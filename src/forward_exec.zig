@@ -163,6 +163,7 @@ fn openRuntimeDir(dir: []const u8) ?sys.fd_t {
 /// The state file, open and locked. A file that was removed between the
 /// open and the lock is opened again.
 fn lockState(dir: sys.fd_t, name: []const u8) ?sys.fd_t {
+    if (std.mem.indexOfScalar(u8, name, '/') != null or std.mem.indexOfScalar(u8, name, 0) != null) return null;
     var tries: u8 = 0;
     while (tries < 8) : (tries += 1) {
         const fd = sys.openat(dir, name, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true }, 0o600) catch return null;
@@ -192,9 +193,18 @@ fn lockState(dir: sys.fd_t, name: []const u8) ?sys.fd_t {
 
 fn writeState(a: Allocator, fd: sys.fd_t, st: State) bool {
     const text = renderState(a, st) catch return false;
-    if (linux.errno(linux.ftruncate(fd, 0)) != .SUCCESS) return false;
     if (linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)) != .SUCCESS) return false;
-    sys.writeAll(fd, text) catch return false;
+    const old = fsx.readAll(a, fd, max_state) catch null;
+    if (linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)) != .SUCCESS) return false;
+    sys.writeAll(fd, text) catch {
+        if (old) |prev| {
+            if (linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)) == .SUCCESS) sys.writeAll(fd, prev) catch {};
+            _ = linux.ftruncate(fd, @intCast(prev.len));
+        }
+        return false;
+    };
+    if (linux.errno(linux.ftruncate(fd, @intCast(text.len))) != .SUCCESS) return false;
+    _ = linux.fsync(fd);
     return true;
 }
 
@@ -337,6 +347,10 @@ pub fn run(a: Allocator, env: *const std.process.Environ.Map, envp: proc.Envp, o
     var state_name: []const u8 = "";
     var dir_fd: ?sys.fd_t = null;
     if (o.share) |key| share: {
+        if (!validKey(key)) {
+            err("the share key is not a file name", .{});
+            return status_refused;
+        }
         dir_fd = openRuntimeDir(o.runtime_dir) orelse {
             err("warning: {s} is not a directory of this user that only it can write, so this task gets a namespace of its own; tasks in separate user namespaces cannot use shared memory between them", .{o.runtime_dir});
             break :share;

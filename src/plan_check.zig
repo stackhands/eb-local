@@ -121,7 +121,7 @@ pub const Probe = struct {
 };
 
 fn realIsLink(_: *const anyopaque, path: []const u8) bool {
-    const st = fsx.statAt(fsx.cwd, path, false) catch return false;
+    const st = fsx.statAt(fsx.cwd, path, false) catch |e| return e != error.NotFound;
     return st.isLink();
 }
 
@@ -184,7 +184,21 @@ fn covered(a: Allocator, trees: []const []const u8, module: []const u8, probe: P
 /// The first symbolic link on the way from `software/` down to the install
 /// directory of `module`: `software/NAME`, then `software/NAME/VERSION`, one
 /// lstat per component. Null when every component names itself.
+fn moduleEscapes(module: []const u8) bool {
+    if (module.len == 0 or module[0] == '/') return true;
+    var it = std.mem.splitScalar(u8, module, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or std.mem.indexOfScalar(u8, part, 0) != null) return true;
+    }
+    return false;
+}
+
+/// The install component of `module` that is a symbolic link, if one is.
 pub fn linkedComponent(a: Allocator, installpath: []const u8, module: []const u8, probe: Probe) Allocator.Error!?[]const u8 {
+    const software = try std.fmt.allocPrint(a, "{s}/software", .{installpath});
+    if (probe.is_link(probe.ctx, software)) return software;
+    if (module.len == 0) return null;
+    if (moduleEscapes(module)) return try std.fmt.allocPrint(a, "{s}/software/{s}", .{ installpath, module });
     var end: usize = 0;
     while (end < module.len) {
         end = std.mem.indexOfScalarPos(u8, module, end + 1, '/') orelse module.len;
@@ -203,6 +217,7 @@ pub fn decide(a: Allocator, o: Options, entries: []const Entry, probe: Probe) Al
         if (try linkedComponent(a, o.installpath, e.module, probe)) |link| return .{ .refuse = true, .text = try linkedMessage(a, link), .linked = link };
     }
     if (o.names.len == 0 or o.target.len == 0 or o.eessi_version.len == 0) return .{};
+    if (o.repo.len == 0) return .{ .refuse = true, .text = try std.fmt.allocPrint(a, "eb-local: the forwarder check has no repository, so the base tree was not read; nothing was built.\n", .{}) };
     var names: std.ArrayList([]const u8) = .empty;
     var words = std.mem.tokenizeAny(u8, o.names, " \t\n");
     while (words.next()) |w| try names.append(a, w);
@@ -252,28 +267,38 @@ fn nonEmpty(v: ?[]const u8) ?[]const u8 {
     return if (s.len > 0) s else null;
 }
 
-/// True when `<installpath>/software/*` or `<installpath>/software/*/*` holds
-/// at least one symbolic link.
-fn softwareHasSymlink(a: Allocator, installpath: []const u8) bool {
-    const sw = std.fs.path.join(a, &.{ installpath, "software" }) catch return false;
-    const sw_fd = fsx.openDir(fsx.cwd, sw, true) catch return false;
+const LinkScan = enum { none, link, failed };
+
+/// `software` itself, then one level of children and their children.
+/// A missing `software` directory is none. Any other error is failed.
+fn softwareLinkScan(a: Allocator, installpath: []const u8) LinkScan {
+    const sw = std.fs.path.join(a, &.{ installpath, "software" }) catch return .failed;
+    const top = fsx.statAt(fsx.cwd, sw, false) catch |e| switch (e) {
+        error.NotFound => return .none,
+        else => return .failed,
+    };
+    if (top.isLink()) return .link;
+    if (!top.isDir()) return .none;
+    const sw_fd = fsx.openDir(fsx.cwd, sw, false) catch return .failed;
     defer sys.close(sw_fd);
-    var it = fsx.DirIter.init(a, sw_fd) catch return false;
+    var it = fsx.DirIter.init(a, sw_fd) catch return .failed;
     defer it.deinit(a);
-    while (it.next() catch null) |e| {
-        const st = fsx.statAt(sw_fd, e.name, false) catch continue;
-        if (st.isLink()) return true;
+    while (true) {
+        const e = (it.next() catch return .failed) orelse break;
+        const st = fsx.statAt(sw_fd, e.name, false) catch return .failed;
+        if (st.isLink()) return .link;
         if (!st.isDir()) continue;
-        const sub_fd = fsx.openDir(sw_fd, e.name, false) catch continue;
+        const sub_fd = fsx.openDir(sw_fd, e.name, false) catch return .failed;
         defer sys.close(sub_fd);
-        var vit = fsx.DirIter.init(a, sub_fd) catch continue;
+        var vit = fsx.DirIter.init(a, sub_fd) catch return .failed;
         defer vit.deinit(a);
-        while (vit.next() catch null) |kid| {
-            const kst = fsx.statAt(sub_fd, kid.name, false) catch continue;
-            if (kst.isLink()) return true;
+        while (true) {
+            const kid = (vit.next() catch return .failed) orelse break;
+            const kst = fsx.statAt(sub_fd, kid.name, false) catch return .failed;
+            if (kst.isLink()) return .link;
         }
     }
-    return false;
+    return .none;
 }
 
 fn isPlanOnlyArg(arg: []const u8) bool {
@@ -285,7 +310,14 @@ fn isPlanOnlyArg(arg: []const u8) bool {
 }
 
 fn runGuard(a: Allocator, env: *const std.process.Environ.Map, installpath: []const u8, eb_args: []const []const u8) u8 {
-    const linked = softwareHasSymlink(a, installpath);
+    const linked = switch (softwareLinkScan(a, installpath)) {
+        .link => true,
+        .none => false,
+        .failed => {
+            cli.err("eb-local: cannot read {s}/software; nothing was built.\n", .{installpath});
+            return 2;
+        },
+    };
     const fwd_names = nonEmpty(env.get("EB_LOCAL_FWDCHECK_NAMES")) orelse "";
     const policy = fwd_names.len > 0;
     const filter_add = nonEmpty(env.get("EB_LOCAL_RPATH_FILTER_ADD"));
@@ -312,10 +344,15 @@ fn runGuard(a: Allocator, env: *const std.process.Environ.Map, installpath: []co
             cli.err("eb-local: __plan-check: out of memory\n", .{});
             return 2;
         };
+        // EESSI-extend already exports EASYBUILD_INSTALLPATH. Passing
+        // --installpath again makes `eb -D` a different command from the one
+        // the build runs. The guard still receives --installpath itself.
         var envb: common.env.Builder = .init(a);
         var eit = env.iterator();
         while (eit.next()) |e| envb.set(e.key_ptr.*, e.value_ptr.*) catch return 2;
         if (updated_filter) |f| envb.set("EASYBUILD_RPATH_FILTER", f) catch return 2;
+        envb.set("EASYBUILD_INSTALLPATH", installpath) catch return 2;
+        envb.set("EASYBUILD_PREFIX", installpath) catch return 2;
         const envp = envb.envp() catch return 2;
         if (proc.run(a, exe, argv.items, envp, .{
             .stdout_limit = 64 << 20,
@@ -329,8 +366,8 @@ fn runGuard(a: Allocator, env: *const std.process.Environ.Map, installpath: []co
         } else |_| {}
     }
     if (!plan_ok) {
-        if (linked) {
-            cli.err("eb-local: eb -D could not make the plan of this run, and {s}/software holds a symbolic link, so nothing says the run stays out of the tree behind it. Run eb -D with the same arguments to see its error; nothing was built.\n", .{installpath});
+        if (linked or policy) {
+            cli.err("eb-local: eb -D could not make the plan of this run, and {s}/software holds a symbolic link or a forwarder rule is in force, so nothing says the run stays out of the tree behind it. Run eb -D with the same arguments to see its error; nothing was built.\n", .{installpath});
             return 2;
         }
         plan_text = "";

@@ -53,13 +53,14 @@ const hello_source =
     \\#include <unistd.h>
     \\int main(int argc, char **argv) {
     \\    int rank = 0, size = 1;
-    \\    MPI_Init(&argc, &argv);
-    \\    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    \\    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    \\    if (MPI_Init(&argc, &argv) != MPI_SUCCESS) return 1;
+    \\    if (MPI_Comm_rank(MPI_COMM_WORLD, &rank) != MPI_SUCCESS) return 1;
+    \\    if (MPI_Comm_size(MPI_COMM_WORLD, &size) != MPI_SUCCESS) return 1;
     \\    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     \\    printf("hello rank=%d size=%d cpu=%d cpus=%ld\n", rank, size, sched_getcpu(), cpus);
     \\    fflush(stdout);
-    \\    MPI_Finalize();
+    \\    if (MPI_Finalize() != MPI_SUCCESS) return 1;
+    \\    if (size != 2 || (rank != 0 && rank != 1)) return 1;
     \\    return 0;
     \\}
 ;
@@ -162,19 +163,38 @@ pub fn runHello(
         error.OutOfMemory => return error.OutOfMemory,
     };
     const ran = run(a, launcher, &.{ launcher, "-np", "2", bin }, envp);
+    const ranks = try parseRanks(a, ran.stdout);
     return .{
-        .ran = true,
+        .ran = ran.code == 0 and !ran.timed_out and twoRankWorld(ranks),
         .run_code = ran.code,
         .run_timeout = ran.timed_out,
-        .ranks = try parseRanks(a, ran.stdout),
+        .ranks = ranks,
         .override_text = text,
     };
+}
+
+fn keepHelloEnv(key: []const u8) bool {
+    if (std.mem.eql(u8, key, "OMPI_UNIVERSE_SIZE")) return false;
+    const drop = [_][]const u8{ "PMI_", "PMIX_", "OMPI_COMM_WORLD_", "HYDRA_", "I_MPI_", "SLURM_PROCID", "SLURM_STEP_" };
+    for (drop) |prefix| if (std.mem.startsWith(u8, key, prefix)) return false;
+    return true;
+}
+
+fn twoRankWorld(ranks: []const Rank) bool {
+    if (ranks.len != 2) return false;
+    var saw0 = false;
+    var saw1 = false;
+    for (ranks) |r| {
+        if (r.size != 2) return false;
+        if (r.rank == 0) saw0 = true else if (r.rank == 1) saw1 = true else return false;
+    }
+    return saw0 and saw1;
 }
 
 fn envpWith(a: Allocator, base: *const std.process.Environ.Map, values: Pair) (Allocator.Error || error{InvalidArgument})!proc.Envp {
     var b: common.env.Builder = .init(a);
     var it = base.iterator();
-    while (it.next()) |kv| try b.set(kv.key_ptr.*, kv.value_ptr.*);
+    while (it.next()) |kv| if (keepHelloEnv(kv.key_ptr.*)) try b.set(kv.key_ptr.*, kv.value_ptr.*);
     try b.set("OMPI_MCA_pml", values.pml);
     try b.set("OMPI_MCA_mtl", values.mtl);
     return b.envp();
@@ -373,6 +393,7 @@ test "the hello compiles where an implicit declaration is an error" {
     const inc = try std.fs.path.join(a, &.{ root, "include" });
     try common.atomic.makedirs(inc);
     try install(try std.fs.path.join(a, &.{ inc, "mpi.h" }),
+        \\#define MPI_SUCCESS 0
         \\int MPI_Init(int *argc, char ***argv);
         \\int MPI_Comm_rank(int comm, int *rank);
         \\int MPI_Comm_size(int comm, int *size);
@@ -406,6 +427,7 @@ test "the hello defines _GNU_SOURCE before any header and then compiles" {
     const inc = try std.fs.path.join(a, &.{ root, "include" });
     try common.atomic.makedirs(inc);
     try install(try std.fs.path.join(a, &.{ inc, "mpi.h" }),
+        \\#define MPI_SUCCESS 0
         \\int MPI_Init(int *argc, char ***argv);
         \\int MPI_Comm_rank(int comm, int *rank);
         \\int MPI_Comm_size(int comm, int *size);

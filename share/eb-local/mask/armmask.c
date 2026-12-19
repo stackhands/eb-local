@@ -15,10 +15,46 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <sys/auxv.h>
 
 typedef unsigned long (*getauxval_fn)(unsigned long);
+
+static int mask_hwcap, mask_hwcap2;
+static unsigned long hwcap_keep, hwcap2_keep;
+
+static int parse_keep(const char *s, unsigned long *out)
+{
+    char *end = NULL;
+    if (!s || !*s)
+        return -1;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 16);
+    if (errno != 0 || end == s || *end != '\0')
+        return -1;
+    *out = v;
+    return 0;
+}
+
+__attribute__((constructor)) static void armmask_init(void)
+{
+    const char *on = getenv("ARMMASK_HWCAP");
+    if (!on || !*on)
+        return;
+    if (parse_keep(on, &hwcap_keep) != 0)
+        hwcap_keep = 0;
+    mask_hwcap = 1;
+    /* An unset HWCAP2 word is left alone. Zeroing it hides every feature
+     * the keep list never named. A present word that does not parse keeps
+     * nothing, the same as a bad HWCAP word. */
+    const char *hw2 = getenv("ARMMASK_HWCAP2");
+    if (hw2 && *hw2) {
+        if (parse_keep(hw2, &hwcap2_keep) != 0)
+            hwcap2_keep = 0;
+        mask_hwcap2 = 1;
+    }
+}
 
 unsigned long getauxval(unsigned long type)
 {
@@ -26,11 +62,9 @@ unsigned long getauxval(unsigned long type)
     if (!real)
         real = (getauxval_fn)dlsym(RTLD_NEXT, "getauxval");
     unsigned long v = real(type);
-    if (type != AT_HWCAP && type != AT_HWCAP2)
-        return v;
-    const char *on = getenv("ARMMASK_HWCAP");
-    const char *keep = getenv(type == AT_HWCAP ? "ARMMASK_HWCAP" : "ARMMASK_HWCAP2");
-    if (!on || !*on || !keep)
-        return v;
-    return v & strtoul(keep, NULL, 16);
+    if (type == AT_HWCAP)
+        return mask_hwcap ? v & hwcap_keep : v;
+    if (type == AT_HWCAP2)
+        return mask_hwcap2 ? v & hwcap2_keep : v;
+    return v;
 }

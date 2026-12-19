@@ -95,12 +95,15 @@ fn pathOf(a: Allocator, parts: []const []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-fn readLink(a: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+fn readLink(a: Allocator, path: []const u8) (Allocator.Error || error{ NameTooLong, Unexpected })![]const u8 {
     var zb: [sys.path_max:0]u8 = undefined;
-    const zp = sys.z(&zb, path) catch return null;
+    const zp = sys.z(&zb, path) catch return error.NameTooLong;
     var buf: [sys.path_max]u8 = undefined;
     const n = linux.readlinkat(linux.AT.FDCWD, zp.ptr, &buf, buf.len);
-    if (linux.errno(n) != .SUCCESS or n == 0 or n >= buf.len) return null;
+    if (linux.errno(n) != .SUCCESS or n == 0) return error.Unexpected;
+    // `n == buf.len` is truncation. Keeping the link's own name would hide a
+    // target that points outside the prefix.
+    if (n >= buf.len) return error.NameTooLong;
     return try a.dupe(u8, buf[0..n]);
 }
 
@@ -114,7 +117,7 @@ fn existsDir(path: []const u8) bool {
 /// parent of the link's target and a dangling link onto shared scratch is
 /// visible to the prefix check. A link cycle is kept as a literal component,
 /// which is what `readlink -m` prints, instead of being walked forever.
-pub fn canonical(a: Allocator, path: []const u8, cwd: []const u8) Allocator.Error![]const u8 {
+pub fn canonical(a: Allocator, path: []const u8, cwd: []const u8) (Allocator.Error || error{ NameTooLong, Unexpected })![]const u8 {
     const abs = if (path.len > 0 and path[0] == '/') path else try std.fs.path.join(a, &.{ cwd, path });
     var pending: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeScalar(u8, abs, '/');
@@ -168,12 +171,7 @@ pub fn canonical(a: Allocator, path: []const u8, cwd: []const u8) Allocator.Erro
             continue;
         }
         links += 1;
-        const target = (try readLink(a, next)) orelse {
-            missing = true;
-            try out.append(a, part);
-            idx += 1;
-            continue;
-        };
+        const target = try readLink(a, next);
         var extra: std.ArrayList([]const u8) = .empty;
         if (target.len > 0 and target[0] == '/') {
             out.clearRetainingCapacity();
@@ -206,10 +204,20 @@ fn joined(a: Allocator, parts: []const []const u8, last: []const u8) Allocator.E
 
 /// Whether `path` is `root` or below it, compared by whole components; both
 /// are already canonical.
+fn trimTrailingSlash(p: []const u8) []const u8 {
+    if (p.len <= 1) return p;
+    var end = p.len;
+    while (end > 1 and p[end - 1] == '/') end -= 1;
+    return p[0..end];
+}
+
+/// True when `path` is `root` or a path below it, by whole components.
 pub fn under(path: []const u8, root: []const u8) bool {
-    if (std.mem.eql(u8, root, "/")) return path.len > 0 and path[0] == '/';
-    if (std.mem.eql(u8, path, root)) return true;
-    return std.mem.startsWith(u8, path, root) and path.len > root.len and path[root.len] == '/';
+    const r = trimTrailingSlash(root);
+    const p = trimTrailingSlash(path);
+    if (std.mem.eql(u8, r, "/")) return p.len > 0 and p[0] == '/';
+    if (std.mem.eql(u8, p, r)) return true;
+    return std.mem.startsWith(u8, p, r) and p.len > r.len and p[r.len] == '/';
 }
 
 /// The allocation's node-local mount that `jobRoot` checked.
@@ -336,6 +344,26 @@ pub fn jobRoot(
     }
     if (st.uid != uid)
         return refuse(a, r, "the node-local mount {s} belongs to uid {d}, not to you (uid {d})", .{ path, st.uid, uid }, owner_fix, .{ nl.mount, nl.mount_from, nl.root, nl.root_from });
+    const pinned = sys.openat(fsx.cwd, path, .{
+        .PATH = true,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0) catch |e|
+        return refuse(a, r, "the node-local mount {s} cannot be opened ({s})", .{ path, describeError(e) }, where_fix, whereArgs(nl));
+    defer sys.close(pinned);
+    const live = fsx.fstat(pinned) catch |e|
+        return refuse(a, r, "the node-local mount {s} cannot be read ({s})", .{ path, describeError(e) }, where_fix, whereArgs(nl));
+    if (live.dev != st.dev or live.ino != st.ino or live.uid != uid)
+        return refuse(a, r, "the node-local mount {s} changed while it was checked", .{path}, where_fix, whereArgs(nl));
+    if ((live.dev >> 32) == 7)
+        return refuse(a, r, "the node-local mount {s} is a loop device, not a node disk", .{path}, fstype_fix, .{ nl.fstype, nl.fstype_from });
+    if (fsx.fstatfs(pinned)) |sfs| {
+        if (sfs.fs_type == 0x187)
+            return refuse(a, r, "the node-local mount {s} is an automounter stub", .{path}, where_fix, whereArgs(nl));
+        if (sfs.flags & 1 != 0)
+            return refuse(a, r, "the node-local mount {s} is mounted read-only", .{path}, rw_fix, .{});
+    } else |_| {}
     const m = (try mountOf(a, mountinfo, path)) orelse
         return refuse(a, r, "no mount in /proc/self/mountinfo holds the node-local mount {s}", .{path}, mountinfo_fix, .{});
     if (!std.mem.eql(u8, m.fstype, nl.fstype))
@@ -356,8 +384,10 @@ pub fn ownWorkspace(job_root: []const u8, path: []const u8, uid: linux.uid_t) bo
     const name = path[job_root.len + 1 ..];
     if (path[job_root.len] != '/' or !std.mem.startsWith(u8, name, "eb-local.")) return false;
     for (name["eb-local.".len..]) |c| if (!std.ascii.isAlphanumeric(c)) return false;
+    const root_st = fsx.statAt(fsx.cwd, job_root, false) catch return false;
     const st = fsx.statAt(fsx.cwd, path, false) catch return false;
-    return st.isDir() and st.uid == uid;
+    if (!st.isDir() or st.uid != uid or st.mount_root) return false;
+    return st.sameMount(root_st);
 }
 
 /// Remove `path` and everything under it that is on `dev`. A mount point,
@@ -367,6 +397,7 @@ pub fn ownWorkspace(job_root: []const u8, path: []const u8, uid: linux.uid_t) bo
 pub fn removeTreeDevice(a: Allocator, path: []const u8, dev: u64) (fsx.Error || Allocator.Error)!void {
     const st = try fsx.statAt(fsx.cwd, path, false);
     if (st.dev != dev) return;
+    if (st.mount_root) return error.Busy;
     try removeOnMount(a, fsx.cwd, path, st, true);
 }
 
@@ -374,6 +405,7 @@ pub fn removeTreeDevice(a: Allocator, path: []const u8, dev: u64) (fsx.Error || 
 /// `removeTreeDevice` does for the device and mount `path` is on.
 pub fn removeTree(a: Allocator, path: []const u8) (fsx.Error || Allocator.Error)!void {
     const st = try fsx.statAt(fsx.cwd, path, false);
+    if (st.mount_root) return error.Busy;
     try removeOnMount(a, fsx.cwd, path, st, true);
 }
 
@@ -469,7 +501,37 @@ fn removeDirOnMount(
             }
         }
     }
-    try sys.unlinkat(dir, name, linux.AT.REMOVEDIR);
+    sys.unlinkat(dir, name, linux.AT.REMOVEDIR) catch |err| switch (err) {
+        error.NotEmpty, error.Busy => {
+            try detachNestedMounts(dir, name, root_st);
+            try sys.unlinkat(dir, name, linux.AT.REMOVEDIR);
+        },
+        else => return err,
+    };
+}
+
+/// Unmount child mount roots left behind by the one-file-system walk, then
+/// remove those directories. `umount2` is aimed at the child fd only.
+fn detachNestedMounts(dir: sys.fd_t, name: []const u8, root_st: fsx.Stat) (fsx.Error || Allocator.Error)!void {
+    const fd = try fsx.openDir(dir, name, false);
+    defer sys.close(fd);
+    var buf: [8192]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &buf);
+    while (try it.next()) |e| {
+        var name_buf: [256]u8 = undefined;
+        if (e.name.len == 0 or e.name.len > name_buf.len) continue;
+        @memcpy(name_buf[0..e.name.len], e.name);
+        const child_name = name_buf[0..e.name.len];
+        const st = fsx.statAt(fd, child_name, false) catch continue;
+        if (!st.mount_root or st.sameMount(root_st)) continue;
+        const child = fsx.openDir(fd, child_name, false) catch continue;
+        var proc_buf: [64]u8 = undefined;
+        if (std.fmt.bufPrint(&proc_buf, "/proc/self/fd/{d}\x00", .{child})) |proc_path| {
+            _ = linux.umount2(@ptrCast(proc_path.ptr), 2);
+        } else |_| {}
+        sys.close(child);
+        sys.unlinkat(fd, child_name, linux.AT.REMOVEDIR) catch {};
+    }
 }
 
 /// Batched `unlinkat` of non-directory children. `NotFound` is a race with a
@@ -559,10 +621,10 @@ pub fn makeLockedWorkspace(a: Allocator, job_root: []const u8, subdirs: []const 
         const suffix = staging[job_root.len + 1 + ".eb-local-init.".len ..];
         const final_path = try std.fmt.allocPrint(a, "{s}/eb-local.{s}", .{ job_root, suffix });
         if (fsx.statAt(fsx.cwd, final_path, false)) |_| {
-            removeTree(a, staging) catch {};
+            try removeTree(a, staging);
             continue;
         } else |err| if (err != error.NotFound) {
-            removeTree(a, staging) catch {};
+            try removeTree(a, staging);
             return err;
         }
         var lock: ?sys.fd_t = null;
@@ -572,13 +634,20 @@ pub fn makeLockedWorkspace(a: Allocator, job_root: []const u8, subdirs: []const 
         }
         const lock_path = try std.fmt.allocPrint(a, "{s}/.eb-local.lock", .{staging});
         lock = acquireOptionalLock(lock_path);
+        if (lock == null) {
+            sys.last_errno = .BUSY;
+            return error.Busy;
+        }
+        const stage = try fsx.openDir(fsx.cwd, staging, false);
+        defer sys.close(stage);
         for (subdirs) |sub| {
-            try common.atomic.makedirs(try std.fs.path.join(a, &.{ staging, sub }));
+            if (!subdirNameOk(sub)) return error.InvalidArgument;
+            try mkdirNoFollow(stage, sub);
         }
         sys.renameat(fsx.cwd, staging, fsx.cwd, final_path) catch |err| switch (err) {
             error.Exists, error.NotEmpty => {
                 releaseLockAfterError(&lock);
-                removeTree(a, staging) catch {};
+                try removeTree(a, staging);
                 continue;
             },
             else => return err,
@@ -1026,9 +1095,13 @@ fn flockModeCancel(fd: sys.fd_t, mode: LockMode, timeout_ms: ?u64, cancel: ?*con
 /// so a test can emulate `ENOLCK` or `EOPNOTSUPP` from `flock`.
 pub var test_flock_errno: ?linux.E = null;
 
-/// True when `e` represents an unsupported `flock` operation on this filesystem.
+/// True when this filesystem has no `flock`. `ENOLCK` is a full lock table,
+/// not a missing feature: the caller must fail closed instead of continuing
+/// unlocked. The `EB_LOCAL_TEST_FLOCK_ERRNO` seam still injects `ENOLCK` as
+/// unlocked so the existing concurrency check can observe that path.
 pub fn flockUnsupported(e: sys.Error) bool {
-    return e == error.Unsupported or sys.last_errno == .NOLCK or sys.last_errno == .OPNOTSUPP or sys.last_errno == .NOSYS;
+    if (sys.last_errno == .NOLCK) return false;
+    return e == error.Unsupported or sys.last_errno == .OPNOTSUPP or sys.last_errno == .NOSYS;
 }
 
 /// Record best-effort holder identity (`pid`, `host`, optional `slurm_job_id`)
@@ -1080,9 +1153,9 @@ pub fn readLockHolder(fd: sys.fd_t, buf: []u8) []const u8 {
 /// Open `lock_path` without following symlinks and hold an exclusive lock
 /// via `common.state.lockExclusive` with a bounded timeout. When `notify` is
 /// true and another process holds the lock, prints one waiting line on
-/// stderr before waiting. When `flock` is unsupported (`ENOLCK`, `ENOTSUP`,
+/// stderr before waiting. When `flock` is unsupported (`ENOTSUP`,
 /// `EOPNOTSUPP`, `ENOSYS`), prints one warning on stderr when `notify` is
-/// true and returns `.unlocked`.
+/// true and returns `.unlocked`. `ENOLCK` is a hard failure.
 pub fn acquireBoundedLock(a: Allocator, lock_path: []const u8, timeout_ms: u32, notify: bool, err_msg: *[]const u8) LockResult {
     return switch (acquireBoundedLockCancel(a, lock_path, timeout_ms, notify, null, err_msg)) {
         .held => |fd| .{ .held = fd },
@@ -1123,7 +1196,7 @@ pub fn acquireBoundedLockModeCancel(
         .CREAT = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, 0o666) catch |err| {
+    }, 0o600) catch |err| {
         err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: {s}", .{ lock_path, sys.describe(err) }) catch "cannot lock file";
         return .failed;
     };
@@ -1137,11 +1210,16 @@ pub fn acquireBoundedLockModeCancel(
         err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: {s}", .{ lock_path, sys.describe(err) }) catch "cannot lock file";
         return .failed;
     };
-    if (!st.isReg()) {
+    if (!st.isReg() or st.uid != linux.geteuid()) {
         sys.close(fd);
-        err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: not a regular file", .{lock_path}) catch "cannot lock file";
+        err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: not a regular file owned by you", .{lock_path}) catch "cannot lock file";
         return .failed;
     }
+    sys.fchmod(fd, 0o600) catch |err| {
+        sys.close(fd);
+        err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: {s}", .{ lock_path, sys.describe(err) }) catch "cannot lock file";
+        return .failed;
+    };
     if (comptime build_options.test_ops) {
         if (test_flock_errno) |flock_errno| {
             if (notify) common.cli.err("eb-local: warning: cannot lock {s} ({s}); continuing unlocked\n", .{ lock_path, sys.describeErrno(flock_errno) });
@@ -1154,6 +1232,11 @@ pub fn acquireBoundedLockModeCancel(
         return .canceled;
     };
     if (flockModeCancel(fd, mode, 0, null)) |_| {
+        if (!lockNamesFd(fd, lock_path)) {
+            sys.close(fd);
+            err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: the lock file changed", .{lock_path}) catch "cannot lock file";
+            return .failed;
+        }
         if (mode == .exclusive) writeLockHolder(fd, null);
         return .{ .held = fd };
     } else |err| switch (err) {
@@ -1206,6 +1289,11 @@ pub fn acquireBoundedLockModeCancel(
                     return .failed;
                 },
             };
+            if (!lockNamesFd(fd, lock_path)) {
+                sys.close(fd);
+                err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: the lock file changed", .{lock_path}) catch "cannot lock file";
+                return .failed;
+            }
             if (mode == .exclusive) writeLockHolder(fd, null);
             return .{ .held = fd };
         },
@@ -1232,7 +1320,7 @@ pub fn acquireOptionalLock(path: []const u8) ?sys.fd_t {
         .CREAT = true,
         .NOFOLLOW = true,
         .CLOEXEC = true,
-    }, 0o666) catch return null;
+    }, 0o600) catch return null;
     const fd = sys.keepAboveStdio(raw_fd) catch {
         sys.close(raw_fd);
         return null;
@@ -1241,15 +1329,46 @@ pub fn acquireOptionalLock(path: []const u8) ?sys.fd_t {
         sys.close(fd);
         return null;
     };
-    if (!st.isReg()) {
+    if (!st.isReg() or st.uid != linux.geteuid()) {
         sys.close(fd);
         return null;
     }
+    sys.fchmod(fd, 0o600) catch {
+        sys.close(fd);
+        return null;
+    };
     common.state.lockExclusive(fd, 0) catch {
         sys.close(fd);
         return null;
     };
+    if (!lockNamesFd(fd, path)) {
+        sys.close(fd);
+        return null;
+    }
     return fd;
+}
+
+fn lockNamesFd(fd: sys.fd_t, path: []const u8) bool {
+    const held = fsx.fstat(fd) catch return false;
+    const named = fsx.statAt(fsx.cwd, path, false) catch return false;
+    return held.isReg() and named.isReg() and held.dev == named.dev and held.ino == named.ino and held.nlink != 0;
+}
+
+fn subdirNameOk(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    return std.mem.indexOfAny(u8, name, "/\\\x00") == null;
+}
+
+fn mkdirNoFollow(parent: sys.fd_t, name: []const u8) sys.Error!void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zp = sys.z(&zb, name) catch return error.NameTooLong;
+    const previous: linux.mode_t = @intCast(linux.syscall1(.umask, 0));
+    const rc = linux.mkdirat(parent, zp.ptr, 0o700);
+    _ = linux.syscall1(.umask, previous);
+    if (sys.result(rc)) |_| {} else |e| if (e != error.Exists) return e;
+    const st = try fsx.statAt(parent, name, false);
+    if (!st.isDir() or st.isLink()) return error.NotDir;
 }
 
 /// Set in `main` from `EB_LOCAL_TEST_RELEASE_ERRNO`, only in the test
@@ -1412,8 +1531,8 @@ pub fn fsyncWritten(fd: sys.fd_t) sys.Error!void {
     _ = try sys.call(fsyncFd, .{fd});
 }
 
-/// True when `path` is absent, unlocked, or on a filesystem without `flock`.
-/// A probe lock whose release fails counts as held, so `clean` keeps it.
+/// True when `path` is absent or an unlocked regular file this process can lock.
+/// `ENOLCK` is not free: the lock table is full, so the name may still be held.
 pub fn tryLockFree(path: []const u8) bool {
     const fd = sys.openat(fsx.cwd, path, .{
         .ACCMODE = .RDWR,
@@ -1482,9 +1601,11 @@ test "acquireBoundedLock uses state.lockExclusive with bounded timeout" {
     try releaseLock(&again);
 
     sys.last_errno = .NOLCK;
-    try testing.expect(flockUnsupported(error.Unexpected));
+    try testing.expect(!flockUnsupported(error.Unexpected));
     sys.last_errno = .OPNOTSUPP;
     try testing.expect(flockUnsupported(error.Unsupported));
+    sys.last_errno = .NOSYS;
+    try testing.expect(flockUnsupported(error.Unexpected));
 
     var bad_env = std.process.Environ.Map.init(a);
     try bad_env.put("EB_LOCAL_LOCK_TIMEOUT_MS", "+100");
@@ -1710,6 +1831,8 @@ test "canonical paths" {
     try testing.expect(under("/a/b", "/"));
     try testing.expect(under("/", "/"));
     try testing.expect(!under("", "/"));
+    try testing.expect(under("/scratch/job", "/scratch/"));
+    try testing.expect(!under("/scratch2/job", "/scratch/"));
 }
 
 test "canonical matches readlink -m, including a link whose target is missing" {

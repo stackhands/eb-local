@@ -301,14 +301,54 @@ pub fn scrub(a: Allocator, env: *std.process.Environ.Map, prefixes: []const []co
     const wrappers = try sortedKeys(a, env, wrapperName);
     for (wrappers) |name| {
         const value = env.get(name) orelse continue;
-        const token = commandPath(value);
-        if (token.len == 0) continue;
-        const path = if (std.mem.indexOfScalar(u8, token, '/') != null)
-            token
-        else
-            (try proc.which(a, token, env.get("PATH") orelse "/usr/bin:/bin")) orelse continue;
-        if (!inside(a, path, prefixes)) _ = env.swapRemove(name);
+        if (!wrapperKept(a, value, prefixes, env.get("PATH") orelse "/usr/bin:/bin")) _ = env.swapRemove(name);
     }
+}
+
+fn shellMeta(value: []const u8) bool {
+    return std.mem.indexOfAny(u8, value, "\n\r;&|`$<>()") != null;
+}
+
+fn flagPath(arg: []const u8, next: ?[]const u8) ?[]const u8 {
+    const flags = [_][]const u8{ "-I", "-L", "-B", "-isystem", "-include", "-specs", "-fplugin", "--sysroot" };
+    for (flags) |flag| {
+        if (std.mem.eql(u8, arg, flag)) return next;
+        if (std.mem.startsWith(u8, arg, flag) and arg.len > flag.len and (flag.len > 2 or arg[flag.len] != '-')) {
+            const rest = arg[flag.len..];
+            if (rest.len > 0 and rest[0] == '=') return if (rest.len > 1) rest[1..] else null;
+            return rest;
+        }
+    }
+    return null;
+}
+
+fn pathInside(a: Allocator, path: []const u8, prefixes: []const []const u8) bool {
+    if (path.len == 0 or path[0] != '/') return false;
+    return inside(a, path, prefixes);
+}
+
+/// A wrapper value stays only when it has no shell metacharacters and every
+/// program path and search-path flag sits inside an approved prefix.
+fn wrapperKept(a: Allocator, value: []const u8, prefixes: []const []const u8, path_env: []const u8) bool {
+    if (shellMeta(value)) return false;
+    var it = std.mem.tokenizeAny(u8, value, " \t");
+    const token = it.next() orelse return false;
+    const program = if (std.mem.indexOfScalar(u8, token, '/') != null)
+        token
+    else
+        (proc.which(a, token, path_env) catch null) orelse return false;
+    if (!inside(a, program, prefixes)) return false;
+    while (it.next()) |arg| {
+        const extra = flagPath(arg, it.peek());
+        if (extra) |p| {
+            if (std.mem.eql(u8, arg, "-I") or std.mem.eql(u8, arg, "-L") or std.mem.eql(u8, arg, "-B") or std.mem.eql(u8, arg, "-isystem") or std.mem.eql(u8, arg, "-include") or std.mem.eql(u8, arg, "-specs") or std.mem.eql(u8, arg, "-fplugin") or std.mem.eql(u8, arg, "--sysroot"))
+                _ = it.next();
+            if (!pathInside(a, p, prefixes)) return false;
+        } else if (arg.len > 0 and arg[0] == '/') {
+            if (!inside(a, arg, prefixes)) return false;
+        }
+    }
+    return true;
 }
 
 fn scrubList(a: Allocator, env: *std.process.Environ.Map, name: []const u8, prefixes: []const []const u8) Allocator.Error!void {

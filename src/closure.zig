@@ -339,6 +339,12 @@ pub const Manifest = struct {
     entries: []const ManifestEntry = &.{},
 };
 
+/// Per-module tree hash recorded in a closure receipt.
+pub const ReceiptModuleHash = struct {
+    id: []const u8,
+    tree_sha256: []const u8,
+};
+
 /// Receipt written atomically under `<prefix>/.eb-local/closures/<id>.json`.
 pub const Receipt = struct {
     schema_version: u32 = 1,
@@ -353,6 +359,7 @@ pub const Receipt = struct {
     ledger_verified: bool = false,
     modules: []const []const u8 = &.{},
     trees: []const ManifestTree = &.{},
+    module_hashes: []const ReceiptModuleHash = &.{},
 };
 
 // ------------------------------------------------------------ entry point
@@ -489,6 +496,7 @@ fn loadLedgerPubkeys(rc: RunCtx, override_path: ?[]const u8) ![][32]u8 {
             try out.append(rc.a, pk);
         } else |_| {}
     }
+    if (out.items.len == 0) return error.InvalidLedgerPubkey;
     return out.toOwnedSlice(rc.a);
 }
 
@@ -501,6 +509,9 @@ fn loadHaveFile(a: Allocator, path: ?[]const u8) !?closure_plan.HaveDoc {
 
 fn computeClosureId(entries: []const ManifestEntry) [64]u8 {
     var h = Sha256.init(.{});
+    // The id covers the payload entries, not the manifest. source_prefix and
+    // the recorded prefix offsets are manifest claims; a later edit of either
+    // keeps this id, which is what `closure verify --expect` checks.
     h.update("eb-local-closure-v1\n");
     for (entries) |e| {
         var mb: [48]u8 = undefined;
@@ -600,6 +611,8 @@ fn checkManifestPaths(a: Allocator, m: Manifest, bad: *BadField) error{ OutOfMem
             if (!safeRelPath(req.target)) return badField(a, bad, rule_rel, "delta_required[{d}].target", .{i});
         }
     }
+    if (m.closure_id.len != 64) return badField(a, bad, rule_id, "closure_id", .{});
+    for (m.closure_id) |c| if (!std.ascii.isHex(c)) return badField(a, bad, rule_id, "closure_id", .{});
     for (m.external_deps, 0..) |ext, i| {
         // A run path entry is recorded as the ELF file spells it, so it is
         // held to being absolute, not to a normal form; import only asks
@@ -615,6 +628,7 @@ fn checkManifestPaths(a: Allocator, m: Manifest, bad: *BadField) error{ OutOfMem
 /// True when every field of a receipt that `closure verify --installed`
 /// joins into a path has the form `checkManifestPaths` asks of a manifest.
 fn receiptPathsSafe(rec: Receipt) bool {
+    if (!safeAbsPath(rec.source_prefix) or !safeAbsPath(rec.dest_prefix)) return false;
     for (rec.trees) |t| {
         if (!safeRelPath(t.rel_root)) return false;
     }
@@ -650,22 +664,34 @@ fn parseExpectDigest(a: Allocator, raw: []const u8) !?[]const u8 {
     if (s.len != 64) return null;
     const out = try a.alloc(u8, 64);
     for (s, 0..) |c, idx| {
-        if (!std.ascii.isHex(c)) return null;
+        if (!std.ascii.isHex(c)) {
+            a.free(out);
+            return null;
+        }
         out[idx] = std.ascii.toLower(c);
     }
     return out;
 }
 
-/// Find byte offsets where `source_prefix` appears inside `data` (capped at
-/// 256 offsets per file so huge data blobs stay bounded in the manifest).
+fn isPathByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-' or c == '+' or c == '~';
+}
+
+/// Find byte offsets where `source_prefix` appears inside `data` on a path
+/// boundary. More than 256 matches is an error, not a silent truncation.
 fn findPrefixOffsets(a: Allocator, data: []const u8, prefix: []const u8) ![]const u64 {
     if (prefix.len == 0 or data.len < prefix.len) return &.{};
     var offsets: std.ArrayList(u64) = .empty;
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, data, pos, prefix)) |idx| {
-        try offsets.append(a, @intCast(idx));
-        if (offsets.items.len >= 256) break;
-        pos = idx + prefix.len;
+        const end = idx + prefix.len;
+        const prev_ok = idx == 0 or !isPathByte(data[idx - 1]);
+        const next_ok = end == data.len or data[end] == '/' or data[end] == 0;
+        if (prev_ok and next_ok) {
+            if (offsets.items.len == 256) return error.TooManyPrefixRefs;
+            try offsets.append(a, @intCast(idx));
+        }
+        pos = end;
     }
     if (offsets.items.len == 0) return &.{};
     return offsets.toOwnedSlice(a);
@@ -888,35 +914,57 @@ fn collectDirTarEntries(
     configured_secrets: []const secrets.Resolved,
     out: *std.ArrayList(closure_tar.Entry),
 ) !void {
-    const WalkItem = struct { abs: []const u8, arc: []const u8 };
-    var stack: std.ArrayList(WalkItem) = .empty;
-    defer stack.deinit(a);
-    try stack.append(a, .{ .abs = abs_root, .arc = archive_prefix });
+    const Frame = struct { fd: sys.fd_t, arc: []const u8 };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer {
+        for (stack.items) |fr| sys.close(fr.fd);
+        stack.deinit(a);
+    }
+    const root_fd = try fsx.openDir(fsx.cwd, abs_root, false);
+    const root_st = try fsx.fstat(root_fd);
+    try stack.append(a, .{ .fd = root_fd, .arc = archive_prefix });
 
-    var zb: [sys.path_max:0]u8 = undefined;
+    var nb: [sys.path_max:0]u8 = undefined;
     var lbuf: [sys.path_max]u8 = undefined;
     var dent_buf: [64 * 1024]u8 align(8) = undefined;
     const type_flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
+    const Inode = struct { dev: u64, ino: u64 };
+    var links = std.AutoHashMap(Inode, struct { nlink: u32, names: u32 }).init(a);
+    defer links.deinit();
 
     while (stack.pop()) |dir| {
-        const dfd = fsx.openDir(fsx.cwd, dir.abs, false) catch continue;
-        defer sys.close(dfd);
-        const dst = fsx.fstat(dfd) catch continue;
+        defer sys.close(dir.fd);
+        const dst = try fsx.fstat(dir.fd);
+        if (dst.dev != root_st.dev) return error.ForeignMount;
         try out.append(a, .{
             .path = dir.arc,
             .kind = .dir,
             .mode = dst.perm() & 0o777,
         });
-        var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
+        var it = fsx.DirIter.initBorrowed(dir.fd, &dent_buf);
         while (try it.next()) |e| {
-            const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
+            if (e.name.len == 0 or std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
             const c_arc = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.arc, e.name });
-            const st = fsx.statAtFlags(dfd, e.name, type_flags, fsx.type_statx_mask) catch continue;
+            const st = try fsx.statAtFlags(dir.fd, e.name, type_flags, fsx.type_statx_mask);
             if (st.isDir()) {
-                try stack.append(a, .{ .abs = c_abs, .arc = c_arc });
+                if (st.dev != root_st.dev) return error.ForeignMount;
+                const child = try fsx.openDir(dir.fd, e.name, false);
+                const cst = fsx.fstat(child) catch |stat_err| {
+                    sys.close(child);
+                    return stat_err;
+                };
+                if (cst.dev != st.dev or cst.ino != st.ino) {
+                    sys.close(child);
+                    return error.PathChanged;
+                }
+                stack.append(a, .{ .fd = child, .arc = c_arc }) catch |append_err| {
+                    sys.close(child);
+                    return append_err;
+                };
             } else if (st.isLink()) {
-                const z = try sys.z(&zb, c_abs);
-                const n = try sys.call(linux.readlinkat, .{ linux.AT.FDCWD, z.ptr, &lbuf, lbuf.len });
+                const zn = try sys.z(&nb, e.name);
+                const n = try sys.call(linux.readlinkat, .{ dir.fd, zn.ptr, &lbuf, lbuf.len });
+                if (n == lbuf.len) return error.NameTooLong;
                 try out.append(a, .{
                     .path = c_arc,
                     .kind = .symlink,
@@ -924,26 +972,40 @@ fn collectDirTarEntries(
                     .link_target = try a.dupe(u8, lbuf[0..n]),
                 });
             } else if (st.isReg()) {
-                // Skip EasyBuild build logs unless --include-logs was requested.
                 const is_eb_log = isEasyBuildLog(c_arc);
                 if (is_eb_log and !include_logs) continue;
-                const rf = try fsx.openRegularNoAtime(dfd, e.name, false);
+                if (is_eb_log and (std.mem.endsWith(u8, e.name, ".gz") or std.mem.endsWith(u8, e.name, ".bz2") or std.mem.endsWith(u8, e.name, ".zst"))) {
+                    return error.CompressedLog;
+                }
+                const rf = try fsx.openRegularNoAtime(dir.fd, e.name, false);
                 defer {
                     fsx.adviseDontNeed(rf.fd);
                     sys.close(rf.fd);
                 }
+                const fst = try fsx.fstat(rf.fd);
+                if (fst.dev != root_st.dev) return error.ForeignMount;
+                const gop = try links.getOrPut(.{ .dev = fst.dev, .ino = fst.ino });
+                if (!gop.found_existing) gop.value_ptr.* = .{ .nlink = fst.nlink, .names = 0 };
+                gop.value_ptr.names += 1;
                 var data = try fsx.readAll(a, rf.fd, 512 * 1024 * 1024);
+                errdefer a.free(data);
                 if (is_eb_log) {
-                    data = try closure_plan.scrubLogBytes(a, data, configured_secrets);
+                    const scrubbed = try closure_plan.scrubLogBytes(a, data, configured_secrets);
+                    a.free(data);
+                    data = scrubbed;
                 }
                 try out.append(a, .{
                     .path = c_arc,
                     .kind = .file,
-                    .mode = st.perm() & 0o777,
+                    .mode = fst.perm() & 0o777,
                     .data = data,
                 });
             }
         }
+    }
+    var lit = links.iterator();
+    while (lit.next()) |kv| {
+        if (kv.value_ptr.nlink > 1 and kv.value_ptr.names != kv.value_ptr.nlink) return error.OutsideHardlink;
     }
 }
 
@@ -1027,7 +1089,16 @@ fn performExport(
         };
     }
 
-    const configured_secrets = resolveConfiguredSecrets(rc);
+    const configured_secrets: []const secrets.Resolved = if (include_logs and rc.settings.secrets.items.len > 0) blk: {
+        var sf: secrets.Failure = .{};
+        break :blk secrets.resolve(rc.a, rc.settings.secrets.items, rc.env, rc.envp, .{
+            .program = rc.settings.nimvault_program.value,
+            .vault = rc.settings.nimvault_vault.value,
+        }, &sf) catch |e| {
+            err("export: cannot resolve secrets for log scrubbing ({s})", .{@errorName(e)});
+            return e;
+        };
+    } else resolveConfiguredSecrets(rc);
 
     // Gather all payload entries (excluding manifest which is prepended as entry 0).
     var entries: std.ArrayList(closure_tar.Entry) = .empty;
@@ -1077,11 +1148,12 @@ fn performExport(
 
         // Software subtree.
         const sw_arc = try std.fmt.allocPrint(a, "{s}/software/{s}/{s}", .{ n.rel_tree, n.name, n.version });
-        if (fsx.statAt(fsx.cwd, n.software_abs, false)) |st| {
-            if (st.isDir()) {
-                try collectDirTarEntries(a, n.software_abs, sw_arc, include_logs, configured_secrets, &entries);
-            }
-        } else |_| {}
+        const sw_st = fsx.statAt(fsx.cwd, n.software_abs, false) catch |e| {
+            err("export: cannot read {s} ({s})", .{ n.software_abs, @errorName(e) });
+            return e;
+        };
+        if (!sw_st.isDir() or sw_st.isLink()) return error.SoftwareTreeNotDirectory;
+        try collectDirTarEntries(a, n.software_abs, sw_arc, include_logs, configured_secrets, &entries);
 
         // Primary modulefile under modules/all/<name>/<ver>.lua.
         const mf_arc = try std.fmt.allocPrint(a, "{s}/modules/all/{s}/{s}.lua", .{ n.rel_tree, n.name, n.version });
@@ -1096,7 +1168,17 @@ fn performExport(
 
         // Category symlinks under modules/<cat>/<name>/<ver>.lua.
         for (n.category_links) |cl| {
+            if (!safeRelPath(cl.rel_path)) return error.UnsafePath;
+            if (cl.target.len == 0 or std.mem.indexOfScalar(u8, cl.target, 0) != null) return error.UnsafePath;
             const cl_arc = try std.fmt.allocPrint(a, "{s}/modules/{s}", .{ n.rel_tree, cl.rel_path });
+            if (!safeRelPath(cl_arc)) return error.UnsafePath;
+            // Category links are relative and step up to modules/all. `..` that
+            // stays inside the archive is the link Lmod writes; one that leaves
+            // the archive is refused. An absolute target must name this prefix.
+            if (cl.target[0] == '/') {
+                if (!(cl.target.len > rc.prefix.len and std.mem.startsWith(u8, cl.target, rc.prefix) and cl.target[rc.prefix.len] == '/')) return error.UnsafePath;
+            }
+            closure_tar.validateSymlinkTarget(cl_arc, cl.target, cl.target[0] == '/') catch return error.UnsafePath;
             if (!path_seen.contains(cl_arc)) {
                 try path_seen.put(cl_arc, {});
                 try entries.append(a, .{ .path = cl_arc, .kind = .symlink, .mode = 0o777, .link_target = cl.target });
@@ -1107,9 +1189,11 @@ fn performExport(
     // Optional source tarballs under sources/...
     var included_sources: std.ArrayList([]const u8) = .empty;
     if (include_sources) {
+        const prefix_fd = try fsx.openDir(fsx.cwd, rc.prefix, false);
+        defer sys.close(prefix_fd);
         for (plan.source_files) |rel| {
-            const abs = try std.fs.path.join(a, &.{ rc.prefix, rel });
-            if (fsx.openRegular(fsx.cwd, abs, false)) |sf| {
+            if (!safeRelPath(rel)) return error.UnsafePath;
+            if (fsx.openRegular(prefix_fd, rel, false)) |sf| {
                 defer sys.close(sf.fd);
                 const data = try fsx.readAll(a, sf.fd, 512 * 1024 * 1024);
                 if (!path_seen.contains(rel)) {
@@ -1367,7 +1451,7 @@ fn cmdExport(rc: RunCtx, args: []const []const u8) u8 {
         });
     } else {
         const line = std.fmt.allocPrint(rc.a, "exported closure {s} -> {s} ({d} modules, {d} entries, {d} bytes, sha256={s})\n", .{
-            res.closure_id[0..16], res.output_path, res.module_count, res.entry_count, res.archive_bytes, res.archive_sha256,
+            res.closure_id[0..@min(res.closure_id.len, 16)], res.output_path, res.module_count, res.entry_count, res.archive_bytes, res.archive_sha256,
         }) catch return oom();
         _ = sys.writeAll(1, line) catch {};
     }
@@ -1444,7 +1528,13 @@ fn verifyArchiveFile(
     for (payload_entries, manifest.entries) |actual, expected| {
         if (!std.mem.eql(u8, actual.path, expected.path)) return error.ManifestPathMismatch;
         if (!std.mem.eql(u8, entryKindStr(actual.kind), expected.kind)) return error.ManifestKindMismatch;
-        if ((actual.mode & 0o777) != (expected.mode & 0o777)) return error.ManifestModeMismatch;
+        if ((actual.mode & 0o7000) != 0 or (expected.mode & 0o7000) != 0) return error.ManifestModeMismatch;
+        if ((actual.mode & 0o7777) != (expected.mode & 0o7777)) return error.ManifestModeMismatch;
+        const got_link = switch (actual.kind) {
+            .symlink, .hardlink => actual.link_target,
+            else => "",
+        };
+        if (!std.mem.eql(u8, got_link, expected.linkname)) return error.ManifestLinkMismatch;
         if (actual.kind == .file and actual.data.len != expected.size) return error.ManifestSizeMismatch;
         const got_hex = entryDigestHex(actual);
         if (!std.mem.eql(u8, &got_hex, expected.sha256)) return error.ManifestDigestMismatch;
@@ -1519,12 +1609,12 @@ fn verifyArchiveFile(
         var matched_ledger: ?closure_ledger.VerifiedLedger = null;
         if (ledger_pks.len > 0) {
             for (ledger_pks) |pk| {
-                if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha)) |v| {
+                if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha, "archive_sha256")) |v| {
                     matched_ledger = v;
                     ledger_on_archive = true;
                     break;
                 } else |_| {}
-                if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id)) |v| {
+                if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id, "closure_id")) |v| {
                     matched_ledger = v;
                     break;
                 } else |_| {}
@@ -1535,15 +1625,15 @@ fn verifyArchiveFile(
             // Self-verify using the public key embedded in the signed head.
             const pkt = std.json.parseFromSlice(closure_ledger.ProofPacket, a, lp_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidLedgerProof;
             const pk = closure_ledger.parsePublicKey(a, pkt.value.head.public_key) catch return error.InvalidLedgerProof;
-            if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha)) |v| {
+            if (closure_ledger.verifyProofPacketJson(a, lp_json, pk, archive_sha, "archive_sha256")) |v| {
                 matched_ledger = v;
                 ledger_on_archive = true;
             } else |_| {
-                matched_ledger = closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id) catch return error.InvalidLedgerProof;
+                matched_ledger = closure_ledger.verifyProofPacketJson(a, lp_json, pk, manifest.closure_id, "closure_id") catch return error.InvalidLedgerProof;
             }
         }
         const v_opt = matched_ledger.?;
-        ledger_verified = true;
+        ledger_verified = ledger_trusted;
         ledger_tree_size = v_opt.head_size;
         ledger_root = v_opt.head_root;
     } else if (ledger_pks.len > 0) {
@@ -1595,7 +1685,7 @@ fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) 
         defer sys.close(dfd);
         var dent_buf: [64 * 1024]u8 align(8) = undefined;
         var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
-        while (it.next() catch null) |e| {
+        while (it.next() catch return status_failed) |e| {
             if (!std.mem.endsWith(u8, e.name, ".json")) continue;
             const f = fsx.openRegularNoAtime(dfd, e.name, false) catch continue;
             defer {
@@ -1607,7 +1697,7 @@ fn verifyInstalledClosures(rc: RunCtx, filter_id: ?[]const u8, json_flag: bool) 
             const rec = parsed.value;
             if (filter_id) |fid| {
                 const clean = if (fid.len > 7 and std.ascii.eqlIgnoreCase(fid[0..7], "sha256:")) fid[7..] else fid;
-                if (!std.mem.startsWith(u8, rec.closure_id, clean)) continue;
+                if (clean.len != rec.closure_id.len or !std.mem.eql(u8, rec.closure_id, clean)) continue;
             }
             if (!receiptPathsSafe(rec)) {
                 unsafe_receipt = a.dupe(u8, e.name) catch return oom();
@@ -1871,7 +1961,7 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
     } else {
         const msg = std.fmt.allocPrint(rc.a, "OK: {s} closure_id={s} modules={d} entries={d} expect={s} sig={s} ledger={s} manifest={s}\n", .{
             arch,
-            res.manifest.closure_id[0..16],
+            res.manifest.closure_id[0..@min(res.manifest.closure_id.len, 16)],
             res.manifest.modules.len,
             res.manifest.entries.len,
             if (res.expect_verified) "matched" else "none",
@@ -1886,41 +1976,122 @@ fn cmdVerify(rc: RunCtx, args: []const []const u8) u8 {
 
 // ------------------------------------------------------------ import
 
-fn ensureGroupPerms(a: Allocator, path: []const u8, gid: u32) void {
-    var zb: [sys.path_max:0]u8 = undefined;
-    var stack: std.ArrayList([]const u8) = .empty;
-    defer stack.deinit(a);
-    stack.append(a, path) catch return;
+fn categoryTargetOk(link_path: []const u8, target: []const u8) bool {
+    if (target.len == 0 or target[0] == '/' or std.mem.indexOfScalar(u8, target, 0) != null) return false;
+    const slash = std.mem.lastIndexOfScalar(u8, link_path, '/') orelse return false;
+    var comps: [64][]const u8 = undefined;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, link_path[0..slash], '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..") or n == comps.len) return false;
+        comps[n] = seg;
+        n += 1;
+    }
+    it = std.mem.splitScalar(u8, target, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (n == 0) return false;
+            n -= 1;
+            continue;
+        }
+        if (n == comps.len) return false;
+        comps[n] = seg;
+        n += 1;
+    }
+    var i: usize = 0;
+    while (i + 1 < n) : (i += 1) {
+        if (std.mem.eql(u8, comps[i], "modules") and std.mem.eql(u8, comps[i + 1], "all")) return true;
+    }
+    return false;
+}
 
-    while (stack.pop()) |cur| {
-        const st = fsx.statAtFlags(fsx.cwd, cur, linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, fsx.type_statx_mask) catch continue;
+fn openNoFollow(root: sys.fd_t, rel: []const u8) !sys.fd_t {
+    try closure_tar.validateArchivePath(rel);
+    var cur = root;
+    var owned = false;
+    errdefer if (owned) sys.close(cur);
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        const next = try fsx.openDir(cur, seg, false);
+        if (owned) sys.close(cur);
+        cur = next;
+        owned = true;
+    }
+    return cur;
+}
+
+fn chmodGroup(fd: sys.fd_t, gid: u32, dir: bool) void {
+    const st = fsx.fstat(fd) catch return;
+    if (!dir and st.nlink > 1) return;
+    _ = linux.fchown(fd, std.math.maxInt(u32), gid);
+    const owner_bits = (st.perm() >> 6) & 0o7;
+    var new_mode: u32 = (st.perm() & 0o777) | (owner_bits << 3);
+    if (dir) new_mode |= 0o2050;
+    new_mode &= ~@as(u32, 0o002);
+    _ = linux.fchmod(fd, new_mode);
+}
+
+fn chmodTree(fd: sys.fd_t, gid: u32, depth: u32) void {
+    if (depth > 64) return;
+    chmodGroup(fd, gid, true);
+    var dent_buf: [64 * 1024]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
+    while (it.next() catch return) |e| {
+        if (e.name.len == 0 or std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
+        const st = fsx.statAt(fd, e.name, false) catch return;
         if (st.isLink()) continue;
-        if (sys.z(&zb, cur)) |z| {
-            _ = linux.fchownat(linux.AT.FDCWD, z.ptr, std.math.maxInt(u32), gid, linux.AT.SYMLINK_NOFOLLOW);
-        } else |_| {}
         if (st.isDir()) {
-            const owner_bits = (st.perm() >> 6) & 0o7;
-            const new_mode = (st.perm() & 0o777) | (owner_bits << 3) | 0o2050;
-            if (sys.z(&zb, cur)) |z| {
-                _ = linux.fchmodat(linux.AT.FDCWD, z.ptr, new_mode);
-            } else |_| {}
-            const dfd = fsx.openDir(fsx.cwd, cur, false) catch continue;
-            defer sys.close(dfd);
-            var dent_buf: [64 * 1024]u8 align(8) = undefined;
-            var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
-            while (it.next() catch null) |e| {
-                const child = std.fs.path.join(a, &.{ cur, e.name }) catch continue;
-                stack.append(a, child) catch continue;
-            }
+            const child = fsx.openDir(fd, e.name, false) catch return;
+            chmodTree(child, gid, depth + 1);
+            sys.close(child);
         } else if (st.isReg()) {
-            // Mirror owner permission bits onto group without making read-only files writable.
-            const owner_bits = (st.perm() >> 6) & 0o7;
-            const new_mode = (st.perm() & 0o777) | (owner_bits << 3);
-            if (sys.z(&zb, cur)) |z| {
-                _ = linux.fchmodat(linux.AT.FDCWD, z.ptr, new_mode);
-            } else |_| {}
+            const f = fsx.openRegular(fd, e.name, false) catch return;
+            chmodGroup(f.fd, gid, false);
+            sys.close(f.fd);
         }
     }
+}
+
+/// `fchown` and `fchmod` every inode under `rel`, opened one component at a
+/// time from `root` with `O_NOFOLLOW`. A symlink, `..`, or a path that leaves
+/// `root` is left untouched. Other-write bits from the archive are cleared.
+fn ensureGroupPermsFrom(root: sys.fd_t, rel: []const u8, gid: u32) void {
+    closure_tar.validateArchivePath(rel) catch return;
+    const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
+    const parent_rel = if (slash) |k| rel[0..k] else "";
+    const base = if (slash) |k| rel[k + 1 ..] else rel;
+    var parent = root;
+    var owned = false;
+    defer if (owned) sys.close(parent);
+    if (parent_rel.len > 0) {
+        var it = std.mem.splitScalar(u8, parent_rel, '/');
+        while (it.next()) |seg| {
+            const next = fsx.openDir(parent, seg, false) catch return;
+            if (owned) sys.close(parent);
+            parent = next;
+            owned = true;
+        }
+    }
+    if (fsx.openDir(parent, base, false)) |dfd| {
+        chmodTree(dfd, gid, 0);
+        sys.close(dfd);
+        return;
+    } else |_| {}
+    if (fsx.openRegular(parent, base, false)) |f| {
+        chmodGroup(f.fd, gid, false);
+        sys.close(f.fd);
+    } else |_| {}
+}
+
+fn ensureGroupPerms(path: []const u8, gid: u32) void {
+    const parent_path = std.fs.path.dirname(path) orelse return;
+    const base = std.fs.path.basename(path);
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return;
+    const parent = fsx.openDir(fsx.cwd, parent_path, false) catch return;
+    defer sys.close(parent);
+    ensureGroupPermsFrom(parent, base, gid);
 }
 
 fn checkDeltaRequirements(a: Allocator, dest_prefix: []const u8, reqs: []const closure_plan.DeltaReq) !void {
@@ -1958,19 +2129,31 @@ fn auditStagedElfs(a: Allocator, stage_root: []const u8, source_prefix: []const 
     try stack.append(a, stage_root);
 
     while (stack.pop()) |dir| {
-        const dfd = fsx.openDir(fsx.cwd, dir, false) catch continue;
+        const dfd = fsx.openDir(fsx.cwd, dir, false) catch return error.ElfCheckFailed;
         defer sys.close(dfd);
         var it = try fsx.DirIter.init(a, dfd);
         defer it.deinit(a);
         while (try it.next()) |e| {
+            if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
             const child = try std.fs.path.join(a, &.{ dir, e.name });
-            const st = fsx.statAt(dfd, e.name, false) catch continue;
+            const st = fsx.statAt(dfd, e.name, false) catch return error.ElfCheckFailed;
+            if (st.isLink()) {
+                var lbuf: [sys.path_max]u8 = undefined;
+                var nb: [sys.path_max:0]u8 = undefined;
+                const zn = sys.z(&nb, e.name) catch return error.UnsafePath;
+                const nread = sys.call(linux.readlinkat, .{ dfd, zn.ptr, &lbuf, lbuf.len }) catch return error.UnsafePath;
+                if (nread == lbuf.len) return error.NameTooLong;
+                const target = lbuf[0..nread];
+                if (!std.mem.startsWith(u8, child, stage_root) or child.len <= stage_root.len or child[stage_root.len] != '/') return error.UnsafePath;
+                closure_tar.validateSymlinkTarget(child[stage_root.len + 1 ..], target, false) catch return error.UnsafePath;
+                continue;
+            }
             if (st.isDir()) {
                 try stack.append(a, child);
                 continue;
             }
             if (!st.isReg() or st.size < 64) continue;
-            const rf = fsx.openRegular(dfd, e.name, false) catch continue;
+            const rf = fsx.openRegular(dfd, e.name, false) catch return error.ElfCheckFailed;
             defer sys.close(rf.fd);
             var hdr: [4]u8 = undefined;
             const n = sys.read(rf.fd, &hdr) catch continue;
@@ -2202,37 +2385,24 @@ fn performImport(
         }
     }
 
-    // Idempotency across relocated prefixes: if this exact closure_id already has a
-    // receipt at dest_prefix and all its modules are intact on disk, doing it twice is a no-op.
-    const existing_receipt_path = try std.fmt.allocPrint(a, "{s}/.eb-local/closures/{s}.json", .{ dest_prefix, manifest.closure_id });
+    // A receipt that only names the closure id is not proof the tree is the
+    // one that was imported. Load the receipt (without following a symlink)
+    // only to obtain the post-relocation per-module tree hashes recorded when
+    // this closure_id was installed; every live tree on disk is still rehashed
+    // below and must match either the archive hash or that recorded hash.
+    var recorded_hashes: []const ReceiptModuleHash = &.{};
     if (!force) {
-        if (readFileAll(a, existing_receipt_path, 4 * 1024 * 1024)) |rec_raw| {
-            if (std.json.parseFromSlice(Receipt, a, rec_raw, .{ .ignore_unknown_fields = true })) |parsed_rec| {
-                if (std.mem.eql(u8, parsed_rec.value.closure_id, manifest.closure_id)) {
-                    var all_present = true;
-                    for (manifest.modules) |m| {
-                        const dst_sw = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}", .{ dest_prefix, m.rel_tree, m.name, m.version });
-                        const dst_mf = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ dest_prefix, m.rel_tree, m.name, m.version });
-                        const sw_ok = if (fsx.statAt(fsx.cwd, dst_sw, false)) |st| st.isDir() else |_| false;
-                        const mf_ok = if (fsx.statAt(fsx.cwd, dst_mf, false)) |st| st.isReg() else |_| false;
-                        if (!sw_ok or !mf_ok) {
-                            all_present = false;
-                            break;
-                        }
+        const existing_receipt_path = try std.fmt.allocPrint(a, "{s}/.eb-local/closures/{s}.json", .{ dest_prefix, manifest.closure_id });
+        if (fsx.openRegular(fsx.cwd, existing_receipt_path, false)) |rf| {
+            defer sys.close(rf.fd);
+            if (fsx.readAll(a, rf.fd, 4 * 1024 * 1024)) |rec_raw| {
+                if (std.json.parseFromSlice(Receipt, a, rec_raw, .{ .ignore_unknown_fields = true })) |parsed_rec| {
+                    if (std.mem.eql(u8, parsed_rec.value.closure_id, manifest.closure_id) and
+                        std.mem.eql(u8, parsed_rec.value.dest_prefix, dest_prefix))
+                    {
+                        recorded_hashes = parsed_rec.value.module_hashes;
                     }
-                    if (all_present) {
-                        var all_skipped: std.ArrayList([]const u8) = .empty;
-                        for (manifest.modules) |m| try all_skipped.append(a, m.id);
-                        return .{
-                            .closure_id = manifest.closure_id,
-                            .dest_prefix = dest_prefix,
-                            .mode_used = effective_mode,
-                            .imported = &.{},
-                            .skipped = try all_skipped.toOwnedSlice(a),
-                            .dry_run = dry_run,
-                        };
-                    }
-                }
+                } else |_| {}
             } else |_| {}
         } else |_| {}
     }
@@ -2251,7 +2421,14 @@ fn performImport(
             var tb: u64 = 0;
             var tf: usize = 0;
             const cur_dig = closure_plan.hashModuleTreeNormalized(a, dst_sw, dst_mf, dest_prefix, &tb, &tf) catch @as([64]u8, @splat(0));
-            if (same_prefix and std.mem.eql(u8, &cur_dig, m.tree_sha256)) {
+            var matches_recorded = false;
+            for (recorded_hashes) |rh| {
+                if (std.mem.eql(u8, rh.id, m.id) and std.mem.eql(u8, &cur_dig, rh.tree_sha256)) {
+                    matches_recorded = true;
+                    break;
+                }
+            }
+            if (std.mem.eql(u8, &cur_dig, m.tree_sha256) or matches_recorded) {
                 try skipped_names.append(a, m.id);
                 continue;
             }
@@ -2262,6 +2439,17 @@ fn performImport(
         }
         try to_import.append(a, m);
         try imported_names.append(a, m.id);
+    }
+
+    if (!dry_run and to_import.items.len == 0 and recorded_hashes.len > 0) {
+        return .{
+            .closure_id = manifest.closure_id,
+            .dest_prefix = dest_prefix,
+            .mode_used = effective_mode,
+            .imported = &.{},
+            .skipped = skipped_names.items,
+            .dry_run = false,
+        };
     }
 
     // Import copies the bytes of each staged module file into the prefix, so
@@ -2284,6 +2472,15 @@ fn performImport(
                 if (sw_kind != .dir) {
                     err("import: the installation {s} of {s} is not a directory in the archive", .{ sw_rel, m.id });
                     return error.SoftwareTreeNotDirectory;
+                }
+            } else return error.SoftwareTreeNotDirectory;
+            const sw_prefix = try std.fmt.allocPrint(a, "{s}/", .{sw_rel});
+            for (verified.entries[1..]) |ent| {
+                if (!std.mem.startsWith(u8, ent.path, sw_prefix)) continue;
+                if (ent.kind != .symlink) continue;
+                if (ent.link_target.len == 0 or ent.link_target[0] == '/' or std.mem.indexOf(u8, ent.link_target, "..") != null) {
+                    err("import: {s} is a symlink that leaves the staged installation", .{ent.path});
+                    return error.UnsafePath;
                 }
             }
         }
@@ -2361,7 +2558,7 @@ fn performImport(
         if (manifest.easystack_path) |es_rel| {
             if (manifest.trees.len == 1) {
                 const staged_es = try std.fs.path.join(a, &.{ stage_dir, es_rel });
-                if (fsx.statAt(fsx.cwd, staged_es, false)) |_| {
+                if (readStagedFile(a, stage_fd, es_rel, 32 * 1024 * 1024)) |_| {
                     var argv: std.ArrayList([]const u8) = .empty;
                     try argv.appendSlice(a, &.{
                         eb_exe,
@@ -2386,8 +2583,9 @@ fn performImport(
         }
         if (!used_easystack) {
             for (to_import.items) |m| {
-                const eb_dir = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}/easybuild", .{ stage_dir, m.rel_tree, m.name, m.version });
-                const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch {
+                const eb_rel = try std.fmt.allocPrint(a, "{s}/software/{s}/{s}/easybuild", .{ m.rel_tree, m.name, m.version });
+                const eb_dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ stage_dir, eb_rel });
+                const dfd = openNoFollow(stage_fd, eb_rel) catch {
                     err("import --mode rebuild: no archived easybuild/*.eb for {s}", .{m.id});
                     return error.MissingEasyconfig;
                 };
@@ -2397,6 +2595,8 @@ fn performImport(
                 var eb_file: ?[]const u8 = null;
                 while (try it.next()) |e| {
                     if (std.mem.endsWith(u8, e.name, ".eb")) {
+                        const recipe = fsx.openRegular(dfd, e.name, false) catch continue;
+                        sys.close(recipe.fd);
                         eb_file = try std.fs.path.join(a, &.{ eb_dir, e.name });
                         break;
                     }
@@ -2486,9 +2686,18 @@ fn performImport(
             const dst_sw_parent = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}", .{ dest_prefix, m.rel_tree, m.name });
             const dst_sw = try std.fmt.allocPrint(a, "{s}/{s}", .{ dst_sw_parent, m.version });
             try atomic.makedirs(dst_sw_parent);
-            if (use_group_lock) ensureGroupPerms(a, src_sw, dest_st.gid);
+            const sw_rel = try std.fmt.allocPrint(a, "{s}/software/{s}/{s}", .{ m.rel_tree, m.name, m.version });
+            const sw_fd = openNoFollow(stage_fd, sw_rel) catch {
+                err("import: {s} is not a directory inside the stage", .{sw_rel});
+                return error.SoftwareTreeNotDirectory;
+            };
+            const stage_st = try fsx.fstat(stage_fd);
+            const sw_st = try fsx.fstat(sw_fd);
+            sys.close(sw_fd);
+            if (sw_st.dev != stage_st.dev) return error.ForeignMount;
+            if (use_group_lock) ensureGroupPermsFrom(stage_fd, sw_rel, dest_st.gid);
 
-            if (fsx.statAt(fsx.cwd, src_sw, false)) |_| {
+            {
                 const exists_dst = if (fsx.statAt(fsx.cwd, dst_sw, false)) |_| true else |_| false;
                 if (exists_dst) {
                     var rand_bytes: [6]u8 = @splat(0);
@@ -2516,7 +2725,7 @@ fn performImport(
                     try moveDirectory(a, src_sw, dst_sw);
                     try committed_sw.append(a, .{ .dst = dst_sw, .backup = null });
                 }
-            } else |_| {}
+            }
         }
 
         // 2. Commit modulefiles under modules/all/<name>/<ver>.lua (makes modules visible).
@@ -2527,7 +2736,7 @@ fn performImport(
             try atomic.makedirs(dst_mf_parent);
             const mf_bytes = try readStagedFile(a, stage_fd, mf_rel, 16 * 1024 * 1024);
             try writeAtomicFile(a, dst_mf, mf_bytes, if (use_group_lock) @as(u32, 0o664) else 0o644);
-            if (use_group_lock) ensureGroupPerms(a, dst_mf, dest_st.gid);
+            if (use_group_lock) ensureGroupPerms(dst_mf, dest_st.gid);
             try committed_mf.append(a, dst_mf);
         }
 
@@ -2535,23 +2744,27 @@ fn performImport(
         // (reading relocated symlink targets from stage_dir rather than pre-relocation archive entries).
         for (verified.entries[1..]) |e| {
             if (e.kind == .symlink and std.mem.indexOf(u8, e.path, "/modules/") != null and std.mem.indexOf(u8, e.path, "/modules/all/") == null) {
+                closure_tar.validateArchivePath(e.path) catch return error.UnsafePath;
+                const slash = std.mem.lastIndexOfScalar(u8, e.path, '/') orelse return error.UnsafePath;
+                const parent_fd = openNoFollow(stage_fd, e.path[0..slash]) catch return error.UnsafePath;
+                defer sys.close(parent_fd);
+                var lbuf: [sys.path_max]u8 = undefined;
+                var nb: [sys.path_max:0]u8 = undefined;
+                const zn = try sys.z(&nb, e.path[slash + 1 ..]);
+                const nread = try sys.call(linux.readlinkat, .{ parent_fd, zn.ptr, &lbuf, lbuf.len });
+                if (nread == lbuf.len) return error.NameTooLong;
+                const target_str = lbuf[0..nread];
+                if (!categoryTargetOk(e.path, target_str)) return error.UnsafePath;
                 const dst_link = try std.fs.path.join(a, &.{ dest_prefix, e.path });
                 if (std.fs.path.dirname(dst_link)) |p| try atomic.makedirs(p);
-                var zsl: [sys.path_max:0]u8 = undefined;
-                var lbuf: [sys.path_max]u8 = undefined;
-                const target_str = blk: {
-                    if (sys.z(&zsl, e.path)) |zs| {
-                        if (sys.call(linux.readlinkat, .{ stage_fd, zs.ptr, &lbuf, lbuf.len })) |n| {
-                            break :blk lbuf[0..n];
-                        } else |_| {}
-                    } else |_| {}
-                    break :blk e.link_target;
-                };
+                if (fsx.statAt(fsx.cwd, dst_link, false)) |st| {
+                    if (!st.isLink()) return error.UnsafePath;
+                    var zl: [sys.path_max:0]u8 = undefined;
+                    _ = linux.unlinkat(linux.AT.FDCWD, (try sys.z(&zl, dst_link)).ptr, 0);
+                } else |_| {}
                 var zt: [sys.path_max:0]u8 = undefined;
                 var zl: [sys.path_max:0]u8 = undefined;
-                const zlp = try sys.z(&zl, dst_link);
-                _ = linux.unlinkat(linux.AT.FDCWD, zlp.ptr, 0);
-                _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, target_str)).ptr, linux.AT.FDCWD, zlp.ptr });
+                _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, target_str)).ptr, linux.AT.FDCWD, (try sys.z(&zl, dst_link)).ptr });
             } else if (e.kind == .file and std.mem.endsWith(u8, e.path, "/modules/all/.modulerc.lua")) {
                 const dst_mrc = try std.fs.path.join(a, &.{ dest_prefix, e.path });
                 if (fsx.statAt(fsx.cwd, dst_mrc, false)) |_| {
@@ -2564,24 +2777,39 @@ fn performImport(
             }
         }
 
-        // 4. Clean up swap backups after commit succeeds.
+        // The install is committed before backups are removed. A later cache
+        // cleanup must not roll the new tree back onto a deleted backup.
+        committed_ok = true;
         for (committed_sw.items) |rec| {
             if (rec.backup) |bk| fsx.deleteTree(a, fsx.cwd, bk) catch {};
         }
-
-        // 5. Invalidate stale Lmod spider caches for touched trees so Lmod sees new modules immediately.
         for (manifest.trees) |t| {
-            const cache_dir = try std.fmt.allocPrint(a, "{s}/{s}/.lmod/cache", .{ dest_prefix, t.rel_root });
+            const cache_dir = std.fmt.allocPrint(a, "{s}/{s}/.lmod/cache", .{ dest_prefix, t.rel_root }) catch continue;
             if (fsx.statAt(fsx.cwd, cache_dir, false)) |st| {
                 if (st.isDir()) {
-                    const spider_lua = try std.fs.path.join(a, &.{ cache_dir, "spiderT.lua" });
+                    const spider_lua = std.fs.path.join(a, &.{ cache_dir, "spiderT.lua" }) catch continue;
                     var zb: [sys.path_max:0]u8 = undefined;
                     if (sys.z(&zb, spider_lua)) |z| _ = linux.unlinkat(linux.AT.FDCWD, z.ptr, 0) else |_| {}
                 }
             } else |_| {}
         }
+    }
 
-        committed_ok = true;
+    // Record the post-relocation normalized digest of each installed module so
+    // an idempotent re-import/re-promote verifies live disk bytes rather than
+    // trusting a bare closure_id receipt.
+    var mod_hashes: std.ArrayList(ReceiptModuleHash) = .empty;
+    for (manifest.modules) |m| {
+        const dst_sw = try std.fmt.allocPrint(a, "{s}/{s}/software/{s}/{s}", .{ dest_prefix, m.rel_tree, m.name, m.version });
+        const dst_mf = try std.fmt.allocPrint(a, "{s}/{s}/modules/all/{s}/{s}.lua", .{ dest_prefix, m.rel_tree, m.name, m.version });
+        var tb: u64 = 0;
+        var tf: usize = 0;
+        if (closure_plan.hashModuleTreeNormalized(a, dst_sw, dst_mf, dest_prefix, &tb, &tf)) |dig| {
+            try mod_hashes.append(a, .{
+                .id = m.id,
+                .tree_sha256 = try a.dupe(u8, &dig),
+            });
+        } else |_| {}
     }
 
     // Write atomic receipt under `<dest>/.eb-local/closures/<closure_id>.json`.
@@ -2596,11 +2824,12 @@ fn performImport(
         .ledger_verified = verified.ledger_verified,
         .modules = imported_names.items,
         .trees = manifest.trees,
+        .module_hashes = mod_hashes.items,
     };
     const rec_bytes = try jsonout.renderLine(a, receipt);
     const rec_path = try std.fmt.allocPrint(a, "{s}/{s}.json", .{ closures_dir, manifest.closure_id });
     try writeAtomicFile(a, rec_path, rec_bytes, if (use_group_lock) @as(u32, 0o664) else 0o644);
-    if (use_group_lock) ensureGroupPerms(a, rec_path, dest_st.gid);
+    if (use_group_lock) ensureGroupPerms(rec_path, dest_st.gid);
 
     return .{
         .closure_id = manifest.closure_id,
@@ -2727,7 +2956,7 @@ fn cmdImport(rc: RunCtx, args: []const []const u8) u8 {
     } else {
         const msg = std.fmt.allocPrint(rc.a, "{s} closure {s} into {s} (mode={s}, imported={d}, skipped={d}, relocated={d}, pycache_removed={d}, elfs_checked={d})\n", .{
             if (res.dry_run) "would import" else "imported",
-            res.closure_id[0..16],
+            res.closure_id[0..@min(res.closure_id.len, 16)],
             res.dest_prefix,
             res.mode_used,
             res.imported.len,
@@ -2857,7 +3086,7 @@ fn cmdPromote(rc: RunCtx, args: []const []const u8) u8 {
             res.imported.len,
             rc.prefix,
             dst,
-            res.closure_id[0..16],
+            res.closure_id[0..@min(res.closure_id.len, 16)],
             res.mode_used,
         }) catch return oom();
         _ = sys.writeAll(1, msg) catch {};
@@ -3067,10 +3296,15 @@ fn cmdExec(rc: RunCtx, name: []const u8, args: []const []const u8) u8 {
     noteUnboundManifest(name, verified);
 
     const tmp_parent = nonEmpty(rc.env.get("TMPDIR")) orelse "/tmp";
-    const extract_dir = fsx.mkdtemp(rc.a, tmp_parent, "eb-local-closure-exec.") catch return status_failed;
-    defer fsx.deleteTree(rc.a, fsx.cwd, extract_dir) catch {};
+    const staging = openRebuildStaging(rc.a, tmp_parent) catch return status_failed;
+    defer staging.close();
+    const extract_dir = fsx.mkdtemp(rc.a, staging.path, "eb-local-closure-exec.") catch return status_failed;
+    const extract_name = std.fs.path.basename(extract_dir);
+    defer fsx.deleteTree(rc.a, staging.fd, extract_name) catch {};
+    const extract_fd = fsx.openDir(staging.fd, extract_name, false) catch return status_failed;
+    defer sys.close(extract_fd);
 
-    closure_tar.extractEntries(rc.a, extract_dir, verified.entries[1..]) catch |e| {
+    closure_tar.extractEntriesAt(rc.a, extract_fd, verified.entries[1..]) catch |e| {
         err("{s}: failed to extract closure ({s})", .{ name, @errorName(e) });
         return status_failed;
     };
@@ -3179,9 +3413,10 @@ test "findPrefixOffsets locates non-overlapping prefix occurrences" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const offs = try findPrefixOffsets(arena.allocator(), "abc/home/u/eb/bin:/home/u/eb/lib", "/home/u/eb");
-    try std.testing.expectEqual(@as(usize, 2), offs.len);
-    try std.testing.expectEqual(@as(u64, 3), offs[0]);
-    try std.testing.expectEqual(@as(u64, 18), offs[1]);
+    try std.testing.expectEqual(@as(usize, 1), offs.len);
+    try std.testing.expectEqual(@as(u64, 18), offs[0]);
+    const embedded = try findPrefixOffsets(arena.allocator(), "/opt/ebuild", "/opt/eb");
+    try std.testing.expectEqual(@as(usize, 0), embedded.len);
 }
 
 test "checkManifestPaths names the field that could leave the prefix" {
@@ -3206,7 +3441,7 @@ test "checkManifestPaths names the field that could leave the prefix" {
         .max_shebang_len = 0,
     };
     const good: Manifest = .{
-        .closure_id = "",
+        .closure_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         .created_at = "",
         .tool_version = "",
         .source_prefix = "/home/user/eessi",
@@ -3378,7 +3613,7 @@ test "closure directory walks free their iterator buffers" {
     } else return error.TestUnexpectedResult;
     try std.testing.expect(saw_error_after_iter);
 
-    ensureGroupPerms(a, perms, linux.getgid());
+    ensureGroupPerms(perms, linux.getgid());
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     try std.testing.expectEqual(@as(usize, 0), try auditStagedElfs(a, stage, "/old", "/new"));

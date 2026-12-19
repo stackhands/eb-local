@@ -266,14 +266,24 @@ pub fn runGuestInit(a: Allocator) u8 {
 
     var uid: linux.uid_t = 0;
     var gid: linux.gid_t = 0;
+    var saw_uid = false;
+    var saw_gid = false;
     var groups: std.ArrayList(linux.gid_t) = .empty;
     if (readSmall(a, "/run/ebvm/ids")) |itext| {
         var lines = std.mem.splitScalar(u8, itext, '\n');
         while (lines.next()) |line| {
             if (std.mem.startsWith(u8, line, "EBVM_UID=")) {
-                uid = std.fmt.parseInt(linux.uid_t, line["EBVM_UID=".len..], 10) catch uid;
+                uid = std.fmt.parseInt(linux.uid_t, line["EBVM_UID=".len..], 10) catch {
+                    _ = writeProcText("/run/ebvm/status", "1\n");
+                    guestPoweroff();
+                };
+                saw_uid = true;
             } else if (std.mem.startsWith(u8, line, "EBVM_GID=")) {
-                gid = std.fmt.parseInt(linux.gid_t, line["EBVM_GID=".len..], 10) catch gid;
+                gid = std.fmt.parseInt(linux.gid_t, line["EBVM_GID=".len..], 10) catch {
+                    _ = writeProcText("/run/ebvm/status", "1\n");
+                    guestPoweroff();
+                };
+                saw_gid = true;
             } else if (std.mem.startsWith(u8, line, "EBVM_GROUPS=")) {
                 const raw = std.mem.trim(u8, line["EBVM_GROUPS=".len..], "'\" ");
                 var git = std.mem.splitScalar(u8, raw, ',');
@@ -284,18 +294,22 @@ pub fn runGuestInit(a: Allocator) u8 {
             }
         }
     }
+    if (!saw_uid or !saw_gid) {
+        _ = writeProcText("/run/ebvm/status", "1\n");
+        guestPoweroff();
+    }
 
     const pid_rc = linux.fork();
     if (linux.errno(pid_rc) == .SUCCESS) {
         const pid: linux.pid_t = @intCast(pid_rc);
         if (pid == 0) {
+            _ = linux.setpgid(0, 0);
             if (groups.items.len > 0) {
-                _ = linux.syscall2(.setgroups, groups.items.len, @intFromPtr(groups.items.ptr));
-            } else {
-                _ = linux.syscall2(.setgroups, 0, 0);
-            }
-            _ = linux.setgid(gid);
-            _ = linux.setuid(uid);
+                if (linux.errno(linux.syscall2(.setgroups, groups.items.len, @intFromPtr(groups.items.ptr))) != .SUCCESS) linux.exit_group(1);
+            } else if (linux.errno(linux.syscall2(.setgroups, 0, 0)) != .SUCCESS) linux.exit_group(1);
+            if (linux.errno(linux.setgid(gid)) != .SUCCESS) linux.exit_group(1);
+            if (linux.errno(linux.setuid(uid)) != .SUCCESS) linux.exit_group(1);
+            if (linux.getuid() != uid) linux.exit_group(1);
             const in_fd = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY }, 0);
             if (linux.errno(in_fd) == .SUCCESS) {
                 _ = linux.dup2(@intCast(in_fd), linux.STDIN_FILENO);
@@ -319,8 +333,23 @@ pub fn runGuestInit(a: Allocator) u8 {
             _ = linux.execve("/usr/bin/bash", &argv, &envp);
             linux.exit_group(127);
         }
+        _ = linux.setpgid(pid, pid);
         var st: i32 = 0;
-        _ = linux.waitpid(pid, &st, 0);
+        const waited = linux.waitpid(pid, &st, 0);
+        if (linux.errno(waited) != .SUCCESS) {
+            _ = linux.kill(-pid, .KILL);
+            _ = writeProcText("/run/ebvm/status", "1\n");
+            guestPoweroff();
+        }
+        _ = linux.kill(-pid, .KILL);
+        var reap_n: u32 = 0;
+        while (reap_n < 64) : (reap_n += 1) {
+            var rst: i32 = 0;
+            const rc = linux.waitpid(-pid, &rst, linux.W.NOHANG);
+            const errn = linux.errno(rc);
+            if (errn == .CHILD) break;
+            if (errn != .SUCCESS and errn != .INTR) break;
+        }
         const raw_st: u32 = @bitCast(st);
         const exit_code: u8 = if ((raw_st & 0x7f) == 0) @intCast((raw_st >> 8) & 0xff) else @intCast(128 + (raw_st & 0x7f));
         var sbuf: [16]u8 = undefined;
@@ -545,13 +574,35 @@ pub const KvmConfig = struct {
 };
 
 /// The vhost-user socket of share `tag` in the job directory.
-pub fn socketPath(a: Allocator, rundir: []const u8, tag: []const u8) Allocator.Error![]u8 {
+fn pathToken(p: []const u8) bool {
+    if (p.len < 2 or p[0] != '/' or p.len > 256) return false;
+    if (std.mem.indexOf(u8, p, "..") != null) return false;
+    for (p) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '.' or c == '/' or c == '-' or c == ',')) return false;
+    }
+    return true;
+}
+
+fn tagToken(tag: []const u8) bool {
+    if (tag.len == 0 or tag.len > 64) return false;
+    if (std.mem.eql(u8, tag, ".") or std.mem.eql(u8, tag, "..")) return false;
+    for (tag) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '.' or c == '-')) return false;
+    }
+    return true;
+}
+
+/// Absolute socket path `rundir/tag.sock` when both pieces are safe path tokens.
+pub fn socketPath(a: Allocator, rundir: []const u8, tag: []const u8) ![]u8 {
+    if (!pathToken(rundir) or !tagToken(tag)) return error.UnsafePath;
     return std.fmt.allocPrint(a, "{s}/{s}.sock", .{ rundir, tag });
 }
 
 /// The kernel command line: the host root over virtiofs, read-only, and the
-/// init in the job directory.
-pub fn kernelCmdline(a: Allocator, rundir: []const u8) Allocator.Error![]u8 {
+/// init in the job directory. `rundir` is one absolute path token so it
+/// cannot split the command line or replace `init=`.
+pub fn kernelCmdline(a: Allocator, rundir: []const u8) ![]u8 {
+    if (!pathToken(rundir)) return error.UnsafePath;
     return std.fmt.allocPrint(a, "console=ttyS0 rootfstype=virtiofs root=hostroot ro init={s}/init panic=-1 quiet", .{rundir});
 }
 
@@ -576,7 +627,7 @@ fn qemuOptComma(a: Allocator, value: []const u8) Allocator.Error![]u8 {
 /// argument names the host CPU. A `-chardev` socket `path` goes through
 /// `qemuOptComma`. `-serial file:` takes the remainder as a path, so that
 /// path keeps each comma. `-kernel` and `-append` are separate arguments.
-pub fn qemuArgv(a: Allocator, cfg: KvmConfig) Allocator.Error![]const []const u8 {
+pub fn qemuArgv(a: Allocator, cfg: KvmConfig) error{ UnsafePath, OutOfMemory }![]const []const u8 {
     var v: std.ArrayList([]const u8) = .empty;
     const fixed = [_][]const u8{ "-accel", "kvm", "-machine", "q35", "-display", "none", "-nodefaults", "-no-user-config", "-monitor", "none", "-no-reboot", "-cpu" };
     for (fixed) |x| try v.append(a, x);
@@ -643,11 +694,12 @@ fn sharePin(a: Allocator, tag: []const u8) Allocator.Error![]u8 {
 /// root. `--socket-path` is `pinned_old_root` plus the host socket path.
 /// Otherwise `--shared-dir` is `host` and the socket path is the host path.
 /// virtiofsd's `--fd` option is the listening socket.
-pub fn virtiofsdArgv(a: Allocator, virtiofsd: []const u8, rundir: []const u8, s: Share) Allocator.Error![]const []const u8 {
+pub fn virtiofsdArgv(a: Allocator, virtiofsd: []const u8, rundir: []const u8, s: Share) error{ UnconfinedShare, UnsafePath, OutOfMemory }![]const []const u8 {
+    if (s.dir_fd == null) return error.UnconfinedShare;
     var v: std.ArrayList([]const u8) = .empty;
     try v.append(a, virtiofsd);
     const sock = try socketPath(a, rundir, s.tag);
-    if (s.dir_fd != null and sock.len > 0 and sock[0] == '/') {
+    if (sock.len > 0 and sock[0] == '/') {
         try v.append(a, try std.fmt.allocPrint(a, "--socket-path={s}{s}", .{ pinned_old_root, sock }));
         try v.append(a, try std.fmt.allocPrint(a, "--shared-dir={s}", .{s.pin}));
     } else {
@@ -737,17 +789,17 @@ fn idsOrStatus(a: Allocator, uid: linux.uid_t, gid: linux.gid_t, groups: []const
 }
 
 /// `result`, or status 125 after printing `out of memory`.
-fn oomStatus(comptime T: type, result: Allocator.Error!T) union(enum) { value: T, status: u8 } {
+fn oomStatus(comptime T: type, result: anyerror!T) union(enum) { value: T, status: u8 } {
     if (result) |value| {
         return .{ .value = value };
-    } else |_| {
-        err("out of memory", .{});
+    } else |e| {
+        if (e == error.OutOfMemory) err("out of memory", .{}) else err("{s}", .{@errorName(e)});
         return .{ .status = status_failed };
     }
 }
 
 /// The value from `oomStatus`, or null when that call returned 125.
-fn oomTake(comptime T: type, result: Allocator.Error!T) ?T {
+fn oomTake(comptime T: type, result: anyerror!T) ?T {
     return switch (oomStatus(T, result)) {
         .status => null,
         .value => |value| value,
@@ -778,6 +830,7 @@ pub fn dedupePaths(a: Allocator, paths: []const []const u8) Allocator.Error![]co
 
 /// Environment variables the command receives in the guest.
 pub fn envForwarded(name: []const u8) bool {
+    if (!common.env.validName(name)) return false;
     const exact = [_][]const u8{
         "PATH",       "HOME",          "USER",      "LOGNAME",        "LANG",            "TERM",          "TZ",                "TMPDIR",
         "MODULEPATH", "LOADEDMODULES", "_LMFILES_", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "SOURCE_DATE_EPOCH", "WORKING_DIR",
@@ -824,10 +877,13 @@ pub const Job = struct {
 };
 
 /// The script the guest runs as the caller: the environment, the working directory, the CPU check, then the command.
-pub fn jobScript(a: Allocator, j: Job) Allocator.Error![]u8 {
+pub fn jobScript(a: Allocator, j: Job) error{ BadEnv, OutOfMemory }![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "#!/bin/bash\n");
-    for (j.env) |kv| try out.print(a, "export {s}={s}\n", .{ kv[0], try shellQuote(a, kv[1]) });
+    for (j.env) |kv| {
+        if (!common.env.validName(kv[0])) return error.BadEnv;
+        try out.print(a, "export {s}={s}\n", .{ kv[0], try shellQuote(a, kv[1]) });
+    }
     const arch = @tagName(j.t.arch);
     const pairs = [_][2][]const u8{
         .{ "EBVM_DIR", j.dir },
@@ -881,8 +937,10 @@ fn err(comptime fmt: []const u8, args: anytype) void {
 }
 
 fn readSmall(a: Allocator, path: []const u8) ?[]u8 {
-    const fd = sys.openat(fsx.cwd, path, .{}, 0) catch return null;
+    const fd = sys.openat(fsx.cwd, path, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch return null;
     defer sys.close(fd);
+    const st = fsx.fstat(fd) catch return null;
+    if (!st.isReg()) return null;
     return fsx.readAll(a, fd, 1 << 20) catch null;
 }
 
@@ -1102,7 +1160,7 @@ fn makePinTree(tmp: linux.fd_t, pin_path: []const u8, leaf: *[256:0]u8) ?PinLeaf
         const comp = pin_path[start..i];
         while (i < pin_path.len and pin_path[i] == '/') i += 1;
         const last = i >= pin_path.len;
-        if (comp.len == 0 or comp.len >= leaf.len) {
+        if (comp.len == 0 or comp.len >= leaf.len or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) {
             if (owned) sys.close(cur);
             return null;
         }
@@ -1442,7 +1500,7 @@ fn bindMissingSubtree(path: []const u8, pin: []const u8) bool {
         const comp = path[start..i];
         while (i < path.len and path[i] == '/') i += 1;
         if (comp.len == 0) continue;
-        if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return true;
+        if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return false;
         const prefix = path[0 .. start + comp.len];
         if (pathExists(prefix)) continue;
         if (overlapsPin(prefix, pin)) return true;
@@ -1608,11 +1666,14 @@ fn relocateEntry(a: Allocator, entry: []const u8) Allocator.Error![]const u8 {
 fn relocatePinnedEnv(a: Allocator, envp: proc.Envp) Allocator.Error!proc.Envp {
     var n: usize = 0;
     while (envp[n] != null) n += 1;
-    const out = try a.allocSentinel(?[*:0]const u8, n, null);
+    var kept: std.ArrayList([]const u8) = .empty;
     for (0..n) |i| {
         const entry = std.mem.span(envp[i].?);
-        out[i] = (try a.dupeSentinel(u8, try relocateEntry(a, entry), 0)).ptr;
+        if (std.mem.startsWith(u8, entry, "LD_AUDIT=") or std.mem.startsWith(u8, entry, "LD_PROFILE=") or std.mem.startsWith(u8, entry, "LD_PRELOAD=")) continue;
+        try kept.append(a, try relocateEntry(a, entry));
     }
+    const out = try a.allocSentinel(?[*:0]const u8, kept.items.len, null);
+    for (kept.items, 0..) |entry, i| out[i] = (try a.dupeSentinel(u8, entry, 0)).ptr;
     return out.ptr;
 }
 
@@ -2802,17 +2863,12 @@ test "a job directory comma is doubled in the QEMU socket path" {
     }
 }
 
-test "virtiofsd shares the host read-only without a sandbox" {
+test "virtiofsd refuses a share that is not pinned to a directory fd" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const ro = try virtiofsdArgv(a, "/bin/virtiofsd", "/var/tmp/j", .{ .tag = "hostroot", .host = "/" });
-    try testing.expectEqualStrings("--socket-path=/var/tmp/j/hostroot.sock", ro[1]);
-    try testing.expectEqualStrings("--shared-dir=/", ro[2]);
-    try testing.expectEqualStrings("--sandbox=none", ro[3]);
-    for (ro) |x| try testing.expect(!std.mem.eql(u8, x, "--readonly"));
-    try testing.expectEqualStrings("--cache=always", ro[4]);
-    const rw = try virtiofsdArgv(a, "/bin/virtiofsd", "/var/tmp/j", .{ .tag = "rw0", .host = "/home/u", .guest = "/home/u", .readonly = false, .cache = "auto" });
+    try testing.expectError(error.UnconfinedShare, virtiofsdArgv(a, "/bin/virtiofsd", "/var/tmp/j", .{ .tag = "hostroot", .host = "/" }));
+    const rw = try virtiofsdArgv(a, "/bin/virtiofsd", "/var/tmp/j", .{ .tag = "rw0", .host = "/home/u", .guest = "/home/u", .readonly = false, .cache = "auto", .dir_fd = 3, .pin = "/ebvm-pin/rw0" });
     for (rw) |x| try testing.expect(!std.mem.eql(u8, x, "--readonly"));
     try testing.expectEqualStrings("--cache=auto", rw[4]);
 }
@@ -2822,9 +2878,9 @@ test "no virtiofs share argv carries --no-announce-submounts" {
     defer arena.deinit();
     const a = arena.allocator();
     const shares = [_]Share{
-        .{ .tag = "hostroot", .host = "/" },
-        .{ .tag = "rw0", .host = "/home/u", .guest = "/home/u", .readonly = false, .cache = "auto" },
-        .{ .tag = "ro0", .host = "/data", .guest = "/data", .dir_fd = 3, .pin = "/ebvm-pin/ro0" },
+        .{ .tag = "hostroot", .host = "/", .dir_fd = 3, .pin = "/ebvm-pin/hostroot" },
+        .{ .tag = "rw0", .host = "/home/u", .guest = "/home/u", .readonly = false, .cache = "auto", .dir_fd = 4, .pin = "/ebvm-pin/rw0" },
+        .{ .tag = "ro0", .host = "/data", .guest = "/data", .dir_fd = 5, .pin = "/ebvm-pin/ro0" },
     };
     for (shares) |s| {
         const argv = try virtiofsdArgv(a, "/bin/virtiofsd", "/var/tmp/j", s);
@@ -4221,9 +4277,9 @@ fn ppidOf(pid: linux.pid_t) ?linux.pid_t {
 }
 
 fn procInode(pid: linux.pid_t, want: fsx.Stat) bool {
+    // `/proc/<pid>/root` is `/` for every process that has not pivoted, so it
+    // cannot identify the share when the share is the host root.
     var buf: [80]u8 = undefined;
-    const root = std.fmt.bufPrint(&buf, "/proc/{d}/root", .{pid}) catch return false;
-    if (statMatches(root, want)) return true;
     var n: u32 = 0;
     while (n < 48) : (n += 1) {
         const p = std.fmt.bufPrint(&buf, "/proc/{d}/fd/{d}", .{ pid, n }) catch return false;
@@ -4408,13 +4464,18 @@ test "a read-only share that is not a directory is left out of the virtiofsd arg
     try testing.expectEqualStrings(link_abs, got[1]);
     const banned = [_][]const u8{ missing, through, left, locked_child };
     for (got) |p| {
+        const dir_fd = try fsx.openDir(fsx.cwd, p, true);
+        defer sys.close(dir_fd);
+        const pin = "/ebvm-pin/ro0";
         const argv = try virtiofsdArgv(a, "/bin/virtiofsd", parent, .{
             .tag = "ro0",
             .host = p,
             .guest = p,
             .readonly = true,
+            .dir_fd = dir_fd,
+            .pin = pin,
         });
-        const want = try std.fmt.allocPrint(a, "--shared-dir={s}", .{p});
+        const want = try std.fmt.allocPrint(a, "--shared-dir={s}", .{pin});
         var saw = false;
         for (argv) |arg| {
             for (banned) |bad| try testing.expect(std.mem.indexOf(u8, arg, bad) == null);
@@ -5342,22 +5403,30 @@ fn glibcLoader(arch: @TypeOf(builtin.cpu.arch)) ?[]const u8 {
 /// `PT_INTERP` of `vfsd`, or the glibc loader for this cpu when the file
 /// has none. The slice points at `buf`.
 fn virtiofsdInterpreter(vfsd: []const u8, buf: []u8) ?[]const u8 {
-    if (readInterpreter(vfsd, buf)) |path| return path;
-    const known = glibcLoader(builtin.cpu.arch) orelse return null;
-    if (known.len > buf.len) return null;
-    @memcpy(buf[0..known.len], known);
-    return buf[0..known.len];
+    return readInterpreter(vfsd, buf);
 }
 
-/// True when the first component of absolute `path` is not a runtime
-/// directory (`usr`, `lib`, `lib64`, `bin`, `sbin`, `dev`, `etc`).
+/// True when `path` is not an absolute runtime loader. A relative path, a
+/// non-canonical path, or anything other than a glibc loader is outside.
 fn interpreterOutsideRuntime(path: []const u8) bool {
-    if (path.len < 2 or path[0] != '/') return false;
+    if (path.len < 2 or path[0] != '/') return true;
+    if (std.mem.indexOf(u8, path, "//") != null or std.mem.indexOf(u8, path, "/../") != null or std.mem.indexOf(u8, path, "/./") != null) return true;
+    if (std.mem.endsWith(u8, path, "/..") or std.mem.endsWith(u8, path, "/.")) return true;
+    const loaders = [_][]const u8{
+        "/lib64/ld-linux-x86-64.so.2",
+        "/usr/lib64/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-x86-64.so.2",
+        "/usr/lib/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-aarch64.so.1",
+        "/usr/lib/ld-linux-aarch64.so.1",
+        "/lib64/ld-linux-aarch64.so.1",
+    };
+    for (loaders) |loader| if (std.mem.eql(u8, path, loader)) return false;
     const rest = path[1..];
-    const end = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
+    const end = std.mem.indexOfScalar(u8, rest, '/') orelse return true;
     const name = rest[0..end];
-    if (name.len == 0) return false;
-    const runtime = [_][]const u8{ "usr", "lib", "lib64", "bin", "sbin", "dev", "etc" };
+    if (name.len == 0) return true;
+    const runtime = [_][]const u8{ "usr", "lib", "lib64", "bin", "sbin" };
     for (runtime) |dir| if (std.mem.eql(u8, name, dir)) return false;
     return true;
 }
@@ -5895,8 +5964,8 @@ test "remount path and option checks are the shared helpers" {
     try testing.expect(storage.under("/a", "/a"));
     try testing.expect(storage.under("/a/", "/a"));
     try testing.expect(storage.under("/a/b/", "/a"));
-    try testing.expect(!storage.under("/a", "/a/"));
-    try testing.expect(!storage.under("/a/b", "/a/"));
+    try testing.expect(storage.under("/a", "/a/"));
+    try testing.expect(storage.under("/a/b", "/a/"));
     try testing.expect(!storage.under("/ab", "/a"));
     try testing.expect(storage.under("/x", "/"));
     try testing.expect(storage.under("/", "/"));

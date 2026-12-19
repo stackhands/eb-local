@@ -523,34 +523,51 @@ pub fn unwrapped(a: Allocator, path: []const u8, among: []const []const u8) Allo
 /// Write the wrappers for `found` into `dir`, a directory the caller owns
 /// and no one else can write; existing symlinks pointing to this `eb-local`
 /// binary stay.
+fn privateDir(path: []const u8) Error!void {
+    const st = fsx.statAt(fsx.cwd, path, false) catch |e| switch (e) {
+        error.NotFound => return,
+        error.NotDir => return error.NotDir,
+        else => return error.Unsafe,
+    };
+    if (st.isLink() or st.uid != linux.getuid()) return error.Unsafe;
+    if (!st.isDir()) return error.NotDir;
+    if (st.perm() & 0o022 == 0) return;
+    const fd = fsx.openDir(fsx.cwd, path, false) catch return error.Unsafe;
+    defer sys.close(fd);
+    sys.fchmod(fd, 0o700) catch return error.Unsafe;
+    const again = fsx.fstat(fd) catch return error.Unsafe;
+    if (!again.isDir() or again.uid != linux.getuid() or again.perm() & 0o022 != 0) return error.Unsafe;
+}
+
+/// Write compiler wrappers for `found` into `dir`, which only the caller can write.
 pub fn write(a: Allocator, dir: []const u8, found: []const []const u8) Error!void {
-    if (std.fs.path.dirname(dir)) |parent| {
-        if (fsx.statAt(fsx.cwd, parent, false)) |pst| {
-            if (!pst.isDir() or pst.uid != linux.getuid()) return error.Unsafe;
-        } else |_| {}
-    }
+    if (std.fs.path.dirname(dir)) |parent| try privateDir(parent);
+    if (std.fs.path.dirname(dir)) |parent| if (std.fs.path.dirname(parent)) |grand| try privateDir(grand);
     var first_missing: ?[]const u8 = null;
     {
         var probe: []const u8 = dir;
         while (probe.len > 1) {
-            if (fsx.statAt(fsx.cwd, probe, false)) |_| break else |_| {}
-            first_missing = probe;
-            probe = std.fs.path.dirname(probe) orelse break;
+            if (fsx.statAt(fsx.cwd, probe, false)) |st| {
+                if (st.isLink()) return error.Unsafe;
+                break;
+            } else |err| switch (err) {
+                error.NotFound => {
+                    first_missing = probe;
+                    probe = std.fs.path.dirname(probe) orelse break;
+                },
+                error.NotDir => return error.NotDir,
+                else => return error.Unsafe,
+            }
         }
     }
     errdefer if (first_missing) |missing| fsx.deleteTree(a, fsx.cwd, missing) catch {};
     common.atomic.makedirs(dir) catch |e| return e;
-    const st = try fsx.statAt(fsx.cwd, dir, false);
-    if (!st.isDir() or st.uid != linux.getuid()) return error.Unsafe;
-    if (std.fs.path.dirname(dir)) |parent| {
-        const pst = try fsx.statAt(fsx.cwd, parent, false);
-        if (!pst.isDir() or pst.uid != linux.getuid()) return error.Unsafe;
-    }
-    {
-        var zb: [sys.path_max:0]u8 = undefined;
-        const zp = try sys.z(&zb, dir);
-        if (linux.errno(linux.fchmodat(linux.AT.FDCWD, zp.ptr, 0o700)) != .SUCCESS) return error.Unsafe;
-    }
+    const fd = fsx.openDir(fsx.cwd, dir, false) catch return error.Unsafe;
+    defer sys.close(fd);
+    sys.fchmod(fd, 0o700) catch return error.Unsafe;
+    const st = fsx.fstat(fd) catch return error.Unsafe;
+    if (!st.isDir() or st.uid != linux.getuid() or st.perm() & 0o022 != 0) return error.Unsafe;
+    if (std.fs.path.dirname(dir)) |parent| try privateDir(parent);
     var exe_buf: [sys.path_max]u8 = undefined;
     const self_exe = fsx.selfExe(&exe_buf) orelse return error.Unsafe;
     for (found) |n| try putLink(try std.fs.path.join(a, &.{ dir, n }), self_exe);
@@ -796,7 +813,7 @@ test "write rolls back newly created parent on makedirs failure and keeps dangli
     var zb_link: [sys.path_max:0]u8 = undefined;
     _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zb_target, "/nonexistent/target")).ptr, fsx.cwd, (try sys.z(&zb_link, dangling)).ptr });
     const under_dangling = try std.fs.path.join(a, &.{ dangling, "eb-local", "rpath" });
-    try std.testing.expectError(error.NotFound, write(a, under_dangling, &.{"gcc"}));
+    try std.testing.expectError(error.Unsafe, write(a, under_dangling, &.{"gcc"}));
     const lst = try fsx.statAt(fsx.cwd, dangling, false);
     try std.testing.expect(lst.isLink());
 }

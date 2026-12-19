@@ -522,8 +522,15 @@ pub fn hashModuleTreeNormalized(
 
     var stack: std.ArrayList(struct { abs: []const u8, rel: []const u8 }) = .empty;
     defer stack.deinit(a);
+    var seen = std.AutoHashMap(u128, void).init(a);
+    defer seen.deinit();
+    var root_dev: u64 = 0;
     if (fsx.statAt(fsx.cwd, software_abs, false)) |st| {
-        if (st.isDir()) try stack.append(a, .{ .abs = software_abs, .rel = "" });
+        if (st.isDir()) {
+            root_dev = st.dev;
+            try seen.put((@as(u128, st.dev) << 64) | st.ino, {});
+            try stack.append(a, .{ .abs = software_abs, .rel = "" });
+        }
     } else |e| switch (e) {
         error.NotFound => {},
         else => return e,
@@ -535,10 +542,15 @@ pub fn hashModuleTreeNormalized(
         var it = try fsx.DirIter.init(a, dfd);
         defer it.deinit(a);
         while (try it.next()) |e| {
+            if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
             const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
             const c_rel = if (dir.rel.len == 0) try a.dupe(u8, e.name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.rel, e.name });
             const st = try fsx.statAt(dfd, e.name, false);
             if (st.isDir()) {
+                if (st.dev != root_dev) return error.ForeignMount;
+                const key = (@as(u128, st.dev) << 64) | st.ino;
+                if (seen.contains(key)) continue;
+                try seen.put(key, {});
                 try items.append(a, .{ .rel = c_rel, .abs = c_abs, .kind = 'D', .mode = st.perm() & 0o777 });
                 try stack.append(a, .{ .abs = c_abs, .rel = c_rel });
             } else if (st.isLink()) {
@@ -645,19 +657,31 @@ pub fn hashModuleTree(
 /// like `sources = ['foo.tar.gz']` (ignores commented lines starting with `#`).
 pub fn hasNonEmptyListAssign(body: []const u8, key: []const u8) bool {
     var lines = std.mem.splitScalar(u8, body, '\n');
+    var nonempty = false;
+    var in_list = false;
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
+        if (!in_list and (line.len == 0 or line[0] == '#')) continue;
+        if (in_list) {
+            if (std.mem.indexOfScalar(u8, line, ']') != null or std.mem.indexOfScalar(u8, line, ')') != null) {
+                in_list = false;
+            }
+            if (std.mem.indexOfScalar(u8, line, '\'') != null or std.mem.indexOfScalar(u8, line, '"') != null) nonempty = true;
+            continue;
+        }
         if (!std.mem.startsWith(u8, line, key)) continue;
         var rest = std.mem.trim(u8, line[key.len..], " \t");
-        if (rest.len == 0 or rest[0] != '=') continue;
-        rest = std.mem.trim(u8, rest[1..], " \t");
-        if (std.mem.startsWith(u8, rest, "[]") or std.mem.startsWith(u8, rest, "()") or std.mem.startsWith(u8, rest, "None")) {
-            return false;
+        const plus = std.mem.startsWith(u8, rest, "+=");
+        if (plus) rest = std.mem.trim(u8, rest[2..], " \t") else if (rest.len == 0 or rest[0] != '=') continue else rest = std.mem.trim(u8, rest[1..], " \t");
+        if (rest.len == 0) continue;
+        if (!plus and (std.mem.eql(u8, rest, "[]") or std.mem.eql(u8, rest, "()") or std.mem.eql(u8, rest, "None"))) continue;
+        if (std.mem.eql(u8, rest, "[") or std.mem.eql(u8, rest, "(")) {
+            in_list = true;
+            continue;
         }
-        return rest.len > 0;
+        nonempty = true;
     }
-    return false;
+    return nonempty;
 }
 
 /// Check whether `closure.restricted_sources` contains an explicit override
@@ -670,9 +694,7 @@ fn isRestrictedSourceOverridden(pats: []const []const u8, target: []const u8) bo
             pat["allow:".len..]
         else
             continue;
-        if (inner.len > 0 and (std.ascii.eqlIgnoreCase(inner, target) or std.mem.indexOf(u8, target, inner) != null)) {
-            return true;
-        }
+        if (inner.len > 0 and std.ascii.eqlIgnoreCase(inner, target)) return true;
     }
     return false;
 }
@@ -690,15 +712,22 @@ pub fn checkRestricted(a: Allocator, s: config.Settings, mod_name: []const u8, s
     // Scan `<software_abs>/easybuild/*.eb` for license_file / manual_download /
     // download_instructions markers and site restricted_sources overrides.
     const eb_dir = try std.fs.path.join(a, &.{ software_abs, "easybuild" });
-    const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch return null;
+    const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return try std.fmt.allocPrint(a, "easybuild directory of {s} cannot be read ({s})", .{ mod_name, @errorName(err) }),
+    };
     defer sys.close(dfd);
     var it = try fsx.DirIter.init(a, dfd);
     defer it.deinit(a);
     while (try it.next()) |e| {
         if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
-        const f = fsx.openRegular(dfd, e.name, false) catch continue;
+        const f = fsx.openRegular(dfd, e.name, false) catch {
+            return try std.fmt.allocPrint(a, "easyconfig {s} cannot be opened", .{e.name});
+        };
         defer sys.close(f.fd);
-        const body = fsx.readAll(a, f.fd, 4 * 1024 * 1024) catch continue;
+        const body = fsx.readAll(a, f.fd, 4 * 1024 * 1024) catch {
+            return try std.fmt.allocPrint(a, "easyconfig {s} cannot be read", .{e.name});
+        };
         if (std.mem.indexOf(u8, body, "license_file") != null) {
             return try std.fmt.allocPrint(a, "easyconfig {s} sets license_file", .{e.name});
         }
@@ -723,16 +752,19 @@ pub fn checkRestricted(a: Allocator, s: config.Settings, mod_name: []const u8, s
 /// `closure.restricted_sources` allow rule (`!Name` / `allow:Name`).
 pub fn hasRestrictedSourceRecipe(a: Allocator, s: config.Settings, mod_name: []const u8, software_abs: []const u8) bool {
     if (isRestrictedSourceOverridden(s.closure_restricted_sources.value, mod_name)) return false;
-    const eb_dir = std.fs.path.join(a, &.{ software_abs, "easybuild" }) catch return false;
-    const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch return false;
+    const eb_dir = std.fs.path.join(a, &.{ software_abs, "easybuild" }) catch return true;
+    const dfd = fsx.openDir(fsx.cwd, eb_dir, false) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return true,
+    };
     defer sys.close(dfd);
-    var it = fsx.DirIter.init(a, dfd) catch return false;
+    var it = fsx.DirIter.init(a, dfd) catch return true;
     defer it.deinit(a);
-    while (it.next() catch null) |e| {
+    while (it.next() catch return true) |e| {
         if (!std.mem.endsWith(u8, e.name, ".eb")) continue;
-        const f = fsx.openRegular(dfd, e.name, false) catch continue;
+        const f = fsx.openRegular(dfd, e.name, false) catch return true;
         defer sys.close(f.fd);
-        const body = fsx.readAll(a, f.fd, 4 * 1024 * 1024) catch continue;
+        const body = fsx.readAll(a, f.fd, 4 * 1024 * 1024) catch return true;
         if (std.mem.indexOf(u8, body, "download_instructions") != null) return true;
         if (hasNonEmptyListAssign(body, "sources") and !hasNonEmptyListAssign(body, "source_urls")) return true;
     }
@@ -783,11 +815,8 @@ pub fn verifyGrant(
     });
     defer a.free(payload);
 
-    if (allowed.len > 0) {
-        _ = closure_sig.verifyAllowed(a, g.signature, payload, closure_sig.grant_namespace, allowed) catch return error.GrantUntrusted;
-    } else {
-        _ = closure_sig.verifySshSig(a, g.signature, payload, closure_sig.grant_namespace) catch return error.GrantInvalidSignature;
-    }
+    if (allowed.len == 0) return error.GrantUntrusted;
+    _ = closure_sig.verifyAllowed(a, g.signature, payload, closure_sig.grant_namespace, allowed) catch return error.GrantUntrusted;
 
     for (needed_packages) |pkg| {
         var covered = false;
@@ -820,65 +849,67 @@ pub fn scrubLogBytes(a: Allocator, raw: []const u8, configured_secrets: []const 
         // 1. PEM private key blocks: -----BEGIN ... PRIVATE KEY----- ... -----END ... PRIVATE KEY-----
         if (std.mem.startsWith(u8, cur[i..], "-----BEGIN ")) {
             const line_end = std.mem.indexOfScalarPos(u8, cur, i, '\n') orelse cur.len;
-            if (std.mem.indexOf(u8, cur[i..line_end], "PRIVATE KEY-----") != null) {
-                var scan = line_end;
+            const begin_line = cur[i..line_end];
+            if (containsIgnoreCase(begin_line, "PRIVATE KEY")) {
                 var end_after: ?usize = null;
+                var scan = i;
                 while (std.mem.indexOfPos(u8, cur, scan, "-----END ")) |end_marker| {
                     const end_nl = std.mem.indexOfScalarPos(u8, cur, end_marker, '\n') orelse cur.len;
-                    if (std.mem.indexOf(u8, cur[end_marker..end_nl], "PRIVATE KEY-----") != null) {
+                    const end_line = cur[end_marker..end_nl];
+                    if (containsIgnoreCase(end_line, "PRIVATE KEY")) {
                         end_after = end_nl;
                         break;
                     }
-                    scan = end_nl;
+                    scan = if (end_nl < cur.len) end_nl + 1 else end_nl;
                     if (scan >= cur.len) break;
                 }
-                if (end_after) |after_end| {
-                    try out.appendSlice(a, "<private-key redacted by eb-local>");
-                    i = after_end;
-                    continue;
-                }
+                try out.appendSlice(a, "<private-key redacted by eb-local>");
+                i = end_after orelse cur.len;
+                continue;
             }
         }
 
         // 2. Well-known API token prefixes
         const prefixes = [_][]const u8{
-            "ghp_",   "gho_",  "ghu_",    "ghs_",     "ghr_",  "github_pat_",
-            "glpat-", "xoxb-", "xoxp-",   "xoxa-",    "xoxr-", "xoxs-",
-            "AKIA",   "ASIA",  "sk-ant-", "sk-proj-",
+            "ghp_",   "gho_",    "ghu_",     "ghs_",  "ghr_",   "github_pat_",
+            "glpat-", "glrt-",   "glptt-",   "gldt-", "glcbt-", "npm_",
+            "xoxb-",  "xoxp-",   "xoxa-",    "xoxr-", "xoxs-",  "AKIA",
+            "ASIA",   "sk-ant-", "sk-proj-", "sk-",
         };
         var matched_tok = false;
         for (prefixes) |pfx| {
             if (std.mem.startsWith(u8, cur[i..], pfx)) {
                 var end = i + pfx.len;
                 while (end < cur.len and isTokenChar(cur[end])) end += 1;
-                if (end - i >= pfx.len + 12) {
-                    try out.appendSlice(a, "<token redacted by eb-local>");
-                    i = end;
-                    matched_tok = true;
-                    break;
-                }
+                try out.appendSlice(a, "<token redacted by eb-local>");
+                i = end;
+                matched_tok = true;
+                break;
             }
         }
         if (matched_tok) continue;
 
         // 3. Authorization: Bearer <token> or Bearer <token>
-        if (std.mem.startsWith(u8, cur[i..], "Bearer ")) {
-            var end = i + "Bearer ".len;
+        if (startsWithIgnoreCase(cur[i..], "bearer") or startsWithIgnoreCase(cur[i..], "basic")) {
+            const scheme: usize = if (startsWithIgnoreCase(cur[i..], "bearer")) 6 else 5;
+            var end = i + scheme;
+            while (end < cur.len and (cur[end] == ' ' or cur[end] == '\t')) end += 1;
+            const tok = end;
             while (end < cur.len and isTokenChar(cur[end])) end += 1;
-            if (end - (i + "Bearer ".len) >= 16) {
-                try out.appendSlice(a, "Bearer <token redacted by eb-local>");
+            if (end > tok) {
+                try out.appendSlice(a, "<token redacted by eb-local>");
                 i = end;
                 continue;
             }
         }
 
-        // 4. URL credentials `://user:pass@host`
+        // 4. URL credentials. The last '@' before whitespace is the host
+        // separator, so a slash or a second '@' inside the userinfo is still redacted.
         if (std.mem.startsWith(u8, cur[i..], "://")) {
             const line_end = std.mem.indexOfAnyPos(u8, cur, i + 3, " \t\r\n\"'<>") orelse cur.len;
             const url_rest = cur[i + 3 .. line_end];
-            if (std.mem.indexOfScalar(u8, url_rest, '@')) |at_idx| {
-                const creds = url_rest[0..at_idx];
-                if (std.mem.indexOfScalar(u8, creds, ':') != null and std.mem.indexOfScalar(u8, creds, '/') == null) {
+            if (std.mem.lastIndexOfScalar(u8, url_rest, '@')) |at_idx| {
+                if (at_idx > 0) {
                     try out.appendSlice(a, "://<credentials redacted by eb-local>@");
                     i = i + 3 + at_idx + 1;
                     continue;
@@ -891,6 +922,19 @@ pub fn scrubLogBytes(a: Allocator, raw: []const u8, configured_secrets: []const 
     }
 
     return out.toOwnedSlice(a);
+}
+
+fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or hay.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(hay[i..][0..needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn startsWithIgnoreCase(s: []const u8, prefix: []const u8) bool {
+    return s.len >= prefix.len and std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix);
 }
 
 fn isTokenChar(c: u8) bool {
@@ -1247,8 +1291,13 @@ fn scanModuleElfGraph(
 
     var stack: std.ArrayList(struct { abs: []const u8, rel: []const u8 }) = .empty;
     defer stack.deinit(a);
+    var elf_seen = std.AutoHashMap(u128, void).init(a);
+    defer elf_seen.deinit();
     if (fsx.statAt(fsx.cwd, sw_abs, false)) |st| {
-        if (st.isDir()) try stack.append(a, .{ .abs = sw_abs, .rel = "" });
+        if (st.isDir()) {
+            try elf_seen.put((@as(u128, st.dev) << 64) | st.ino, {});
+            try stack.append(a, .{ .abs = sw_abs, .rel = "" });
+        }
     } else |_| {}
 
     const own_dirs = [_][]const u8{
@@ -1262,10 +1311,14 @@ fn scanModuleElfGraph(
         var it = try fsx.DirIter.init(a, dfd);
         defer it.deinit(a);
         while (try it.next()) |e| {
+            if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
             const c_abs = try std.fs.path.join(a, &.{ dir.abs, e.name });
             const c_rel = if (dir.rel.len == 0) try a.dupe(u8, e.name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ dir.rel, e.name });
             const st = fsx.statAt(dfd, e.name, false) catch continue;
             if (st.isDir()) {
+                const key = (@as(u128, st.dev) << 64) | st.ino;
+                if (elf_seen.contains(key)) continue;
+                elf_seen.put(key, {}) catch continue;
                 try stack.append(a, .{ .abs = c_abs, .rel = c_rel });
                 continue;
             }

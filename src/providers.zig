@@ -1239,7 +1239,7 @@ pub fn gather(a: Allocator, st: Stack, filter: Filter, only_multiple: bool) []En
         if (t.target.len > 0 and t.version.len > 0) addBase(a, &bases, t.version, t.target);
         const mods = closure_plan.listTreeModules(a, .{ .eessi_version = t.version, .target = t.target, .abs_root = t.abs_root, .rel_root = "" }) catch continue;
         for (mods) |m| {
-            if (!nameWanted(m, filter.names)) continue;
+            if (!moduleId(m) or !nameWanted(m, filter.names)) continue;
             const mf = std.fmt.allocPrint(a, "{s}/modules/all/{s}.lua", .{ t.abs_root, m }) catch continue;
             const p: Provider = .{
                 .layer = t.source.layer,
@@ -1248,7 +1248,7 @@ pub fn gather(a: Allocator, st: Stack, filter: Filter, only_multiple: bool) []En
                 .target = t.target,
                 .module = m,
                 .root = std.fs.path.join(a, &.{ t.abs_root, "software", m }) catch continue,
-                .mtime = mtimeOf(mf) orelse 0,
+                .mtime = mtimeOf(mf) orelse continue,
                 .forwarder = forwarderAt(a, st, t.abs_root, t.target, t.version, t.source.layer, m),
             };
             addProvider(a, &groups, &lists, Index.find(groups.items, m, t.target), m, t.target, p);
@@ -1261,9 +1261,10 @@ pub fn gather(a: Allocator, st: Stack, filter: Filter, only_multiple: bool) []En
         for (groups.items) |g| if (std.mem.eql(u8, g.target, b.target)) check.append(a, g.module) catch {};
         for (filter.names) |n| {
             if (std.mem.indexOfScalar(u8, n, '/') != null) {
-                check.append(a, n) catch {};
+                if (moduleId(n)) check.append(a, n) catch {};
                 continue;
             }
+            if (!oneComponent(n)) continue;
             const dir = std.fmt.allocPrint(a, "{s}/modules/all/{s}", .{ tree, n }) catch continue;
             const dfd = fsx.openDir(fsx.cwd, dir, false) catch continue;
             defer sys.close(dfd);
@@ -1275,7 +1276,7 @@ pub fn gather(a: Allocator, st: Stack, filter: Filter, only_multiple: bool) []En
             }
         }
         for (check.items) |m| {
-            if (!nameWanted(m, filter.names)) continue;
+            if (!moduleId(m) or !nameWanted(m, filter.names)) continue;
             const root = std.fmt.allocPrint(a, "{s}/software/{s}", .{ tree, m }) catch continue;
             const idx = Index.find(groups.items, m, b.target);
             if (idx) |i| {
@@ -1319,7 +1320,29 @@ pub fn gather(a: Allocator, st: Stack, filter: Filter, only_multiple: bool) []En
     return out.items;
 }
 
+fn oneComponent(s: []const u8) bool {
+    if (s.len == 0 or std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
+    return std.mem.indexOfAny(u8, s, "/\x00") == null;
+}
+
+fn cpuTarget(s: []const u8) bool {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, s, '/');
+    while (it.next()) |part| {
+        if (!oneComponent(part)) return false;
+        n += 1;
+    }
+    return n >= 1;
+}
+
+fn moduleId(s: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, s, '/') orelse return false;
+    if (std.mem.indexOfScalarPos(u8, s, slash + 1, '/') != null) return false;
+    return oneComponent(s[0..slash]) and oneComponent(s[slash + 1 ..]);
+}
+
 fn addBase(a: Allocator, list: *std.ArrayList(BaseTarget), version: []const u8, target: []const u8) void {
+    if (!oneComponent(version) or !cpuTarget(target)) return;
     for (list.items) |b| if (std.mem.eql(u8, b.version, version) and std.mem.eql(u8, b.target, target)) return;
     list.append(a, .{ .version = version, .target = target }) catch {};
 }
@@ -1585,8 +1608,11 @@ pub const Lookup = struct {
         const key = std.fmt.allocPrint(a, "{s}\n{s}\n{s}", .{ module, b.version, b.target }) catch return &.{};
         if (l.found.get(key)) |known| return known;
         var out: std.ArrayList(Provider) = .empty;
+        var complete = true;
         for (l.localEntries(a)) |e| {
-            if (std.mem.eql(u8, e.module, module)) out.appendSlice(a, e.providers) catch {};
+            if (std.mem.eql(u8, e.module, module)) out.appendSlice(a, e.providers) catch {
+                complete = false;
+            };
         }
         var bases: std.ArrayList(BaseTarget) = .empty;
         bases.appendSlice(a, l.baseTrees(a)) catch {};
@@ -1599,9 +1625,11 @@ pub const Lookup = struct {
             for (out.items) |o| if (std.mem.eql(u8, o.root, p.root)) {
                 seen = true;
             };
-            if (!seen) out.append(a, p) catch {};
+            if (!seen) out.append(a, p) catch {
+                complete = false;
+            };
         };
-        l.found.put(a, key, out.items) catch {};
+        if (complete) l.found.put(a, key, out.items) catch {};
         return out.items;
     }
 };
@@ -1752,29 +1780,34 @@ pub fn missingFinding(a: Allocator, l: *Lookup, subject: Subject, name: []const 
         const dir = std.fs.path.join(a, &.{ sd.root, sd.rest }) catch continue;
         if (fsx.statAt(fsx.cwd, dir, true)) |s0| {
             if (s0.isDir()) continue;
-        } else |_| {}
+        } else |err| if (err != error.NotFound) continue;
         const layer = layerOf(l.st, sd.root);
         var any = false;
-        var best: ?Provider = null;
+        var holders: std.ArrayList(Provider) = .empty;
         for (l.copies(a, sd.module, baseTargetOf(sd.root))) |p| {
-            if (sameDir(a, p.root, sd.root)) {
-                const f = p.forwarder orelse continue;
-                if (f.target_present) continue;
-                return .{ .kind = .broken_forwarder, .module = sd.module, .root = sd.root, .layer = p.layer, .forwarder = f };
-            }
             any = true;
+            if (sameDir(a, p.root, sd.root)) {
+                if (p.forwarder) |f| if (!f.target_present) {
+                    return .{ .kind = .broken_forwarder, .module = sd.module, .root = sd.root, .layer = p.layer, .forwarder = f };
+                };
+                continue;
+            }
             if (!holdsFile(a, p.root, sd.rest, name)) continue;
-            const on_node = if (l.node_target) |t| std.mem.eql(u8, p.target, t) else false;
-            if (best == null or (on_node and !std.mem.eql(u8, best.?.target, p.target))) best = p;
+            holders.append(a, p) catch {};
         }
-        if (best) |now| return .{
-            .kind = .moved,
-            .module = sd.module,
-            .root = sd.root,
-            .layer = layer,
-            .other = now,
-            .fix = if (adoptRestores(a, l.st, subject, sd, now)) .adopt else .rebuild,
-        };
+        const path_target = if (baseTargetOf(sd.root)) |b| b.target else "";
+        const ranked = onModulePath(a, holders.items, if (path_target.len > 0) path_target else (l.node_target orelse ""), l.node_target);
+        if (ranked.len > 0) {
+            const now = ranked[0];
+            return .{
+                .kind = .moved,
+                .module = sd.module,
+                .root = sd.root,
+                .layer = layer,
+                .other = now,
+                .fix = if (adoptRestores(a, l.st, subject, sd, now)) .adopt else .rebuild,
+            };
+        }
         if (!any and gone == null) gone = .{ .kind = .gone, .module = sd.module, .root = sd.root, .layer = layer };
     }
     return gone;

@@ -937,6 +937,9 @@ class CleanFilesystemEdgeCases(StorageFixture):
         ws = self.job / "eb-local.AbCd1234"
         ws_ro = ws / "go pkg"
         ws_ro.mkdir(parents=True)
+        lock = ws / ".eb-local.lock"
+        lock.write_text("")
+        lock.chmod(0o600)
         ws_file = ws_ro / "mod.txt"
         ws_file.write_text("cached\n")
         ws_file.chmod(0o444)

@@ -67,20 +67,81 @@ fn checked(a: Allocator, f: *Failure, s: config.Secret, v: []const u8) Error![]c
     return v;
 }
 
+fn ancestorFault(st: fsx.Stat, uid: linux.uid_t) bool {
+    if (st.uid != 0 and st.uid != uid) return true;
+    if (st.mode & 0o022 == 0) return false;
+    if (st.isDir() and st.mode & 0o1000 != 0) return false;
+    return true;
+}
+
+/// Open `path` without following a symlink, after the same owner and mode
+/// check on every existing directory above it.
+fn openPinnedFile(path: []const u8) fsx.Error!sys.fd_t {
+    if (path.len == 0 or path[0] != '/') return error.NotFound;
+    var fd = try fsx.openDir(fsx.cwd, "/", false);
+    var start: usize = 1;
+    while (start <= path.len) {
+        while (start < path.len and path[start] == '/') start += 1;
+        if (start >= path.len) break;
+        var end = start;
+        while (end < path.len and path[end] != '/') end += 1;
+        const part = path[start..end];
+        var next_at = end;
+        while (next_at < path.len and path[next_at] == '/') next_at += 1;
+        const last = next_at >= path.len;
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
+            sys.close(fd);
+            return error.NotFound;
+        }
+        if (!last) {
+            const next = fsx.openDir(fd, part, false) catch |e| {
+                sys.close(fd);
+                return e;
+            };
+            const st = fsx.fstat(next) catch |e| {
+                sys.close(next);
+                sys.close(fd);
+                return e;
+            };
+            if (ancestorFault(st, linux.getuid())) {
+                sys.close(next);
+                sys.close(fd);
+                return error.AccessDenied;
+            }
+            sys.close(fd);
+            fd = next;
+            start = next_at;
+        } else {
+            const file = sys.openat(fd, part, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |e| {
+                sys.close(fd);
+                return e;
+            };
+            sys.close(fd);
+            return file;
+        }
+    }
+    sys.close(fd);
+    return error.NotFound;
+}
+
 fn fromFile(a: Allocator, f: *Failure, s: config.Secret, raw_path: []const u8, home: ?[]const u8) Error![]const u8 {
     const path = if (std.mem.startsWith(u8, raw_path, "~/")) blk: {
         const h = home orelse return fail(a, f, "secret {s}: {s} needs an absolute HOME", .{ s.name, s.source });
         if (h.len == 0 or h[0] != '/') return fail(a, f, "secret {s}: {s} needs an absolute HOME", .{ s.name, s.source });
         break :blk try std.fs.path.join(a, &.{ h, raw_path[2..] });
     } else raw_path;
-    const opened = fsx.openRegular(fsx.cwd, path, false) catch |e|
+    const opened_fd = openPinnedFile(path) catch |e|
         return fail(a, f, "secret {s}: cannot open {s} ({s}); a symbolic link is not followed", .{ s.name, path, storage.describeError(e) });
-    defer sys.close(opened.fd);
-    const st = opened.stat;
+    const st = fsx.fstat(opened_fd) catch |e| {
+        sys.close(opened_fd);
+        return fail(a, f, "secret {s}: cannot open {s} ({s}); a symbolic link is not followed", .{ s.name, path, storage.describeError(e) });
+    };
+    defer sys.close(opened_fd);
+    if (!st.isReg()) return fail(a, f, "secret {s}: cannot open {s} (NotRegularFile); a symbolic link is not followed", .{ s.name, path });
     if (st.uid != linux.getuid()) return fail(a, f, "secret {s}: {s} is not owned by you", .{ s.name, path });
     if (st.mode & 0o077 != 0) return fail(a, f, "secret {s}: {s} is readable or writable by others; chmod 600 it", .{ s.name, path });
     if (st.nlink != 1) return fail(a, f, "secret {s}: {s} has more than one link", .{ s.name, path });
-    const bytes = fsx.readAll(a, opened.fd, value_limit) catch |e| switch (e) {
+    const bytes = fsx.readAll(a, opened_fd, value_limit) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return fail(a, f, "secret {s}: {s} is larger than {d} bytes", .{ s.name, path, value_limit }),
         else => return fail(a, f, "secret {s}: cannot read {s} ({s})", .{ s.name, path, storage.describeError(e) }),
@@ -88,9 +149,32 @@ fn fromFile(a: Allocator, f: *Failure, s: config.Secret, raw_path: []const u8, h
     return checked(a, f, s, trimNewline(bytes));
 }
 
+fn trustedProgram(path: []const u8) bool {
+    if (path.len == 0 or path[0] != '/') return false;
+    const uid = linux.getuid();
+    const lstat = fsx.statAt(fsx.cwd, path, false) catch return false;
+    if (lstat.uid != 0 and lstat.uid != uid) return false;
+    if (!lstat.isLink() and lstat.mode & 0o022 != 0) return false;
+    if (std.fs.path.dirname(path)) |parent| {
+        const pst = fsx.statAt(fsx.cwd, parent, true) catch return false;
+        if (ancestorFault(pst, uid)) return false;
+    }
+    const fd = sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return false;
+    defer sys.close(fd);
+    const st = fsx.fstat(fd) catch return false;
+    if (!st.isReg()) return false;
+    if (st.uid != 0 and st.uid != uid) return false;
+    if (st.mode & 0o022 != 0) return false;
+    return true;
+}
+
 fn fromNimvault(a: Allocator, f: *Failure, s: config.Secret, entry: []const u8, env: *const std.process.Environ.Map, envp: proc.Envp, nv: Nimvault) Error![]const u8 {
+    if (nv.program.len > 0 and nv.program[0] != '/')
+        return fail(a, f, "secret {s}: nimvault.program must be an absolute path", .{s.name});
     const exe = if (nv.program.len > 0) nv.program else (try proc.which(a, "nimvault", env.get("PATH") orelse "")) orelse
         return fail(a, f, "secret {s}: nimvault is not on PATH (or set nimvault.program)", .{s.name});
+    if (!trustedProgram(exe))
+        return fail(a, f, "secret {s}: {s} is not a regular file owned by you or root and unwritable by group or others", .{ s.name, exe });
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(a, &.{ exe, "get", entry });
     if (nv.vault.len > 0) {
@@ -159,32 +243,44 @@ const Form = struct {
     name: []const u8,
 };
 
-fn unreserved(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-._~", c) != null;
+fn hexByte(text: []const u8) ?u8 {
+    if (text.len < 2) return null;
+    const hi: u8 = std.fmt.charToDigit(text[0], 16) catch return null;
+    const lo: u8 = std.fmt.charToDigit(text[1], 16) catch return null;
+    return (hi << 4) | lo;
 }
 
-/// How many bytes of `text` are the percent-encoding of `value`. Hex digits
-/// match in either case: an encoder may write `%2f` or `%2F`.
+/// How many bytes of `text` are one or two percent-encodings of `value`.
+/// Every secret byte may be literal or `%HH`. Space may also be `+`.
+/// `%25HH` is a second encoding of that byte.
 fn matchPercent(text: []const u8, value: []const u8) ?usize {
     var o: usize = 0;
     for (value) |c| {
-        if (unreserved(c)) {
-            if (o >= text.len or text[o] != c) return null;
+        if (o < text.len and text[o] == c) {
             o += 1;
             continue;
         }
-        if (o + 3 > text.len or text[o] != '%') return null;
-        if (!hexEq(text[o + 1], c >> 4) or !hexEq(text[o + 2], c & 0xf)) return null;
-        o += 3;
+        if (c == ' ' and o < text.len and text[o] == '+') {
+            o += 1;
+            continue;
+        }
+        if (o + 3 <= text.len and text[o] == '%') {
+            if (hexByte(text[o + 1 .. o + 3])) |decoded| {
+                if (decoded == c) {
+                    o += 3;
+                    continue;
+                }
+                if (decoded == '%' and o + 5 <= text.len) {
+                    if (hexByte(text[o + 3 .. o + 5])) |inner| if (inner == c) {
+                        o += 5;
+                        continue;
+                    };
+                }
+            }
+        }
+        return null;
     }
     return o;
-}
-
-fn hexEq(got: u8, nib: u8) bool {
-    const want: u8 = if (nib < 10) '0' + nib else 'A' + (nib - 10);
-    if (got == want) return true;
-    if (want >= 'A' and want <= 'F' and got == want - 'A' + 'a') return true;
-    return false;
 }
 
 fn formsOf(a: Allocator, v: Resolved) Allocator.Error![3]Form {
@@ -426,6 +522,10 @@ fn runCodec(a: Allocator, tools: Tools, program: []const u8, flags: []const u8, 
         why.* = try std.fmt.allocPrint(a, "no {s} on PATH", .{program});
         return error.Failed;
     };
+    if (!trustedProgram(exe)) {
+        why.* = try std.fmt.allocPrint(a, "{s} is not owned by you or root, or is writable by group or others", .{exe});
+        return error.Failed;
+    }
     const r = proc.run(a, exe, &.{ exe, flags }, tools.envp, .{
         .stdin = input,
         .stdout_limit = limit,
@@ -464,15 +564,22 @@ fn replace(a: Allocator, dir: sys.fd_t, name: []const u8, bytes: []const u8) (fs
     try fsx.replaceContents(a, dir, name, bytes);
 }
 
+fn writeInode(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
+    if (linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)) != .SUCCESS) return error.Unexpected;
+    try sys.writeAll(fd, bytes);
+    if (linux.errno(linux.ftruncate(fd, @intCast(bytes.len))) != .SUCCESS) return error.Unexpected;
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.Unexpected;
+}
+
 fn redactFile(a: Allocator, dir: sys.fd_t, name: []const u8, path: []const u8, values: []const Resolved, tools: Tools, report: *RedactReport) Allocator.Error!void {
     const opened = fsx.openRegular(dir, name, false) catch |e|
         return report.unchecked.append(a, .{ .path = path, .why = storage.describeError(e) });
+    defer sys.close(opened.fd);
+    const nlink = opened.stat.nlink;
     const bytes = fsx.readAll(a, opened.fd, log_limit) catch |e| {
-        sys.close(opened.fd);
         if (e == error.OutOfMemory) return error.OutOfMemory;
         return report.unchecked.append(a, .{ .path = path, .why = storage.describeError(e) });
     };
-    sys.close(opened.fd);
     const program = codecOf(name);
     var why: []const u8 = "";
     var text: []const u8 = bytes;
@@ -487,7 +594,18 @@ fn redactFile(a: Allocator, dir: sys.fd_t, name: []const u8, path: []const u8, v
         error.TooLarge => return report.unchanged.append(a, .{ .path = path, .why = "compressed, it is too large" }),
         error.Failed => return report.unchanged.append(a, .{ .path = path, .why = why }),
     };
-    replace(a, dir, name, out) catch |e| {
+    if (nlink != 1) {
+        const wfd = sys.openat(dir, name, .{ .ACCMODE = .RDWR, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |e|
+            return report.unchanged.append(a, .{ .path = path, .why = storage.describeError(e) });
+        defer sys.close(wfd);
+        const now = fsx.fstat(wfd) catch |e|
+            return report.unchanged.append(a, .{ .path = path, .why = storage.describeError(e) });
+        if (now.dev != opened.stat.dev or now.ino != opened.stat.ino or now.nlink < 2) {
+            return report.unchanged.append(a, .{ .path = path, .why = "the log changed while it was read" });
+        }
+        writeInode(wfd, out) catch |e|
+            return report.unchanged.append(a, .{ .path = path, .why = storage.describeError(e) });
+    } else replace(a, dir, name, out) catch |e| {
         if (e == error.OutOfMemory) return error.OutOfMemory;
         return report.unchanged.append(a, .{ .path = path, .why = storage.describeError(e) });
     };
@@ -547,6 +665,10 @@ fn redactDir(a: Allocator, dir: sys.fd_t, path: []const u8, since: i64, values: 
             try report.unchecked.append(a, .{ .path = child, .why = storage.describeError(err) });
             continue;
         };
+        if (st.isLink()) {
+            try report.unchecked.append(a, .{ .path = child, .why = "symbolic link was not followed" });
+            continue;
+        }
         if (st.isDir()) {
             if (depth >= max_depth) {
                 try report.too_deep.append(a, child);

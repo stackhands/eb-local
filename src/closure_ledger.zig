@@ -207,17 +207,37 @@ pub fn verifySignedHead(a: Allocator, head: SignedHead, trusted_pubkey: [32]u8) 
 /// Verify a standalone `ProofPacket` JSON against `trusted_pubkey`, and verify
 /// that `record_line` binds to `expected_digest_hex` (manifest or bundle SHA-256)
 /// when provided.
+fn countJsonKey(text: []const u8, key: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i + key.len + 2 <= text.len) : (i += 1) {
+        if (text[i] != '"') continue;
+        if (std.mem.eql(u8, text[i + 1 ..][0..key.len], key) and text[i + 1 + key.len] == '"') {
+            n += 1;
+            i += key.len;
+        }
+    }
+    return n;
+}
+
+/// Verify a standalone `ProofPacket` JSON against `trusted_pubkey`.
+/// When `expected_digest_hex` is set, only `bind_field` inside `closure`
+/// may satisfy it. `closure_id` is not a stand-in for an archive or
+/// manifest digest, and a repeated key is rejected.
 pub fn verifyProofPacketJson(
     a: Allocator,
     packet_json: []const u8,
     trusted_pubkey: [32]u8,
     expected_digest_hex: ?[]const u8,
+    bind_field: []const u8,
 ) Error!VerifiedLedger {
     const parsed = std.json.parseFromSlice(ProofPacket, a, packet_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidJson;
+    defer parsed.deinit();
     const pkt = parsed.value;
     const root = try verifySignedHead(a, pkt.head, trusted_pubkey);
 
-    var proof_nodes = try a.alloc([32]u8, pkt.proof.len);
+    const proof_nodes = try a.alloc([32]u8, pkt.proof.len);
+    defer a.free(proof_nodes);
     for (pkt.proof, 0..) |hex, i| {
         proof_nodes[i] = try hexDecode(32, hex);
     }
@@ -228,6 +248,7 @@ pub fn verifyProofPacketJson(
     }
 
     if (expected_digest_hex) |digest| {
+        if (countJsonKey(pkt.record_line, bind_field) != 1) return error.BindingMismatch;
         const ClosureFields = struct {
             closure_id: ?[]const u8 = null,
             archive_sha256: ?[]const u8 = null,
@@ -238,23 +259,27 @@ pub fn verifyProofPacketJson(
             closure: ?ClosureFields = null,
         };
         const rec_parsed = std.json.parseFromSlice(RecordFields, a, pkt.record_line, .{ .ignore_unknown_fields = true }) catch return error.BindingMismatch;
+        defer rec_parsed.deinit();
         const rec = rec_parsed.value;
         if (rec.action == null or !std.mem.eql(u8, rec.action.?, "closure")) {
             return error.BindingMismatch;
         }
         const cl = rec.closure orelse return error.BindingMismatch;
-        const matched = (cl.closure_id != null and std.mem.eql(u8, cl.closure_id.?, digest)) or
-            (cl.archive_sha256 != null and std.mem.eql(u8, cl.archive_sha256.?, digest)) or
-            (cl.manifest_sha256 != null and std.mem.eql(u8, cl.manifest_sha256.?, digest));
-        if (!matched) {
-            return error.BindingMismatch;
-        }
+        const field: ?[]const u8 = if (std.mem.eql(u8, bind_field, "archive_sha256"))
+            cl.archive_sha256
+        else if (std.mem.eql(u8, bind_field, "manifest_sha256"))
+            cl.manifest_sha256
+        else if (std.mem.eql(u8, bind_field, "closure_id"))
+            cl.closure_id
+        else
+            null;
+        if (field == null or !std.mem.eql(u8, field.?, digest)) return error.BindingMismatch;
     }
 
     return .{
         .head_size = pkt.head.size,
-        .head_root = pkt.head.root,
-        .head_ts = pkt.head.ts,
+        .head_root = try a.dupe(u8, pkt.head.root),
+        .head_ts = try a.dupe(u8, pkt.head.ts),
         .record_index = pkt.index,
         .public_key_hex = std.fmt.bytesToHex(trusted_pubkey, .lower),
     };
@@ -309,7 +334,7 @@ test "RFC 9162 inclusion proofs and eb-stack-ledger-v1 Ed25519 heads verify acro
         const json = try out.toOwnedSlice();
 
         const expected_digest: ?[]const u8 = if (idx == 2) "deadbeef" else null;
-        const verified = try verifyProofPacketJson(a, json, kp.public_key.bytes, expected_digest);
+        const verified = try verifyProofPacketJson(a, json, kp.public_key.bytes, expected_digest, "manifest_sha256");
         try std.testing.expectEqual(@as(u64, idx), verified.record_index);
     }
 
@@ -334,7 +359,7 @@ test "RFC 9162 inclusion proofs and eb-stack-ledger-v1 Ed25519 heads verify acro
             .signature = &sig_hex,
         },
     }, .{}, &bad_out.writer);
-    try std.testing.expectError(error.BindingMismatch, verifyProofPacketJson(a, try bad_out.toOwnedSlice(), kp.public_key.bytes, "cafebabe"));
+    try std.testing.expectError(error.BindingMismatch, verifyProofPacketJson(a, try bad_out.toOwnedSlice(), kp.public_key.bytes, "cafebabe", "manifest_sha256"));
 
     // Non-closure record carrying the digest string must be rejected by structured JSON binding check.
     const non_closure_rec = "{\"action\":\"install\",\"index\":0,\"module\":\"deadbeef\"}";
@@ -358,7 +383,7 @@ test "RFC 9162 inclusion proofs and eb-stack-ledger-v1 Ed25519 heads verify acro
             .signature = &sig_nc_hex,
         },
     }, .{}, &nc_out.writer);
-    try std.testing.expectError(error.BindingMismatch, verifyProofPacketJson(a, try nc_out.toOwnedSlice(), kp.public_key.bytes, "deadbeef"));
+    try std.testing.expectError(error.BindingMismatch, verifyProofPacketJson(a, try nc_out.toOwnedSlice(), kp.public_key.bytes, "deadbeef", "manifest_sha256"));
 
     // Public key parsing supports hex, SPKI PEM, and OpenSSH ssh-ed25519
     try std.testing.expectEqualSlices(u8, &kp.public_key.bytes, &(try parsePublicKey(a, &pk_hex)));

@@ -171,7 +171,7 @@ test "verify installs a candidate with the same normalized inventory" {
     defer fx.deinit();
     const root = try work(&fx, "verify-same");
     const t = try singleTarget(&fx, root, "spider");
-    const env = try verifyOverrides(&fx, root, "/modules:\nGSL/2.8 (D)\npigz/2.8\n", "pigz/2.8\nGSL/2.8\n");
+    const env = try verifyOverrides(&fx, root, "/modules:\nGSL/2.8 (D)\npigz/2.8\n", "pigz/2.8\nGSL/2.8 (D)\n");
     const got = try runCache(&fx, root, try withVerify(&fx, t.args), &env);
     try expectCode("verify", got, 0);
     try expectBytes("cache", try readAt(fx.a, try std.fs.path.join(fx.a, &.{ t.cache, "spiderT.lua" })), "spider-cache\n");
@@ -196,6 +196,11 @@ test "verify installs a candidate with the same normalized inventory" {
     const names = try listNames(fx.a, t.cache);
     for (names) |name| try std.testing.expect(!std.mem.startsWith(u8, name, ".eb-local-verify-"));
     try std.testing.expect(try mtimeNs(t.stamp) < try mtimeNs(try std.fs.path.join(fx.a, &.{ t.cache, "spiderT.lua" })));
+    const mismatch = try verifyOverrides(&fx, root, "/modules:\nGSL/2.8 (D)\npigz/2.8\n", "pigz/2.8\nGSL/2.8\n");
+    const rejected = try runCache(&fx, root, try withVerify(&fx, t.args), &mismatch);
+    try expectCode("verify default marker", rejected, 1);
+    try harness.expectIn(rejected, rejected.stderr, "inventories differ; the cache was not changed");
+    try expectBytes("cache kept", try readAt(fx.a, try std.fs.path.join(fx.a, &.{ t.cache, "spiderT.lua" })), "spider-cache\n");
 }
 
 test "verify accepts lmod terse category headers and loaded markers" {

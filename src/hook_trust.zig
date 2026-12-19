@@ -63,27 +63,131 @@ fn describe(a: Allocator, path: []const u8, st: fsx.Stat, f: Fault, uid: linux.u
     };
 }
 
+fn posixAclForeign(bytes: []const u8, uid: linux.uid_t) bool {
+    if (bytes.len < 4 or bytes.len % 8 != 4) return true;
+    if (std.mem.readInt(u32, bytes[0..4], .little) != 2) return true;
+    var mask: ?u16 = null;
+    var i: usize = 4;
+    while (i + 8 <= bytes.len) : (i += 8) {
+        const tag = std.mem.readInt(u16, bytes[i..][0..2], .little);
+        const perm = std.mem.readInt(u16, bytes[i + 2 ..][0..2], .little);
+        if (tag == 0x10) mask = perm;
+    }
+    const mask_write = if (mask) |m| m & 2 != 0 else true;
+    i = 4;
+    while (i + 8 <= bytes.len) : (i += 8) {
+        const tag = std.mem.readInt(u16, bytes[i..][0..2], .little);
+        const perm = std.mem.readInt(u16, bytes[i + 2 ..][0..2], .little);
+        const id = std.mem.readInt(u32, bytes[i + 4 ..][0..4], .little);
+        if (perm & 2 == 0) continue;
+        switch (tag) {
+            0x01 => {},
+            0x02 => if (mask_write and id != 0 and id != uid) return true,
+            0x04, 0x08 => if (mask_write) return true,
+            0x20 => return true,
+            else => return true,
+        }
+    }
+    return false;
+}
+
+fn xattrPresent(fd: sys.fd_t, name: [:0]const u8, buf: []u8) ?[]const u8 {
+    const rc = linux.fgetxattr(fd, name.ptr, buf.ptr, buf.len);
+    switch (linux.errno(rc)) {
+        .SUCCESS => return buf[0..@intCast(rc)],
+        .NODATA, .OPNOTSUPP, .NOSYS => return null,
+        else => return buf[0..0],
+    }
+}
+
+/// True when an ACL on `fd` grants write to someone other than the owner and root,
+/// or the ACL cannot be read. No attribute is not a grant.
+fn aclForeign(fd: sys.fd_t, uid: linux.uid_t) bool {
+    var buf: [64 * 1024]u8 = undefined;
+    if (xattrPresent(fd, "system.posix_acl_access", &buf)) |bytes| {
+        if (bytes.len == 0) return true;
+        if (posixAclForeign(bytes, uid)) return true;
+    }
+    const names = [_][:0]const u8{ "system.nfs4_acl", "system.gpfs_nfs4_acl" };
+    for (names) |name| {
+        if (xattrPresent(fd, name, &buf)) |_| return true;
+    }
+    return false;
+}
+
+fn openNoFollowDir(dir: sys.fd_t, name: []const u8) fsx.Error!sys.fd_t {
+    return fsx.openDir(dir, name, false);
+}
+
 /// Null when the hook `lib` and the table `map` in `dir` meet the rule at the
 /// top of this file for the caller `uid`, else the first thing that does not.
 /// `dir` is absolute and names itself, as `storage.canonical` returns it.
-/// `embedded` is the hook this program carries.
+/// `lib` and `map` are that directory plus one path component. `embedded` is
+/// the hook this program carries.
 pub fn refusal(a: Allocator, dir: []const u8, lib: []const u8, map: []const u8, embedded: []const u8, uid: linux.uid_t) ?Refusal {
-    var at: []const u8 = dir;
-    while (true) {
-        const st = fsx.statAt(fsx.cwd, at, false) catch |e| return refuse(a, .access, "{s} cannot be read ({s})", .{ at, @errorName(e) });
-        if (st.isLink()) return refuse(a, .access, "{s} is a symbolic link", .{at});
-        if (!st.isDir()) return refuse(a, .access, "{s} is not a directory", .{at});
-        if (fault(st, uid, true)) |f| return describe(a, at, st, f, uid);
-        if (std.mem.eql(u8, at, "/")) break;
-        at = std.fs.path.dirname(at) orelse break;
+    if (dir.len == 0 or dir[0] != '/') return refuse(a, .access, "{s} is not an absolute directory", .{dir});
+    const lib_dir = std.fs.path.dirname(lib) orelse return refuse(a, .access, "{s} is not directly inside {s}", .{ lib, dir });
+    const map_dir = std.fs.path.dirname(map) orelse return refuse(a, .access, "{s} is not directly inside {s}", .{ map, dir });
+    if (!std.mem.eql(u8, lib_dir, dir) or !std.mem.eql(u8, map_dir, dir))
+        return refuse(a, .access, "{s} is not directly inside {s}", .{ lib, dir });
+    const lib_base = std.fs.path.basename(lib);
+    const map_base = std.fs.path.basename(map);
+    if (lib_base.len == 0 or map_base.len == 0 or std.mem.eql(u8, lib_base, ".") or std.mem.eql(u8, lib_base, "..") or std.mem.eql(u8, map_base, ".") or std.mem.eql(u8, map_base, ".."))
+        return refuse(a, .access, "{s} is not directly inside {s}", .{ lib, dir });
+
+    var deepest: ?Refusal = null;
+    var fd = openNoFollowDir(fsx.cwd, "/") catch |e| return refuse(a, .access, "{s} cannot be read ({s})", .{ dir, @errorName(e) });
+    var it = std.mem.splitScalar(u8, dir[1..], '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
+            sys.close(fd);
+            return refuse(a, .access, "{s} is not a directory", .{dir});
+        }
+        const at = dir[0 .. (@intFromPtr(part.ptr) - @intFromPtr(dir.ptr)) + part.len];
+        const next = openNoFollowDir(fd, part) catch |e| {
+            sys.close(fd);
+            return refuse(a, .access, "{s} cannot be read ({s})", .{ dir, @errorName(e) });
+        };
+        sys.close(fd);
+        fd = next;
+        const st = fsx.fstat(fd) catch |e| {
+            sys.close(fd);
+            return refuse(a, .access, "{s} cannot be read ({s})", .{ at, @errorName(e) });
+        };
+        if (st.isLink()) {
+            sys.close(fd);
+            return refuse(a, .access, "{s} is a symbolic link", .{at});
+        }
+        if (!st.isDir()) {
+            sys.close(fd);
+            return refuse(a, .access, "{s} is not a directory", .{at});
+        }
+        // Every ancestor is checked. The refusal names the deepest one, which
+        // is the directory the hook lives in when that directory is the one
+        // a project makes group-writable. A fault closer to `/` still refuses.
+        if (fault(st, uid, true)) |f| {
+            deepest = describe(a, at, st, f, uid);
+        } else if (aclForeign(fd, uid)) {
+            deepest = refuse(a, .access, "{s} is writable by an ACL", .{at});
+        }
     }
-    for ([_][]const u8{ lib, map }, 0..) |path, i| {
-        const opened = fsx.openRegular(fsx.cwd, path, false) catch |e| return refuse(a, .access, "{s} is not a regular file that can be read ({s})", .{ path, @errorName(e) });
-        defer sys.close(opened.fd);
-        if (fault(opened.stat, uid, false)) |f| return describe(a, path, opened.stat, f, uid);
+    if (deepest) |found| {
+        sys.close(fd);
+        return found;
+    }
+    defer sys.close(fd);
+    const names = [_][]const u8{ lib_base, map_base };
+    const paths = [_][]const u8{ lib, map };
+    for (names, paths, 0..) |base, path, i| {
+        const opened = sys.openat(fd, base, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |e|
+            return refuse(a, .access, "{s} is not a regular file that can be read ({s})", .{ path, @errorName(e) });
+        defer sys.close(opened);
+        const st = fsx.fstat(opened) catch |e| return refuse(a, .access, "{s} cannot be read ({s})", .{ path, @errorName(e) });
+        if (!st.isReg()) return refuse(a, .access, "{s} is not a regular file that can be read (NotRegularFile)", .{path});
+        if (fault(st, uid, false)) |f| return describe(a, path, st, f, uid);
+        if (aclForeign(opened, uid)) return refuse(a, .access, "{s} is writable by an ACL", .{path});
         if (i != 0) continue;
-        // The bytes of the descriptor whose owner and mode were read.
-        const bytes = fsx.readAll(a, opened.fd, embedded.len + 1) catch return refuse(a, .content, "{s} is not the hook this eb-local carries", .{path});
+        const bytes = fsx.readAll(a, opened, embedded.len + 1) catch return refuse(a, .content, "{s} is not the hook this eb-local carries", .{path});
         if (!std.mem.eql(u8, bytes, embedded)) return refuse(a, .content, "{s} is not the hook this eb-local carries", .{path});
     }
     return null;

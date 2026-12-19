@@ -64,6 +64,8 @@ pub const Db = struct {
     a64_any: std.ArrayList(Rule) = .empty,
     targets: std.ArrayList(Target) = .empty,
     shstk: u8 = 0,
+    /// Predicate-pair registers (`pn`/`pm`). No target lists this, so a hit fails closed.
+    sve2p1: u8 = 0,
 
     fn intern(db: *Db, a: Allocator, name: []const u8) LoadError!u8 {
         if (db.ids.get(name)) |id| return id;
@@ -92,6 +94,7 @@ pub const Db = struct {
         const db = try a.create(Db);
         db.* = .{};
         db.shstk = try db.intern(a, "shstk");
+        db.sve2p1 = try db.intern(a, "sve2p1");
 
         var current: []const u8 = "";
         var start: u32 = 0;
@@ -202,6 +205,8 @@ pub const Verdict = struct {
     need: Mask = 0,
     unclassified: Mask = 0,
     unknown_mnemonic: bool = false,
+    /// Bytes or a mnemonic the tables cannot accept as baseline code.
+    hard: bool = false,
     zmm: bool = false,
 };
 
@@ -271,6 +276,7 @@ pub fn x86Encoding(bytes: []const u8) u8 {
                 0x40...0x4f => continue,
                 0x62 => return 'E',
                 0xc4, 0xc5 => return 'V',
+                0xd5 => return 'R',
                 0x8f => first = b,
                 else => return 'L',
             }
@@ -327,7 +333,7 @@ pub fn aliasOf(mn: []const u8, buf: *[32]u8) ?[]const u8 {
             return std.fmt.bufPrint(buf, "{s}pclmulqdq", .{if (v) "v" else ""}) catch null;
         return null;
     }
-    const suffixes = [_][]const u8{ "ps", "pd", "ss", "sd" };
+    const suffixes = [_][]const u8{ "ps", "pd", "ss", "sd", "ph", "sh" };
     for ([_][]const u8{ "vcmp", "cmp" }) |stem| {
         if (!std.mem.startsWith(u8, mn, stem) or mn.len < stem.len + 2) continue;
         const tail = mn[mn.len - 2 ..];
@@ -363,11 +369,38 @@ fn x86Row(db: *const Db, mn: []const u8, enc: u8, width: u16) ?X86Row {
 }
 
 /// What an x86-64 instruction needs.
+fn undecodedMnemonic(mn: []const u8) bool {
+    const names = [_][]const u8{ "(bad)", ".inst", ".byte", ".long", ".word", ".short" };
+    for (names) |n| if (std.mem.eql(u8, mn, n)) return true;
+    return false;
+}
+
+/// `r16`–`r31` and their `b`/`w`/`d` forms are APX registers.
+fn apxOperand(operands: []const u8) bool {
+    var i: usize = 0;
+    while (i < operands.len) : (i += 1) {
+        if (operands[i] != 'r' and operands[i] != 'R') continue;
+        if (i > 0 and std.ascii.isAlphanumeric(operands[i - 1])) continue;
+        var j = i + 1;
+        while (j < operands.len and std.ascii.isDigit(operands[j])) j += 1;
+        if (j == i + 1) continue;
+        const n = std.fmt.parseInt(u8, operands[i + 1 .. j], 10) catch continue;
+        if (n >= 16 and n <= 31) return true;
+        i = j;
+    }
+    return false;
+}
+
+/// Whether `ln` needs an x86 feature the audit's database marks as too new.
 pub fn classifyX86(db: *const Db, ln: Line) Verdict {
     var v: Verdict = .{};
     const mn = ln.mnemonic;
-    if (mn.len == 0 or mn[0] == '.' or mn[0] == '(' or mn[0] == '<') return v;
     const enc = x86Encoding(ln.bytes);
+    if (enc == 'R' or apxOperand(ln.operands) or undecodedMnemonic(mn)) v.hard = true;
+    if (mn.len == 0 or mn[0] == '.' or mn[0] == '(' or mn[0] == '<') {
+        if (enc == 'V' or enc == 'E' or enc == 'X' or enc == 'R') v.hard = true;
+        return v;
+    }
     const width = vectorWidth(ln.operands);
     v.zmm = width == 512;
     var buf: [32]u8 = undefined;
@@ -385,11 +418,28 @@ pub fn classifyX86(db: *const Db, ln: Line) Verdict {
         if (inList(mn, &.{ "rdsspd", "rdsspq", "incsspd", "incsspq" })) v.need &= ~bit(db.shstk);
     } else if (enc != 'L') {
         v.unknown_mnemonic = true;
+        v.hard = true;
     }
     return v;
 }
 
-fn registerIn(operands: []const u8, letter: u8, max: u8) bool {
+const ArmOps = struct { sve: bool = false, sme: bool = false, pred_pair: bool = false, hreg: bool = false };
+
+fn elementH(operands: []const u8) bool {
+    const marks = [_][]const u8{ ".h", ".2h", ".4h", ".8h" };
+    for (marks) |m| {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, operands, from, m)) |at| {
+            const after = at + m.len;
+            if (after == operands.len or !std.ascii.isAlphanumeric(operands[after])) return true;
+            from = at + 1;
+        }
+    }
+    return false;
+}
+
+fn armOps(operands: []const u8) ArmOps {
+    var k: ArmOps = .{};
     var i: usize = 0;
     while (i < operands.len) {
         if (!std.ascii.isAlphanumeric(operands[i])) {
@@ -399,32 +449,55 @@ fn registerIn(operands: []const u8, letter: u8, max: u8) bool {
         const start = i;
         while (i < operands.len and std.ascii.isAlphanumeric(operands[i])) i += 1;
         const tok = operands[start..i];
-        if (tok.len >= 2 and tok.len <= 3 and tok[0] == letter) {
-            const n = std.fmt.parseInt(u8, tok[1..], 10) catch continue;
-            if (n <= max) return true;
+        if (tok.len >= 2 and (tok[0] == 'z' or tok[0] == 'p')) {
+            if (std.fmt.parseInt(u8, tok[1..], 10)) |n| {
+                if (tok[0] == 'z' and n <= 31) k.sve = true;
+                if (tok[0] == 'p' and n <= 15) k.sve = true;
+            } else |_| {}
+        }
+        if (tok.len >= 3 and (std.mem.startsWith(u8, tok, "pn") or std.mem.startsWith(u8, tok, "pm"))) {
+            if (std.fmt.parseInt(u8, tok[2..], 10)) |_| {
+                k.sve = true;
+                k.pred_pair = true;
+            } else |_| {}
+        }
+        if ((std.mem.eql(u8, tok, "za") or std.mem.startsWith(u8, tok, "za") or std.mem.startsWith(u8, tok, "zt")) and tok.len >= 2) {
+            const rest = tok[2..];
+            if (rest.len == 0 or std.ascii.isDigit(rest[0])) k.sme = true;
+        }
+        if (tok.len >= 2 and tok.len <= 3 and tok[0] == 'h') {
+            if (std.fmt.parseInt(u8, tok[1..], 10)) |n| {
+                if (n <= 31) k.hreg = true;
+            } else |_| {}
         }
     }
-    return false;
+    if (!k.sve and elementH(operands)) k.hreg = true;
+    return k;
 }
 
-/// What an aarch64 instruction needs: the feature of the first rule its
-/// mnemonic and operands match.
+/// What an aarch64 instruction needs. Every matching rule contributes; `za`/`zt`
+/// require SME and `pn`/`pm` require the predicate-pair feature.
 pub fn classifyA64(db: *const Db, ln: Line) Verdict {
     var v: Verdict = .{};
     const mn = ln.mnemonic;
     if (mn.len == 0 or mn[0] == '.' or mn[0] == '<' or mn[0] == '(') return v;
-    const sve = registerIn(ln.operands, 'z', 31) or registerIn(ln.operands, 'p', 15);
-    const hreg = registerIn(ln.operands, 'h', 31);
+    const ops = armOps(ln.operands);
+    var matched = false;
     if (db.a64_index.get(mn)) |rules| {
-        for (rules.items) |r| if (ruleMatches(r, ln.operands, sve, hreg)) {
-            v.need = bit(r.feat);
-            return v;
+        for (rules.items) |r| if (ruleMatches(r, ln.operands, ops.sve, ops.hreg)) {
+            v.need |= bit(r.feat);
+            matched = true;
         };
     }
-    for (db.a64_any.items) |r| if (ruleMatches(r, ln.operands, sve, hreg)) {
-        v.need = bit(r.feat);
-        return v;
+    if (!matched) {
+        for (db.a64_any.items) |r| if (ruleMatches(r, ln.operands, ops.sve, ops.hreg)) {
+            v.need |= bit(r.feat);
+        };
+    }
+    if (ops.sme) if (db.idOf("sme")) |id| {
+        v.need |= bit(id);
     };
+    if (ops.pred_pair) v.need |= bit(db.sve2p1);
     return v;
 }
 
@@ -461,10 +534,27 @@ pub fn parseAllow(a: Allocator, db: *const Db, text: []const u8) Allocator.Error
 }
 
 /// True when a file under /software/PACKAGE/ may use the feature.
+fn allowAnchored(path: []const u8, needle: []const u8) bool {
+    const prefix = "/software/";
+    if (!std.mem.startsWith(u8, needle, prefix) or !std.mem.endsWith(u8, needle, "/")) return false;
+    const pkg = needle[prefix.len .. needle.len - 1];
+    if (pkg.len == 0 or std.mem.indexOfScalar(u8, pkg, '/') != null) return false;
+    var prev: []const u8 = "";
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0) continue;
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        if (std.mem.eql(u8, prev, "software") and std.mem.eql(u8, part, pkg)) return true;
+        prev = part;
+    }
+    return false;
+}
+
+/// True when an allow entry covers `feature` for this install `path`.
 pub fn allowed(entries: []const AllowEntry, path: []const u8, feature: u8) bool {
     for (entries) |e| {
         if (e.mask & bit(feature) == 0) continue;
-        if (std.mem.find(u8, path, e.needle) != null) return true;
+        if (allowAnchored(path, e.needle)) return true;
     }
     return false;
 }
@@ -538,18 +628,28 @@ pub fn renderText(a: Allocator, r: Report) Allocator.Error![]const u8 {
 
 const Tool = struct { exe: []const u8, gnu: bool };
 
-fn elfMachine(path: []const u8, follow: bool) ?u16 {
-    const f = fsx.openRegularNoAtime(fsx.cwd, path, follow) catch return null;
+const ElfId = union(enum) {
+    unreadable,
+    not_elf,
+    elf: struct { class: u8, machine: u16 },
+};
+
+fn identifyElf(path: []const u8, follow: bool) ElfId {
+    const f = fsx.openRegularNoAtime(fsx.cwd, path, follow) catch return .unreadable;
     defer sys.close(f.fd);
     var head: [20]u8 = undefined;
     var n: usize = 0;
     while (n < head.len) {
-        const got = sys.read(f.fd, head[n..]) catch return null;
-        if (got == 0) return null;
+        const got = sys.read(f.fd, head[n..]) catch return .unreadable;
+        if (got == 0) {
+            if (n >= 4 and std.mem.eql(u8, head[0..4], "\x7fELF")) return .unreadable;
+            return .not_elf;
+        }
         n += got;
     }
-    if (!std.mem.eql(u8, head[0..4], "\x7fELF") or head[4] != 2 or head[5] != 1) return null;
-    return std.mem.readInt(u16, head[18..20], .little);
+    if (!std.mem.eql(u8, head[0..4], "\x7fELF")) return .not_elf;
+    if (head[5] != 1 or (head[4] != 1 and head[4] != 2)) return .unreadable;
+    return .{ .elf = .{ .class = head[4], .machine = std.mem.readInt(u16, head[18..20], .little) } };
 }
 
 const walk_depth_max = 64;
@@ -612,8 +712,11 @@ fn walkBuf(
                 continue;
             },
         };
-        if (st.isLink()) continue;
         const path = std.fs.path.join(a, &.{ dir_path, name }) catch oom();
+        if (st.isLink()) {
+            unreadable.append(a, .{ .path = path, .message = "symbolic link is not followed" }) catch oom();
+            continue;
+        }
         if (st.isDir()) {
             walkBuf(a, path, files, unreadable, depth + 1, dent_buf, batch);
         } else if (st.isReg()) {
@@ -695,6 +798,7 @@ const FileStats = struct {
     first_text: [256][]const u8 = @splat(""),
     instructions: u64 = 0,
     zmm: u64 = 0,
+    hard: u64 = 0,
 };
 
 const Scan = struct {
@@ -713,6 +817,7 @@ const Scan = struct {
             .aarch64 => classifyA64(s.db, ln),
         };
         if (v.zmm) s.stats.zmm += 1;
+        if (v.hard and (v.need & ~s.target.has) == 0) s.stats.hard += 1;
         if (v.unknown_mnemonic) {
             const gop = s.unclassified_mnemonics.getOrPut(s.a, ln.mnemonic) catch oom();
             if (!gop.found_existing) {
@@ -810,8 +915,11 @@ pub fn run(a: Allocator, o: Options, path_env: []const u8, tmpdir: []const u8, e
     if (st.isDir()) {
         walk(a, root, &files, &errors, 0);
     } else if (st.isReg()) {
-        if (elfMachine(root, true) == null) cli.die("eb-local", "{s} is not an ELF file", .{root});
-        files.append(a, root) catch oom();
+        switch (identifyElf(root, true)) {
+            .not_elf => cli.die("eb-local", "{s} is not an ELF file", .{root}),
+            .unreadable => cli.die("eb-local", "cannot read {s}", .{root}),
+            .elf => files.append(a, root) catch oom(),
+        }
     } else cli.die("eb-local", "{s} is neither a file nor a directory", .{root});
 
     const work = fsx.mkdtemp(a, tmpdir, "eb-local-isa-") catch |e| cli.die("eb-local", "cannot make a work directory in {s} ({s})", .{ tmpdir, @errorName(e) });
@@ -832,11 +940,25 @@ pub fn run(a: Allocator, o: Options, path_env: []const u8, tmpdir: []const u8, e
     var dispatch: u64 = 0;
 
     for (files.items) |path| {
-        const machine = elfMachine(path, false) orelse continue;
-        if (machine != target.arch.machine()) {
-            skipped += 1;
-            continue;
-        }
+        const auditable = switch (identifyElf(path, false)) {
+            .unreadable => {
+                errors.append(a, .{ .path = path, .message = "cannot read ELF" }) catch oom();
+                continue;
+            },
+            .not_elf => continue,
+            .elf => |e| blk: {
+                const elf64 = e.class == 2 and e.machine == target.arch.machine();
+                const elf32_x86 = target.arch == .x86_64 and e.class == 1 and (e.machine == 3 or e.machine == 62);
+                if (elf64 or elf32_x86) break :blk true;
+                if (e.class == 2) {
+                    skipped += 1;
+                    continue;
+                }
+                errors.append(a, .{ .path = path, .message = "ELF class or machine is not audited" }) catch oom();
+                continue;
+            },
+        };
+        if (!auditable) continue;
         if (tool == null) {
             tool = pickTool(a, target.arch, o.objdump, path_env, envp);
             if (tool == null) {
@@ -858,6 +980,7 @@ pub fn run(a: Allocator, o: Options, path_env: []const u8, tmpdir: []const u8, e
         audited += 1;
         instructions += stats.instructions;
         zmm += stats.zmm;
+        violations += stats.hard;
         var findings: std.ArrayList(Finding) = .empty;
         for (stats.counts, 0..) |count, f| {
             if (count == 0) continue;

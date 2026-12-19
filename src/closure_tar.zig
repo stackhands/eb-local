@@ -105,11 +105,17 @@ pub fn validateSymlinkTarget(entry_path: []const u8, target: []const u8, allow_a
         if (c == 0 or c == '\n' or c == '\r') return error.UnsafePath;
     }
     if (target[0] == '/') {
-        // Absolute symlink targets are only permitted inside software/ trees
-        // where relocation rewrites source prefixes or targets point into /cvmfs.
-        const in_software = std.mem.startsWith(u8, entry_path, "software/") or
-            std.mem.indexOf(u8, entry_path, "/software/") != null;
-        if (!allow_absolute or !in_software) return error.UnsafePath;
+        // Absolute targets are recorded only for a member under a software
+        // tree, where import rewrites a prefix or refuses to materialise a
+        // link that is not a directory entry it has already rejected. A
+        // "/software/" substring in the middle of a component is not enough.
+        // Dot segments stay refused. The member is not followed here.
+        if (!allow_absolute or !archiveHasSoftwareComponent(entry_path)) return error.UnsafePath;
+        var tit = std.mem.splitScalar(u8, target, '/');
+        while (tit.next()) |seg| {
+            if (seg.len == 0) continue;
+            if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.UnsafePath;
+        }
         return;
     }
     // Depth of parent directory of entry_path.
@@ -130,6 +136,14 @@ pub fn validateSymlinkTarget(entry_path: []const u8, target: []const u8, allow_a
             depth += 1;
         }
     }
+}
+
+fn archiveHasSoftwareComponent(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "software")) return true;
+    }
+    return false;
 }
 
 fn writeOctal(dst: []u8, value: u64) void {
@@ -360,20 +374,26 @@ pub fn parseTar(a: Allocator, tar_bytes: []const u8, limits: Limits) Error![]Ent
     var gnu_longlink: ?[]const u8 = null;
     var total_bytes: u64 = 0;
     var pos: usize = 0;
+    var saw_zero = false;
 
     while (pos + 512 <= tar_bytes.len) {
         const hdr: *const [512]u8 = @ptrCast(tar_bytes[pos .. pos + 512].ptr);
         pos += 512;
         if (isZeroBlock(hdr)) {
-            // End-of-archive marker. What follows is zero padding and nothing
-            // else: no byte of an archive is outside what the reader checks.
+            // Two zero blocks end the archive. A single zero block, or any
+            // non-zero byte after the first one, is a truncated or smuggled stream.
+            saw_zero = true;
+            if (tar_bytes.len - pos < 512) return error.InvalidArchive;
             if (!std.mem.allEqual(u8, tar_bytes[pos..], 0)) return error.InvalidArchive;
             break;
         }
         try verifyChecksum(hdr);
         const typeflag = hdr[156];
         const raw_size = try parseOctal(hdr[124..136]);
-        const size = next_pax.size orelse global_pax.size orelse raw_size;
+        // PAX size applies to the next file, directory, or link. A size
+        // record must not reframe the following x, g, L, or K header.
+        const meta = typeflag == 'x' or typeflag == 'g' or typeflag == 'L' or typeflag == 'K';
+        const size = if (meta) raw_size else (next_pax.size orelse global_pax.size orelse raw_size);
         if (size > limits.max_single_file) return error.TooLarge;
         const padded = std.mem.alignForward(u64, size, 512);
         if (pos + padded > tar_bytes.len) return error.InvalidArchive;
@@ -438,13 +458,16 @@ pub fn parseTar(a: Allocator, tar_bytes: []const u8, limits: Limits) Error![]Ent
         total_bytes = std.math.add(u64, total_bytes, size) catch return error.TooLarge;
         if (total_bytes > limits.max_total_bytes) return error.TooLarge;
 
+        const mode: u32 = @intCast((try parseOctal(hdr[100..108])) & 0o7777);
+        if (mode & 0o7000 != 0) return error.UnsafePath;
+
         if (kind == .hardlink) {
             const norm_link = if (std.mem.startsWith(u8, link_target, "./")) link_target[2..] else link_target;
             try validateArchivePath(norm_link);
             try entries.append(a, .{
                 .path = norm_path,
                 .kind = .hardlink,
-                .mode = @intCast((try parseOctal(hdr[100..108])) & 0o777),
+                .mode = mode,
                 .link_target = norm_link,
             });
             continue;
@@ -463,11 +486,12 @@ pub fn parseTar(a: Allocator, tar_bytes: []const u8, limits: Limits) Error![]Ent
         try entries.append(a, .{
             .path = norm_path,
             .kind = kind,
-            .mode = @intCast((try parseOctal(hdr[100..108])) & 0o777),
+            .mode = mode,
             .data = if (kind == .file) payload else "",
         });
     }
 
+    if (!saw_zero) return error.InvalidArchive;
     return entries.toOwnedSlice(a);
 }
 
@@ -504,6 +528,9 @@ pub fn decompressGzip(a: Allocator, gz: []const u8, max_bytes: usize) Error![]u8
         },
         else => return error.DecompressionFailed,
     }
+    // One signed member. A trailing byte or a second gzip member is a different
+    // byte string than the one the signature covered.
+    if (in.seek != gz.len) return error.DecompressionFailed;
     return out;
 }
 
