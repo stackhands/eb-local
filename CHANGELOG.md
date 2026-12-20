@@ -2,6 +2,19 @@
 
 <!-- towncrier release notes start -->
 
+## 3.17.4 (2026-12-20)
+
+### Fixes
+
+- Strip `LD_PRELOAD`, `LD_AUDIT`, and `LD_PROFILE` from the host environment passed to production `virtiofsd` shares while preserving `LD_PRELOAD` relocation for `spawnPinned` unit test hooks, and update the `zig-common` pin to `v0.22.5`.
+- `eb-local rebind` no longer keeps every file it reads while it plans
+  `$ORIGIN` run paths.
+  Each file is read into its own buffer, which is freed once the planned
+  bytes are copied out.
+  The plan also frees each directory buffer, and every path it does not
+  keep, before it returns.
+
+
 ## 3.17.3 (2026-12-19)
 
 ### Fixes

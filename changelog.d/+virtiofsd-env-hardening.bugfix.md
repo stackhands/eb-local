@@ -1,1 +1,0 @@
-Strip `LD_PRELOAD`, `LD_AUDIT`, and `LD_PROFILE` from the host environment passed to production `virtiofsd` shares while preserving `LD_PRELOAD` relocation for `spawnPinned` unit test hooks, and update the `zig-common` pin to `v0.22.5`.
