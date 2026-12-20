@@ -2601,6 +2601,7 @@ pub const IterBufs = struct {
     child: Allocator,
     len: usize,
     live: usize = 0,
+    peak: usize = 0,
 
     /// Init builds the counter and records the buffer length of one
     /// directory iterator from child.
@@ -2617,7 +2618,10 @@ pub const IterBufs = struct {
 
     fn track(self: *IterBufs, old_len: usize, new_len: usize) void {
         if (old_len == self.len) self.live -= 1;
-        if (new_len == self.len) self.live += 1;
+        if (new_len == self.len) {
+            self.live += 1;
+            if (self.live > self.peak) self.peak = self.live;
+        }
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
