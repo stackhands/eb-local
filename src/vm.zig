@@ -1663,13 +1663,27 @@ fn relocateEntry(a: Allocator, entry: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(a, "{s}={s}", .{ key, moved });
 }
 
-fn relocatePinnedEnv(a: Allocator, envp: proc.Envp) Allocator.Error!proc.Envp {
+fn stripLoaderEnv(a: Allocator, envp: proc.Envp) Allocator.Error!proc.Envp {
     var n: usize = 0;
     while (envp[n] != null) n += 1;
     var kept: std.ArrayList([]const u8) = .empty;
     for (0..n) |i| {
         const entry = std.mem.span(envp[i].?);
         if (std.mem.startsWith(u8, entry, "LD_AUDIT=") or std.mem.startsWith(u8, entry, "LD_PROFILE=") or std.mem.startsWith(u8, entry, "LD_PRELOAD=")) continue;
+        try kept.append(a, entry);
+    }
+    const out = try a.allocSentinel(?[*:0]const u8, kept.items.len, null);
+    for (kept.items, 0..) |entry, i| out[i] = (try a.dupeSentinel(u8, entry, 0)).ptr;
+    return out.ptr;
+}
+
+fn relocatePinnedEnv(a: Allocator, envp: proc.Envp) Allocator.Error!proc.Envp {
+    var n: usize = 0;
+    while (envp[n] != null) n += 1;
+    var kept: std.ArrayList([]const u8) = .empty;
+    for (0..n) |i| {
+        const entry = std.mem.span(envp[i].?);
+        if (std.mem.startsWith(u8, entry, "LD_AUDIT=") or std.mem.startsWith(u8, entry, "LD_PROFILE=")) continue;
         try kept.append(a, try relocateEntry(a, entry));
     }
     const out = try a.allocSentinel(?[*:0]const u8, kept.items.len, null);
@@ -2411,6 +2425,10 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
             return status_failed;
         },
     };
+    const share_env = switch (oomStatus(proc.Envp, stripLoaderEnv(a, base_env))) {
+        .status => |code| return code,
+        .value => |value| value,
+    };
     var daemons: std.ArrayList(linux.pid_t) = .empty;
     defer {
         for (daemons.items) |pid| {
@@ -2429,7 +2447,7 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
             err("a share needs a private mount namespace", .{});
             return status_refused;
         };
-        const sp = spawnPinned(a, argv, base_env, fd, s.pin, s.readonly) catch |e| switch (e) {
+        const sp = spawnPinned(a, argv, share_env, fd, s.pin, s.readonly) catch |e| switch (e) {
             error.PinFailed => {
                 err("a share needs a private mount namespace", .{});
                 return status_refused;
@@ -6508,4 +6526,39 @@ test "readInterpreter reads the loader of either class and byte order" {
     try writeFile(text, "#!/bin/sh\nexit 0\n", 0o644);
     try testing.expect(readInterpreter(text, &buf) == null);
     try testing.expect(readInterpreter("elf64-le", &buf) == null);
+}
+
+test "stripLoaderEnv drops dynamic-loader injection variables while relocatePinnedEnv keeps test LD_PRELOAD" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("LD_PRELOAD", "/tmp/hook.so");
+    try env.put("LD_AUDIT", "/tmp/audit.so");
+    try env.put("LD_PROFILE", "libc.so.6");
+    const raw = try envBlock(a, &env, &.{});
+
+    const stripped = try stripLoaderEnv(a, raw);
+    var saw_path = false;
+    var i: usize = 0;
+    while (stripped[i]) |entry_ptr| : (i += 1) {
+        const entry = std.mem.span(entry_ptr);
+        if (std.mem.eql(u8, entry, "PATH=/usr/bin:/bin")) saw_path = true;
+        try testing.expect(!std.mem.startsWith(u8, entry, "LD_PRELOAD="));
+        try testing.expect(!std.mem.startsWith(u8, entry, "LD_AUDIT="));
+        try testing.expect(!std.mem.startsWith(u8, entry, "LD_PROFILE="));
+    }
+    try testing.expect(saw_path);
+
+    const relocated = try relocatePinnedEnv(a, raw);
+    var saw_preload = false;
+    i = 0;
+    while (relocated[i]) |entry_ptr| : (i += 1) {
+        const entry = std.mem.span(entry_ptr);
+        if (std.mem.eql(u8, entry, "LD_PRELOAD=/old/tmp/hook.so")) saw_preload = true;
+        try testing.expect(!std.mem.startsWith(u8, entry, "LD_AUDIT="));
+        try testing.expect(!std.mem.startsWith(u8, entry, "LD_PROFILE="));
+    }
+    try testing.expect(saw_preload);
 }
