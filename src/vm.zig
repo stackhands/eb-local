@@ -220,7 +220,14 @@ fn appendGuestLog(msg: []const u8) void {
 /// caller's uid/gid/groups, runs `/run/ebvm/job.sh`, records the status, and
 /// powers off the VM cleanly.
 pub fn runGuestInit(a: Allocator) u8 {
-    _ = linux.mount("proc", "/proc", "proc", 0, 0);
+    // Nothing is mounted over, unlinked or powered off until the kernel
+    // command line shows the guest that `kernelCmdline` starts. In the guest
+    // /proc is not mounted yet, so it is mounted when the first read fails.
+    const booted = readSmall(a, "/proc/cmdline") orelse blk: {
+        _ = linux.mount("proc", "/proc", "proc", 0, 0);
+        break :blk readSmall(a, "/proc/cmdline") orelse return 125;
+    };
+    if (!guestCmdline(booted)) return 125;
     _ = linux.mount("sys", "/sys", "sysfs", 0, 0);
     _ = linux.mount("dev", "/dev", "devtmpfs", 0, 0);
     // udev would create these; without /dev/fd EESSI's archdetect falls back to generic.
@@ -596,6 +603,20 @@ fn tagToken(tag: []const u8) bool {
 pub fn socketPath(a: Allocator, rundir: []const u8, tag: []const u8) ![]u8 {
     if (!pathToken(rundir) or !tagToken(tag)) return error.UnsafePath;
     return std.fmt.allocPrint(a, "{s}/{s}.sock", .{ rundir, tag });
+}
+
+/// Whether `text`, the content of /proc/cmdline, is a command line that
+/// `kernelCmdline` writes: the root is the `hostroot` share and the init is
+/// an absolute path whose last component is `init`.
+pub fn guestCmdline(text: []const u8) bool {
+    var root = false;
+    var init = false;
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (words.next()) |word| {
+        if (std.mem.eql(u8, word, "root=hostroot")) root = true;
+        if (std.mem.startsWith(u8, word, "init=/") and std.mem.endsWith(u8, word, "/init")) init = true;
+    }
+    return root and init;
 }
 
 /// The kernel command line: the host root over virtiofs, read-only, and the
@@ -6561,4 +6582,19 @@ test "stripLoaderEnv drops dynamic-loader injection variables while relocatePinn
         try testing.expect(!std.mem.startsWith(u8, entry, "LD_PROFILE="));
     }
     try testing.expect(saw_preload);
+}
+
+test "the guest command line is the one kernelCmdline writes" {
+    const a = std.testing.allocator;
+    const ours = try kernelCmdline(a, "/run/user/1000/eb-local-vm.abc");
+    defer a.free(ours);
+    try std.testing.expect(guestCmdline(ours));
+    try std.testing.expect(guestCmdline("console=ttyS0 root=hostroot ro init=/job/init quiet\n"));
+    // A host or container command line.
+    try std.testing.expect(!guestCmdline("BOOT_IMAGE=/vmlinuz root=UUID=1234 ro quiet"));
+    try std.testing.expect(!guestCmdline("root=hostroot ro"));
+    try std.testing.expect(!guestCmdline("root=/dev/sda1 init=/sbin/init"));
+    try std.testing.expect(!guestCmdline("root=hostroot init=/sbin/systemd"));
+    try std.testing.expect(!guestCmdline("xroot=hostroot init=/job/init"));
+    try std.testing.expect(!guestCmdline(""));
 }
