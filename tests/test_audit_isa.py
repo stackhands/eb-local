@@ -253,6 +253,37 @@ class AuditIsaCli(unittest.TestCase):
         self.assertIn("violation: lse x1", generic.stdout)
         self.assertIn("violation: dotprod x1", generic.stdout)
 
+    def test_links_in_the_tree_are_passed_over_without_a_report(self):
+        prefix = self.tree("Demo", 62)
+        version = prefix / "1.0"
+        (version / "lib64").symlink_to("lib")
+        (version / "lib" / "libkernel.so.1").symlink_to("libkernel.so")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "libother.so").write_bytes(elf_header(62))
+        (version / "lib" / "libother.so").symlink_to(outside / "libother.so")
+        (version / "lib" / "gone.so").symlink_to("no-such-file")
+        fake_objdump(self.bin, X86_LISTING.replace("62 f5 7e 08 6e c0    \tvmovw  xmm0,eax", "90                   \tnop")
+                     .replace("c7 f8 00 00 00 00    \txbegin 1020 <kernel+0x20>", "90                   \tnop"))
+        got = run_audit([str(prefix), "--target", "x86_64/amd/zen4", "--json", "--objdump", str(self.bin / "objdump")], self.root)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertNotIn("symbolic link", got.stdout + got.stderr)
+        doc = json.loads(got.stdout)
+        self.assertEqual(doc["files_audited"], 1)
+
+    def test_a_file_that_cannot_be_read_still_fails_the_audit(self):
+        prefix = self.tree("Demo", 62)
+        locked = prefix / "1.0" / "private"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        fake_objdump(self.bin, X86_LISTING.replace("62 f5 7e 08 6e c0    \tvmovw  xmm0,eax", "90                   \tnop")
+                     .replace("c7 f8 00 00 00 00    \txbegin 1020 <kernel+0x20>", "90                   \tnop"))
+        got = run_audit([str(prefix), "--target", "x86_64/amd/zen4", "--objdump", str(self.bin / "objdump")], self.root)
+        if os.geteuid() != 0:
+            self.assertNotEqual(got.returncode, 0, got.stdout + got.stderr)
+            self.assertIn("private", got.stdout + got.stderr)
+
     def test_files_of_another_architecture_are_skipped(self):
         prefix = self.tree("Demo", 183)
         fake_objdump(self.bin, X86_LISTING)

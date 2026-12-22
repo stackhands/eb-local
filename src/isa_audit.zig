@@ -712,11 +712,11 @@ fn walkBuf(
                 continue;
             },
         };
+        // A link is passed over without a report: its target is audited where
+        // it lies when that is inside the tree, and is none of this audit's
+        // business when it is not. Every EasyBuild install has a lib64 link.
+        if (st.isLink()) continue;
         const path = std.fs.path.join(a, &.{ dir_path, name }) catch oom();
-        if (st.isLink()) {
-            unreadable.append(a, .{ .path = path, .message = "symbolic link is not followed" }) catch oom();
-            continue;
-        }
         if (st.isDir()) {
             walkBuf(a, path, files, unreadable, depth + 1, dent_buf, batch);
         } else if (st.isReg()) {
