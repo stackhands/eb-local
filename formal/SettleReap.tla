@@ -3,7 +3,7 @@
 \* waitid keeps returning the unreaped leader, so the other member is read from /proc.
 EXTENDS Naturals
 
-CONSTANTS Confirm
+CONSTANTS Confirm, OwnChild
 
 VARIABLES phase, member, reported
 
@@ -13,6 +13,16 @@ Init ==
     /\ phase = "zombie"
     /\ member \in {"live", "zombie", "absent"}
     /\ reported = "open"
+
+ForeignZombie ==
+    /\ phase = "zombie"
+    /\ member = "live"
+    /\ IF OwnChild
+       THEN /\ phase' = "alive"
+            /\ UNCHANGED <<member, reported>>
+       ELSE /\ phase' = "done"
+            /\ reported' = "empty"
+            /\ UNCHANGED member
 
 ZombieScan ==
     /\ phase = "zombie"
@@ -56,10 +66,13 @@ Done ==
     /\ phase = "done"
     /\ UNCHANGED vars
 
-Next == ZombieScan \/ SeeLive \/ ExitDuringAlive \/ NoLive \/ ConfirmScan \/ Done
+Next == ZombieScan \/ ForeignZombie \/ SeeLive \/ ExitDuringAlive \/ NoLive \/ ConfirmScan \/ Done
 
 Spec == Init /\ [][Next]_vars
 
 ExitBetweenScansIsReaped ==
     reported = "empty" => member # "zombie"
+
+LiveParentStays ==
+    reported = "empty" => member # "live"
 ====

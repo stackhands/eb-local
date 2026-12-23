@@ -218,10 +218,12 @@ pub fn build(b: *std.Build) void {
     addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleReap.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleReap-broken.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "SettleReap-broken-foreign.lean", true);
     addTlc(b, formal, tla_jar, "formal/SettleGrace.tla", "formal/SettleGrace.cfg", ".zig-cache/tlc-settle", 0, "");
     addTlc(b, formal, tla_jar, "formal/SettleGrace.tla", "formal/SettleGrace-broken.cfg", ".zig-cache/tlc-settle-broken", 12, "Invariant GraceSurvivesClassify is violated");
     addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap.cfg", ".zig-cache/tlc-reap", 0, "");
     addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap-broken.cfg", ".zig-cache/tlc-reap-broken", 12, "Invariant ExitBetweenScansIsReaped is violated");
+    addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap-broken-foreign.cfg", ".zig-cache/tlc-reap-foreign", 12, "Invariant LiveParentStays is violated");
     addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash-limit.lean", true);

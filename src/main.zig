@@ -4358,15 +4358,18 @@ fn waitExceptLeader(pgid: linux.pid_t, raw: *i32) WaitRead {
 }
 
 /// `waitid` keeps returning that leader, so the other member is read from `/proc`.
+/// `wait4` does not block.
 fn reapBesideLeader(pgid: linux.pid_t, raw: *i32) WaitRead {
-    if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, 0, null));
+    if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, linux.W.NOHANG, null));
     if (proc.groupAlive(pgid)) return .{ .reap = .live };
-    if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, 0, null));
+    if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, linux.W.NOHANG, null));
     return .{ .reap = .empty };
 }
 
 /// A zombie in `pgid` other than `leader`, or null when the scan finds none.
+/// `wait4` on another process's child returns `ECHILD`, which is an empty group.
 fn otherGroupZombie(pgid: linux.pid_t, leader: linux.pid_t) ?linux.pid_t {
+    const self_pid: linux.pid_t = @intCast(linux.getpid());
     const dir = sys.openat(linux.AT.FDCWD, "/proc", .{ .DIRECTORY = true, .CLOEXEC = true }, 0) catch return null;
     defer sys.close(dir);
     var dents: [16 * 1024]u8 align(8) = undefined;
@@ -4392,9 +4395,9 @@ fn otherGroupZombie(pgid: linux.pid_t, leader: linux.pid_t) ?linux.pid_t {
             const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
             var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
             const state = fields.next() orelse continue;
-            _ = fields.next();
+            const ppid = std.fmt.parseInt(linux.pid_t, fields.next() orelse continue, 10) catch continue;
             const pgrp = std.fmt.parseInt(linux.pid_t, fields.next() orelse continue, 10) catch continue;
-            if (pgrp == pgid and (state[0] == 'Z' or state[0] == 'X')) return pid;
+            if (pgrp == pgid and ppid == self_pid and (state[0] == 'Z' or state[0] == 'X')) return pid;
         }
     }
 }
@@ -13477,6 +13480,154 @@ test "classification time is outside the cooperative grace" {
     const end = settleGroup(2147483646);
     try std.testing.expectEqual(GroupEnd.timed_out, end);
     try std.testing.expectEqual(@as(i64, 920), clock.load(.acquire));
+}
+
+fn testZombieParent(pid: linux.pid_t) ?linux.pid_t {
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
+    const fd = sys.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0) catch return null;
+    defer sys.close(fd);
+    var buf: [512]u8 = undefined;
+    const got = sys.read(fd, &buf) catch return null;
+    const stat = buf[0..got];
+    const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+    var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
+    const state = fields.next() orelse return null;
+    if (state[0] != 'Z' and state[0] != 'X') return null;
+    return std.fmt.parseInt(linux.pid_t, fields.next() orelse return null, 10) catch null;
+}
+
+/// `wait4` on that grandchild returns `ECHILD`.
+fn reapForeignZombieScenario() u8 {
+    var prev_subreaper: c_int = 0;
+    if (linux.errno(linux.prctl(@backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&prev_subreaper), 0, 0, 0)) != .SUCCESS) return 11;
+    if (prev_subreaper == 0) {
+        if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0)) != .SUCCESS) return 12;
+    }
+    defer if (prev_subreaper == 0) {
+        _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 0, 0, 0, 0);
+    };
+
+    var ready: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&ready, .{ .CLOEXEC = true })) != .SUCCESS) return 13;
+    var hold: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&hold, .{ .CLOEXEC = true })) != .SUCCESS) return 14;
+
+    const leader: isize = @bitCast(linux.fork());
+    if (leader < 0) return 15;
+    if (leader == 0) {
+        _ = linux.setpgid(0, 0);
+        const worker: isize = @bitCast(linux.fork());
+        if (worker < 0) linux.exit_group(16);
+        if (worker == 0) {
+            sys.close(ready[0]);
+            sys.close(hold[1]);
+            const grand: isize = @bitCast(linux.fork());
+            if (grand < 0) linux.exit_group(17);
+            if (grand == 0) {
+                sys.close(ready[1]);
+                sys.close(hold[0]);
+                linux.exit_group(0);
+            }
+            var info: linux.siginfo_t = undefined;
+            var saw_grand = false;
+            var spins: u32 = 0;
+            while (spins < 2000) : (spins += 1) {
+                const rc = linux.waitid(.PID, @intCast(grand), &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
+                if (linux.errno(rc) == .INTR) continue;
+                if (linux.errno(rc) == .SUCCESS and info.fields.common.first.piduid.pid != 0) {
+                    saw_grand = true;
+                    break;
+                }
+                var ts: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = linux.nanosleep(&ts, &ts);
+            }
+            if (!saw_grand) linux.exit_group(25);
+            var pid_buf: [64]u8 = undefined;
+            const text = std.fmt.bufPrint(&pid_buf, "{d} {d}\n", .{ linux.getpid(), grand }) catch linux.exit_group(18);
+            _ = linux.write(ready[1], text.ptr, text.len);
+            sys.close(ready[1]);
+            var pfd = [1]linux.pollfd{.{ .fd = hold[0], .events = linux.POLL.IN, .revents = 0 }};
+            _ = linux.poll(&pfd, 1, 20000);
+            sys.close(hold[0]);
+            linux.exit_group(0);
+        }
+        sys.close(ready[0]);
+        sys.close(ready[1]);
+        sys.close(hold[0]);
+        sys.close(hold[1]);
+        linux.exit_group(0);
+    }
+
+    const pgid: linux.pid_t = @intCast(leader);
+    defer {
+        _ = linux.kill(pgid, .KILL);
+        _ = linux.kill(-pgid, .KILL);
+        var status: i32 = 0;
+        var quiet: u32 = 0;
+        while (quiet < 50) {
+            const rc = linux.wait4(-1, &status, linux.W.NOHANG, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) quiet += 1 else quiet = 0;
+                },
+                .INTR => {},
+                else => quiet += 1,
+            }
+            if (quiet != 0) {
+                var ts: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+                _ = linux.nanosleep(&ts, &ts);
+            }
+        }
+    }
+    _ = linux.setpgid(pgid, pgid);
+    sys.close(ready[1]);
+    sys.close(hold[0]);
+    defer sys.close(ready[0]);
+    defer sys.close(hold[1]);
+
+    var pfd = [1]linux.pollfd{.{ .fd = ready[0], .events = linux.POLL.IN, .revents = 0 }};
+    const got = linux.poll(&pfd, 1, 2000);
+    if (linux.errno(got) != .SUCCESS or got == 0) return 19;
+    var msg: [64]u8 = undefined;
+    const n = linux.read(ready[0], &msg, msg.len);
+    if (linux.errno(n) != .SUCCESS or n == 0) return 20;
+    const line = std.mem.sliceTo(msg[0..n], '\n');
+    var ids = std.mem.tokenizeScalar(u8, line, ' ');
+    const worker = std.fmt.parseInt(linux.pid_t, ids.next() orelse return 21, 10) catch return 21;
+    const grand = std.fmt.parseInt(linux.pid_t, ids.next() orelse return 21, 10) catch return 21;
+    if ((testZombieParent(grand) orelse return 26) != worker) return 26;
+
+    var info: linux.siginfo_t = undefined;
+    const wrc = linux.waitid(.PID, pgid, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
+    if (linux.errno(wrc) != .SUCCESS) return 23;
+
+    held_leader = pgid;
+    defer held_leader = 0;
+    var raw: i32 = 0;
+    const read = reapBesideLeader(pgid, &raw);
+    return switch (read) {
+        .reap => |r| if (r == .live) 0 else 24,
+        .retry => 24,
+    };
+}
+
+test "reapBesideLeader stays live while a grandchild is a zombie" {
+    const pid: isize = @bitCast(linux.fork());
+    if (pid < 0) return error.TestUnexpectedResult;
+    if (pid == 0) linux.exit_group(reapForeignZombieScenario());
+    var raw: i32 = 0;
+    while (true) {
+        const rc = linux.wait4(@intCast(pid), &raw, 0, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    const status: u32 = @bitCast(raw);
+    try std.testing.expect(linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(status));
 }
 
 test "shell quoting reads back as the same word" {

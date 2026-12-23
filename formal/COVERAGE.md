@@ -136,7 +136,11 @@ The required clock is at least `ClassifyCost + Budget`, which is 5.
 That TLC run exits 12.
 
 `formal/SettleReap.lean` checks `reapBesideLeader`.
-The three looks are booleans, so the decision has 8 inputs.
+The three scans and the foreign zombie are booleans, so the decision has 16 inputs.
+A foreign zombie is a child of another member.
+`wait4` on that zombie returns `ECHILD`.
+The result ignores that zombie.
+`ignores_foreign_zombie` says the foreign flag leaves all 16 inputs equal to the three own scans.
 A true result means the group is not reported empty.
 `exit_between_scans_is_collected` says a confirming zombie look collects an exit the first two looks missed.
 `formal/SettleReap-broken.lean` ignores the confirming look.
@@ -147,11 +151,22 @@ That Lean run exits 1.
 Membership is `live`, `zombie`, or `absent`.
 The phases are the zombie scan, the live scan, the confirming scan, and done.
 `Confirm = TRUE` runs the confirming zombie scan.
-The passing run generates 14 states, finds 10 distinct states, and reaches depth 4, with no error.
+The passing run generates 15 states, finds 10 distinct states, and reaches depth 4, with no error.
 `ExitBetweenScansIsReaped` says an empty report has a member that is live or absent.
 `formal/SettleReap-broken.cfg` sets `Confirm = FALSE`.
+`OwnChild` stays `TRUE` in that config.
 TLC violates `ExitBetweenScansIsReaped` at state 4.
 That state has `member = "zombie"`, `phase = "done"`, and `reported = "empty"`.
+That TLC run exits 12.
+`foreign_zombie_keeps_a_live_member` says a live member stays when the foreign zombie is set.
+`formal/SettleReap-broken-foreign.lean` treats that zombie as an empty group.
+`decide` rejects `reapBesideLeader false true false true = true` at `SettleReap-broken-foreign.lean:6:2`.
+That Lean run exits 1.
+`formal/SettleReap.tla` uses `OwnChild = TRUE` to skip the foreign zombie.
+`LiveParentStays` says an empty report is not a live member.
+`formal/SettleReap-broken-foreign.cfg` sets `OwnChild = FALSE`.
+TLC violates `LiveParentStays` at state 2.
+That state has `member = "live"`, `phase = "done"`, and `reported = "empty"`.
 That TLC run exits 12.
 
 The module file is read in 64 KiB chunks.
