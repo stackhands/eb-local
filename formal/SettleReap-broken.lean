@@ -1,6 +1,6 @@
-def reapBesideLeader (sawZombie sawLive confirmZombie : Bool) : Bool :=
+def reapBesideLeader (sawZombie sawLive confirmZombie _foreignZombie : Bool) : Bool :=
   sawZombie || sawLive || (confirmZombie && false)
 
 theorem exit_between_scans_is_collected :
-    reapBesideLeader false false true = true := by
+    reapBesideLeader false false true false = true := by
   decide

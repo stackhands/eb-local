@@ -1,7 +1,7 @@
 ---- MODULE ReparentReport ----
 \* Models the signal wait in LATE_WRITER in tests/test_child_pgroup_reap_cli.py.
 
-CONSTANT Wakeup
+CONSTANTS Wakeup, WriteReport
 
 VARIABLES phase, delivered, pipe, reported
 
@@ -51,7 +51,7 @@ Lost ==
 Report ==
     /\ phase = "seen"
     /\ phase' = "done"
-    /\ reported' = TRUE
+    /\ reported' = WriteReport
     /\ UNCHANGED <<delivered, pipe>>
 
 Done ==

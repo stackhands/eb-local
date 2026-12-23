@@ -68,3 +68,9 @@ def spec (data : List Nat) : List Nat :=
 theorem dropped_overlap_still_matches :
     runDropped [0, 0, 1, 1] = some (spec [0, 0, 1, 1]) := by
   decide
+
+def run (data : List Nat) : Option (List Nat) :=
+  fold pat data modelChunk modelLimit false 0 [] [] 0 (data.length + 2)
+
+theorem straddle_matches : run [0, 0, 1, 1] = some (spec [0, 0, 1, 1]) := by
+  decide

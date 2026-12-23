@@ -120,8 +120,13 @@ The classification sample is `400` ms, which finishes inside that budget.
 `remaining_at_arm` says the full budget remains when the wait is armed.
 `remains_until_the_budget` says time remains until the deadline and is gone at the deadline.
 `deadline_fits` says the deadline stays inside that signed range.
+`formal/SettleGrace-broken-until.lean` ends the deadline one millisecond early.
+`decide` rejects `remains_until_the_budget`.
+`formal/SettleGrace-broken-fits.lean` adds one millisecond to the deadline.
+`decide` rejects `deadline_fits`.
 `formal/SettleGrace-broken.lean` samples the deadline before classification.
 `decide` rejects `earlyRemaining 400 0 graceBudget = graceBudget` at `SettleGrace-broken.lean:8:2`.
+`decide` rejects `remaining 400 400 graceBudget = graceBudget` at `SettleGrace-broken.lean:18:2`.
 That Lean run exits 1.
 
 `formal/SettleGrace.tla` models `settleGroup`.
@@ -143,8 +148,14 @@ The result ignores that zombie.
 `ignores_foreign_zombie` says the foreign flag leaves all 16 inputs equal to the three own scans.
 A true result means the group is not reported empty.
 `exit_between_scans_is_collected` says a confirming zombie look collects an exit the first two looks missed.
+`formal/SettleReap-broken-first.lean` ignores the first zombie look.
+`decide` rejects `first_zombie_is_collected`.
+`formal/SettleReap-broken-live.lean` ignores the live look.
+`decide` rejects `live_member_is_not_empty`.
+`formal/SettleReap-broken-none.lean` reports a member when none was seen.
+`decide` rejects `no_member_is_empty`.
 `formal/SettleReap-broken.lean` ignores the confirming look.
-`decide` rejects `reapBesideLeader false false true = true` at `SettleReap-broken.lean:6:2`.
+`decide` rejects `reapBesideLeader false false true false = true` at `SettleReap-broken.lean:6:2`.
 That Lean run exits 1.
 
 `formal/SettleReap.tla` models `reapBesideLeader`.
@@ -152,13 +163,15 @@ Membership is `live`, `zombie`, or `absent`.
 The phases are the zombie scan, the live scan, the confirming scan, and done.
 `Confirm = TRUE` runs the confirming zombie scan.
 The passing run generates 15 states, finds 10 distinct states, and reaches depth 4, with no error.
-`ExitBetweenScansIsReaped` says an empty report has a member that is live or absent.
+`ExitBetweenScansIsReaped` says an empty report does not leave a zombie unreaped.
 `formal/SettleReap-broken.cfg` sets `Confirm = FALSE`.
 `OwnChild` stays `TRUE` in that config.
 TLC violates `ExitBetweenScansIsReaped` at state 4.
 That state has `member = "zombie"`, `phase = "done"`, and `reported = "empty"`.
 That TLC run exits 12.
 `foreign_zombie_keeps_a_live_member` says a live member stays when the foreign zombie is set.
+`formal/SettleReap-broken-ignores.lean` treats a foreign zombie as an empty group.
+`decide` rejects `ignores_foreign_zombie` at `SettleReap-broken-ignores.lean:8:2`.
 `formal/SettleReap-broken-foreign.lean` treats that zombie as an empty group.
 `decide` rejects `reapBesideLeader false true false true = true` at `SettleReap-broken-foreign.lean:6:2`.
 That Lean run exits 1.
@@ -184,9 +197,27 @@ The pattern is `[1, 1]` and the marker is `[2]`.
 `every_file_within_bound` checks all 63 of those lists.
 `formal/ModuleHash-broken.lean` drops the overlap between chunks.
 `decide` rejects `runDropped [0, 0, 1, 1] = some (spec [0, 0, 1, 1])` at `ModuleHash-broken.lean:70:2`.
+`decide` rejects `straddle_matches` with `run [0, 0, 1, 1] = some (spec [0, 0, 1, 1])` at `ModuleHash-broken.lean:76:2`.
 That Lean run exits 1.
+`formal/ModuleHash-broken-chunk.lean` halves `chunkLen`.
+`decide` rejects `chunk_is_64k`.
+`formal/ModuleHash-broken-bytes.lean` halves `moduleByteLimit`.
+`decide` rejects `limit_is_16m`.
+`formal/ModuleHash-broken-model.lean` sets `modelChunk` to `chunkLen`.
+`decide` rejects `model_is_smaller`.
+`formal/ModuleHash-broken-empty.lean` refuses an empty file.
+`decide` rejects `empty_matches`.
+`formal/ModuleHash-broken-overlap.lean` drops the overlap between chunks.
+`decide` rejects `overlap_matches`.
+`formal/ModuleHash-broken-triple.lean` leaves the file unreplaced.
+`decide` rejects `triple_matches`.
+`formal/ModuleHash-broken-exact.lean` refuses a file of length 4.
+`decide` rejects `exact_model_limit`.
+`formal/ModuleHash-broken-every.lean` drops the overlap between chunks.
+`decide` rejects `every_file_within_bound`.
 `formal/ModuleHash-limit.lean` accepts one byte past the cap.
 `decide` rejects `runLate [0, 0, 0, 0, 0] = none` at `ModuleHash-limit.lean:67:2`.
+`decide` rejects `one_past_model_limit` with `run [0, 0, 0, 0, 0] = none` at `ModuleHash-limit.lean:73:2`.
 That Lean run exits 1.
 `formal/ModuleHash.tla` models the same read.
 `ChunkLen = 3` stands for the 64 KiB chunk.
@@ -214,13 +245,26 @@ The worker is the child that `LATE_WRITER` forks.
 The C handler writes the pipe that the worker polls when the signal is delivered.
 `WorkerReportsReparent` says a finished worker has written its reparent report.
 The bound is one worker and one signal.
-`formal/ReparentReport.cfg` sets `Wakeup = TRUE`.
+`formal/ReparentReport.cfg` sets `Wakeup = TRUE` and `WriteReport = TRUE`.
 The passing run generates 7 states, finds 5 distinct states, and reaches depth 4, with no error.
 `early_delivery_reports` says a signal delivered before the wait produces the report.
 `delivery_during_poll_reports` says a signal delivered during the wait produces the report.
-`formal/ReparentReport-broken.cfg` sets `Wakeup = FALSE`.
+`formal/ReparentReport-broken-seen.lean` leaves the pipe empty when the signal arrives early.
+`decide` rejects `early_delivery_is_seen`.
+`formal/ReparentReport-broken-reports.lean` drops the report after an early signal.
+`decide` rejects `(report (enter (deliverEarly armed))).reported = true` at `ReparentReport-broken-reports.lean:39:2`.
+`formal/ReparentReport-broken-poll.lean` leaves the worker waiting when the signal arrives during the wait.
+`decide` rejects `delivery_during_poll_reports`.
+`formal/ReparentReport-broken-lost.lean` ends the wait after the signal is seen.
+`decide` rejects `armed_wait_is_not_lost`.
+`formal/ReparentReport-broken.cfg` sets `Wakeup = FALSE` and `WriteReport = TRUE`.
 TLC violates `WorkerReportsReparent` at state 4.
 That state has `phase = "done"`, `reported = FALSE`, `delivered = TRUE`, and `pipe = FALSE`.
+That TLC run exits 12.
+`formal/ReparentReport-broken-report.cfg` sets `WriteReport = FALSE`.
+`Wakeup` stays `TRUE` in that config.
+TLC violates `WorkerReportsReparent` at state 4.
+That state has `phase = "done"`, `reported = FALSE`, `delivered = TRUE`, and `pipe = TRUE`.
 That TLC run exits 12.
 `decide` rejects `(lost (enter (deliverEarly bare))).reported = true` at `ReparentReport-broken.lean:39:2`.
 That Lean run exits 1.

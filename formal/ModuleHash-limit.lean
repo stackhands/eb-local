@@ -65,3 +65,9 @@ def runLate (data : List Nat) : Option (List Nat) :=
 theorem one_past_is_still_refused :
     runLate [0, 0, 0, 0, 0] = none := by
   decide
+
+def run (data : List Nat) : Option (List Nat) :=
+  fold pat data modelChunk (modelLimit + 1) true 0 [] [] 0 (data.length + 2)
+
+theorem one_past_model_limit : run [0, 0, 0, 0, 0] = none := by
+  decide
