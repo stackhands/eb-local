@@ -59,6 +59,19 @@ out/bin/eb-local --version
 
 =prek run --all-files= runs the hooks in =prek.toml=, and =prek install= runs them on each commit: whitespace and end-of-file fixes, YAML and TOML checks, =zig fmt --check=, shellcheck and codespell.
 
+* Run the formal checks
+
+=zig build formal= runs the Lean 4 proofs and the Temporal Logic of Actions models in =formal/=.
+=formal/lean-toolchain= pins Lean 4.34.1, and =elan= reads that file from =formal/=.
+The Temporal Logic of Actions checks need Java and =tla2tools.jar=.
+=-Dtla2tools= names that jar.
+
+#+begin_src bash
+zig build formal -Dtla2tools=/path/to/tla2tools.jar
+#+end_src
+
+=formal/COVERAGE.md= lists the properties those checks cover.
+
 * Run the site acceptance scripts
 
 The scripts in =tests/site/= run eb-local on a cluster with EESSI 2026.06, Lmod and Slurm.
