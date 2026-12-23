@@ -18,6 +18,7 @@ The exchange leaves the contents and the mode of each directory unchanged.
 A mode of 0555 stays 0555.
 A failed flush after the exchange keeps the previous directory.
 The previous directory stays beside the new one.
+A stop before any rename removes the staged backup.
 
 * Choosing between shared prefixes, =promote=, =import=, and =exec=
 
