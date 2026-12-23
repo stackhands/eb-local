@@ -2716,7 +2716,7 @@ fn performImport(
                     var swap_why: swap.Why = .{};
                     _ = swap.swapDirectories(a, dst_sw, bk, true, true, .{}, "closure", &swap_why) catch |se| {
                         err("import: atomic directory swap failed for {s}: {s}", .{ dst_sw, swap_why.msg });
-                        fsx.deleteTree(a, fsx.cwd, bk) catch {};
+                        dropUnlandedBackup(a, bk, se);
                         return se;
                     };
                     try committed_sw.append(a, .{ .dst = dst_sw, .backup = bk });
@@ -3382,6 +3382,13 @@ test "moveDirectory moves a read-only directory to another parent and keeps its 
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, journal, false));
 }
 
+/// Remove the backup only when the swap did not land.
+/// A landed swap leaves both trees where the swap put them.
+fn dropUnlandedBackup(a: Allocator, bk: []const u8, se: swap.Error) void {
+    if (se == error.NeedsIntervention or swap.landedStop()) return;
+    fsx.deleteTree(a, fsx.cwd, bk) catch {};
+}
+
 test "closure import swap of sealed directories writes nothing inside them" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3413,9 +3420,68 @@ test "closure import swap of sealed directories writes nothing inside them" {
     try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, staged, false)).perm());
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{live}), false);
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{staged}), false);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{staged}), false));
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/.swap-generation", .{live}), false));
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/.swap-generation", .{staged}), false));
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}.swap-intent", .{staged}), false));
+
+    const live2 = try std.fmt.allocPrint(a, "{s}/live2", .{root});
+    const staged2 = try std.fmt.allocPrint(a, "{s}/staged2", .{root});
+    defer {
+        if (sys.z(&zb, live2)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        if (sys.z(&zb, staged2)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+    }
+    try atomic.makedirs(live2);
+    try atomic.makedirs(staged2);
+    {
+        const kept = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{staged2}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(kept);
+        const old = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live2}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(old);
+    }
+    _ = try sys.result(linux.fchmodat(fsx.cwd, (try sys.z(&zb, live2)).ptr, 0o555));
+    _ = try sys.result(linux.fchmodat(fsx.cwd, (try sys.z(&zb, staged2)).ptr, 0o555));
+    _ = try swap.swapDirectories(a, live2, staged2, false, true, .{}, "closure", &why);
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, live2, false)).perm());
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, staged2, false)).perm());
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{live2}), false);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{staged2}), false);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live2}), false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{staged2}), false));
+}
+
+test "closure import keeps the backup when a landed swap fails" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try testscratch.dir(a, "eb-local-swap-landed");
+    const live = try std.fmt.allocPrint(a, "{s}/live", .{root});
+    const bk = try std.fmt.allocPrint(a, "{s}/live.staged", .{root});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(live);
+    try atomic.makedirs(bk);
+    {
+        const kept = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(kept);
+        const old = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(old);
+    }
+    swap.armLandedFault(.exchange_fsync, 0);
+    defer swap.disarmLandedFault();
+    var why: swap.Why = .{};
+    const outcome = swap.swapDirectories(a, live, bk, true, true, .{}, "closure", &why);
+    try std.testing.expectError(error.NeedsIntervention, outcome);
+    try std.testing.expect(swap.landedStop());
+    dropUnlandedBackup(a, bk, error.NeedsIntervention);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{live}), false);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{bk}), false);
+
+    swap.disarmLandedFault();
+    const spare = try std.fmt.allocPrint(a, "{s}/spare", .{root});
+    try atomic.makedirs(spare);
+    dropUnlandedBackup(a, spare, error.Failed);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, spare, false));
 }
 
 test "computeClosureId is deterministic and sensitive to entry changes" {
