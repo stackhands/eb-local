@@ -27,6 +27,8 @@ eb-local closure promote MyApp/2.0-GCCcore-15.2.0 --project /projects/team/eessi
 Pass =--dry-run= to inspect the plan without writing anything, or =--force= to atomically swap an existing installation with =renameat2(RENAME_EXCHANGE)=.
 That swap leaves the contents and the mode of each directory unchanged.
 A mode of 0555 stays 0555.
+A failed flush after that swap keeps the previous directory.
+The previous directory stays beside the new one.
 
 * Publish, and later replace, a module in a shared project tree
 

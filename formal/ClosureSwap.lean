@@ -15,12 +15,40 @@ def dropUnlandedBackup (se : SwapError) (landedStop : Bool) (previousStillLive :
   let retained := se == SwapError.needsIntervention || landedStop
   if retained && !previousStillLive then false else true
 
+/-- What swapDirectories reports after one call. -/
+structure SwapOutcome where
+  err : SwapError
+  landedStop : Bool
+  previousStillLive : Bool
+  deriving DecidableEq, Repr
+
+/-- The exchange succeeds, and unlinkIntent then fails with NeedsIntervention.
+    landedStop stays false, and the live path is the incoming tree. -/
+def intentClearAfterExchange : SwapOutcome :=
+  { err := SwapError.needsIntervention, landedStop := false, previousStillLive := false }
+
+/-- The first fallback rename moves the previous install aside.
+    The live path is missing, so it is no longer the previous install. -/
+def partialFallback : SwapOutcome :=
+  { err := SwapError.needsIntervention, landedStop := false, previousStillLive := false }
+
+def removesBackup (o : SwapOutcome) : Bool :=
+  dropUnlandedBackup o.err o.landedStop o.previousStillLive
+
 theorem landed_stop_keeps_backup (se : SwapError) :
     dropUnlandedBackup se true false = false := by
   cases se <;> rfl
 
 theorem exchanged_needs_intervention_keeps_backup :
     dropUnlandedBackup SwapError.needsIntervention false false = false := by
+  rfl
+
+theorem intent_clear_after_exchange_keeps_backup :
+    removesBackup intentClearAfterExchange = false := by
+  rfl
+
+theorem partial_fallback_keeps_backup :
+    removesBackup partialFallback = false := by
   rfl
 
 theorem needs_intervention_before_rename_drops_backup :

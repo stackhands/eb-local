@@ -65,9 +65,13 @@ The `lean --version` run in `formal/` must report Lean 4.34.1.
 It also covers `dropUnlandedBackup` in that file.
 `PreviousInstallRemains` says the previous install stays on disk.
 A failed import still has that install.
-`LiveIsNewAfterExchange` says the exchange leaves the new tree live.
-The exchange places the new tree at the live path.
+`LiveIsNewAfterExchange` says the new tree is at the live path after the
+exchange.
 `UnlandedBackupRemoved` removes the backup before any rename.
+`IntentClearKeepsBackup` says the backup stays when clearing the intent
+fails after the exchange.
+That failure returns `NeedsIntervention` while `landedStop` is still
+false.
 `formal/ClosureSwap-broken.cfg` sets `KeepLandedBackup = FALSE`.
 That config deletes the backup after a landed swap.
 The model checker must report that `PreviousInstallRemains` fails.
@@ -76,8 +80,18 @@ The model checker must report that `LiveIsNewAfterExchange` fails.
 `formal/ClosureSwap-broken-prerename.cfg` sets `DropUnlanded = FALSE`.
 That config keeps the backup before any rename.
 The model checker must report that `UnlandedBackupRemoved` fails.
+`formal/ClosureSwap-broken-intent.cfg` sets `StopFlagRule = TRUE` and
+`OnlyIntentClear = TRUE`.
+That config removes the backup whenever `landedStop` is false.
+The only failure step is `IntentClearFailsAfterExchange`.
+The model checker must report that `PreviousInstallRemains` fails after
+the exchange.
 `formal/ClosureSwap.lean` states the rule for `dropUnlandedBackup`.
 The backup is removed when the previous install is still live.
 The backup stays when the live directory has changed.
+`intent_clear_after_exchange_keeps_backup` covers `unlinkIntent` failing
+after the exchange while `landedStop` is still false.
 Each `formal/broken-*.lean` file breaks one of those statements.
 Lean must reject each of those files.
+`zig build formal` runs the Lean 4 file, the broken Lean files, and each
+model-checker config.

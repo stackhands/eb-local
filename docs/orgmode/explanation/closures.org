@@ -13,13 +13,11 @@ Copying =software/= and =modules/= with plain =tar= or =rsync= breaks in five pr
 4. *Partial module visibility*: copying modulefiles before software trees (or failing mid-copy) exposes half-installed modules to running Slurm jobs. =closure import= stages on the same filesystem, verifies every relocated ELF binary before commit, moves software trees into place first, installs modulefiles second, and rolls back on failure.
 5. *Unvetted provenance and leaked secrets*: build logs can hold tokens or URL credentials, and shared packages may carry vendor licence restrictions. Closures omit logs by default, scrub configured secrets and common credential patterns before hashing when =--include-logs= is used, refuse restricted packages without a signed =--grant=, and support pure-Zig =SSHSIG= and =eb-stack= RFC 9162 Merkle inclusion verification.
 
-=closure import= with =--force= exchanges two software directories.
-=closure promote= with =--force= does the same.
-One directory is the installed tree.
-The other directory is the staged tree.
-The exchange leaves the contents of each directory unchanged.
-Each directory keeps its mode.
+=closure import= and =closure promote= with =--force= exchange an installed software directory with the staged one.
+The exchange leaves the contents and the mode of each directory unchanged.
 A mode of 0555 stays 0555.
+A failed flush after the exchange keeps the previous directory.
+The previous directory stays beside the new one.
 
 * Choosing between shared prefixes, =promote=, =import=, and =exec=
 

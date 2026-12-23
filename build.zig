@@ -182,17 +182,84 @@ pub fn build(b: *std.Build) void {
     addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer-broken-buffer.cfg", ".zig-cache/tlc-dirbuffer-buffer", 12, "Invariant OneBuffer is violated");
     addAgedTlc(b, formal, tla_jar, "formal/Aged.cfg", ".zig-cache/tlc-aged", 0, "");
     addAgedTlc(b, formal, tla_jar, "formal/Aged-broken.cfg", ".zig-cache/tlc-aged-broken", 12, "Invariant AgedRecordsChildren is violated");
-    const lean_run = b.addSystemCommand(&.{ "lean", "formal/ClosureSwap.lean" });
-    lean_run.setCwd(b.path("."));
+
+    const formal_dir = b.path("formal");
+    // formal/lean-toolchain is the pin.
+    // The Lean version manager reads it from the working directory.
+    const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });
+    lean_run.setCwd(formal_dir);
     lean_run.has_side_effects = true;
     lean_run.step.dependOn(&lean_pin.step);
     formal.dependOn(&lean_run.step);
-    const tla_run = b.addSystemCommand(&.{ "java", "-cp", tla_jar, "tlc2.TLC", "-config", "formal/ClosureSwap.cfg", "formal/ClosureSwap.tla" });
-    tla_run.setCwd(b.path("."));
-    tla_run.has_side_effects = true;
-    formal.dependOn(&tla_run.step);
+    // Each broken Lean file must fail.
+    // A passing run would mean a property was weakened.
+    const lean_broken_files = [_][]const u8{
+        "broken-exchanged.lean",
+        "broken-failed.lean",
+        "broken-landed.lean",
+        "broken-prerename.lean",
+        "broken-refused.lean",
+        "broken-intent.lean",
+    };
+    const lean_broken_marks = [_][]const u8{
+        "dropUnlandedBackup SwapError.needsIntervention false false = false",
+        "dropUnlandedBackup SwapError.failed false true = true",
+        "dropUnlandedBackup SwapError.failed true false = false",
+        "dropUnlandedBackup SwapError.needsIntervention false true = true",
+        "dropUnlandedBackup SwapError.refused false true = true",
+        "removesBackup intentClearAfterExchange = false",
+    };
+    for (lean_broken_files, lean_broken_marks) |file, mark| {
+        const lean_broken = b.addSystemCommand(&.{ "lean", file });
+        lean_broken.setCwd(formal_dir);
+        lean_broken.has_side_effects = true;
+        lean_broken.step.dependOn(&lean_pin.step);
+        lean_broken.expectExitCode(1);
+        lean_broken.expectStdOutMatch(mark);
+        formal.dependOn(&lean_broken.step);
+    }
+    const tla_good = b.addSystemCommand(&.{ "java", "-XX:+UseParallelGC", "-cp", tla_jar, "tlc2.TLC", "-workers", "1", "-nowarning", "-config", "ClosureSwap.cfg", "-metadir", "../.zig-cache/tlc-closure-good", "ClosureSwap.tla" });
+    tla_good.setCwd(formal_dir);
+    tla_good.has_side_effects = true;
+    tla_good.expectExitCode(0);
+    formal.dependOn(&tla_good.step);
+    const TlaBroken = struct { cfg: []const u8, meta: []const u8, mark: []const u8 };
+    const tla_broken = [_]TlaBroken{
+        .{ .cfg = "ClosureSwap-broken.cfg", .meta = "../.zig-cache/tlc-closure-broken", .mark = "Invariant PreviousInstallRemains is violated." },
+        .{ .cfg = "ClosureSwap-broken-live.cfg", .meta = "../.zig-cache/tlc-closure-broken-live", .mark = "Invariant LiveIsNewAfterExchange is violated." },
+        .{ .cfg = "ClosureSwap-broken-prerename.cfg", .meta = "../.zig-cache/tlc-closure-broken-prerename", .mark = "Invariant UnlandedBackupRemoved is violated." },
+        .{ .cfg = "ClosureSwap-broken-intent.cfg", .meta = "../.zig-cache/tlc-closure-broken-intent", .mark = "Invariant PreviousInstallRemains is violated." },
+    };
+    for (tla_broken) |broken| {
+        const tla_run = b.addSystemCommand(&.{ "java", "-XX:+UseParallelGC", "-cp", tla_jar, "tlc2.TLC", "-workers", "1", "-nowarning", "-config", broken.cfg, "-metadir", broken.meta, "ClosureSwap.tla" });
+        tla_run.setCwd(formal_dir);
+        tla_run.has_side_effects = true;
+        tla_run.expectExitCode(12);
+        tla_run.expectStdOutMatch(broken.mark);
+        formal.dependOn(&tla_run.step);
+    }
 
-    const unit = b.addTest(.{ .root_module = mod });
+    // The installed binary imports zig-common with its test seams off.
+    // Unit tests import it with those seams on.
+    // A landed flush fault can then stop a swap.
+    const unit_common = b.dependency("zig_common", .{
+        .target = target,
+        .optimize = optimize,
+        .@"test-ops" = true,
+    });
+    const unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "zig_common", .module = unit_common.module("zig_common") },
+            .{ .name = "build_options", .module = options.createModule() },
+        },
+    });
+    addMaskFiles(b, unit_mod);
+    unit_mod.addAnonymousImport("forward_hook_so", .{ .root_source_file = hook.getEmittedBin() });
+    const unit = b.addTest(.{ .root_module = unit_mod });
     const run_unit = b.addRunArtifact(unit);
     // Tests that compile with `zig cc` use this Zig, not whichever is on PATH.
     run_unit.setEnvironmentVariable("EB_LOCAL_TEST_ZIG", b.graph.zig_exe);

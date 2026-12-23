@@ -3498,6 +3498,8 @@ test "closure import keeps the backup when a landed swap fails" {
     dropUnlandedBackup(a, live, bk, error.NeedsIntervention, previous);
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{live}), false);
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{bk}), false);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), false));
 
     swap.disarmLandedFault();
     const spare = try std.fmt.allocPrint(a, "{s}/spare", .{root});
@@ -3562,6 +3564,104 @@ test "closure import keeps the backup when the live directory is no longer the p
     dropUnlandedBackup(a, live, bk, error.NeedsIntervention, elsewhere);
     _ = try fsx.statAt(fsx.cwd, bk, false);
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), false);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), false);
+}
+
+const IntentClearBlock = struct {
+    intent: []const u8,
+    parked: []const u8,
+    fired: bool = false,
+    blocked: bool = false,
+};
+
+/// After the exchange, replace the intent record with a directory.
+/// unlinkIntent then cannot clear that record.
+fn blockIntentClearAfterExchange(ctx: ?*anyopaque, step: []const u8) void {
+    const b: *IntentClearBlock = @ptrCast(@alignCast(ctx.?));
+    if (!std.mem.eql(u8, step, "closure.exchange.after")) return;
+    b.fired = true;
+    sys.renameat(fsx.cwd, b.intent, fsx.cwd, b.parked) catch return;
+    atomic.makedirs(b.intent) catch return;
+    b.blocked = true;
+}
+
+fn failClosureStagedToLive(_: ?*anyopaque, step: []const u8) bool {
+    return std.mem.endsWith(u8, step, ".fallback.staged-to-live");
+}
+
+test "closure import keeps the backup when clearing the intent fails after the exchange" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try testscratch.dir(a, "eb-local-swap-intent-clear");
+    const live = try std.fmt.allocPrint(a, "{s}/live", .{root});
+    const bk = try std.fmt.allocPrint(a, "{s}/live.staged", .{root});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(live);
+    try atomic.makedirs(bk);
+    {
+        const kept = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(kept);
+        const old = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(old);
+    }
+    const previous = priorInstall(live);
+    try std.testing.expect(previous != null);
+    var block: IntentClearBlock = .{
+        .intent = try std.fmt.allocPrint(a, "{s}.swap-intent", .{bk}),
+        .parked = try std.fmt.allocPrint(a, "{s}/parked-intent", .{root}),
+    };
+    swap.disarmLandedFault();
+    defer swap.disarmLandedFault();
+    var why: swap.Why = .{};
+    const faults: atomic.Faults = .{ .ctx = &block, .reach_fn = blockIntentClearAfterExchange };
+    const outcome = swap.swapDirectories(a, live, bk, true, true, faults, "closure", &why);
+    try std.testing.expect(block.fired);
+    try std.testing.expect(block.blocked);
+    try std.testing.expectError(error.NeedsIntervention, outcome);
+    try std.testing.expect(!swap.landedStop());
+    try std.testing.expect(std.mem.indexOf(u8, why.msg, "cannot clear swap intent") != null);
+    try std.testing.expect(!sameInstall(live, previous.?));
+    try std.testing.expect(sameInstall(bk, previous.?));
+    dropUnlandedBackup(a, live, bk, error.NeedsIntervention, previous);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{bk}), false);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{live}), false);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), false));
+}
+
+test "closure import keeps both trees when a fallback rename has landed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try testscratch.dir(a, "eb-local-swap-partial");
+    const live = try std.fmt.allocPrint(a, "{s}/live", .{root});
+    const bk = try std.fmt.allocPrint(a, "{s}/live.staged", .{root});
+    const hold = try std.fmt.allocPrint(a, "{s}{s}", .{ bk, swap.fallback_hold_suffix });
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(live);
+    try atomic.makedirs(bk);
+    {
+        const kept = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(kept);
+        const old = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(old);
+    }
+    const previous = priorInstall(live);
+    try std.testing.expect(previous != null);
+    swap.disarmLandedFault();
+    defer swap.disarmLandedFault();
+    var why: swap.Why = .{};
+    const faults: atomic.Faults = .{ .fail_fn = failClosureStagedToLive };
+    const outcome = swap.swapDirectories(a, live, bk, false, true, faults, "closure", &why);
+    try std.testing.expectError(error.NeedsIntervention, outcome);
+    try std.testing.expect(!swap.landedStop());
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, live, false));
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{hold}), false);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), false);
+    dropUnlandedBackup(a, live, bk, error.NeedsIntervention, previous);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, live, false));
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{hold}), false);
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), false);
 }
 
