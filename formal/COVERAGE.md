@@ -61,11 +61,23 @@ The same file claims that a scan clearing `listed` keeps the listed children.
 Lean rejects both claims.
 The `lean --version` run in `formal/` must report Lean 4.34.1.
 
-The Temporal Logic of Actions model in `formal/ClosureSwap.tla` covers `performImport` and `dropUnlandedBackup` in `src/closure.zig`.
-`PreviousInstallRemains` says the previous install stays on disk after a failed import.
-`LiveIsNewAfterExchange` says the live path names the new tree after the exchange.
+`formal/ClosureSwap.tla` covers `performImport` in `src/closure.zig`.
+It also covers `dropUnlandedBackup` in that file.
+`PreviousInstallRemains` says the previous install stays on disk.
+A failed import still has that install.
+`LiveIsNewAfterExchange` says the exchange leaves the new tree live.
+The exchange places the new tree at the live path.
+`UnlandedBackupRemoved` removes the backup before any rename.
 `formal/ClosureSwap-broken.cfg` sets `KeepLandedBackup = FALSE`.
-That config is the cleanup that deleted the backup after a landed swap.
-The Temporal Logic of Actions model checker on that config must report a violation of `PreviousInstallRemains`.
-
-The Lean 4 file `formal/ClosureSwap.lean` states that `dropUnlandedBackup` keeps the backup when the swap needs intervention or the swap has landed.
+That config deletes the backup after a landed swap.
+The model checker must report that `PreviousInstallRemains` fails.
+`formal/ClosureSwap-broken-live.cfg` sets `RecordExchange = FALSE`.
+The model checker must report that `LiveIsNewAfterExchange` fails.
+`formal/ClosureSwap-broken-prerename.cfg` sets `DropUnlanded = FALSE`.
+That config keeps the backup before any rename.
+The model checker must report that `UnlandedBackupRemoved` fails.
+`formal/ClosureSwap.lean` states the rule for `dropUnlandedBackup`.
+The backup is removed when the previous install is still live.
+The backup stays when the live directory has changed.
+Each `formal/broken-*.lean` file breaks one of those statements.
+Lean must reject each of those files.

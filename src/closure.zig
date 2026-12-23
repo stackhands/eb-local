@@ -2713,10 +2713,11 @@ fn performImport(
                     const bk = try std.fmt.allocPrint(a, "{s}.staged.{d}.{s}", .{ dst_sw, linux.getpid(), rand_hex });
                     try stageUnchanged(stage_fd, stage_dir);
                     try moveDirectory(a, src_sw, bk);
+                    const previous = priorInstall(dst_sw);
                     var swap_why: swap.Why = .{};
                     _ = swap.swapDirectories(a, dst_sw, bk, true, true, .{}, "closure", &swap_why) catch |se| {
                         err("import: atomic directory swap failed for {s}: {s}", .{ dst_sw, swap_why.msg });
-                        dropUnlandedBackup(a, bk, se);
+                        dropUnlandedBackup(a, dst_sw, bk, se, previous);
                         return se;
                     };
                     try committed_sw.append(a, .{ .dst = dst_sw, .backup = bk });
@@ -3382,10 +3383,30 @@ test "moveDirectory moves a read-only directory to another parent and keeps its 
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, journal, false));
 }
 
-/// Remove the backup only when the swap did not land.
-/// A landed swap leaves both trees where the swap put them.
-fn dropUnlandedBackup(a: Allocator, bk: []const u8, se: swap.Error) void {
-    if (se == error.NeedsIntervention or swap.landedStop()) return;
+const PriorInstall = struct { dev: u64, ino: u64 };
+
+fn priorInstall(path: []const u8) ?PriorInstall {
+    const st = fsx.statAt(fsx.cwd, path, false) catch return null;
+    if (!st.isDir()) return null;
+    return .{ .dev = st.dev, .ino = st.ino };
+}
+
+fn sameInstall(path: []const u8, id: PriorInstall) bool {
+    const now = priorInstall(path) orelse return false;
+    return now.dev == id.dev and now.ino == id.ino;
+}
+
+/// Remove the backup when it is not the previous install.
+/// A NeedsIntervention before any rename still removes the backup.
+/// The previous install is still the live directory.
+/// A landed swap leaves the backup.
+/// A NeedsIntervention leaves it when that directory has changed.
+fn dropUnlandedBackup(a: Allocator, live: []const u8, bk: []const u8, se: swap.Error, previous: ?PriorInstall) void {
+    const retained = se == error.NeedsIntervention or swap.landedStop();
+    if (retained) {
+        const still = if (previous) |id| sameInstall(live, id) else false;
+        if (!still) return;
+    }
     fsx.deleteTree(a, fsx.cwd, bk) catch {};
 }
 
@@ -3467,21 +3488,81 @@ test "closure import keeps the backup when a landed swap fails" {
         const old = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
         sys.close(old);
     }
+    const previous = priorInstall(live);
     swap.armLandedFault(.exchange_fsync, 0);
     defer swap.disarmLandedFault();
     var why: swap.Why = .{};
     const outcome = swap.swapDirectories(a, live, bk, true, true, .{}, "closure", &why);
     try std.testing.expectError(error.NeedsIntervention, outcome);
     try std.testing.expect(swap.landedStop());
-    dropUnlandedBackup(a, bk, error.NeedsIntervention);
+    dropUnlandedBackup(a, live, bk, error.NeedsIntervention, previous);
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{live}), false);
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{bk}), false);
 
     swap.disarmLandedFault();
     const spare = try std.fmt.allocPrint(a, "{s}/spare", .{root});
     try atomic.makedirs(spare);
-    dropUnlandedBackup(a, spare, error.Failed);
+    dropUnlandedBackup(a, spare, spare, error.Failed, priorInstall(spare));
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, spare, false));
+}
+
+test "closure import removes the backup when NeedsIntervention comes before a rename" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try testscratch.dir(a, "eb-local-swap-prerename");
+    const live = try std.fmt.allocPrint(a, "{s}/live", .{root});
+    const bk = try std.fmt.allocPrint(a, "{s}/live.staged", .{root});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(live);
+    try atomic.makedirs(bk);
+    {
+        const kept = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(kept);
+        const old = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(old);
+    }
+    const previous = priorInstall(live);
+    try std.testing.expect(previous != null);
+    try atomic.makedirs(try std.fmt.allocPrint(a, "{s}.swap-intent", .{bk}));
+    swap.disarmLandedFault();
+    var why: swap.Why = .{};
+    const outcome = swap.swapDirectories(a, live, bk, true, true, .{}, "closure", &why);
+    try std.testing.expectError(error.NeedsIntervention, outcome);
+    try std.testing.expect(!swap.landedStop());
+    try std.testing.expect(std.mem.indexOf(u8, why.msg, "not a regular file") != null);
+    try std.testing.expect(sameInstall(live, previous.?));
+    dropUnlandedBackup(a, live, bk, error.NeedsIntervention, previous);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, bk, false));
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), false);
+}
+
+test "closure import keeps the backup when the live directory is no longer the previous install" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try testscratch.dir(a, "eb-local-swap-exchanged");
+    const live = try std.fmt.allocPrint(a, "{s}/live", .{root});
+    const bk = try std.fmt.allocPrint(a, "{s}/live.staged", .{root});
+    const other = try std.fmt.allocPrint(a, "{s}/other", .{root});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(live);
+    try atomic.makedirs(bk);
+    try atomic.makedirs(other);
+    {
+        const old = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(old);
+        const kept = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(kept);
+    }
+    swap.disarmLandedFault();
+    const elsewhere = priorInstall(other);
+    try std.testing.expect(elsewhere != null);
+    try std.testing.expect(!swap.landedStop());
+    dropUnlandedBackup(a, live, bk, error.NeedsIntervention, elsewhere);
+    _ = try fsx.statAt(fsx.cwd, bk, false);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), false);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), false);
 }
 
 test "computeClosureId is deterministic and sensitive to entry changes" {
