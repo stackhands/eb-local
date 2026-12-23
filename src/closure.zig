@@ -3396,17 +3396,14 @@ fn sameInstall(path: []const u8, id: PriorInstall) bool {
     return now.dev == id.dev and now.ino == id.ino;
 }
 
-/// Remove the backup when it is not the previous install.
-/// A NeedsIntervention before any rename still removes the backup.
-/// The previous install is still the live directory.
-/// A landed swap leaves the backup.
-/// A NeedsIntervention leaves it when that directory has changed.
+/// Remove the backup only when the live device and inode still match the pair recorded before swapDirectories.
+/// Every swap error follows that rule.
+/// The backup stays whenever the live directory is no longer the previous install.
+/// A missing previous install keeps the backup.
 fn dropUnlandedBackup(a: Allocator, live: []const u8, bk: []const u8, se: swap.Error, previous: ?PriorInstall) void {
-    const retained = se == error.NeedsIntervention or swap.landedStop();
-    if (retained) {
-        const still = if (previous) |id| sameInstall(live, id) else false;
-        if (!still) return;
-    }
+    _ = se;
+    const id = previous orelse return;
+    if (!sameInstall(live, id)) return;
     fsx.deleteTree(a, fsx.cwd, bk) catch {};
 }
 
@@ -3663,6 +3660,57 @@ test "closure import keeps both trees when a fallback rename has landed" {
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, live, false));
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{hold}), false);
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), false);
+}
+
+/// Exchange two directories without holding their parent descriptors.
+/// syncParent then sees an unsealed exchange.
+fn unsealedExchange(first: [:0]const u8, second: [:0]const u8) linux.E {
+    return linux.errno(linux.renameat2(linux.AT.FDCWD, first.ptr, linux.AT.FDCWD, second.ptr, .{ .EXCHANGE = true }));
+}
+
+fn failClosureExchangeAfter(_: ?*anyopaque, step: []const u8) bool {
+    return std.mem.eql(u8, step, "closure.exchange.after");
+}
+
+test "closure import keeps the backup when Failed follows the exchange" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try testscratch.dir(a, "eb-local-swap-failed-after");
+    const live = try std.fmt.allocPrint(a, "{s}/live", .{root});
+    const bk = try std.fmt.allocPrint(a, "{s}/live.staged", .{root});
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(live);
+    try atomic.makedirs(bk);
+    {
+        const kept = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(kept);
+        const old = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(old);
+    }
+    const previous = priorInstall(live);
+    try std.testing.expect(previous != null);
+    swap.disarmLandedFault();
+    const saved = swap.ops.exchange;
+    swap.ops.exchange = unsealedExchange;
+    defer swap.ops.exchange = saved;
+    defer swap.disarmLandedFault();
+    var why: swap.Why = .{};
+    const faults: atomic.Faults = .{ .fail_fn = failClosureExchangeAfter };
+    const outcome = swap.swapDirectories(a, live, bk, true, true, faults, "closure", &why);
+    try std.testing.expectError(error.Failed, outcome);
+    try std.testing.expect(!swap.landedStop());
+    try std.testing.expect(!sameInstall(live, previous.?));
+    try std.testing.expect(sameInstall(bk, previous.?));
+    dropUnlandedBackup(a, live, bk, error.Failed, previous);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{bk}), false);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{live}), false);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), false));
+    dropUnlandedBackup(a, live, bk, error.Refused, previous);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{bk}), false);
+    dropUnlandedBackup(a, live, bk, error.Failed, null);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{bk}), false);
 }
 
 test "computeClosureId is deterministic and sensitive to entry changes" {

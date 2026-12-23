@@ -30,6 +30,7 @@ A mode of 0555 stays 0555.
 A failed flush after that swap keeps the previous directory.
 The previous directory stays beside the new one.
 A stop before any rename removes the staged backup.
+After any swap error, the previous directory stays when the live directory is no longer that previous install.
 
 * Publish, and later replace, a module in a shared project tree
 

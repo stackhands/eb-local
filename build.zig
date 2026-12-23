@@ -184,8 +184,6 @@ pub fn build(b: *std.Build) void {
     addAgedTlc(b, formal, tla_jar, "formal/Aged-broken.cfg", ".zig-cache/tlc-aged-broken", 12, "Invariant AgedRecordsChildren is violated");
 
     const formal_dir = b.path("formal");
-    // formal/lean-toolchain is the pin.
-    // The Lean version manager reads it from the working directory.
     const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });
     lean_run.setCwd(formal_dir);
     lean_run.has_side_effects = true;
@@ -200,6 +198,7 @@ pub fn build(b: *std.Build) void {
         "broken-prerename.lean",
         "broken-refused.lean",
         "broken-intent.lean",
+        "broken-failed-after.lean",
     };
     const lean_broken_marks = [_][]const u8{
         "dropUnlandedBackup SwapError.needsIntervention false false = false",
@@ -208,6 +207,7 @@ pub fn build(b: *std.Build) void {
         "dropUnlandedBackup SwapError.needsIntervention false true = true",
         "dropUnlandedBackup SwapError.refused false true = true",
         "removesBackup intentClearAfterExchange = false",
+        "removesBackup failedAfterExchange = false",
     };
     for (lean_broken_files, lean_broken_marks) |file, mark| {
         const lean_broken = b.addSystemCommand(&.{ "lean", file });
@@ -218,7 +218,7 @@ pub fn build(b: *std.Build) void {
         lean_broken.expectStdOutMatch(mark);
         formal.dependOn(&lean_broken.step);
     }
-    const tla_good = b.addSystemCommand(&.{ "java", "-XX:+UseParallelGC", "-cp", tla_jar, "tlc2.TLC", "-workers", "1", "-nowarning", "-config", "ClosureSwap.cfg", "-metadir", "../.zig-cache/tlc-closure-good", "ClosureSwap.tla" });
+    const tla_good = b.addSystemCommand(&.{ "java", "-XX:+UseParallelGC", "-cp", tla_jar, "tlc2.TLC", "-workers", "1", "-nowarning", "-noGenerateSpecTE", "-config", "ClosureSwap.cfg", "-metadir", "../.zig-cache/tlc-closure-good", "ClosureSwap.tla" });
     tla_good.setCwd(formal_dir);
     tla_good.has_side_effects = true;
     tla_good.expectExitCode(0);
@@ -229,9 +229,10 @@ pub fn build(b: *std.Build) void {
         .{ .cfg = "ClosureSwap-broken-live.cfg", .meta = "../.zig-cache/tlc-closure-broken-live", .mark = "Invariant LiveIsNewAfterExchange is violated." },
         .{ .cfg = "ClosureSwap-broken-prerename.cfg", .meta = "../.zig-cache/tlc-closure-broken-prerename", .mark = "Invariant UnlandedBackupRemoved is violated." },
         .{ .cfg = "ClosureSwap-broken-intent.cfg", .meta = "../.zig-cache/tlc-closure-broken-intent", .mark = "Invariant PreviousInstallRemains is violated." },
+        .{ .cfg = "ClosureSwap-broken-failed-after.cfg", .meta = "../.zig-cache/tlc-closure-broken-failed-after", .mark = "Invariant PreviousInstallRemains is violated." },
     };
     for (tla_broken) |broken| {
-        const tla_run = b.addSystemCommand(&.{ "java", "-XX:+UseParallelGC", "-cp", tla_jar, "tlc2.TLC", "-workers", "1", "-nowarning", "-config", broken.cfg, "-metadir", broken.meta, "ClosureSwap.tla" });
+        const tla_run = b.addSystemCommand(&.{ "java", "-XX:+UseParallelGC", "-cp", tla_jar, "tlc2.TLC", "-workers", "1", "-nowarning", "-noGenerateSpecTE", "-config", broken.cfg, "-metadir", broken.meta, "ClosureSwap.tla" });
         tla_run.setCwd(formal_dir);
         tla_run.has_side_effects = true;
         tla_run.expectExitCode(12);
