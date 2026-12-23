@@ -1,5 +1,48 @@
 const std = @import("std");
 
+fn addDirBufferLean(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, broken: bool) void {
+    const run = b.addSystemCommand(&.{ "lean", file });
+    run.setCwd(b.path("formal"));
+    run.has_side_effects = true;
+    run.step.dependOn(pin);
+    if (broken) {
+        run.expectExitCode(1);
+        run.expectStdOutMatch("Tactic `decide` proved that the proposition");
+    }
+    step.dependOn(&run.step);
+}
+
+fn addDirBufferTlc(
+    b: *std.Build,
+    step: *std.Build.Step,
+    jar: []const u8,
+    config: []const u8,
+    metadir: []const u8,
+    exit_code: u8,
+    violation: []const u8,
+) void {
+    const run = b.addSystemCommand(&.{
+        "java",
+        "-cp",
+        jar,
+        "tlc2.TLC",
+        "-workers",
+        "1",
+        "-nowarning",
+        "-noGenerateSpecTE",
+        "-metadir",
+        metadir,
+        "-config",
+        config,
+        "formal/DirBuffer.tla",
+    });
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    if (exit_code != 0) run.expectExitCode(exit_code);
+    if (violation.len != 0) run.expectStdOutMatch(violation);
+    step.dependOn(&run.step);
+}
+
 /// The mask sources and data that cpumask.zig embeds, as imports of `mod`.
 fn addMaskFiles(b: *std.Build, mod: *std.Build.Module) void {
     const files = [_][2][]const u8{
@@ -84,6 +127,21 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "docs",
     });
     b.step("docs", "Generate the Zig autodoc site").dependOn(&docs.step);
+
+    const formal = b.step("formal", "Check the Lean 4 proofs and the Temporal Logic of Actions models in formal/");
+    // elan reads formal/lean-toolchain from the working directory.
+    // One lean --version installs the pin before any proof run starts.
+    const lean_pin = b.addSystemCommand(&.{ "lean", "--version" });
+    lean_pin.setCwd(b.path("formal"));
+    lean_pin.has_side_effects = true;
+    formal.dependOn(&lean_pin.step);
+    addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer-borrowed.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer-fresh.lean", true);
+    const tla_jar = b.option([]const u8, "tla2tools", "Path to tla2tools.jar") orelse "tla2tools.jar";
+    addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer.cfg", ".zig-cache/tlc-dirbuffer", 0, "");
+    addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer-broken.cfg", ".zig-cache/tlc-dirbuffer-broken", 12, "Invariant RecordedNameStays is violated");
+    addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer-broken-buffer.cfg", ".zig-cache/tlc-dirbuffer-buffer", 12, "Invariant OneBuffer is violated");
 
     const unit = b.addTest(.{ .root_module = mod });
     const run_unit = b.addRunArtifact(unit);

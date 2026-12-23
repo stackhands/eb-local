@@ -21,3 +21,6 @@ out/
 /docs/**/__pycache__/
 /.pixi/
 /.lycheecache
+
+/states/
+formal/*_TTrace_*
