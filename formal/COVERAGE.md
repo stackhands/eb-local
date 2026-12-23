@@ -18,7 +18,7 @@ Both invariants are satisfied on that config.
 The same step runs Lean in `formal/`, so `formal/lean-toolchain` selects Lean 4.34.1.
 One `lean --version` run finishes before any Lean file is checked.
 
-`formal/DirBuffer-broken.cfg` sets `CopyName = FALSE` and `ReuseBuffer = FALSE`.
+`formal/DirBuffer-broken.cfg` sets `CopyName = FALSE` and `ReuseBuffer = TRUE`.
 The model checker reports a violation of `RecordedNameStays`.
 The counterexample records the root name `a` as a slot of the buffer.
 The next batch refills that buffer, and the recorded slot no longer names `a`.
@@ -36,8 +36,27 @@ The `formal` build step requires each broken variant to fail on its intended pro
 
 `formal/Aged.lean` and `formal/Aged.tla` cover `Collect.aged` in `src/main.zig`.
 A child whose newest time is below the cutoff is recorded.
+`Collect.aged` starts from the three paths `file.txt`, `other.txt` and `sub/file.txt` that `Collect.files` recorded.
+`Init` sets `recorded` to those three paths and `listed` to the empty sequence.
+`Drain` stores owned copies of the children `file`, `other` and `sub` in `listed`.
+Only `sub` has `dir` set.
+`Scan` reuses `buf` for `sub` and leaves `listed` unchanged.
+`Record` appends `listed` onto `recorded`.
+`Return` leaves `recorded` as the three prior paths.
+`AgedRecordsChildren` says that a done phase has `recorded` equal to the prior paths followed by the children.
+`ListedStays` says the owned children stay listed after `buf` is reused.
+`formal/Aged.cfg` sets `ReturnAtOnce = FALSE`.
+Both invariants are satisfied on that config.
+`formal/Aged-broken.cfg` sets `ReturnAtOnce = TRUE`.
+The model checker reports a violation of `AgedRecordsChildren` with the three prior paths still recorded.
 `formal/Aged-broken.lean` claims that `aged` records none of those children.
 Lean rejects that claim.
-`formal/Aged-broken.cfg` sets `RecordChildren = FALSE`.
-The model checker reports a violation of `AgedRecordsChildren`.
+`formal/Aged-return.lean` claims that an immediate return still appends the children onto the three prior paths.
+Lean rejects that claim.
+`formal/Aged-borrowed.lean` claims that borrowed children survive the reuse of `buf`.
+The same file claims that a drain clearing `recorded` keeps the prior paths.
+Lean rejects both claims.
+`formal/Aged-replace.lean` claims that replacing `recorded` with the children keeps the prior paths.
+The same file claims that a scan clearing `listed` keeps the listed children.
+Lean rejects both claims.
 The `lean --version` run in `formal/` must report Lean 4.34.1.

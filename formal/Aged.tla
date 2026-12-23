@@ -1,41 +1,82 @@
 ---- MODULE Aged ----
 EXTENDS Integers, Sequences
 
-CONSTANT RecordChildren
+CONSTANT ReturnAtOnce
 
 VARIABLES
     phase,
-    recorded
+    buf,
+    recorded,
+    listed
 
-vars == <<phase, recorded>>
+vars == <<phase, buf, recorded, listed>>
 
-Children == <<"file", "other", "sub">>
+Names == {"file.txt", "other.txt", "sub/file.txt", "file", "other", "sub", "none"}
+
+Entry == [name : Names, dir : BOOLEAN, owned : BOOLEAN]
+
+Prior == <<
+    [name |-> "file.txt", dir |-> FALSE, owned |-> TRUE],
+    [name |-> "other.txt", dir |-> FALSE, owned |-> TRUE],
+    [name |-> "sub/file.txt", dir |-> FALSE, owned |-> TRUE]
+>>
+
+Children == <<
+    [name |-> "file", dir |-> FALSE, owned |-> TRUE],
+    [name |-> "other", dir |-> FALSE, owned |-> TRUE],
+    [name |-> "sub", dir |-> TRUE, owned |-> TRUE]
+>>
+
+Read(e) == IF e.owned THEN e.name ELSE buf
 
 Init ==
     /\ phase = "open"
-    /\ recorded = <<>>
+    /\ buf = "none"
+    /\ recorded = Prior
+    /\ listed = <<>>
 
 Drain ==
     /\ phase = "open"
+    /\ ReturnAtOnce = FALSE
     /\ phase' = "drained"
-    /\ UNCHANGED recorded
+    /\ listed' = Children
+    /\ UNCHANGED <<buf, recorded>>
+
+Scan ==
+    /\ phase = "drained"
+    /\ phase' = "scanned"
+    /\ buf' = "sub"
+    /\ UNCHANGED <<recorded, listed>>
 
 Record ==
-    /\ phase = "drained"
+    /\ phase = "scanned"
     /\ phase' = "done"
-    /\ recorded' = IF RecordChildren THEN Children ELSE <<>>
+    /\ recorded' = recorded \o listed
+    /\ UNCHANGED <<buf, listed>>
+
+Return ==
+    /\ phase = "open"
+    /\ ReturnAtOnce = TRUE
+    /\ phase' = "done"
+    /\ UNCHANGED <<buf, recorded, listed>>
 
 Done ==
     /\ phase = "done"
     /\ UNCHANGED vars
 
-Next == Drain \/ Record \/ Done
+Next == Drain \/ Scan \/ Record \/ Return \/ Done
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
-    /\ phase \in {"open", "drained", "done"}
-    /\ recorded \in Seq({"file", "other", "sub"})
+    /\ phase \in {"open", "drained", "scanned", "done"}
+    /\ buf \in Names
+    /\ recorded \in Seq(Entry)
+    /\ listed \in Seq(Entry)
 
-AgedRecordsChildren == phase = "done" => recorded = Children
+AgedRecordsChildren == phase = "done" => recorded = Prior \o Children
+
+ListedStays ==
+    /\ listed = <<>> \/ listed = Children
+    /\ \A i \in DOMAIN listed : Read(listed[i]) = Children[i].name
 ====

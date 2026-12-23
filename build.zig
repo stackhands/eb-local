@@ -173,6 +173,9 @@ pub fn build(b: *std.Build) void {
     addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer-fresh.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "Aged.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "Aged-broken.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Aged-return.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Aged-borrowed.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Aged-replace.lean", true);
     const tla_jar = b.option([]const u8, "tla2tools", "Path to tla2tools.jar") orelse "tla2tools.jar";
     addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer.cfg", ".zig-cache/tlc-dirbuffer", 0, "");
     addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer-broken.cfg", ".zig-cache/tlc-dirbuffer-broken", 12, "Invariant RecordedNameStays is violated");
