@@ -3396,12 +3396,10 @@ fn sameInstall(path: []const u8, id: PriorInstall) bool {
     return now.dev == id.dev and now.ino == id.ino;
 }
 
-/// Remove the backup only when the live device and inode still match the pair recorded before swapDirectories.
-/// Every swap error follows that rule.
-/// The backup stays whenever the live directory is no longer the previous install.
-/// A missing previous install keeps the backup.
 fn dropUnlandedBackup(a: Allocator, live: []const u8, bk: []const u8, se: swap.Error, previous: ?PriorInstall) void {
-    _ = se;
+    switch (se) {
+        error.Refused, error.NeedsIntervention, error.Failed => {},
+    }
     const id = previous orelse return;
     if (!sameInstall(live, id)) return;
     fsx.deleteTree(a, fsx.cwd, bk) catch {};
