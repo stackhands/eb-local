@@ -43,6 +43,37 @@ fn addDirBufferTlc(
     step.dependOn(&run.step);
 }
 
+fn addAgedTlc(
+    b: *std.Build,
+    step: *std.Build.Step,
+    jar: []const u8,
+    config: []const u8,
+    metadir: []const u8,
+    exit_code: u8,
+    violation: []const u8,
+) void {
+    const run = b.addSystemCommand(&.{
+        "java",
+        "-cp",
+        jar,
+        "tlc2.TLC",
+        "-workers",
+        "1",
+        "-nowarning",
+        "-noGenerateSpecTE",
+        "-metadir",
+        metadir,
+        "-config",
+        config,
+        "formal/Aged.tla",
+    });
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    if (exit_code != 0) run.expectExitCode(exit_code);
+    if (violation.len != 0) run.expectStdOutMatch(violation);
+    step.dependOn(&run.step);
+}
+
 /// The mask sources and data that cpumask.zig embeds, as imports of `mod`.
 fn addMaskFiles(b: *std.Build, mod: *std.Build.Module) void {
     const files = [_][2][]const u8{
@@ -134,14 +165,20 @@ pub fn build(b: *std.Build) void {
     const lean_pin = b.addSystemCommand(&.{ "lean", "--version" });
     lean_pin.setCwd(b.path("formal"));
     lean_pin.has_side_effects = true;
+    lean_pin.expectExitCode(0);
+    lean_pin.expectStdOutMatch("version 4.34.1,");
     formal.dependOn(&lean_pin.step);
     addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer-borrowed.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer-fresh.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Aged.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "Aged-broken.lean", true);
     const tla_jar = b.option([]const u8, "tla2tools", "Path to tla2tools.jar") orelse "tla2tools.jar";
     addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer.cfg", ".zig-cache/tlc-dirbuffer", 0, "");
     addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer-broken.cfg", ".zig-cache/tlc-dirbuffer-broken", 12, "Invariant RecordedNameStays is violated");
     addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer-broken-buffer.cfg", ".zig-cache/tlc-dirbuffer-buffer", 12, "Invariant OneBuffer is violated");
+    addAgedTlc(b, formal, tla_jar, "formal/Aged.cfg", ".zig-cache/tlc-aged", 0, "");
+    addAgedTlc(b, formal, tla_jar, "formal/Aged-broken.cfg", ".zig-cache/tlc-aged-broken", 12, "Invariant AgedRecordsChildren is violated");
 
     const unit = b.addTest(.{ .root_module = mod });
     const run_unit = b.addRunArtifact(unit);

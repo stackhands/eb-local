@@ -13539,7 +13539,12 @@ test "command directory walks borrow one buffer" {
     try std.testing.expectEqual(@as(usize, 3), col.out.items.len);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
     col.aged(clean, std.math.maxInt(i64));
-    try std.testing.expect(col.out.items.len >= 3);
+    try std.testing.expectEqual(@as(usize, 6), col.out.items.len);
+    var saw_aged_sub = false;
+    for (col.out.items[3..]) |t| {
+        if (t.dir and std.mem.endsWith(u8, t.path, "/sub")) saw_aged_sub = true;
+    }
+    try std.testing.expect(saw_aged_sub);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
     const sub = try std.fs.path.join(setup, &.{ clean, "sub" });
     const sub_st = try fsx.statAt(fsx.cwd, sub, false);
