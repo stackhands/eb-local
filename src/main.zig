@@ -77,6 +77,7 @@ const Allocator = std.mem.Allocator;
 const tool = "eb-local";
 /// The version `eb-local --version` prints, and the release it is.
 pub const version = "3.17.4";
+const dent_buf_len: usize = 64 * 1024;
 
 const usage_text =
     \\eb-local: install and build software on top of EESSI 2026.06, into a
@@ -3072,6 +3073,7 @@ fn loaderDirs(a: Allocator, root: []const u8) []const []const u8 {
     var includes: std.ArrayList([]const u8) = .empty;
     const conf = std.fs.path.join(a, &.{ root, "etc/ld.so.conf" }) catch oom();
     if (readSmall(a, conf)) |text| elfcheck.parseLdSoConf(a, text, &dirs, &includes) catch oom();
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     for (includes.items) |pat| {
         // Only the DIR/*.SUFFIX (or *.SUFFIX under etc/) form; anything else is skipped.
         const slash = std.mem.lastIndexOfScalar(u8, pat, '/');
@@ -3087,8 +3089,7 @@ fn loaderDirs(a: Allocator, root: []const u8) []const []const u8 {
         const fd = fsx.openDir(fsx.cwd, dir, true) catch continue;
         defer sys.close(fd);
         var names: std.ArrayList([]const u8) = .empty;
-        var it = fsx.DirIter.init(a, fd) catch oom();
-        defer it.deinit(a);
+        var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
         while (it.next() catch null) |e| if (std.mem.endsWith(u8, e.name, base[1..]))
             names.append(a, a.dupe(u8, e.name) catch oom()) catch oom();
         std.mem.sort([]const u8, names.items, {}, lessThanStr);
@@ -3464,6 +3465,11 @@ const check_walk_max = 64;
 /// Every regular file under `root`, not through a symbolic link. A file
 /// that is not ELF is skipped. `elfs` counts the files that were audited.
 fn walkElfs(c: Ctx, root: []const u8, quiet: bool, k: *Check, unreadable: *bool, elfs: *usize, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    walkElfsOn(c, root, quiet, k, unreadable, elfs, depth, &dent_buf);
+}
+
+fn walkElfsOn(c: Ctx, root: []const u8, quiet: bool, k: *Check, unreadable: *bool, elfs: *usize, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > check_walk_max) {
         warn("{s} is too deep to check", .{root});
         unreadable.* = true;
@@ -3476,16 +3482,17 @@ fn walkElfs(c: Ctx, root: []const u8, quiet: bool, k: *Check, unreadable: *bool,
     };
     defer sys.close(fd);
     var names: std.ArrayList([]const u8) = .empty;
-    var it = fsx.DirIter.init(c.a, fd) catch oom();
-    defer it.deinit(c.a);
-    while (true) {
-        const entry = it.next() catch |e| {
-            warn("cannot read {s} ({s})", .{ root, storage.describeError(e) });
-            unreadable.* = true;
-            break;
-        } orelse break;
-        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-        names.append(c.a, c.a.dupe(u8, entry.name) catch oom()) catch oom();
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (true) {
+            const entry = it.next() catch |e| {
+                warn("cannot read {s} ({s})", .{ root, storage.describeError(e) });
+                unreadable.* = true;
+                break;
+            } orelse break;
+            if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+            names.append(c.a, c.a.dupe(u8, entry.name) catch oom()) catch oom();
+        }
     }
     std.mem.sort([]const u8, names.items, {}, lessThanStr);
     for (names.items) |name| {
@@ -3498,7 +3505,7 @@ fn walkElfs(c: Ctx, root: []const u8, quiet: bool, k: *Check, unreadable: *bool,
         if (st.isLink()) continue;
         const path = std.fs.path.join(c.a, &.{ root, name }) catch oom();
         if (st.isDir()) {
-            walkElfs(c, path, quiet, k, unreadable, elfs, depth + 1);
+            walkElfsOn(c, path, quiet, k, unreadable, elfs, depth + 1, dent_buf);
         } else if (st.isReg()) {
             if (auditFile(c, k, path, quiet, true, unreadable, null, &.{})) elfs.* += 1;
         }
@@ -5256,23 +5263,31 @@ const Collect = struct {
     /// symbolic link.
     fn files(self: *Collect, path: []const u8) void {
         const st = top(path) orelse return;
-        self.walk(path, st.dev, 0);
+        var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+        self.walk(path, st.dev, 0, &dent_buf);
     }
 
-    fn walk(self: *Collect, path: []const u8, dev: u64, depth: usize) void {
+    fn walk(self: *Collect, path: []const u8, dev: u64, depth: usize, dent_buf: []align(8) u8) void {
         if (depth > 16) return;
         const fd = fsx.openDir(fsx.cwd, path, false) catch return;
         defer sys.close(fd);
-        var it = fsx.DirIter.init(self.c.a, fd) catch return;
-        defer it.deinit(self.c.a);
-        while (it.next() catch null) |e| {
-            const st = fsx.statAt(fd, e.name, false) catch continue;
-            if (st.dev != dev) continue;
-            const child = std.fs.path.join(self.c.a, &.{ path, e.name }) catch oom();
-            if (st.isDir()) {
-                self.walk(child, dev, depth + 1);
-            } else if (st.isReg()) {
-                self.out.append(self.c.a, .{ .path = child }) catch oom();
+        const Child = struct { path: []const u8, dir: bool, reg: bool };
+        var kids: std.ArrayList(Child) = .empty;
+        defer kids.deinit(self.c.a);
+        {
+            var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+            while (it.next() catch null) |e| {
+                const st = fsx.statAt(fd, e.name, false) catch continue;
+                if (st.dev != dev) continue;
+                const child = std.fs.path.join(self.c.a, &.{ path, e.name }) catch oom();
+                kids.append(self.c.a, .{ .path = child, .dir = st.isDir(), .reg = st.isReg() }) catch oom();
+            }
+        }
+        for (kids.items) |child| {
+            if (child.dir) {
+                self.walk(child.path, dev, depth + 1, dent_buf);
+            } else if (child.reg) {
+                self.out.append(self.c.a, .{ .path = child.path }) catch oom();
             }
         }
     }
@@ -5286,16 +5301,23 @@ const Collect = struct {
         const st = top(path) orelse return;
         const fd = fsx.openDir(fsx.cwd, path, false) catch return;
         defer sys.close(fd);
-        var it = fsx.DirIter.init(self.c.a, fd) catch return;
-        defer it.deinit(self.c.a);
-        while (it.next() catch null) |e| {
-            const est = fsx.statAt(fd, e.name, false) catch continue;
-            if (est.dev != st.dev or !(est.isDir() or est.isReg())) continue;
-            const child = std.fs.path.join(self.c.a, &.{ path, e.name }) catch oom();
-            var newest = est.mtime.sec;
-            if (est.isDir() and !newestBelow(self.c, child, st.dev, &newest, 0)) continue;
-            if (newest >= cutoff) continue;
-            self.out.append(self.c.a, .{ .path = child, .dir = est.isDir() }) catch oom();
+        var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+        const Item = struct { child: []const u8, dir: bool, newest: i64 };
+        var items: std.ArrayList(Item) = .empty;
+        defer items.deinit(self.c.a);
+        {
+            var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
+            while (it.next() catch null) |e| {
+                const est = fsx.statAt(fd, e.name, false) catch continue;
+                if (est.dev != st.dev or !(est.isDir() or est.isReg())) continue;
+                const child = std.fs.path.join(self.c.a, &.{ path, e.name }) catch oom();
+                items.append(self.c.a, .{ .child = child, .dir = est.isDir(), .newest = est.mtime.sec }) catch oom();
+            }
+        }
+        for (items.items) |*item| {
+            if (item.dir and !newestBelowOn(self.c, item.child, st.dev, &item.newest, 0, &dent_buf)) continue;
+            if (item.newest >= cutoff) continue;
+            self.out.append(self.c.a, .{ .path = item.child, .dir = item.dir }) catch oom();
         }
     }
 };
@@ -5303,33 +5325,57 @@ const Collect = struct {
 /// Raises `newest` to the latest modification below `path`; false when
 /// something there is on another file system or cannot be read.
 fn newestBelow(c: Ctx, path: []const u8, dev: u64, newest: *i64, depth: usize) bool {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    return newestBelowOn(c, path, dev, newest, depth, &dent_buf);
+}
+
+fn newestBelowOn(c: Ctx, path: []const u8, dev: u64, newest: *i64, depth: usize, dent_buf: []align(8) u8) bool {
     if (depth > 16) return false;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return false;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return false;
-    defer it.deinit(c.a);
-    while (it.next() catch return false) |e| {
-        const st = fsx.statAt(fd, e.name, false) catch return false;
-        if (st.dev != dev) return false;
-        newest.* = @max(newest.*, st.mtime.sec);
-        if (st.isDir() and !newestBelow(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), dev, newest, depth + 1)) return false;
+    const Child = struct { path: []const u8, dir: bool, mtime: i64 };
+    var kids: std.ArrayList(Child) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch return false) |e| {
+            const st = fsx.statAt(fd, e.name, false) catch return false;
+            if (st.dev != dev) return false;
+            const child = std.fs.path.join(c.a, &.{ path, e.name }) catch oom();
+            kids.append(c.a, .{ .path = child, .dir = st.isDir(), .mtime = st.mtime.sec }) catch oom();
+        }
+    }
+    for (kids.items) |child| {
+        newest.* = @max(newest.*, child.mtime);
+        if (child.dir and !newestBelowOn(c, child.path, dev, newest, depth + 1, dent_buf)) return false;
     }
     return true;
 }
 
 fn removeEmptyDirs(c: Ctx, path: []const u8, dev: u64, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    removeEmptyDirsOn(c, path, dev, depth, &dent_buf);
+}
+
+fn removeEmptyDirsOn(c: Ctx, path: []const u8, dev: u64, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 16) return;
     const here = fsx.statAt(fsx.cwd, path, false) catch return;
     if (here.dev != dev or !here.isDir()) return;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| {
-        const st = fsx.statAt(fd, e.name, false) catch continue;
-        if (st.dev != dev or !st.isDir()) continue;
-        removeEmptyDirs(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), dev, depth + 1);
-        sys.unlinkat(fd, e.name, linux.AT.REMOVEDIR) catch {};
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| {
+            const st = fsx.statAt(fd, e.name, false) catch continue;
+            if (st.dev != dev or !st.isDir()) continue;
+            names.append(c.a, c.a.dupe(u8, e.name) catch oom()) catch oom();
+        }
+    }
+    for (names.items) |name| {
+        removeEmptyDirsOn(c, std.fs.path.join(c.a, &.{ path, name }) catch oom(), dev, depth + 1, dent_buf);
+        sys.unlinkat(fd, name, linux.AT.REMOVEDIR) catch {};
     }
 }
 
@@ -5442,11 +5488,8 @@ fn writeWorkspaceRecord(a: Allocator, dir: sys.fd_t, name: []const u8, root: []c
 fn recordedWorkspaceRoots(c: Ctx, prefix: []const u8) []const WorkspaceRootRecord {
     const dir = workspaceRegistryDir(c, prefix, false) orelse return &.{};
     var out: std.ArrayList(WorkspaceRootRecord) = .empty;
-    var it = fsx.DirIter.init(c.a, dir) catch {
-        sys.close(dir);
-        return &.{};
-    };
-    defer it.deinit(c.a);
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(dir, &dent_buf);
     while (it.next() catch null) |entry| {
         // `recordWorkspaceRoot` names its temporary files with a leading dot.
         if (std.mem.startsWith(u8, entry.name, ".")) continue;
@@ -5474,8 +5517,8 @@ fn recordedWorkspaceRoots(c: Ctx, prefix: []const u8) []const WorkspaceRootRecor
 fn rootHasOwnWorkspace(c: Ctx, root: []const u8) bool {
     const fd = fsx.openDir(fsx.cwd, root, false) catch return false;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return false;
-    defer it.deinit(c.a);
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
     while (it.next() catch null) |entry| {
         const full = std.fs.path.join(c.a, &.{ root, entry.name }) catch oom();
         if (storage.ownWorkspace(root, full, callerUid(c))) return true;
@@ -5544,6 +5587,7 @@ fn cleanPlan(c: Ctx, o: CleanOpts, d: Durable, roots: []const WorkspaceRootRecor
     if (o.sources) collect.files(d.sources);
     var spaces: std.ArrayList([]const u8) = .empty;
     var gone: std.ArrayList(WorkspaceRootRecord) = .empty;
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     for (roots) |record| {
         const jr = record.path;
         const fd = fsx.openDir(fsx.cwd, jr, false) catch |e| switch (e) {
@@ -5554,8 +5598,7 @@ fn cleanPlan(c: Ctx, o: CleanOpts, d: Durable, roots: []const WorkspaceRootRecor
             else => die("cannot read {s} ({s})", .{ jr, storage.describeError(e) }),
         };
         defer sys.close(fd);
-        var it = fsx.DirIter.init(a, fd) catch die("cannot read {s}", .{jr});
-        defer it.deinit(a);
+        var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
         while (it.next() catch null) |e| {
             const full = std.fs.path.join(a, &.{ jr, e.name }) catch oom();
             if (storage.ownWorkspace(jr, full, callerUid(c))) {
@@ -6443,23 +6486,29 @@ fn reportCpuTarget(c: Ctx, text: []const u8, out: *std.ArrayList(u8), json_lines
 /// this build made, by the time their directories were created.
 fn installedSince(c: Ctx, prefix: []const u8, subdir: ?[]const u8, started: i64) []const []const u8 {
     const a = c.a;
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     var trees: std.ArrayList([]const u8) = .empty;
-    findTrees(c, std.fs.path.join(a, &.{ prefix, "versions" }) catch oom(), &trees, 0, false);
+    findTreesOn(c, std.fs.path.join(a, &.{ prefix, "versions" }) catch oom(), &trees, 0, false, &dent_buf);
     var out: std.ArrayList([]const u8) = .empty;
     for (trees.items) |tree| {
         if (subdir) |want| if (!std.mem.eql(u8, treeTarget(tree), want)) continue;
         const software = std.fs.path.join(a, &.{ tree, "software" }) catch oom();
         const sfd = fsx.openDir(fsx.cwd, software, false) catch continue;
         defer sys.close(sfd);
-        var names = fsx.DirIter.init(a, sfd) catch continue;
-        defer names.deinit(a);
-        while (names.next() catch null) |n| {
-            if (n.name.len == 0 or n.name[0] == '.' or !isDirAt(sfd, n.name)) continue;
-            const name_path = std.fs.path.join(a, &.{ software, a.dupe(u8, n.name) catch oom() }) catch oom();
+        var name_paths: std.ArrayList([]const u8) = .empty;
+        defer name_paths.deinit(a);
+        {
+            var names = fsx.DirIter.initBorrowed(sfd, &dent_buf);
+            while (names.next() catch null) |n| {
+                if (n.name.len == 0 or n.name[0] == '.' or !isDirAt(sfd, n.name)) continue;
+                const name_path = std.fs.path.join(a, &.{ software, a.dupe(u8, n.name) catch oom() }) catch oom();
+                name_paths.append(a, name_path) catch oom();
+            }
+        }
+        for (name_paths.items) |name_path| {
             const nfd = fsx.openDir(fsx.cwd, name_path, false) catch continue;
             defer sys.close(nfd);
-            var vers = fsx.DirIter.init(a, nfd) catch continue;
-            defer vers.deinit(a);
+            var vers = fsx.DirIter.initBorrowed(nfd, &dent_buf);
             while (vers.next() catch null) |v| {
                 if (v.name.len == 0 or v.name[0] == '.' or !isDirAt(nfd, v.name)) continue;
                 const vp = std.fs.path.join(a, &.{ name_path, a.dupe(u8, v.name) catch oom() }) catch oom();
@@ -7170,6 +7219,11 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
 /// followed. With `accel`, a tree's `accel/` overlay is another tree, the
 /// same way EESSI lays out a GPU target under the CPU directory.
 fn findTrees(c: Ctx, path: []const u8, out: *std.ArrayList([]const u8), depth: usize, accel: bool) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    findTreesOn(c, path, out, depth, accel, &dent_buf);
+}
+
+fn findTreesOn(c: Ctx, path: []const u8, out: *std.ArrayList([]const u8), depth: usize, accel: bool, dent_buf: []align(8) u8) void {
     if (depth > 12) return;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
@@ -7177,15 +7231,19 @@ fn findTrees(c: Ctx, path: []const u8, out: *std.ArrayList([]const u8), depth: u
         out.append(c.a, path) catch oom();
         // software/ and modules/ hold the installation. Only accel/ is another tree.
         if (accel and isDirAt(fd, "accel"))
-            findTrees(c, std.fs.path.join(c.a, &.{ path, "accel" }) catch oom(), out, depth + 1, true);
+            findTreesOn(c, std.fs.path.join(c.a, &.{ path, "accel" }) catch oom(), out, depth + 1, true, dent_buf);
         return;
     }
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| {
-        if (!isDirAt(fd, e.name)) continue;
-        findTrees(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), out, depth + 1, accel);
+    var kids: std.ArrayList([]const u8) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| {
+            if (!isDirAt(fd, e.name)) continue;
+            kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+        }
     }
+    for (kids.items) |child| findTreesOn(c, child, out, depth + 1, accel, dent_buf);
 }
 
 /// The target a tree is for: what follows software/linux/ in its path.
@@ -7207,15 +7265,20 @@ fn treeModules(c: Ctx, tree: []const u8, out: *std.ArrayList([]const u8)) void {
     const all = std.fs.path.join(c.a, &.{ tree, "modules", "all" }) catch oom();
     const fd = fsx.openDir(fsx.cwd, all, false) catch return;
     defer sys.close(fd);
-    var names = fsx.DirIter.init(c.a, fd) catch return;
-    defer names.deinit(c.a);
-    while (names.next() catch null) |n| {
-        if (n.name.len == 0 or n.name[0] == '.' or !isDirAt(fd, n.name)) continue;
-        const name = c.a.dupe(u8, n.name) catch oom();
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var mod_names: std.ArrayList([]const u8) = .empty;
+    defer mod_names.deinit(c.a);
+    {
+        var names = fsx.DirIter.initBorrowed(fd, &dent_buf);
+        while (names.next() catch null) |n| {
+            if (n.name.len == 0 or n.name[0] == '.' or !isDirAt(fd, n.name)) continue;
+            mod_names.append(c.a, c.a.dupe(u8, n.name) catch oom()) catch oom();
+        }
+    }
+    for (mod_names.items) |name| {
         const nfd = fsx.openDir(fd, name, false) catch continue;
         defer sys.close(nfd);
-        var files = fsx.DirIter.init(c.a, nfd) catch continue;
-        defer files.deinit(c.a);
+        var files = fsx.DirIter.initBorrowed(nfd, &dent_buf);
         while (files.next() catch null) |f| {
             if (f.name.len == 0 or f.name[0] == '.' or !std.mem.endsWith(u8, f.name, ".lua")) continue;
             const st = fsx.statAt(nfd, f.name, false) catch continue;
@@ -8784,15 +8847,16 @@ fn originPlan(a: Allocator, root: []const u8, base: []const u8, link: []const u8
     return originPlanOn(a, std.heap.page_allocator, root, base, link, why);
 }
 
-/// Same walk as `originPlan`. `pages` backs the directory buffers and the
-/// scratch arena. The caller keeps one copy of each planned path and its bytes.
+/// Same walk as `originPlan`. `pages` backs the scratch arena and each file
+/// read. The caller keeps one copy of each planned path and its bytes.
 fn originPlanOn(a: Allocator, pages: Allocator, root: []const u8, base: []const u8, link: []const u8, why: *[]const u8) ?[]const OriginFile {
     var out: std.ArrayList(OriginFile) = .empty;
-    // A path or directory buffer on the caller stays until that arena dies.
-    // The iterator is freed for real. Paths that are not kept die with scratch.
+    // A path on the caller stays until that arena dies.
+    // Paths that are not kept die with scratch.
     var scratch = std.heap.ArenaAllocator.init(pages);
     defer scratch.deinit();
     const sa = scratch.allocator();
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     var stack: std.ArrayList([]const u8) = .empty;
     stack.append(sa, root) catch oom();
     while (stack.pop()) |dir| {
@@ -8805,8 +8869,7 @@ fn originPlanOn(a: Allocator, pages: Allocator, root: []const u8, base: []const 
             why.* = str(a, "cannot read {s} ({s})", .{ dir, sys.describe(e) });
             return null;
         };
-        var it = fsx.DirIter.init(pages, dfd) catch oom();
-        defer it.deinit(pages);
+        var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
         while (it.next() catch null) |e| {
             const abs = std.fs.path.join(sa, &.{ dir, e.name }) catch oom();
             const st = fsx.statAt(dfd, e.name, false) catch continue;
@@ -10892,6 +10955,11 @@ fn literalPath(c: Ctx, path: []const u8) bool {
 /// modules/all/NAME/VERSION.lua and the links to it from the other
 /// modules/ directories. Installed software is never searched.
 fn findInstalls(c: Ctx, path: []const u8, name: []const u8, ver: []const u8, target: ?[]const u8, found: *Found, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    findInstallsOn(c, path, name, ver, target, found, depth, &dent_buf);
+}
+
+fn findInstallsOn(c: Ctx, path: []const u8, name: []const u8, ver: []const u8, target: ?[]const u8, found: *Found, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 12) return;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
@@ -10905,28 +10973,31 @@ fn findInstalls(c: Ctx, path: []const u8, name: []const u8, ver: []const u8, tar
         if (fsx.statAt(fsx.cwd, file, false)) |st| {
             if (st.isReg() and literalPath(c, file)) found.modules.append(c.a, file) catch oom();
         } else |_| {}
-        findClassLinks(c, path, name, ver, file, found);
+        findClassLinks(c, path, name, ver, file, found, dent_buf);
         return;
     }
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| {
-        const st = fsx.statAt(fd, e.name, false) catch continue;
-        if (!st.isDir()) continue;
-        findInstalls(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), name, ver, target, found, depth + 1);
+    var kids: std.ArrayList([]const u8) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| {
+            const st = fsx.statAt(fd, e.name, false) catch continue;
+            if (!st.isDir()) continue;
+            kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+        }
     }
+    for (kids.items) |child| findInstallsOn(c, child, name, ver, target, found, depth + 1, dent_buf);
 }
 
 /// EasyBuild links modules/<class>/NAME/VERSION.lua to `file`, the module
 /// file in modules/all, by its absolute path. A link whose target names
 /// `file`, or that leads to it, goes with it, and so does one an earlier
 /// uninstall left dangling; a link to anything else stays.
-fn findClassLinks(c: Ctx, root: []const u8, name: []const u8, ver: []const u8, file: []const u8, found: *Found) void {
+fn findClassLinks(c: Ctx, root: []const u8, name: []const u8, ver: []const u8, file: []const u8, found: *Found, dent_buf: []align(8) u8) void {
     const modules = std.fs.path.join(c.a, &.{ root, "modules" }) catch oom();
     const fd = fsx.openDir(fsx.cwd, modules, false) catch return;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
+    var it = fsx.DirIter.initBorrowed(fd, dent_buf);
     while (it.next() catch null) |e| {
         if (std.mem.eql(u8, e.name, "all") or !isDirAt(fd, e.name)) continue;
         const parent = std.fs.path.join(c.a, &.{ modules, e.name, name }) catch oom();
@@ -10948,6 +11019,11 @@ fn findClassLinks(c: Ctx, root: []const u8, name: []const u8, ver: []const u8, f
 /// load one of `wanted` (NAME/VERSION), other than those in `skip`. A file
 /// reached through a symbolic link is not read.
 fn findDependents(c: Ctx, path: []const u8, wanted: []const []const u8, skip: []const []const u8, target: ?[]const u8, out: *std.ArrayList([]const u8), depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    findDependentsOn(c, path, wanted, skip, target, out, depth, &dent_buf);
+}
+
+fn findDependentsOn(c: Ctx, path: []const u8, wanted: []const []const u8, skip: []const []const u8, target: ?[]const u8, out: *std.ArrayList([]const u8), depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 12) return;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
@@ -10956,14 +11032,18 @@ fn findDependents(c: Ctx, path: []const u8, wanted: []const []const u8, skip: []
         const all = std.fs.path.join(c.a, &.{ path, "modules", "all" }) catch oom();
         const afd = fsx.openDir(fsx.cwd, all, false) catch return;
         defer sys.close(afd);
-        var names = fsx.DirIter.init(c.a, afd) catch return;
-        defer names.deinit(c.a);
-        while (names.next() catch null) |n| {
-            const name = c.a.dupe(u8, n.name) catch oom();
+        var mod_names: std.ArrayList([]const u8) = .empty;
+        defer mod_names.deinit(c.a);
+        {
+            var names = fsx.DirIter.initBorrowed(afd, dent_buf);
+            while (names.next() catch null) |n| {
+                mod_names.append(c.a, c.a.dupe(u8, n.name) catch oom()) catch oom();
+            }
+        }
+        for (mod_names.items) |name| {
             const nfd = fsx.openDir(afd, name, false) catch continue;
             defer sys.close(nfd);
-            var files = fsx.DirIter.init(c.a, nfd) catch continue;
-            defer files.deinit(c.a);
+            var files = fsx.DirIter.initBorrowed(nfd, dent_buf);
             while (files.next() catch null) |f| {
                 if (!std.mem.endsWith(u8, f.name, ".lua")) continue;
                 const file = std.fs.path.join(c.a, &.{ all, name, f.name }) catch oom();
@@ -10976,13 +11056,17 @@ fn findDependents(c: Ctx, path: []const u8, wanted: []const []const u8, skip: []
         }
         return;
     }
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| {
-        const st = fsx.statAt(fd, e.name, false) catch continue;
-        if (!st.isDir()) continue;
-        findDependents(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), wanted, skip, target, out, depth + 1);
+    var kids: std.ArrayList([]const u8) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| {
+            const st = fsx.statAt(fd, e.name, false) catch continue;
+            if (!st.isDir()) continue;
+            kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+        }
     }
+    for (kids.items) |child| findDependentsOn(c, child, wanted, skip, target, out, depth + 1, dent_buf);
 }
 
 fn listed(xs: []const []const u8, x: []const u8) bool {
@@ -11029,6 +11113,11 @@ test "loadsAny reads the dependency lines EasyBuild writes" {
 /// and to empty the trash; the files keep their read-only modes, in the
 /// trash too.
 fn makeWritable(c: Ctx, path: []const u8, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    makeWritableOn(c, path, depth, &dent_buf);
+}
+
+fn makeWritableOn(c: Ctx, path: []const u8, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 64) return;
     const st = fsx.statAt(fsx.cwd, path, false) catch return;
     if (!st.isDir() or st.uid != linux.getuid()) return;
@@ -11037,9 +11126,13 @@ fn makeWritable(c: Ctx, path: []const u8, depth: usize) void {
     _ = linux.fchmodat(linux.AT.FDCWD, zp.ptr, @intCast((st.mode & 0o7777) | 0o200));
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| makeWritable(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), depth + 1);
+    var kids: std.ArrayList([]const u8) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+    }
+    for (kids.items) |child| makeWritableOn(c, child, depth + 1, dent_buf);
 }
 
 /// Takes write permission from everyone, as EasyBuild does to an
@@ -11054,15 +11147,24 @@ fn notTrashed(s: config.Settings) void {
 }
 
 fn makeReadOnly(c: Ctx, path: []const u8, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    makeReadOnlyOn(c, path, depth, &dent_buf);
+}
+
+fn makeReadOnlyOn(c: Ctx, path: []const u8, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 64) return;
     const st = fsx.statAt(fsx.cwd, path, false) catch return;
     if (st.isLink() or st.uid != linux.getuid()) return;
     if (st.isDir()) {
         const fd = fsx.openDir(fsx.cwd, path, false) catch return;
         defer sys.close(fd);
-        var it = fsx.DirIter.init(c.a, fd) catch return;
-        defer it.deinit(c.a);
-        while (it.next() catch null) |e| makeReadOnly(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), depth + 1);
+        var kids: std.ArrayList([]const u8) = .empty;
+        defer kids.deinit(c.a);
+        {
+            var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+            while (it.next() catch null) |e| kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+        }
+        for (kids.items) |child| makeReadOnlyOn(c, child, depth + 1, dent_buf);
     }
     var zb: [sys.path_max:0]u8 = undefined;
     const zp = sys.z(&zb, path) catch return;
@@ -13354,7 +13456,7 @@ test "installedSince leaves an accelerator overlay unseen" {
     try std.testing.expectEqual(@as(usize, 0), accel_got.len);
 }
 
-test "command directory walks free their iterator buffers" {
+test "command directory walks borrow one buffer" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const setup = arena.allocator();
@@ -13372,17 +13474,27 @@ test "command directory walks free their iterator buffers" {
     const target = "x86_64/amd/zen4";
     const zen = try std.fmt.allocPrint(setup, "{s}/versions/2026.06/software/linux/{s}", .{ root, target });
     try writeFile(try std.fmt.allocPrint(setup, "{s}/software/Foo/1.0/keep", .{zen}), "k");
+    try writeFile(try std.fmt.allocPrint(setup, "{s}/software/Foo/2.0/keep", .{zen}), "k2");
+    try writeFile(try std.fmt.allocPrint(setup, "{s}/software/Baz/3.0/keep", .{zen}), "b");
+    try common.atomic.makedirs(try std.fmt.allocPrint(setup, "{s}/software/.hidden/1.0", .{zen}));
     try writeFile(try std.fmt.allocPrint(setup, "{s}/modules/all/Foo/1.0.lua", .{zen}), "-- foo\n");
+    try writeFile(try std.fmt.allocPrint(setup, "{s}/modules/all/Foo/2.0.lua", .{zen}), "-- foo2\n");
     try writeFile(try std.fmt.allocPrint(setup, "{s}/modules/all/Bar/1.0.lua", .{zen}), "depends_on(\"Foo/1.0\")\n");
     try common.atomic.makedirs(try std.fmt.allocPrint(setup, "{s}/modules/compiler", .{zen}));
+    const also = try std.fmt.allocPrint(setup, "{s}/versions/2026.06/also", .{root});
+    try common.atomic.makedirs(try std.fmt.allocPrint(setup, "{s}/software", .{also}));
+    try common.atomic.makedirs(try std.fmt.allocPrint(setup, "{s}/modules", .{also}));
     try writeFile(try std.fs.path.join(setup, &.{ root, "ld", "etc", "ld.so.conf" }), "include ld.so.conf.d/*.conf\n");
     try writeFile(try std.fs.path.join(setup, &.{ root, "ld", "etc", "ld.so.conf.d", "extra.conf" }), "/opt/custom-walk-lib\n");
     try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "elfs", "sub" }));
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "elfs", "other" }));
     try writeFile(try std.fs.path.join(setup, &.{ root, "clean", "file.txt" }), "c");
+    try writeFile(try std.fs.path.join(setup, &.{ root, "clean", "other.txt" }), "o");
     try writeFile(try std.fs.path.join(setup, &.{ root, "clean", "sub", "file.txt" }), "s");
     try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "empties", "sub" }));
     try writeFile(try std.fs.path.join(setup, &.{ root, "origin", "note.txt" }), "hello");
-    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "modes", "child" }));
+    try writeFile(try std.fs.path.join(setup, &.{ root, "origin", "nest", "more.txt" }), "m");
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "modes", "child", "leaf" }));
     const ws = try std.fs.path.join(setup, &.{ root, "workspace" });
     try common.atomic.makedirs(ws);
     const uid = linux.getuid();
@@ -13416,7 +13528,15 @@ test "command directory walks free their iterator buffers" {
     const clean = try std.fs.path.join(setup, &.{ root, "clean" });
     var col: Collect = .{ .c = c };
     col.files(clean);
-    try std.testing.expect(col.out.items.len >= 2);
+    var saw_file = false;
+    var saw_sub = false;
+    var saw_other = false;
+    for (col.out.items) |t| {
+        if (std.mem.endsWith(u8, t.path, "/sub/file.txt")) saw_sub = true else if (std.mem.endsWith(u8, t.path, "/file.txt")) saw_file = true;
+        if (std.mem.endsWith(u8, t.path, "/other.txt")) saw_other = true;
+    }
+    try std.testing.expect(saw_file and saw_sub and saw_other);
+    try std.testing.expectEqual(@as(usize, 3), col.out.items.len);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
     col.aged(clean, std.math.maxInt(i64));
     try std.testing.expect(col.out.items.len >= 3);
@@ -13442,16 +13562,61 @@ test "command directory walks free their iterator buffers" {
     const versions = try std.fs.path.join(setup, &.{ root, "versions" });
     var trees: std.ArrayList([]const u8) = .empty;
     findTrees(c, versions, &trees, 0, false);
-    try std.testing.expectEqual(@as(usize, 1), trees.items.len);
+    var saw_zen = false;
+    var saw_also = false;
+    for (trees.items) |tree| {
+        if (std.mem.endsWith(u8, tree, "/software/linux/x86_64/amd/zen4")) saw_zen = true;
+        if (std.mem.endsWith(u8, tree, "/versions/2026.06/also")) saw_also = true;
+    }
+    try std.testing.expect(saw_zen and saw_also);
+    try std.testing.expectEqual(@as(usize, 2), trees.items.len);
+    var saw_zen_tree = false;
+    var saw_also_tree = false;
+    const also_tree = try std.fmt.allocPrint(setup, "{s}/versions/2026.06/also", .{root});
+    for (trees.items) |tree| {
+        if (std.mem.eql(u8, tree, zen)) saw_zen_tree = true;
+        if (std.mem.eql(u8, tree, also_tree)) saw_also_tree = true;
+    }
+    try std.testing.expect(saw_zen_tree and saw_also_tree);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     const since = installedSince(c, root, target, 0);
-    try std.testing.expectEqual(@as(usize, 1), since.len);
+    var saw_foo = false;
+    var saw_foo2 = false;
+    var saw_baz = false;
+    var saw_hidden = false;
+    for (since) |dir| {
+        if (std.mem.endsWith(u8, dir, "/Foo/1.0")) saw_foo = true;
+        if (std.mem.endsWith(u8, dir, "/Foo/2.0")) saw_foo2 = true;
+        if (std.mem.endsWith(u8, dir, "/Baz/3.0")) saw_baz = true;
+        if (std.mem.indexOf(u8, dir, "/.hidden/") != null) saw_hidden = true;
+    }
+    try std.testing.expect(saw_foo and saw_foo2 and saw_baz);
+    try std.testing.expect(!saw_hidden);
+    try std.testing.expectEqual(@as(usize, 3), since.len);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     var mods: std.ArrayList([]const u8) = .empty;
     treeModules(c, zen, &mods);
-    try std.testing.expectEqual(@as(usize, 2), mods.items.len);
+    var saw_foo_mod = false;
+    var saw_foo2_mod = false;
+    var saw_bar_mod = false;
+    for (mods.items) |mod| {
+        if (std.mem.eql(u8, mod, "Foo/1.0")) saw_foo_mod = true;
+        if (std.mem.eql(u8, mod, "Foo/2.0")) saw_foo2_mod = true;
+        if (std.mem.eql(u8, mod, "Bar/1.0")) saw_bar_mod = true;
+    }
+    try std.testing.expect(saw_foo_mod and saw_foo2_mod and saw_bar_mod);
+    try std.testing.expectEqual(@as(usize, 3), mods.items.len);
+    var saw_mod_foo = false;
+    var saw_mod_foo2 = false;
+    var saw_mod_bar = false;
+    for (mods.items) |m| {
+        if (std.mem.eql(u8, m, "Foo/1.0")) saw_mod_foo = true;
+        if (std.mem.eql(u8, m, "Foo/2.0")) saw_mod_foo2 = true;
+        if (std.mem.eql(u8, m, "Bar/1.0")) saw_mod_bar = true;
+    }
+    try std.testing.expect(saw_mod_foo and saw_mod_foo2 and saw_mod_bar);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     var why: []const u8 = "";
@@ -13465,23 +13630,66 @@ test "command directory walks free their iterator buffers" {
     var found: Found = .{};
     findInstalls(c, versions, "Foo", "1.0", null, &found, 0);
     try std.testing.expectEqual(@as(usize, 1), found.installs.items.len);
-    try std.testing.expect(found.modules.items.len >= 1);
+    try std.testing.expect(std.mem.endsWith(u8, found.installs.items[0], "/software/Foo/1.0"));
+    try std.testing.expectEqual(@as(usize, 1), found.modules.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, found.modules.items[0], "/modules/all/Foo/1.0.lua"));
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     var deps: std.ArrayList([]const u8) = .empty;
     findDependents(c, versions, &.{"Foo/1.0"}, &.{}, null, &deps, 0);
     try std.testing.expectEqual(@as(usize, 1), deps.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, deps.items[0], "/modules/all/Bar/1.0.lua"));
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     const modes = try std.fs.path.join(setup, &.{ root, "modes" });
     makeWritable(c, modes, 0);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
     makeReadOnly(c, modes, 0);
+    const leaf = try std.fs.path.join(setup, &.{ modes, "child", "leaf" });
+    const leaf_st = try fsx.statAt(fsx.cwd, leaf, false);
+    try std.testing.expect(leaf_st.mode & 0o222 == 0);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
     makeWritable(c, modes, 0);
 
+    const empty_sub = try std.fs.path.join(setup, &.{ root, "empties", "sub" });
     removeEmptyDirs(c, try std.fs.path.join(setup, &.{ root, "empties" }), (try fsx.statAt(fsx.cwd, try std.fs.path.join(setup, &.{ root, "empties" }), false)).dev, 0);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, empty_sub, false));
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
+    try std.testing.expectEqual(@as(usize, 0), bufs.peak);
+}
+
+test "a previously recorded directory name stays the name that was listed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-name-stay-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+
+    var name_a: [80]u8 = undefined;
+    var name_b: [80]u8 = undefined;
+    @memset(&name_a, 'a');
+    @memset(&name_b, 'b');
+    var dent_buf: [160]u8 align(8) = undefined;
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, name_a[0..], "software" }));
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, name_a[0..], "modules" }));
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, name_b[0..], "software" }));
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, name_b[0..], "modules" }));
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    const a = bufs.allocator();
+    var map: std.process.Environ.Map = .init(setup);
+    const c: Ctx = .{ .a = a, .io = std.testing.io, .env = &map, .envp = envpOf(setup, &map), .cwd = root };
+    var trees: std.ArrayList([]const u8) = .empty;
+    findTreesOn(c, root, &trees, 0, false, &dent_buf);
+    var saw_a = false;
+    var saw_b = false;
+    for (trees.items) |tree| {
+        if (std.mem.endsWith(u8, tree, name_a[0..])) saw_a = true;
+        if (std.mem.endsWith(u8, tree, name_b[0..])) saw_b = true;
+    }
+    try std.testing.expect(saw_a and saw_b);
+    try std.testing.expectEqual(@as(usize, 2), trees.items.len);
+    try std.testing.expectEqual(@as(usize, 0), bufs.peak);
 }
 
 test "originPlan drops file bytes that do not name the base" {
