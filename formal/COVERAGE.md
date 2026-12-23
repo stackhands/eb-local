@@ -153,3 +153,42 @@ The passing run generates 14 states, finds 10 distinct states, and reaches depth
 TLC violates `ExitBetweenScansIsReaped` at state 4.
 That state has `member = "zombie"`, `phase = "done"`, and `reported = "empty"`.
 That TLC run exits 12.
+
+The module file is read in 64 KiB chunks.
+The digest matches a hash of the whole module file.
+A module file longer than 16 MiB is refused.
+`formal/ModuleHash.lean` checks that chunked read.
+`chunkLen` is `65536`, the same 64 KiB chunk.
+`moduleByteLimit` is `16777216`, the same 16 MiB cap.
+The checked model uses a chunk of 3 and a cap of 4.
+Files in that check are lists of 0 and 1, of length 0 through 5.
+The pattern is `[1, 1]` and the marker is `[2]`.
+`straddle_matches` says a pattern that crosses a chunk boundary stays replaced.
+`exact_model_limit` says a file of length 4 is hashed.
+`one_past_model_limit` says a file of length 5 is refused.
+`every_file_within_bound` checks all 63 of those lists.
+`formal/ModuleHash-broken.lean` drops the overlap between chunks.
+`decide` rejects `runDropped [0, 0, 1, 1] = some (spec [0, 0, 1, 1])` at `ModuleHash-broken.lean:70:2`.
+That Lean run exits 1.
+`formal/ModuleHash-limit.lean` accepts one byte past the cap.
+`decide` rejects `runLate [0, 0, 0, 0, 0] = none` at `ModuleHash-limit.lean:67:2`.
+That Lean run exits 1.
+`formal/ModuleHash.tla` models the same read.
+`ChunkLen = 3` stands for the 64 KiB chunk.
+`Limit = 4` stands for the 16 MiB cap.
+Files are sequences of `a` and `x` of length 0 through `Limit + 1`.
+That bound is 63 files.
+The prefix is `<<"a", "a">>` and the marker is `<<"P">>`.
+`KeepOverlap = TRUE` retains the prefix-length overlap.
+`ExactLimit = TRUE` refuses a file longer than `Limit`.
+The passing run generates 267 states, finds 204 distinct states, and reaches depth 4, with no error.
+`NormalizedMatches` says a finished file has the same bytes as a whole-file replacement.
+`LimitHolds` says a finished file is at most `Limit` bytes and a refused file is longer than `Limit`.
+`formal/ModuleHash-broken.cfg` sets `KeepOverlap = FALSE`.
+TLC violates `NormalizedMatches` at state 4.
+That state has `file = <<"a", "a", "a", "a">>`, `phase = "done"`, and `out = <<"P", "a", "a">>`.
+That TLC run exits 12.
+`formal/ModuleHash-broken-limit.cfg` sets `ExactLimit = FALSE`.
+TLC violates `LimitHolds` at state 4.
+That state has `file = <<"a", "a", "a", "a", "a">>`, `phase = "done"`, and `total = 5`.
+That TLC run exits 12.

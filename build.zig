@@ -222,6 +222,12 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/SettleGrace.tla", "formal/SettleGrace-broken.cfg", ".zig-cache/tlc-settle-broken", 12, "Invariant GraceSurvivesClassify is violated");
     addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap.cfg", ".zig-cache/tlc-reap", 0, "");
     addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap-broken.cfg", ".zig-cache/tlc-reap-broken", 12, "Invariant ExitBetweenScansIsReaped is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash-broken.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash-limit.lean", true);
+    addTlc(b, formal, tla_jar, "formal/ModuleHash.tla", "formal/ModuleHash.cfg", ".zig-cache/tlc-modulehash", 0, "");
+    addTlc(b, formal, tla_jar, "formal/ModuleHash.tla", "formal/ModuleHash-broken.cfg", ".zig-cache/tlc-modulehash-broken", 12, "Invariant NormalizedMatches is violated");
+    addTlc(b, formal, tla_jar, "formal/ModuleHash.tla", "formal/ModuleHash-broken-limit.cfg", ".zig-cache/tlc-modulehash-limit", 12, "Invariant LimitHolds is violated");
 
     const formal_dir = b.path("formal");
     const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });
