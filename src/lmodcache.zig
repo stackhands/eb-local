@@ -1952,8 +1952,6 @@ test "makeVerifyDir creates a private verification directory under cache_dir" {
     try std.testing.expectError(error.NotFound, makeVerifyDir(a, missing));
 }
 
-// A random u48 is twelve hex digits.
-// Zero high bits must not shorten the name.
 fn stampTempName(buf: []u8, base: []const u8, pid: linux.pid_t, token: u48) error{NoSpaceLeft}![]u8 {
     return std.fmt.bufPrint(buf, ".{s}.{d}.{x:0>12}.tmp", .{ base, pid, token });
 }

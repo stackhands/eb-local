@@ -1,12 +1,3 @@
-/-
-  Data invariant for dropUnlandedBackup in src/closure.zig.
-  true means the backup directory is removed.
-  For every swap error, the backup is removed only when the live device and inode still match the pair recorded before swapDirectories.
-  The backup stays whenever the live directory is no longer the previous install, for every error.
-  A missing previous install keeps the backup.
-  previousStillLive is true only when that recorded pair is present and the live directory still matches it.
--/
-
 inductive SwapError where
   | refused
   | failed
@@ -18,25 +9,18 @@ def dropUnlandedBackup (se : SwapError) (landedStop : Bool) (previousStillLive :
   let _ := landedStop
   previousStillLive
 
-/-- What swapDirectories reports after one call. -/
 structure SwapOutcome where
   err : SwapError
   landedStop : Bool
   previousStillLive : Bool
   deriving DecidableEq, Repr
 
-/-- The exchange succeeds, and unlinkIntent then fails with NeedsIntervention.
-    landedStop stays false, and the live path is the incoming tree. -/
 def intentClearAfterExchange : SwapOutcome :=
   { err := SwapError.needsIntervention, landedStop := false, previousStillLive := false }
 
-/-- The exchange succeeds, and swapDirectories then returns Failed.
-    landedStop stays false, and the live path is the incoming tree. -/
 def failedAfterExchange : SwapOutcome :=
   { err := SwapError.failed, landedStop := false, previousStillLive := false }
 
-/-- The first fallback rename moves the previous install aside.
-    The live path is missing, so it is no longer the previous install. -/
 def partialFallback : SwapOutcome :=
   { err := SwapError.needsIntervention, landedStop := false, previousStillLive := false }
 

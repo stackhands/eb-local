@@ -1,9 +1,3 @@
-/-
-  Broken dropUnlandedBackup for src/closure.zig.
-  This variant keeps the backup on every NeedsIntervention.
-  needs_intervention_before_rename_drops_backup must fail.
--/
-
 inductive SwapError where
   | refused
   | failed

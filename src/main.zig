@@ -1818,8 +1818,6 @@ fn dropUnpublished(fd: ?sys.fd_t, tmp: []const u8) void {
     sys.last_errno = kept;
 }
 
-// A random u48 is twelve hex digits.
-// Zero high bits must not shorten the name.
 fn cwdTempName(a: Allocator, name: []const u8, pid: linux.pid_t, token: u48) []u8 {
     return std.fmt.allocPrint(a, ".{s}.{d}.{x:0>12}.tmp", .{ name, pid, token }) catch oom();
 }

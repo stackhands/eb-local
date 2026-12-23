@@ -189,8 +189,6 @@ pub fn build(b: *std.Build) void {
     lean_run.has_side_effects = true;
     lean_run.step.dependOn(&lean_pin.step);
     formal.dependOn(&lean_run.step);
-    // Each broken Lean file must fail.
-    // A passing run would mean a property was weakened.
     const lean_broken_files = [_][]const u8{
         "broken-exchanged.lean",
         "broken-failed.lean",

@@ -822,8 +822,6 @@ pub const WorkspaceProbe = struct {
     removed: bool = false,
 };
 
-// A random u64 is sixteen hex digits.
-// Zero high bits must not shorten the name.
 fn doctorProbeName(a: Allocator, token: u64) Allocator.Error![]u8 {
     return std.fmt.allocPrint(a, ".eb-local-doctor-{x:0>16}.probe", .{token});
 }

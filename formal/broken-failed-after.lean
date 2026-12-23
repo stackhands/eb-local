@@ -1,10 +1,3 @@
-/-
-  Broken dropUnlandedBackup for src/closure.zig.
-  This variant removes the backup for Failed and Refused without comparing the live device and inode.
-  The exchange has happened, and swapDirectories then returns Failed.
-  failed_after_exchange_keeps_backup must fail.
--/
-
 inductive SwapError where
   | refused
   | failed
@@ -21,8 +14,6 @@ structure SwapOutcome where
   previousStillLive : Bool
   deriving DecidableEq, Repr
 
-/-- The exchange succeeds, and swapDirectories then returns Failed.
-    landedStop stays false, and the live path is the incoming tree. -/
 def failedAfterExchange : SwapOutcome :=
   { err := SwapError.failed, landedStop := false, previousStillLive := false }
 

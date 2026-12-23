@@ -3569,8 +3569,6 @@ const IntentClearBlock = struct {
     blocked: bool = false,
 };
 
-/// After the exchange, replace the intent record with a directory.
-/// unlinkIntent then cannot clear that record.
 fn blockIntentClearAfterExchange(ctx: ?*anyopaque, step: []const u8) void {
     const b: *IntentClearBlock = @ptrCast(@alignCast(ctx.?));
     if (!std.mem.eql(u8, step, "closure.exchange.after")) return;
@@ -3660,8 +3658,7 @@ test "closure import keeps both trees when a fallback rename has landed" {
     _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{bk}), false);
 }
 
-/// Exchange two directories without holding their parent descriptors.
-/// syncParent then sees an unsealed exchange.
+/// This helper keeps no parent descriptors, so a fault at closure.exchange.after returns Failed with landedStop clear and the backup stays.
 fn unsealedExchange(first: [:0]const u8, second: [:0]const u8) linux.E {
     return linux.errno(linux.renameat2(linux.AT.FDCWD, first.ptr, linux.AT.FDCWD, second.ptr, .{ .EXCHANGE = true }));
 }

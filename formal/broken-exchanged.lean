@@ -1,9 +1,3 @@
-/-
-  Broken dropUnlandedBackup for src/closure.zig.
-  This variant removes the backup whenever landedStop is false.
-  exchanged_needs_intervention_keeps_backup must fail.
--/
-
 inductive SwapError where
   | refused
   | failed

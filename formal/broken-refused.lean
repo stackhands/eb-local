@@ -1,9 +1,3 @@
-/-
-  Broken dropUnlandedBackup for src/closure.zig.
-  This variant keeps the backup when the swap is refused before a rename.
-  unlanded_refusal_drops_backup must fail.
--/
-
 inductive SwapError where
   | refused
   | failed
