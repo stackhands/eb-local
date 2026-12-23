@@ -60,3 +60,12 @@ Lean rejects both claims.
 The same file claims that a scan clearing `listed` keeps the listed children.
 Lean rejects both claims.
 The `lean --version` run in `formal/` must report Lean 4.34.1.
+
+The Temporal Logic of Actions model in `formal/ClosureSwap.tla` covers `performImport` and `dropUnlandedBackup` in `src/closure.zig`.
+`PreviousInstallRemains` says the previous install stays on disk after a failed import.
+`LiveIsNewAfterExchange` says the live path names the new tree after the exchange.
+`formal/ClosureSwap-broken.cfg` sets `KeepLandedBackup = FALSE`.
+That config is the cleanup that deleted the backup after a landed swap.
+The Temporal Logic of Actions model checker on that config must report a violation of `PreviousInstallRemains`.
+
+The Lean 4 file `formal/ClosureSwap.lean` states that `dropUnlandedBackup` keeps the backup when the swap needs intervention or the swap has landed.

@@ -182,6 +182,15 @@ pub fn build(b: *std.Build) void {
     addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer-broken-buffer.cfg", ".zig-cache/tlc-dirbuffer-buffer", 12, "Invariant OneBuffer is violated");
     addAgedTlc(b, formal, tla_jar, "formal/Aged.cfg", ".zig-cache/tlc-aged", 0, "");
     addAgedTlc(b, formal, tla_jar, "formal/Aged-broken.cfg", ".zig-cache/tlc-aged-broken", 12, "Invariant AgedRecordsChildren is violated");
+    const lean_run = b.addSystemCommand(&.{ "lean", "formal/ClosureSwap.lean" });
+    lean_run.setCwd(b.path("."));
+    lean_run.has_side_effects = true;
+    lean_run.step.dependOn(&lean_pin.step);
+    formal.dependOn(&lean_run.step);
+    const tla_run = b.addSystemCommand(&.{ "java", "-cp", tla_jar, "tlc2.TLC", "-config", "formal/ClosureSwap.cfg", "formal/ClosureSwap.tla" });
+    tla_run.setCwd(b.path("."));
+    tla_run.has_side_effects = true;
+    formal.dependOn(&tla_run.step);
 
     const unit = b.addTest(.{ .root_module = mod });
     const run_unit = b.addRunArtifact(unit);
