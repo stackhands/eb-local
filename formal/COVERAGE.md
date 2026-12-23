@@ -101,3 +101,13 @@ Lean must reject each of those files.
 `zig build formal` runs `lean --version` in `formal/` before the other Lean checks.
 Every later Lean check depends on that run, and each Lean command runs in `formal/`.
 `zig build formal` also runs each model-checker config.
+
+`zig build formal` runs the passing Lean files, the passing models, and the broken variants.
+Install `elan` so that `lean` is on `PATH`.
+`formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
+`elan` reads that pin from `formal/`.
+The first Lean run needs the network to fetch that pin.
+Install `java` for the Temporal Logic of Actions model checker.
+From the top of the repository, pass the model checker jar with `-Dtla2tools=/path/to/tla2tools.jar`.
+TLC is `tlc2.TLC` from the Temporal Logic of Actions tools, revision `8650790`, version `2026.12.24.010009`.
+Each TLC run uses `-workers 1 -nowarning -noGenerateSpecTE`.

@@ -4233,6 +4233,7 @@ const SettleProbe = struct {
     kill_ms: i64 = 0,
     /// Monotonic milliseconds. Null uses the real clock.
     clock: ?*std.atomic.Value(i64) = null,
+    open_cost_ms: i64 = 0,
     /// `wait4` reads observed through the probe.
     wait_calls: std.atomic.Value(u32) = .init(0),
     /// Most `wait4` reads inside one `reapPending` call.
@@ -4298,6 +4299,9 @@ fn probeUsesScript(probe: *SettleProbe) bool {
 
 fn probeRead(probe: *SettleProbe) WaitRead {
     const seen = probe.wait_calls.fetchAdd(1, .monotonic);
+    if (seen == 0) if (probe.clock) |clock| {
+        if (probe.open_cost_ms > 0) clock.store(clock.load(.acquire) + probe.open_cost_ms, .release);
+    };
     // A retry script that ignored the cap would spin. Stop so the test
     // fails instead of hanging.
     if (seen >= 1_000_000) return .{ .reap = .empty };
@@ -4348,10 +4352,17 @@ fn waitExceptLeader(pgid: linux.pid_t, raw: *i32) WaitRead {
     if (zpid == 0 or zpid == held_leader) {
         // waitid keeps returning the unreaped leader. Another zombie in the
         // group is reaped by pid; a live member stays until it exits.
-        if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, 0, null));
-        return if (proc.groupAlive(pgid)) .{ .reap = .live } else .{ .reap = .empty };
+        return reapBesideLeader(pgid, raw);
     }
     return readWait(linux.wait4(zpid, raw, 0, null));
+}
+
+/// `waitid` keeps returning that leader, so the other member is read from `/proc`.
+fn reapBesideLeader(pgid: linux.pid_t, raw: *i32) WaitRead {
+    if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, 0, null));
+    if (proc.groupAlive(pgid)) return .{ .reap = .live };
+    if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, 0, null));
+    return .{ .reap = .empty };
 }
 
 /// A zombie in `pgid` other than `leader`, or null when the scan finds none.
@@ -4619,23 +4630,27 @@ fn graceBudgetMs() i64 {
     return group_settle_grace_ms;
 }
 
-/// Wait on `SIGCHLD` via `signalfd` and `poll` up to `group_settle_grace_ms`
-/// for reparented descendants in `pgid` to exit, then `SIGKILL` and reap
-/// until none remain or `group_kill_reap_ms` passes. Only `ECHILD` ends the
-/// wait. Any other `wait4` error stays in that bounded retry. Each reap
-/// pass stops at `reap_pass_cap` or at its deadline and returns `.busy`
-/// rather than spinning. The grace loop pauses between those passes.
-/// Grace expiry is not an empty group: it goes on to `SIGKILL`. The kill
-/// deadline without `ECHILD` is `.timed_out`.
+fn graceDeadline(armed_ms: i64, budget_ms: i64) i64 {
+    return armed_ms + budget_ms;
+}
+
+/// Wait on `SIGCHLD` via `signalfd` and `poll` for `group_settle_grace_ms`
+/// after the wait is armed, so reparented descendants in `pgid` can exit,
+/// then `SIGKILL` and reap until none remain or `group_kill_reap_ms` passes.
+/// Classification before the wait is armed does not spend that grace.
+/// Only `ECHILD` ends the wait. Any other `wait4` error stays in that
+/// bounded retry. Each reap pass stops at `reap_pass_cap` or at its
+/// deadline and returns `.busy` rather than spinning. The grace loop
+/// pauses between those passes. Grace expiry is not an empty group: it
+/// goes on to `SIGKILL`. The kill deadline without `ECHILD` is `.timed_out`.
 fn settleGroup(pgid: linux.pid_t) GroupEnd {
     if (pgid <= 0) return .drained;
     var noted = false;
     const skip_grace = probeForceKill();
-    const grace_deadline = monotonicMs() + graceBudgetMs();
     // wait4 is authoritative for children of this process. The /proc scan
     // can miss a live member, and returning then orphans it when stop()
     // re-raises the signal. Only ECHILD means no child remains.
-    const opened = reapPending(pgid, grace_deadline);
+    const opened = reapPending(pgid, std.math.maxInt(i64));
     noteUnknown(&noted, pgid, opened);
     if (opened == .empty and !settleScan(pgid)) return .drained;
 
@@ -4649,6 +4664,7 @@ fn settleGroup(pgid: linux.pid_t) GroupEnd {
     const sfd: ?sys.fd_t = if (linux.errno(sfd_rc) == .SUCCESS) @intCast(sfd_rc) else null;
     defer if (sfd) |fd| sys.close(fd);
     noteSettleEntered();
+    const grace_deadline = graceDeadline(monotonicMs(), graceBudgetMs());
 
     while (true) {
         if (sfd) |fd| drainSignalFd(fd);
@@ -13426,6 +13442,41 @@ test "settleGroup bounds an EINTR storm and a reaped-pid storm" {
         try std.testing.expectEqual(@as(u32, 1), probe.timeouts.load(.acquire));
         try std.testing.expectEqual(@as(u32, 0), probe.reported.load(.acquire));
     }
+}
+
+test "graceDeadline keeps the full budget when the wait is armed" {
+    const budget = group_settle_grace_ms;
+    const armed: i64 = 400;
+    try std.testing.expectEqual(armed + budget, graceDeadline(armed, budget));
+    try std.testing.expect(armed < graceDeadline(armed, budget));
+    try std.testing.expect(armed + budget - 1 < graceDeadline(armed, budget));
+    try std.testing.expectEqual(false, armed + budget < graceDeadline(armed, budget));
+}
+
+test "classification time is outside the cooperative grace" {
+    if (comptime !build_options.test_ops) return;
+
+    var clock = std.atomic.Value(i64).init(0);
+    const script = [_]ProbeStep{.eintr};
+    var phase = std.atomic.Value(u8).init(0);
+    var probe = SettleProbe{
+        .phase = &phase,
+        .entered = -1,
+        .wake = -1,
+        .hold = false,
+        .grace_ms = 500,
+        .kill_ms = 20,
+        .script = &script,
+        .script_from_start = true,
+        .open_cost_ms = 400,
+        .clock = &clock,
+    };
+    settle_probe = &probe;
+    defer settle_probe = null;
+
+    const end = settleGroup(2147483646);
+    try std.testing.expectEqual(GroupEnd.timed_out, end);
+    try std.testing.expectEqual(@as(i64, 920), clock.load(.acquire));
 }
 
 test "shell quoting reads back as the same word" {

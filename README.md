@@ -131,6 +131,18 @@ The shim has no command behavior of its own.
 
 [Contributing](docs/orgmode/contributing.org) has the tests, the news fragment each change adds, the site acceptance scripts in `tests/site/`, and how to build these pages.
 
+`zig build formal` checks the Lean 4 proofs and the Temporal Logic of Actions models in `formal/`.
+Install `elan` so that `lean` is on `PATH`.
+`formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
+`elan` reads that pin from `formal/`.
+The first Lean run needs the network to fetch that pin.
+Install `java` for the Temporal Logic of Actions model checker.
+From the top of the repository, pass the model checker jar with `-Dtla2tools=/path/to/tla2tools.jar`:
+
+```bash
+zig build formal -Dtla2tools=/path/to/tla2tools.jar
+```
+
 ## License
 
 MIT, see [LICENSE](https://github.com/stackhands/eb-local/blob/main/LICENSE).
