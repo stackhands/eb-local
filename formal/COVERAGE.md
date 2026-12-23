@@ -148,7 +148,7 @@ Membership is `live`, `zombie`, or `absent`.
 The phases are the zombie scan, the live scan, the confirming scan, and done.
 `Confirm = TRUE` runs the confirming zombie scan.
 The passing run generates 14 states, finds 10 distinct states, and reaches depth 4, with no error.
-`ExitBetweenScansIsReaped` says an empty report does not leave a zombie unreaped.
+`ExitBetweenScansIsReaped` says an empty report has a member that is live or absent.
 `formal/SettleReap-broken.cfg` sets `Confirm = FALSE`.
 TLC violates `ExitBetweenScansIsReaped` at state 4.
 That state has `member = "zombie"`, `phase = "done"`, and `reported = "empty"`.
@@ -192,3 +192,20 @@ That TLC run exits 12.
 TLC violates `LimitHolds` at state 4.
 That state has `file = <<"a", "a", "a", "a", "a">>`, `phase = "done"`, and `total = 5`.
 That TLC run exits 12.
+
+`formal/ReparentReport.lean` and `formal/ReparentReport.tla` cover the signal wait in `LATE_WRITER`.
+`LATE_WRITER` is the script in `tests/test_child_pgroup_reap_cli.py`.
+The worker is the child that `LATE_WRITER` forks.
+The C handler writes the pipe that the worker polls when the signal is delivered.
+`WorkerReportsReparent` says a finished worker has written its reparent report.
+The bound is one worker and one signal.
+`formal/ReparentReport.cfg` sets `Wakeup = TRUE`.
+The passing run generates 7 states, finds 5 distinct states, and reaches depth 4, with no error.
+`early_delivery_reports` says a signal delivered before the wait produces the report.
+`delivery_during_poll_reports` says a signal delivered during the wait produces the report.
+`formal/ReparentReport-broken.cfg` sets `Wakeup = FALSE`.
+TLC violates `WorkerReportsReparent` at state 4.
+That state has `phase = "done"`, `reported = FALSE`, `delivered = TRUE`, and `pipe = FALSE`.
+That TLC run exits 12.
+`decide` rejects `(lost (enter (deliverEarly bare))).reported = true` at `ReparentReport-broken.lean:39:2`.
+That Lean run exits 1.

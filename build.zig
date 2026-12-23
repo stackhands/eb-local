@@ -228,6 +228,10 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/ModuleHash.tla", "formal/ModuleHash.cfg", ".zig-cache/tlc-modulehash", 0, "");
     addTlc(b, formal, tla_jar, "formal/ModuleHash.tla", "formal/ModuleHash-broken.cfg", ".zig-cache/tlc-modulehash-broken", 12, "Invariant NormalizedMatches is violated");
     addTlc(b, formal, tla_jar, "formal/ModuleHash.tla", "formal/ModuleHash-broken-limit.cfg", ".zig-cache/tlc-modulehash-limit", 12, "Invariant LimitHolds is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "ReparentReport.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "ReparentReport-broken.lean", true);
+    addTlc(b, formal, tla_jar, "formal/ReparentReport.tla", "formal/ReparentReport.cfg", ".zig-cache/tlc-reparent", 0, "");
+    addTlc(b, formal, tla_jar, "formal/ReparentReport.tla", "formal/ReparentReport-broken.cfg", ".zig-cache/tlc-reparent-broken", 12, "Invariant WorkerReportsReparent is violated");
 
     const formal_dir = b.path("formal");
     const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });
