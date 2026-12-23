@@ -111,3 +111,45 @@ Install `java` for the Temporal Logic of Actions model checker.
 From the top of the repository, pass the model checker jar with `-Dtla2tools=/path/to/tla2tools.jar`.
 TLC is `tlc2.TLC` from the Temporal Logic of Actions tools, revision `8650790`, version `2026.12.24.010009`.
 Each TLC run uses `-workers 1 -nowarning -noGenerateSpecTE`.
+
+`formal/SettleGrace.lean` checks `graceDeadline`.
+The budget in that file is `500`, the same `group_settle_grace_ms`.
+The classification sample is `400` ms, which finishes inside that budget.
+`maxMillis` is `9223372036854775807`, the largest signed 64-bit millisecond count.
+`armed` and `budget` are non-negative, and `armed` is at most `maxMillis - budget`, so the sum fits.
+`remaining_at_arm` says the full budget remains when the wait is armed.
+`remains_until_the_budget` says time remains until the deadline and is gone at the deadline.
+`deadline_fits` says the deadline stays inside that signed range.
+`formal/SettleGrace-broken.lean` samples the deadline before classification.
+`decide` rejects `earlyRemaining 400 0 graceBudget = graceBudget` at `SettleGrace-broken.lean:8:2`.
+That Lean run exits 1.
+
+`formal/SettleGrace.tla` models `settleGroup`.
+`Budget = 3` and `ClassifyCost = 2` stand for the 500 ms budget and a classification that finishes inside it.
+`SampleAtArm = TRUE` is the fixed behaviour.
+The passing run generates 9 states, finds 8 distinct states, and reaches depth 8, with no error.
+`GraceSurvivesClassify` says `SIGKILL` is not sent before classification plus the full budget.
+`formal/SettleGrace-broken.cfg` sets `SampleAtArm = FALSE`.
+TLC violates `GraceSurvivesClassify` at state 6.
+That state has `killed = TRUE`, `phase = "done"`, `clock = 3`, and `deadline = 3`.
+The required clock is at least `ClassifyCost + Budget`, which is 5.
+That TLC run exits 12.
+
+`formal/SettleReap.lean` checks `reapBesideLeader`.
+The three looks are booleans, so the decision has 8 inputs.
+A true result means the group is not reported empty.
+`exit_between_scans_is_collected` says a confirming zombie look collects an exit the first two looks missed.
+`formal/SettleReap-broken.lean` ignores the confirming look.
+`decide` rejects `reapBesideLeader false false true = true` at `SettleReap-broken.lean:6:2`.
+That Lean run exits 1.
+
+`formal/SettleReap.tla` models `reapBesideLeader`.
+Membership is `live`, `zombie`, or `absent`.
+The phases are the zombie scan, the live scan, the confirming scan, and done.
+`Confirm = TRUE` runs the confirming zombie scan.
+The passing run generates 14 states, finds 10 distinct states, and reaches depth 4, with no error.
+`ExitBetweenScansIsReaped` says an empty report does not leave a zombie unreaped.
+`formal/SettleReap-broken.cfg` sets `Confirm = FALSE`.
+TLC violates `ExitBetweenScansIsReaped` at state 4.
+That state has `member = "zombie"`, `phase = "done"`, and `reported = "empty"`.
+That TLC run exits 12.

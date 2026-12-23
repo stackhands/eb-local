@@ -43,6 +43,38 @@ fn addDirBufferTlc(
     step.dependOn(&run.step);
 }
 
+fn addTlc(
+    b: *std.Build,
+    step: *std.Build.Step,
+    jar: []const u8,
+    spec: []const u8,
+    config: []const u8,
+    metadir: []const u8,
+    exit_code: u8,
+    violation: []const u8,
+) void {
+    const run = b.addSystemCommand(&.{
+        "java",
+        "-cp",
+        jar,
+        "tlc2.TLC",
+        "-workers",
+        "1",
+        "-nowarning",
+        "-noGenerateSpecTE",
+        "-metadir",
+        metadir,
+        "-config",
+        config,
+        spec,
+    });
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    if (exit_code != 0) run.expectExitCode(exit_code);
+    if (violation.len != 0) run.expectStdOutMatch(violation);
+    step.dependOn(&run.step);
+}
+
 fn addAgedTlc(
     b: *std.Build,
     step: *std.Build.Step,
@@ -182,6 +214,14 @@ pub fn build(b: *std.Build) void {
     addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer-broken-buffer.cfg", ".zig-cache/tlc-dirbuffer-buffer", 12, "Invariant OneBuffer is violated");
     addAgedTlc(b, formal, tla_jar, "formal/Aged.cfg", ".zig-cache/tlc-aged", 0, "");
     addAgedTlc(b, formal, tla_jar, "formal/Aged-broken.cfg", ".zig-cache/tlc-aged-broken", 12, "Invariant AgedRecordsChildren is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace-broken.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "SettleReap.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "SettleReap-broken.lean", true);
+    addTlc(b, formal, tla_jar, "formal/SettleGrace.tla", "formal/SettleGrace.cfg", ".zig-cache/tlc-settle", 0, "");
+    addTlc(b, formal, tla_jar, "formal/SettleGrace.tla", "formal/SettleGrace-broken.cfg", ".zig-cache/tlc-settle-broken", 12, "Invariant GraceSurvivesClassify is violated");
+    addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap.cfg", ".zig-cache/tlc-reap", 0, "");
+    addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap-broken.cfg", ".zig-cache/tlc-reap-broken", 12, "Invariant ExitBetweenScansIsReaped is violated");
 
     const formal_dir = b.path("formal");
     const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });
