@@ -3382,6 +3382,42 @@ test "moveDirectory moves a read-only directory to another parent and keeps its 
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, journal, false));
 }
 
+test "closure import swap of sealed directories writes nothing inside them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try testscratch.dir(a, "eb-local-swap");
+    const live = try std.fmt.allocPrint(a, "{s}/live", .{root});
+    const staged = try std.fmt.allocPrint(a, "{s}/staged", .{root});
+    var zb: [sys.path_max:0]u8 = undefined;
+    defer {
+        if (sys.z(&zb, live)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        if (sys.z(&zb, staged)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(live);
+    try atomic.makedirs(staged);
+    {
+        const kept = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{staged}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(kept);
+        const old = try sys.openat(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{live}), .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+        sys.close(old);
+    }
+    _ = try sys.result(linux.fchmodat(fsx.cwd, (try sys.z(&zb, live)).ptr, 0o555));
+    _ = try sys.result(linux.fchmodat(fsx.cwd, (try sys.z(&zb, staged)).ptr, 0o555));
+
+    var why: swap.Why = .{};
+    _ = try swap.swapDirectories(a, live, staged, true, true, .{}, "closure", &why);
+
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, live, false)).perm());
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, staged, false)).perm());
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/kept", .{live}), false);
+    _ = try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/old", .{staged}), false);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/.swap-generation", .{live}), false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/.swap-generation", .{staged}), false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}.swap-intent", .{staged}), false));
+}
+
 test "computeClosureId is deterministic and sensitive to entry changes" {
     const z64 = "0000000000000000000000000000000000000000000000000000000000000000";
     const a = [_]ManifestEntry{
