@@ -822,6 +822,27 @@ pub const WorkspaceProbe = struct {
     removed: bool = false,
 };
 
+// A random u64 is sixteen hex digits.
+// Zero high bits must not shorten the name.
+fn doctorProbeName(a: Allocator, token: u64) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(a, ".eb-local-doctor-{x:0>16}.probe", .{token});
+}
+
+test "a doctor workspace probe name keeps sixteen hex digits" {
+    const a = std.testing.allocator;
+    const zero = try doctorProbeName(a, 0);
+    defer a.free(zero);
+    try std.testing.expectEqualStrings(".eb-local-doctor-0000000000000000.probe", zero);
+    const small = try doctorProbeName(a, 0xab);
+    defer a.free(small);
+    try std.testing.expectEqualStrings(".eb-local-doctor-00000000000000ab.probe", small);
+    const full = try doctorProbeName(a, 0xffffffffffffffff);
+    defer a.free(full);
+    try std.testing.expectEqualStrings(".eb-local-doctor-ffffffffffffffff.probe", full);
+    try std.testing.expectEqual(zero.len, small.len);
+    try std.testing.expectEqual(zero.len, full.len);
+}
+
 /// Exercise the file operations a build workspace needs. `execute_result` is
 /// a test seam; null executes the renamed probe.
 pub fn probeWorkspace(
@@ -835,7 +856,7 @@ pub fn probeWorkspace(
     defer sys.close(dir);
     var random: [8]u8 = undefined;
     if (linux.getrandom(&random, random.len, 0) != random.len) return error.Unexpected;
-    const first = try std.fmt.allocPrint(a, ".eb-local-doctor-{x}.probe", .{std.mem.readInt(u64, &random, .little)});
+    const first = try doctorProbeName(a, std.mem.readInt(u64, &random, .little));
     const renamed = try std.fmt.allocPrint(a, "{s}.run", .{first});
     var real_buf: [sys.path_max]u8 = undefined;
     const real_dir = if (std.fs.path.isAbsolute(path)) path else try fsx.realpath(fsx.cwd, path, &real_buf);

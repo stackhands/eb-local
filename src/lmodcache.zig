@@ -332,11 +332,7 @@ fn writeTimestamp(a: std.mem.Allocator, stamp_path: []const u8, cache_mtime: fsx
         return false;
     };
     var tmp_buf: [sys.path_max]u8 = undefined;
-    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.{d}.{x}.tmp", .{
-        base,
-        linux.getpid(),
-        std.mem.readInt(u48, &rnd, .little),
-    }) catch {
+    const tmp_name = stampTempName(&tmp_buf, base, linux.getpid(), std.mem.readInt(u48, &rnd, .little)) catch {
         fail("cannot write {s}: NameTooLong", .{stamp_path});
         return false;
     };
@@ -1252,7 +1248,7 @@ fn putBack(path: []const u8, data: []const u8) !void {
     var rnd: [6]u8 = undefined;
     _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, @as(u32, 0) });
     var tmp_buf: [sys.path_max]u8 = undefined;
-    const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.{x}.tmp", .{ std.fs.path.basename(path), std.mem.readInt(u48, &rnd, .little) });
+    const tmp_name = try restoreTempName(&tmp_buf, std.fs.path.basename(path), std.mem.readInt(u48, &rnd, .little));
     const fd = try sys.openat(parent_fd, tmp_name, .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
@@ -1954,4 +1950,42 @@ test "makeVerifyDir creates a private verification directory under cache_dir" {
     const missing = try std.fmt.allocPrint(a, "{s}/missing", .{base});
     defer a.free(missing);
     try std.testing.expectError(error.NotFound, makeVerifyDir(a, missing));
+}
+
+// A random u48 is twelve hex digits.
+// Zero high bits must not shorten the name.
+fn stampTempName(buf: []u8, base: []const u8, pid: linux.pid_t, token: u48) error{NoSpaceLeft}![]u8 {
+    return std.fmt.bufPrint(buf, ".{s}.{d}.{x:0>12}.tmp", .{ base, pid, token });
+}
+
+fn restoreTempName(buf: []u8, base: []const u8, token: u48) error{NoSpaceLeft}![]u8 {
+    return std.fmt.bufPrint(buf, ".{s}.{x:0>12}.tmp", .{ base, token });
+}
+
+test "an Lmod timestamp temporary name keeps twelve hex digits" {
+    var buf: [128]u8 = undefined;
+    const zero = try stampTempName(&buf, "timestamp", 42, 0);
+    try std.testing.expectEqualStrings(".timestamp.42.000000000000.tmp", zero);
+    const zero_len = zero.len;
+    const small = try stampTempName(&buf, "timestamp", 42, 0xab);
+    try std.testing.expectEqualStrings(".timestamp.42.0000000000ab.tmp", small);
+    const small_len = small.len;
+    const full = try stampTempName(&buf, "timestamp", 42, 0xffffffffffff);
+    try std.testing.expectEqualStrings(".timestamp.42.ffffffffffff.tmp", full);
+    try std.testing.expectEqual(zero_len, small_len);
+    try std.testing.expectEqual(zero_len, full.len);
+}
+
+test "a restored Lmod cache temporary name keeps twelve hex digits" {
+    var buf: [128]u8 = undefined;
+    const zero = try restoreTempName(&buf, "spiderT.lua", 0);
+    try std.testing.expectEqualStrings(".spiderT.lua.000000000000.tmp", zero);
+    const zero_len = zero.len;
+    const small = try restoreTempName(&buf, "spiderT.lua", 0xab);
+    try std.testing.expectEqualStrings(".spiderT.lua.0000000000ab.tmp", small);
+    const small_len = small.len;
+    const full = try restoreTempName(&buf, "spiderT.lua", 0xffffffffffff);
+    try std.testing.expectEqualStrings(".spiderT.lua.ffffffffffff.tmp", full);
+    try std.testing.expectEqual(zero_len, small_len);
+    try std.testing.expectEqual(zero_len, full.len);
 }

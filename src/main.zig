@@ -1818,6 +1818,46 @@ fn dropUnpublished(fd: ?sys.fd_t, tmp: []const u8) void {
     sys.last_errno = kept;
 }
 
+// A random u48 is twelve hex digits.
+// Zero high bits must not shorten the name.
+fn cwdTempName(a: Allocator, name: []const u8, pid: linux.pid_t, token: u48) []u8 {
+    return std.fmt.allocPrint(a, ".{s}.{d}.{x:0>12}.tmp", .{ name, pid, token }) catch oom();
+}
+
+fn recordTempName(a: Allocator, name: []const u8, token: u48) []u8 {
+    return std.fmt.allocPrint(a, ".{s}.{x:0>12}.tmp", .{ name, token }) catch oom();
+}
+
+test "a working-directory temporary name keeps twelve hex digits" {
+    const a = std.testing.allocator;
+    const zero = cwdTempName(a, "eb-local.lock", 42, 0);
+    defer a.free(zero);
+    try std.testing.expectEqualStrings(".eb-local.lock.42.000000000000.tmp", zero);
+    const small = cwdTempName(a, "eb-local.lock", 42, 0xab);
+    defer a.free(small);
+    try std.testing.expectEqualStrings(".eb-local.lock.42.0000000000ab.tmp", small);
+    const full = cwdTempName(a, "eb-local.lock", 42, 0xffffffffffff);
+    defer a.free(full);
+    try std.testing.expectEqualStrings(".eb-local.lock.42.ffffffffffff.tmp", full);
+    try std.testing.expectEqual(zero.len, small.len);
+    try std.testing.expectEqual(zero.len, full.len);
+}
+
+test "a workspace-root temporary name keeps twelve hex digits" {
+    const a = std.testing.allocator;
+    const zero = recordTempName(a, "workspace-roots-1000", 0);
+    defer a.free(zero);
+    try std.testing.expectEqualStrings(".workspace-roots-1000.000000000000.tmp", zero);
+    const small = recordTempName(a, "workspace-roots-1000", 0xab);
+    defer a.free(small);
+    try std.testing.expectEqualStrings(".workspace-roots-1000.0000000000ab.tmp", small);
+    const full = recordTempName(a, "workspace-roots-1000", 0xffffffffffff);
+    defer a.free(full);
+    try std.testing.expectEqualStrings(".workspace-roots-1000.ffffffffffff.tmp", full);
+    try std.testing.expectEqual(zero.len, small.len);
+    try std.testing.expectEqual(zero.len, full.len);
+}
+
 /// Create `name` in the working directory, or replace it.
 /// The bytes are written beside the final name and that name changes only
 /// after the write, sync and close have succeeded. A failure removes the
@@ -1834,7 +1874,7 @@ fn writeCwdFile(a: Allocator, name: []const u8, text: []const u8) void {
     var rnd: [6]u8 = undefined;
     _ = sys.call(linux.getrandom, .{ &rnd, rnd.len, @as(u32, 0) }) catch |e|
         die("cannot write {s} ({s})", .{ name, storage.describeError(e) });
-    const tmp = std.fmt.allocPrint(a, ".{s}.{d}.{x}.tmp", .{ name, linux.getpid(), std.mem.readInt(u48, &rnd, .little) }) catch oom();
+    const tmp = cwdTempName(a, name, linux.getpid(), std.mem.readInt(u48, &rnd, .little));
     const mode: linux.mode_t = if (existing) |st| @intCast(st.perm()) else 0o644;
     const fd = sys.openat(fsx.cwd, tmp, .{
         .ACCMODE = .WRONLY,
@@ -5459,7 +5499,7 @@ fn recordWorkspaceRoot(c: Ctx, prefix: []const u8, root: []const u8) ?[]const u8
 fn writeWorkspaceRecord(a: Allocator, dir: sys.fd_t, name: []const u8, root: []const u8) sys.Error!void {
     var rnd: [6]u8 = undefined;
     _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, @as(u32, 0) });
-    const tmp = std.fmt.allocPrint(a, ".{s}.{x}.tmp", .{ name, std.mem.readInt(u48, &rnd, .little) }) catch oom();
+    const tmp = recordTempName(a, name, std.mem.readInt(u48, &rnd, .little));
     if (comptime build_options.test_ops) if (test_record_open_errno) |e| {
         _ = try sys.result(@bitCast(-@as(isize, @backingInt(e))));
     };
