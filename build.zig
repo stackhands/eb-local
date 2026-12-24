@@ -323,6 +323,30 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-device.cfg", ".zig-cache/tlc-list-size-broken-device", 12, "Invariant MountSkipped is violated");
     addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-bind.cfg", ".zig-cache/tlc-list-size-broken-bind", 12, "Invariant BindMountSkipped is violated");
     addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-absent.cfg", ".zig-cache/tlc-list-size-broken-absent", 12, "Invariant AbsentExcluded is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodProbe.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodProbe-broken-skip.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodProbe-broken-unreadable.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodProbe-broken-order.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodProbe-broken-shell.lean", true);
+    addTlc(b, formal, tla_jar, "formal/LmodProbe.tla", "formal/LmodProbe.cfg", ".zig-cache/tlc-lmodprobe", 0, "");
+    addTlc(b, formal, tla_jar, "formal/LmodProbe.tla", "formal/LmodProbe-broken-shell.cfg", ".zig-cache/tlc-lmodprobe-shell", 12, "Invariant NoShell is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodProbe.tla", "formal/LmodProbe-broken-order.cfg", ".zig-cache/tlc-lmodprobe-order", 12, "Invariant NamesFirstDefining is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodProbe.tla", "formal/LmodProbe-broken-unreadable.cfg", ".zig-cache/tlc-lmodprobe-unreadable", 12, "Invariant NamesFirstDefining is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodProbe.tla", "formal/LmodProbe-broken-defines.cfg", ".zig-cache/tlc-lmodprobe-defines", 12, "Invariant NamesFirstDefining is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodProbe.tla", "formal/LmodProbe-broken-type.cfg", ".zig-cache/tlc-lmodprobe-type", 12, "Invariant TypeOK is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad-broken-shell.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad-broken-order.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad-broken-unset.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad-broken-error.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad-broken-nonzero.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad-broken-success.lean", true);
+    addTlc(b, formal, tla_jar, "formal/MirrorLoad.tla", "formal/MirrorLoad.cfg", ".zig-cache/tlc-mirrorload", 0, "");
+    addTlc(b, formal, tla_jar, "formal/MirrorLoad.tla", "formal/MirrorLoad-broken-shell.cfg", ".zig-cache/tlc-mirrorload-shell", 12, "Invariant NoShell is violated");
+    addTlc(b, formal, tla_jar, "formal/MirrorLoad.tla", "formal/MirrorLoad-broken-apply.cfg", ".zig-cache/tlc-mirrorload-apply", 12, "Invariant ChangesApplied is violated");
+    addTlc(b, formal, tla_jar, "formal/MirrorLoad.tla", "formal/MirrorLoad-broken-failure.cfg", ".zig-cache/tlc-mirrorload-failure", 12, "Invariant FailureReported is violated");
+    addTlc(b, formal, tla_jar, "formal/MirrorLoad.tla", "formal/MirrorLoad-broken-success.cfg", ".zig-cache/tlc-mirrorload-success", 12, "Invariant SuccessReported is violated");
+    addTlc(b, formal, tla_jar, "formal/MirrorLoad.tla", "formal/MirrorLoad-broken-type.cfg", ".zig-cache/tlc-mirrorload-type", 12, "Invariant TypeOK is violated");
 
     const formal_dir = b.path("formal");
     const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });
@@ -503,4 +527,12 @@ pub fn build(b: *std.Build) void {
     const bash_exe = b.addExecutable(.{ .name = "bash-recorder", .root_module = bash_mod });
     cli_options.addOptionPath("bash_recorder", bash_exe.getEmittedBin());
     cli_run.step.dependOn(&bash_exe.step);
+    const mirror_lmod_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/mirror_lmod.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const mirror_lmod_exe = b.addExecutable(.{ .name = "mirror-lmod", .root_module = mirror_lmod_mod });
+    cli_options.addOptionPath("mirror_lmod", mirror_lmod_exe.getEmittedBin());
+    cli_run.step.dependOn(&mirror_lmod_exe.step);
 }

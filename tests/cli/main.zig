@@ -20,4 +20,6 @@ test {
     _ = @import("launchers.zig");
     _ = @import("verify_fix.zig");
     _ = @import("verify_fix2.zig");
+    _ = @import("lmod_probe.zig");
+    _ = @import("mirror_load.zig");
 }

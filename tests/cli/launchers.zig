@@ -249,3 +249,63 @@ test "a refused EESSI version is an absent Lmod init for a build and for doctor"
         }
     }.body);
 }
+
+fn doctorLmodProbe(fx: *Fixture) !void {
+    const a = fx.a;
+    const repo = try fx.path(&.{"repo"});
+    const init = try fx.path(&.{ "repo", "versions", "2026.06", "init", "lmod", "bash" });
+    try std.Io.Dir.cwd().createDirPath(io, try fx.path(&.{ "repo", "versions", "2026.06", "init", "lmod" }));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = init, .data = extend_init });
+    const host_init = try fx.path(&.{ "no-lmod", "init", "bash" });
+    try std.Io.Dir.cwd().createDirPath(io, try fx.path(&.{ "no-lmod", "init" }));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = host_init, .data = "true\n" });
+    var pairs: std.ArrayList([2][]const u8) = .empty;
+    try pairs.appendSlice(a, try prepare(fx, null));
+    try pairs.append(a, .{ "EESSI_CVMFS_REPO", repo });
+    try pairs.append(a, .{ "EESSI_VERSION", "2026.06" });
+    try pairs.append(a, .{ "LMOD_PKG", try fx.path(&.{"no-lmod"}) });
+    try pairs.append(a, .{ "LMOD_CMD", "" });
+    try pairs.append(a, .{ "MODULESHOME", "" });
+    try pairs.append(a, .{ "MODULEPATH", "" });
+    try pairs.append(a, .{ "SLURM_JOB_ID", "" });
+    const run = try fx.runTool(&.{"doctor"}, pairs.items);
+    const want = try std.fmt.allocPrint(a, "info no module command in this shell; builds apply {s}\n", .{init});
+    try harness.expectIn(run, run.stdout, want);
+    const host_line = try std.fmt.allocPrint(a, "builds apply {s}", .{host_init});
+    try harness.expectNotIn(run, run.stdout, host_line);
+    try std.testing.expect(!exists(try fx.path(&.{"bash-ran"})));
+}
+
+test "doctor names the EESSI init that defines module and starts no bash" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    try harness.withoutHostPaths(&fx, &.{ "/etc/profile.d/lmod.sh", "/usr/share/lmod/lmod/init/bash" }, doctorLmodProbe);
+}
+
+fn doctorHostLmod(fx: *Fixture) !void {
+    const a = fx.a;
+    const host_init = try fx.path(&.{ "host-lmod", "init", "bash" });
+    try std.Io.Dir.cwd().createDirPath(io, try fx.path(&.{ "host-lmod", "init" }));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = host_init, .data = "true\n" });
+    try std.Io.Dir.cwd().createDirPath(io, try fx.path(&.{ "host-lmod", "libexec" }));
+    const lmod = try fx.path(&.{ "host-lmod", "libexec", "lmod" });
+    try std.Io.Dir.cwd().symLink(io, try harness.absolutePath(a, build_options.lmod_double), lmod, .{});
+    var pairs: std.ArrayList([2][]const u8) = .empty;
+    try pairs.appendSlice(a, try prepare(fx, null));
+    try pairs.append(a, .{ "LMOD_PKG", try fx.path(&.{"host-lmod"}) });
+    try pairs.append(a, .{ "LMOD_CMD", "" });
+    try pairs.append(a, .{ "MODULESHOME", "" });
+    try pairs.append(a, .{ "MODULEPATH", "" });
+    try pairs.append(a, .{ "SLURM_JOB_ID", "" });
+    const run = try fx.runTool(&.{"doctor"}, pairs.items);
+    const want = try std.fmt.allocPrint(a, "info no module command in this shell; builds apply {s}\n", .{host_init});
+    try harness.expectIn(run, run.stdout, want);
+    try harness.expectNotIn(run, run.stdout, "defined one");
+    try std.testing.expect(!exists(try fx.path(&.{"bash-ran"})));
+}
+
+test "doctor names the host Lmod init beside Lmod and starts no bash" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    try harness.withoutHostPaths(&fx, &.{ "/etc/profile.d/lmod.sh", "/usr/share/lmod/lmod/init/bash" }, doctorHostLmod);
+}
