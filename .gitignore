@@ -21,3 +21,6 @@ out/
 /docs/**/__pycache__/
 /.pixi/
 /.lycheecache
+
+# Static manual badges
+!docs/source/_static/badges/*-badge.svg
