@@ -410,7 +410,7 @@ pub fn choose(a: Allocator, mode: Mode, target: []const u8, profile: ?Profile, h
 
 // ---- preflight ------------------------------------------------------------
 
-/// What the build script saw inside the mask. A null field was not
+/// What the build saw inside the mask. A null field was not
 /// observable: the tool is missing.
 pub const Observed = struct {
     devfd: bool,

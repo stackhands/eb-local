@@ -26,14 +26,14 @@ def enter (w : Worker) : Worker :=
     w
 
 def lost (w : Worker) : Worker :=
-  if w.phase = Phase.wait && w.delivered && !w.pipe && !w.wakeup then
+  if w.phase = Phase.seen then
     { w with phase := Phase.done }
   else
     w
 
-def bare : Worker :=
-  { phase := Phase.start, delivered := false, pipe := false, reported := false, wakeup := false }
+def armed : Worker :=
+  { phase := Phase.start, delivered := false, pipe := false, reported := false, wakeup := true }
 
-theorem lost_wakeup_still_reports :
-    (lost (enter (deliverEarly bare))).reported = true := by
+theorem armed_wait_is_not_lost :
+    (lost (enter (deliverEarly armed))).phase = Phase.seen := by
   decide

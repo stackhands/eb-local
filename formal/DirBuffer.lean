@@ -1,3 +1,19 @@
+/-
+src/main.zig
+walkElfsOn
+Collect.walk
+newestBelowOn
+removeEmptyDirsOn
+findTreesOn
+findInstallsOn
+findDependentsOn
+makeWritableOn
+makeReadOnlyOn
+installedSince
+treeModules
+originPlanOn
+-/
+
 inductive Nm where
   | a
   | b

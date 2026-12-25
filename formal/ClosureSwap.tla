@@ -1,4 +1,5 @@
 ---- MODULE ClosureSwap ----
+\* Models performImport and dropUnlandedBackup in src/closure.zig.
 
 CONSTANTS KeepLandedBackup, RecordExchange, DropUnlanded, StopFlagRule, OnlyIntentClear, ErrorKindRule, OnlyFailedAfter
 

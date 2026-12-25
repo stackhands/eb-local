@@ -506,7 +506,7 @@ class LinkedInstallGuard(Build):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.calls(), [["recipe.eb"]])
 
-    def test_the_guard_is_in_the_explained_script(self):
+    def test_the_guard_is_in_the_explained_replay(self):
         run = self.build(["--explain", "recipe.eb"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('__plan-check --guard --installpath "$installpath" -- "$@"', run.stdout)

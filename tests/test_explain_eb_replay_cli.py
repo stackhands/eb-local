@@ -109,7 +109,7 @@ class ExplainEbReplayCli(StorageFixture):
         }
 
     def replay_shell(self):
-        # `--explain eb` prints the Bash launcher script (using Bash-only
+        # `--explain eb` prints a Bash shell replay of the Zig launcher (using Bash-only
         # associative arrays and indirect expansion); resolve bash on PATH
         # instead of hard-coding `/bin/bash`.
         shell = shutil.which("bash")
@@ -148,7 +148,7 @@ class ExplainEbReplayCli(StorageFixture):
             **overrides,
         )
         self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
-        self.assertTrue(marker.exists(), "replayed script did not invoke eb")
+        self.assertTrue(marker.exists(), "the shell replay did not invoke eb")
         replay_got = json.loads(marker.read_text(encoding="utf-8"))
 
         marker.unlink()

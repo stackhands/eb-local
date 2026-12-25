@@ -50,9 +50,11 @@ On a workstation, a laptop or a CI runner with the EESSI mount, it needs no site
 eb-local eb -- pigz-2.8-GCCcore-15.2.0.eb --robot   # configured prefix, no Slurm job
 ```
 
-`eb-local eb` sources the EESSI init, loads `EESSI-extend`, and runs `eb` without a Slurm job: inside `eessi_container.sh`, on a laptop with the CernVM File System (CVMFS) mount, or anywhere else the EESSI init can be sourced. It uses the configured prefix or project unless an install variable is already exported.
+`eb-local eb` runs the Zig launcher, which applies the EESSI init, loads `EESSI-extend`, and runs `eb` without a Slurm job: inside `eessi_container.sh`, on a laptop with the CernVM File System (CVMFS) mount, or anywhere else the EESSI init can be found.
+It uses the configured prefix or project unless an install variable is already exported.
 [Run EasyBuild through EESSI-extend without a site file](docs/orgmode/howto/eb-without-a-site-file.org) has the steps, and [Where EESSI-extend installs](docs/orgmode/explanation/install-variables.org) says where each install variable sends an install and what eb-local checks.
-`eb-local --explain RECIPE` prints the script a build runs, and `eb-local --explain eb -- ARGS` the one `eb-local eb` runs; [The eb-local command](docs/orgmode/reference/cli.org) says what each holds.
+A build and `eb-local eb` run the Zig launcher.
+`eb-local --explain RECIPE` and `eb-local --explain eb -- ARGS` print a shell replay of that launcher; [The eb-local command](docs/orgmode/reference/cli.org) says what each holds.
 
 ## Where things go
 

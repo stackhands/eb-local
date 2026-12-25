@@ -1,7 +1,9 @@
 ---- MODULE Aged ----
+\* Models Collect.aged in src/main.zig.
 EXTENDS Integers, Sequences
 
 CONSTANT ReturnAtOnce
+CONSTANT BorrowListed
 
 VARIABLES
     phase,
@@ -39,7 +41,7 @@ Drain ==
     /\ phase = "open"
     /\ ReturnAtOnce = FALSE
     /\ phase' = "drained"
-    /\ listed' = Children
+    /\ listed' = IF BorrowListed THEN [i \in DOMAIN Children |-> [Children[i] EXCEPT !.owned = FALSE]] ELSE Children
     /\ UNCHANGED <<buf, recorded>>
 
 Scan ==

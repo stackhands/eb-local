@@ -475,7 +475,7 @@ class PlanBeforeChange(unittest.TestCase):
                     )
                     out, err = run.stdout.decode(), run.stderr.decode()
                     # The banner, the redaction report, a blank line, "done" and the eval line;
-                    # the build script writes its own two lines to the descriptor it inherited.
+                    # the Zig launcher writes its own two lines to the descriptor it inherited.
                     ours = [x for x in out.splitlines() if not x.startswith(("eb-local: installing", "eb-local: target"))]
                     self.assertEqual(len(ours), min(budget, 5))
                     self.assertNotIn(secret, out + err)

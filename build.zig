@@ -214,6 +214,7 @@ pub fn build(b: *std.Build) void {
     addDirBufferTlc(b, formal, tla_jar, "formal/DirBuffer-broken-buffer.cfg", ".zig-cache/tlc-dirbuffer-buffer", 12, "Invariant OneBuffer is violated");
     addAgedTlc(b, formal, tla_jar, "formal/Aged.cfg", ".zig-cache/tlc-aged", 0, "");
     addAgedTlc(b, formal, tla_jar, "formal/Aged-broken.cfg", ".zig-cache/tlc-aged-broken", 12, "Invariant AgedRecordsChildren is violated");
+    addAgedTlc(b, formal, tla_jar, "formal/Aged-broken-listed.cfg", ".zig-cache/tlc-aged-broken-listed", 12, "Invariant ListedStays is violated");
     addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace-broken-until.lean", true);
@@ -253,6 +254,60 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/ReparentReport.tla", "formal/ReparentReport.cfg", ".zig-cache/tlc-reparent", 0, "");
     addTlc(b, formal, tla_jar, "formal/ReparentReport.tla", "formal/ReparentReport-broken.cfg", ".zig-cache/tlc-reparent-broken", 12, "Invariant WorkerReportsReparent is violated");
     addTlc(b, formal, tla_jar, "formal/ReparentReport.tla", "formal/ReparentReport-broken-report.cfg", ".zig-cache/tlc-reparent-report", 12, "Invariant WorkerReportsReparent is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "Launcher.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "Launcher-broken-restore.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Launcher-broken-build.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Launcher-broken-dotdot.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Launcher-broken-extend.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Launcher-broken-slash.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Launcher-broken-status.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Launcher-broken-plan.lean", true);
+    addTlc(b, formal, tla_jar, "formal/Launcher.tla", "formal/Launcher.cfg", ".zig-cache/tlc-launcher", 0, "");
+    addTlc(b, formal, tla_jar, "formal/Launcher.tla", "formal/Launcher-broken-restore.cfg", ".zig-cache/tlc-launcher-restore", 12, "Invariant KeptRestored is violated");
+    addTlc(b, formal, tla_jar, "formal/Launcher.tla", "formal/Launcher-broken-outside.cfg", ".zig-cache/tlc-launcher-outside", 12, "Invariant OutsideRefused is violated");
+    addTlc(b, formal, tla_jar, "formal/Launcher.tla", "formal/Launcher-broken-slash.cfg", ".zig-cache/tlc-launcher-slash", 12, "Invariant SlashRootAccepted is violated");
+    addTlc(b, formal, tla_jar, "formal/Launcher.tla", "formal/Launcher-broken-plan.cfg", ".zig-cache/tlc-launcher-plan", 12, "Invariant PlanUnseen is violated");
+    addTlc(b, formal, tla_jar, "formal/Launcher.tla", "formal/Launcher-broken-status.cfg", ".zig-cache/tlc-launcher-status", 12, "Invariant FailedLoadStatus is violated");
+    addTlc(b, formal, tla_jar, "formal/Launcher.tla", "formal/Launcher-broken-stderr.cfg", ".zig-cache/tlc-launcher-stderr", 12, "Invariant StderrReported is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "Launcher-broken-stderr.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-doctor.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-repo.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-version.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-dot.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-default.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-failure.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-named.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-skip.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-first.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LmodInits-broken-replay.lean", true);
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits.cfg", ".zig-cache/tlc-lmodinits", 0, "");
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-doctor.cfg", ".zig-cache/tlc-lmodinits-doctor", 12, "Invariant DoctorMatchesLocate is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-repo.cfg", ".zig-cache/tlc-lmodinits-repo", 12, "Invariant RejectedAbsent is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-version.cfg", ".zig-cache/tlc-lmodinits-version", 12, "Invariant RejectedAbsent is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-dot.cfg", ".zig-cache/tlc-lmodinits-dot", 12, "Invariant RejectedAbsent is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-default.cfg", ".zig-cache/tlc-lmodinits-default", 12, "Invariant UnsetDefault is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-failure.cfg", ".zig-cache/tlc-lmodinits-failure", 12, "Invariant FailureListsLocated is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-first.cfg", ".zig-cache/tlc-lmodinits-first", 12, "Invariant DoctorNamesFirst is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-replay.cfg", ".zig-cache/tlc-lmodinits-replay", 12, "Invariant ReplayListsRecorded is violated");
+    addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-runs.cfg", ".zig-cache/tlc-lmodinits-runs", 12, "Invariant DoctorPickRuns is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "VersionClass.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "VersionClass-broken-version.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VersionClass-broken-variant.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VersionClass-broken-nonascii.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VersionClass-broken-nonascii-variant.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VersionClass-broken-ascii.lean", true);
+    addTlc(b, formal, tla_jar, "formal/VersionClass.tla", "formal/VersionClass.cfg", ".zig-cache/tlc-versionclass", 0, "");
+    addTlc(b, formal, tla_jar, "formal/VersionClass.tla", "formal/VersionClass-broken-version.cfg", ".zig-cache/tlc-versionclass-version", 12, "Invariant VersionAgrees is violated");
+    addTlc(b, formal, tla_jar, "formal/VersionClass.tla", "formal/VersionClass-broken-variant.cfg", ".zig-cache/tlc-versionclass-variant", 12, "Invariant VariantAgrees is violated");
+    addTlc(b, formal, tla_jar, "formal/VersionClass.tla", "formal/VersionClass-broken-nonascii.cfg", ".zig-cache/tlc-versionclass-nonascii", 12, "Invariant NonAsciiRefused is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "FixtureDouble.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "FixtureDouble-broken-control.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "FixtureDouble-broken-shell.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "FixtureDouble-broken-cvmfs.lean", true);
+    addTlc(b, formal, tla_jar, "formal/FixtureDouble.tla", "formal/FixtureDouble.cfg", ".zig-cache/tlc-fixture", 0, "");
+    addTlc(b, formal, tla_jar, "formal/FixtureDouble.tla", "formal/FixtureDouble-broken-shell.cfg", ".zig-cache/tlc-fixture-shell", 12, "Invariant NoShell is violated");
+    addTlc(b, formal, tla_jar, "formal/FixtureDouble.tla", "formal/FixtureDouble-broken-fixture.cfg", ".zig-cache/tlc-fixture-apply", 12, "Invariant ReachExec is violated");
     addDirBufferLean(b, formal, &lean_pin.step, "ListSize.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken-link.lean", true);
@@ -432,4 +487,20 @@ pub fn build(b: *std.Build) void {
     const lmod_exe = b.addExecutable(.{ .name = "lmod-double", .root_module = lmod_mod });
     cli_options.addOptionPath("lmod_double", lmod_exe.getEmittedBin());
     cli_run.step.dependOn(&lmod_exe.step);
+    const launch_eb_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/launch_eb.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const launch_eb_exe = b.addExecutable(.{ .name = "launch-eb", .root_module = launch_eb_mod });
+    cli_options.addOptionPath("launch_eb", launch_eb_exe.getEmittedBin());
+    cli_run.step.dependOn(&launch_eb_exe.step);
+    const bash_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/bash_recorder.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const bash_exe = b.addExecutable(.{ .name = "bash-recorder", .root_module = bash_mod });
+    cli_options.addOptionPath("bash_recorder", bash_exe.getEmittedBin());
+    cli_run.step.dependOn(&bash_exe.step);
 }

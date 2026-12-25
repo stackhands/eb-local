@@ -1,8 +1,8 @@
-//! `eb-local __plan-check`: the decision a build script takes from EasyBuild's
+//! `eb-local __plan-check`: the decision a build takes from EasyBuild's
 //! own plan, and the run-path filter value.
 //!
-//! The script runs `eb -D ARGS` once and pipes the plan to this program. The
-//! plan lists each module a run touches with a marker: blank for a module the
+//! The Zig launcher runs this program with `--guard`, which runs `eb -D ARGS` once and reads that plan.
+//! The plan lists each module a run touches with a marker: blank for a module the
 //! run installs, `x` for one already installed, `R` for `--rebuild` and `F`
 //! for `--force`. Two rules read it.
 //!
@@ -26,6 +26,7 @@ const proc = common.proc;
 const cli = common.cli;
 const config = @import("config.zig");
 const providers = @import("providers.zig");
+const launcher = @import("launcher.zig");
 const Allocator = std.mem.Allocator;
 
 /// What a plan line says about its module.
@@ -165,7 +166,7 @@ pub const Verdict = struct {
 };
 
 /// The exit status that reports a linked install directory, named on standard
-/// output; the script prints the refusal, so the explained script shows it.
+/// output; the Zig launcher prints the refusal, and `--explain` shows it.
 pub const linked_status: u8 = 3;
 
 /// The message for a plan that installs into the linked directory `install`.
@@ -354,16 +355,29 @@ fn runGuard(a: Allocator, env: *const std.process.Environ.Map, installpath: []co
         envb.set("EASYBUILD_INSTALLPATH", installpath) catch return 2;
         envb.set("EASYBUILD_PREFIX", installpath) catch return 2;
         const envp = envb.envp() catch return 2;
-        if (proc.run(a, exe, argv.items, envp, .{
-            .stdout_limit = 64 << 20,
-            .stderr_limit = 64 << 10,
-            .timeout_ms = 600_000,
-        })) |ran| {
-            if (ran.term.code() == 0) {
-                plan_text = ran.stdout;
-                plan_ok = true;
+        var run_exe: []const u8 = exe;
+        var run_argv: []const []const u8 = argv.items;
+        if (launcher.resolveFixtureEb(a, env, argv.items)) |resolved| {
+            if (resolved.code) |code| {
+                plan_ok = code == 0;
+                plan_text = "";
+            } else if (resolved.exe.len > 0) {
+                run_exe = resolved.exe;
+                run_argv = resolved.argv;
             }
-        } else |_| {}
+        }
+        if (!plan_ok) {
+            if (proc.run(a, run_exe, run_argv, envp, .{
+                .stdout_limit = 64 << 20,
+                .stderr_limit = 64 << 10,
+                .timeout_ms = 600_000,
+            })) |ran| {
+                if (ran.term.code() == 0) {
+                    plan_text = ran.stdout;
+                    plan_ok = true;
+                }
+            } else |_| {}
+        }
     }
     if (!plan_ok) {
         if (linked or policy) {

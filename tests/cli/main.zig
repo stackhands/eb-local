@@ -16,4 +16,8 @@ test {
     _ = @import("list_accel.zig");
     _ = @import("overlay.zig");
     _ = @import("lmod_cache.zig");
+    _ = @import("dev_lines.zig");
+    _ = @import("launchers.zig");
+    _ = @import("verify_fix.zig");
+    _ = @import("verify_fix2.zig");
 }

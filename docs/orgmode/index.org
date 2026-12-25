@@ -44,7 +44,7 @@ If you build interactively on one CPU type and need none of the guardrails below
 | Tracking multi-arch installs | Separate trees per =EESSI_SOFTWARE_SUBDIR= with no overview | =eb-local list= shows installed modules per CPU target |
 | Uninstalling read-only EB trees | Neither =eb= nor Lmod removes read-only installs or modules | =eb-local uninstall= removes tree and module file across targets |
 | Moving or sharing built stacks | Plain =tar=/=rsync= breaks =DT_RUNPATH=, =.dynstr=, and =.pyc= | =eb-local closure= exports, signs, verifies, relocates, promotes, or runs closures |
-| Running without Slurm or a site file | Hand-set =EESSI_*_INSTALL= variables | =eb-local eb -- ...= and =--workstation= work cleanly; =--explain= previews the script |
+| Running without Slurm or a site file | Hand-set =EESSI_*_INSTALL= variables | =eb-local eb -- ...= and =--workstation= work cleanly; =--explain= prints a shell replay of the Zig launcher |
 
 Read [[file:explanation/vs-stock-eessi.org][Why eb-local over stock EESSI-extend and manual EasyBuild]] for the full comparison.
 

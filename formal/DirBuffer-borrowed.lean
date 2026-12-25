@@ -10,8 +10,8 @@ structure Handle where
   slot : Nat
   deriving DecidableEq, Repr
 
-def readName (buf : List Nm) (h : Handle) : Nm :=
-  if h.owned then h.name else buf.getD h.slot .none
+def readName (_buf : List Nm) (h : Handle) : Nm :=
+  h.name
 
 def capture (copy : Bool) (buf : List Nm) (slot : Nat) : Handle :=
   { owned := copy, name := buf.getD slot .none, slot := slot }
@@ -37,6 +37,6 @@ def start : Walk :=
 def borrowedWalk : Walk :=
   listInto true (record false start 0) [.none, .b]
 
-theorem borrowed_name_stays :
-    List.map (readName borrowedWalk.buf) borrowedWalk.recorded = borrowedWalk.listed := by
+theorem borrowed_walk_loses_name :
+    List.map (readName borrowedWalk.buf) borrowedWalk.recorded ≠ borrowedWalk.listed := by
   decide
