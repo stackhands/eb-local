@@ -163,11 +163,15 @@ const usage_text =
     \\                                       its CPU target; --print shows the jobs instead.
     \\                                       Deprecated, and removed in 4.0.0: --explain
     \\                                       prints an sbatch line for each node type
-    \\  eb-local list [--json | --missing] [NAME[/VERSION]...]
+    \\  eb-local list [--json] [--size] [NAME[/VERSION]...]
+    \\  eb-local list --missing [NAME[/VERSION]...]
     \\                                       what you installed, for which CPU targets, and
     \\                                       what this node's target lacks; --json prints one
-    \\                                       line of JSON with schema_version 1; --missing
-    \\                                       lists only modules missing on this node's target
+    \\                                       line of JSON with schema_version 1; --size prints
+    \\                                       the bytes each module occupies on each target;
+    \\                                       --json with --size prints one JSON document;
+    \\                                       --missing lists only modules missing on this
+    \\                                       node's target
     \\  eb-local providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
     \\                                       every provider of each module across the layers on
     \\                                       MODULEPATH (user, project, site, base), the active one
@@ -7348,6 +7352,8 @@ fn treeModules(c: Ctx, tree: []const u8, out: *std.ArrayList([]const u8)) void {
 const Listed = struct {
     module: []const u8,
     at: std.ArrayList(usize) = .empty,
+    // Null is a target where the module is not built.
+    bytes: []?u64 = &.{},
 };
 
 fn listedLess(_: void, x: Listed, y: Listed) bool {
@@ -7383,6 +7389,19 @@ test "matchesFilter matches NAME, NAME/, and NAME/VERSION" {
 
 const ListTargetJson = struct { label: []const u8, here: bool };
 const ListModuleJson = struct { name: []const u8, built: []const bool };
+const ListSizeModuleJson = struct { name: []const u8, bytes: []const ?u64 };
+const ListSizeReport = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "list-size",
+    prefix: []const u8,
+    filters: []const []const u8,
+    empty: bool,
+    targets: []const ListTargetJson,
+    modules: []const ListSizeModuleJson,
+    totals: []const u64,
+    total: u64,
+    node_target: ?[]const u8 = null,
+};
 const ListReport = struct {
     schema_version: u32 = jsonout.schema_version,
     kind: []const u8 = "list",
@@ -7396,9 +7415,145 @@ const ListReport = struct {
     hint: ?[]const u8 = null,
 };
 
+/// `listedSizeTotal` is the sum of the sizes `list --size` prints for one row or one target.
+fn listedSizeTotal(parts: []const u64) u64 {
+    var n: u64 = 0;
+    for (parts) |part| n = std.math.add(u64, n, part) catch die("list --size: the byte total does not fit", .{});
+    return n;
+}
+
+fn decimalWidth(n: u64) usize {
+    var width: usize = 1;
+    var rest = n;
+    while (rest >= 10) : (rest /= 10) width += 1;
+    return width;
+}
+
+fn listedBytes(row: Listed, target: usize) ?u64 {
+    if (target >= row.bytes.len) return null;
+    return row.bytes[target];
+}
+
+const FileId = struct { dev: u64, ino: u64 };
+
+fn countNewFile(seen: *std.AutoHashMap(FileId, void), total: *u64, st: fsx.Stat) void {
+    const slot = seen.getOrPut(.{ .dev = st.dev, .ino = st.ino }) catch oom();
+    if (slot.found_existing) return;
+    total.* = listedSizeTotal(&.{ total.*, st.size });
+}
+
+/// `moduleBytes` is the bytes of the regular files in `software/NAME/VERSION`
+/// plus the module file. Symbolic links are not followed. A second name of
+/// one inode counts once. A child on another mount is not counted, including
+/// a same-device bind mount. Files in the module directory are counted when
+/// that directory is itself a mount root.
+fn moduleBytes(c: Ctx, tree: []const u8, module: []const u8) u64 {
+    const slash = std.mem.indexOfScalar(u8, module, '/') orelse return 0;
+    const name = module[0..slash];
+    const ver = module[slash + 1 ..];
+    var total: u64 = 0;
+    var seen = std.AutoHashMap(FileId, void).init(c.a);
+    defer seen.deinit();
+    const lua = std.fs.path.join(c.a, &.{ tree, "modules", "all", name, str(c.a, "{s}.lua", .{ver}) }) catch oom();
+    if (fsx.statAt(fsx.cwd, lua, false)) |st| {
+        if (st.isReg()) countNewFile(&seen, &total, st);
+    } else |_| {}
+    const root = std.fs.path.join(c.a, &.{ tree, "software", name, ver }) catch oom();
+    if (fsx.statAt(fsx.cwd, root, false)) |st| {
+        if (st.isDir()) {
+            seen.put(.{ .dev = st.dev, .ino = st.ino }, {}) catch oom();
+            measureModuleTree(c, root, st, &seen, &total);
+        }
+    } else |_| {}
+    return total;
+}
+
+const PendingDir = struct { path: []const u8, depth: usize };
+
+/// True when `child` is on the module directory's mount.
+/// Another device, another mount id, or a child mount root is not.
+fn onModuleMount(root: fsx.Stat, child: fsx.Stat) bool {
+    return child.sameMount(root) and !child.mount_root;
+}
+
+fn measureModuleTree(c: Ctx, root: []const u8, root_st: fsx.Stat, seen: *std.AutoHashMap(FileId, void), total: *u64) void {
+    var pending: std.ArrayList(PendingDir) = .empty;
+    defer pending.deinit(c.a);
+    pending.append(c.a, .{ .path = root, .depth = 0 }) catch oom();
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    while (pending.pop()) |frame| {
+        const fd = fsx.openDir(fsx.cwd, frame.path, false) catch |e| {
+            warn("cannot open {s} ({s})", .{ frame.path, storage.describeError(e) });
+            continue;
+        };
+        defer sys.close(fd);
+        var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
+        while (true) {
+            const entry = it.next() catch |e| {
+                warn("cannot read {s} ({s})", .{ frame.path, storage.describeError(e) });
+                break;
+            } orelse break;
+            if (entry.name.len == 0 or std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+            const st = fsx.statAt(fd, entry.name, false) catch |e| {
+                const child = std.fs.path.join(c.a, &.{ frame.path, entry.name }) catch oom();
+                warn("cannot stat {s} ({s})", .{ child, storage.describeError(e) });
+                continue;
+            };
+            if (st.isLink()) continue;
+            // A child on another mount, including a same-device bind mount, is not this module's files.
+            if (!onModuleMount(root_st, st)) continue;
+            if (st.isDir()) {
+                const child = std.fs.path.join(c.a, &.{ frame.path, entry.name }) catch oom();
+                if (frame.depth >= check_walk_max) {
+                    warn("{s} is too deep to measure", .{child});
+                    continue;
+                }
+                const slot = seen.getOrPut(.{ .dev = st.dev, .ino = st.ino }) catch oom();
+                if (slot.found_existing) continue;
+                pending.append(c.a, .{ .path = child, .depth = frame.depth + 1 }) catch oom();
+            } else if (st.isReg()) {
+                countNewFile(seen, total, st);
+            }
+        }
+    }
+}
+
+test "onModuleMount skips another device and a same-device bind mount" {
+    const sample = struct {
+        fn s(dev: u64, mnt: u64, mount_root: bool) fsx.Stat {
+            return .{
+                .mode = 0,
+                .uid = 0,
+                .gid = 0,
+                .nlink = 1,
+                .size = 0,
+                .atime = .{ .sec = 0, .nsec = 0 },
+                .mtime = .{ .sec = 0, .nsec = 0 },
+                .dev = dev,
+                .mnt_id = mnt,
+                .mnt_id_valid = true,
+                .mount_root = mount_root,
+                .mount_root_known = true,
+            };
+        }
+    }.s;
+    const root = sample(1, 7, true);
+    try std.testing.expect(onModuleMount(root, sample(1, 7, false)));
+    try std.testing.expect(!onModuleMount(root, sample(2, 8, false)));
+    try std.testing.expect(!onModuleMount(root, sample(1, 9, true)));
+    try std.testing.expect(!onModuleMount(root, sample(1, 9, false)));
+}
+
+test "listedSizeTotal is the sum of the listed sizes" {
+    try std.testing.expectEqual(@as(u64, 20), listedSizeTotal(&.{ 12, 0, 8 }));
+    try std.testing.expectEqual(@as(u64, 0), listedSizeTotal(&.{}));
+    try std.testing.expectEqual(@as(u64, 31), listedSizeTotal(&.{ 4, 14, 6, 7 }));
+}
+
 /// What is installed in the prefix, for which CPU targets, and what the
-/// target of this node lacks.
-fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, missing_only: bool) u8 {
+/// target of this node lacks. With `with_size`, each cell is the bytes that
+/// module occupies on that target.
+fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, missing_only: bool, with_size: bool) u8 {
     const a = c.a;
     const p = place(c, s);
     const versions = std.fs.path.join(a, &.{ p.prefix, "versions" }) catch oom();
@@ -7437,6 +7592,14 @@ fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, 
                 break :blk &rows.items[rows.items.len - 1];
             };
             row.at.append(a, ti) catch oom();
+            if (with_size) {
+                if (row.bytes.len != trees.items.len) {
+                    const cells = a.alloc(?u64, trees.items.len) catch oom();
+                    @memset(cells, null);
+                    row.bytes = cells;
+                }
+                if (row.bytes[ti] == null) row.bytes[ti] = moduleBytes(c, t, m);
+            }
         }
     }
     std.mem.sort(Listed, rows.items, {}, listedLess);
@@ -7477,6 +7640,8 @@ fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, 
         }
         return if (emit(out.items)) 0 else 1;
     }
+
+    if (with_size) return emitListSize(c, p.prefix, filters, trees.items, labels.items, rows.items, here, node_target, json);
 
     if (json) {
         var missing_on_node: std.ArrayList([]const u8) = .empty;
@@ -7549,6 +7714,127 @@ fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, 
     if (here) |hi| {
         var missing: std.ArrayList([]const u8) = .empty;
         for (rows.items) |r| if (std.mem.indexOfScalar(usize, r.at.items, hi) == null) missing.append(a, r.module) catch oom();
+        if (missing.items.len == 0) {
+            add(a, &out, str(a, "Every module listed is built for this node's target, {s} (*).\n", .{node_target.?}));
+        } else {
+            add(a, &out, str(a, "Not built for this node's target, {s} (*): {s}.\n", .{ node_target.?, std.mem.join(a, ", ", missing.items) catch oom() }));
+            add(a, &out, "Build them in an allocation on this node type; each target needs its own build.\n");
+        }
+    } else if (node_target) |nt| {
+        add(a, &out, str(a, "Nothing is built for this node's target, {s}, yet; build in an allocation on this node type.\n", .{nt}));
+    } else {
+        add(a, &out, "Load EESSI (eval \"$(eb-local env)\") to see what this node's CPU target lacks.\n");
+    }
+    return if (emit(out.items)) 0 else 1;
+}
+
+fn appendPadded(a: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) void {
+    out.appendSlice(a, text) catch oom();
+    const pad = if (text.len < width) width - text.len else 0;
+    for (0..pad + 2) |_| out.append(a, ' ') catch oom();
+}
+
+fn trimTrailingSpaces(out: *std.ArrayList(u8)) void {
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') out.items.len -= 1;
+}
+
+/// The size listing. Each cell is the bytes of that module on that target,
+/// or `-` where it is not built. The total is the sum of the listed sizes.
+fn emitListSize(
+    c: Ctx,
+    prefix: []const u8,
+    filters: []const []const u8,
+    trees: []const []const u8,
+    labels: []const []const u8,
+    rows: []const Listed,
+    here: ?usize,
+    node_target: ?[]const u8,
+    json: bool,
+) u8 {
+    const a = c.a;
+    const empty = trees.len == 0 or rows.len == 0;
+    var totals = a.alloc(u64, labels.len) catch oom();
+    @memset(totals, 0);
+    var col_w = a.alloc(usize, labels.len) catch oom();
+    for (labels, 0..) |label, li| {
+        col_w[li] = label.len + @as(usize, if (here != null and here.? == li) 1 else 0);
+    }
+    var name_w: usize = @max("MODULE".len, "total".len);
+    for (rows) |row| {
+        name_w = @max(name_w, row.module.len);
+        for (labels, 0..) |_, li| {
+            if (listedBytes(row, li)) |n| {
+                totals[li] = listedSizeTotal(&.{ totals[li], n });
+                col_w[li] = @max(col_w[li], decimalWidth(n));
+            } else col_w[li] = @max(col_w[li], 1);
+        }
+    }
+    for (totals, 0..) |n, li| col_w[li] = @max(col_w[li], decimalWidth(n));
+    const grand = listedSizeTotal(totals);
+
+    if (json) {
+        var targets: std.ArrayList(ListTargetJson) = .empty;
+        for (labels, 0..) |label, li|
+            targets.append(a, .{ .label = label, .here = here != null and here.? == li }) catch oom();
+        var modules: std.ArrayList(ListSizeModuleJson) = .empty;
+        for (rows) |row| {
+            var bytes: std.ArrayList(?u64) = .empty;
+            for (0..labels.len) |li| bytes.append(a, listedBytes(row, li)) catch oom();
+            modules.append(a, .{ .name = row.module, .bytes = bytes.items }) catch oom();
+        }
+        jsonout.emit(a, ListSizeReport{
+            .prefix = prefix,
+            .filters = filters,
+            .empty = empty,
+            .targets = targets.items,
+            .modules = modules.items,
+            .totals = totals,
+            .total = grand,
+            .node_target = node_target,
+        });
+        return 0;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    const add = struct {
+        fn f(al: Allocator, o: *std.ArrayList(u8), text: []const u8) void {
+            o.appendSlice(al, text) catch oom();
+        }
+    }.f;
+    if (empty) {
+        add(a, &out, str(a, "Nothing{s} is installed in {s}.\n", .{ if (filters.len > 0) " that matches" else "", prefix }));
+        return if (emit(out.items)) 0 else 1;
+    }
+
+    add(a, &out, str(a, "{s}: {d} module(s) for {d} CPU target(s), sizes in bytes\n", .{ prefix, rows.len, trees.len }));
+    appendPadded(a, &out, "MODULE", name_w);
+    for (labels, 0..) |label, li| {
+        const marked = if (here != null and here.? == li) str(a, "{s}*", .{label}) else label;
+        appendPadded(a, &out, marked, col_w[li]);
+    }
+    trimTrailingSpaces(&out);
+    add(a, &out, "\n");
+    for (rows) |row| {
+        appendPadded(a, &out, row.module, name_w);
+        for (labels, 0..) |_, li| {
+            var buf: [20]u8 = undefined;
+            const cell = if (listedBytes(row, li)) |n| std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable else "-";
+            appendPadded(a, &out, cell, col_w[li]);
+        }
+        trimTrailingSpaces(&out);
+        add(a, &out, "\n");
+    }
+    appendPadded(a, &out, "total", name_w);
+    for (totals, 0..) |n, li| {
+        const cell = str(a, "{d}", .{n});
+        appendPadded(a, &out, cell, col_w[li]);
+    }
+    trimTrailingSpaces(&out);
+    add(a, &out, "\n");
+    add(a, &out, str(a, "{d} bytes in total.\n", .{grand}));
+    if (here) |hi| {
+        var missing: std.ArrayList([]const u8) = .empty;
+        for (rows) |row| if (listedBytes(row, hi) == null) missing.append(a, row.module) catch oom();
         if (missing.items.len == 0) {
             add(a, &out, str(a, "Every module listed is built for this node's target, {s} (*).\n", .{node_target.?}));
         } else {
@@ -11741,6 +12027,7 @@ fn runMain(init: std.process.Init) u8 {
     var doctor_cpu_target: ?[]const u8 = null;
     var doctor_workspace: ?[]const u8 = null;
     var list_missing = false;
+    var list_size = false;
     var prov: ProvOpts = .{};
     var fwd: ForwardOpts = .{};
     var rebind_only: std.ArrayList([]const u8) = .empty;
@@ -12088,6 +12375,8 @@ fn runMain(init: std.process.Init) u8 {
             .list => {
                 if (std.mem.eql(u8, x, "--missing")) {
                     list_missing = true;
+                } else if (std.mem.eql(u8, x, "--size")) {
+                    list_size = true;
                 } else if (std.mem.eql(u8, x, "--json")) {
                     g.json_out = true;
                 } else if (x.len > 0 and x[0] == '-') {
@@ -12465,7 +12754,8 @@ fn runMain(init: std.process.Init) u8 {
         .restore => cmdRestore(c, s, rest.items, uninstall.dry_run),
         .list => blk: {
             if (list_missing and g.json_out) die("list takes --missing or --json, not both", .{});
-            break :blk cmdList(c, s, rest.items, g.json_out, list_missing);
+            if (list_missing and list_size) die("list takes --missing or --size, not both", .{});
+            break :blk cmdList(c, s, rest.items, g.json_out, list_missing, list_size);
         },
         .doctor => cmdDoctor(c, s, g, .{ .strict = doctor_strict, .cvmfs = doctor_cvmfs, .parallel = doctor_parallel, .mpi = doctor_mpi, .profiling = doctor_profiling, .cpu_target = doctor_cpu_target, .workspace = doctor_workspace }),
         .submit => cmdSubmit(c, s, g, rest.items, submit),

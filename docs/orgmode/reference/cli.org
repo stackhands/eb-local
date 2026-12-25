@@ -21,7 +21,8 @@ eb-local check [--static | --strict] [--recursive] [--quiet] [--json] FILE...
 eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static | --strict] [--recursive] [--quiet] [--json]
 eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--also-allow FILE] [--objdump PATH]
 eb-local [OPTION]... submit [--on NAME,...] [--print] <easyconfig> [eb options]
-eb-local [OPTION]... list [--json | --missing] [NAME[/VERSION]...]
+eb-local [OPTION]... list [--json] [--size] [NAME[/VERSION]...]
+eb-local [OPTION]... list --missing [NAME[/VERSION]...]
 eb-local [OPTION]... providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
 eb-local [OPTION]... consumers NAME/VERSION [--json] [--target TARGET] [--provider DIR] [--kind KIND] [--prefix DIR]...
 eb-local [OPTION]... adopt NAME/VERSION [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
@@ -142,11 +143,15 @@ directory you own.
                                        its CPU target; --print shows the jobs instead.
                                        Deprecated, and removed in 4.0.0: --explain
                                        prints an sbatch line for each node type
-  eb-local list [--json | --missing] [NAME[/VERSION]...]
+  eb-local list [--json] [--size] [NAME[/VERSION]...]
+  eb-local list --missing [NAME[/VERSION]...]
                                        what you installed, for which CPU targets, and
                                        what this node's target lacks; --json prints one
-                                       line of JSON with schema_version 1; --missing
-                                       lists only modules missing on this node's target
+                                       line of JSON with schema_version 1; --size prints
+                                       the bytes each module occupies on each target;
+                                       --json with --size prints one JSON document;
+                                       --missing lists only modules missing on this
+                                       node's target
   eb-local providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
                                        every provider of each module across the layers on
                                        MODULEPATH (user, project, site, base), the active one
@@ -878,8 +883,23 @@ A =NAME= keeps the modules of that name, and a =NAME/VERSION= that module.
 
 =--missing= prints only the sorted =NAME/VERSION= lines missing on the loaded target, or nothing when every matching module is built there, and exits 2 when EESSI is not loaded.
 =--missing= and =--json= cannot be used together.
-=--json= prints one line of JSON with =schema_version= 1, =kind= =list=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =built= boolean per target, =missing_on_node=, and nullable =node_target= and =hint=.
+=--missing= and =--size= cannot be used together.
+=--json= without =--size= prints one line of JSON with =schema_version= 1, =kind= =list=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =built= boolean per target, =missing_on_node=, and nullable =node_target= and =hint=.
 The shape is in [[file:json/list.schema.json][list.schema.json]].
+
+=--size= prints the bytes each installed module occupies on each CPU target.
+A cell is the sum of the sizes of the regular files under =software/NAME/VERSION= and of the module file =modules/all/NAME/VERSION.lua=.
+Symbolic links are not followed, and a second name of one file in that module is counted once.
+A file on another device is not counted.
+A directory on another device is not entered.
+A same-device bind mount is not counted, and a directory that is a same-device bind mount is not entered.
+Files in the module directory are counted when that directory is itself a mount root.
+A module that is not built for a target prints =-=.
+The =total= row is the sum of those sizes on each target.
+The next line is the sum of every listed size.
+=--size= reads the trees and writes nothing.
+=--json= with =--size= prints one line of JSON with =schema_version= 1, =kind= =list-size=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =bytes= number or null per target, =totals=, =total=, and nullable =node_target=.
+The shape is in [[file:json/list-size.schema.json][list-size.schema.json]].
 
 ** providers
 
