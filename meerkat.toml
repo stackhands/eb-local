@@ -1,0 +1,12 @@
+[version]
+files = [
+  "docs/orgmode/howto/eb-without-a-site-file.org",
+  "docs/orgmode/howto/find-what-is-wrong.org",
+  "docs/orgmode/howto/install.org",
+  "docs/orgmode/howto/set-site-defaults.org",
+  "docs/orgmode/howto/write-a-site-file.org",
+  "docs/orgmode/reference/cli.org",
+  "src/main.zig",
+  "tests/cli/overlay.zig",
+  "tests/fixtures/doctor-without-workspace.txt",
+]

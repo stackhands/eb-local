@@ -126,7 +126,6 @@ The =pages= workflow runs the same tasks and publishes =docs/build/html/= on =ma
 | =docs/tools/=            | =zig_api.zig=, =check_site.py=, and =test_export.py=              |
 | =pixi.toml= / =pixi.lock= | the pinned documentation environment                             |
 | =examples/sites/=        | a worked site file, for a site that does not exist                |
-| =tools/sbom.py=          | writes the CycloneDX SBOM of a release binary                     |
 | =changelog.d/=           | the news fragments of the next release                            |
 | =eb-local=               | the shell shim that delegates to the Zig program                 |
 
