@@ -308,6 +308,21 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/FixtureDouble.tla", "formal/FixtureDouble.cfg", ".zig-cache/tlc-fixture", 0, "");
     addTlc(b, formal, tla_jar, "formal/FixtureDouble.tla", "formal/FixtureDouble-broken-shell.cfg", ".zig-cache/tlc-fixture-shell", 12, "Invariant NoShell is violated");
     addTlc(b, formal, tla_jar, "formal/FixtureDouble.tla", "formal/FixtureDouble-broken-fixture.cfg", ".zig-cache/tlc-fixture-apply", 12, "Invariant ReachExec is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "ListSize.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken-link.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken-inode.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken-device.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken-bind.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken-absent.lean", true);
+    addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize.cfg", ".zig-cache/tlc-list-size", 0, "");
+    addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken.cfg", ".zig-cache/tlc-list-size-broken", 12, "Invariant WritesNothing is violated");
+    addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-total.cfg", ".zig-cache/tlc-list-size-broken-total", 12, "Invariant TotalIsSum is violated");
+    addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-link.cfg", ".zig-cache/tlc-list-size-broken-link", 12, "Invariant LinkSkipped is violated");
+    addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-inode.cfg", ".zig-cache/tlc-list-size-broken-inode", 12, "Invariant HardLinkOnce is violated");
+    addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-device.cfg", ".zig-cache/tlc-list-size-broken-device", 12, "Invariant MountSkipped is violated");
+    addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-bind.cfg", ".zig-cache/tlc-list-size-broken-bind", 12, "Invariant BindMountSkipped is violated");
+    addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-absent.cfg", ".zig-cache/tlc-list-size-broken-absent", 12, "Invariant AbsentExcluded is violated");
 
     const formal_dir = b.path("formal");
     const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });

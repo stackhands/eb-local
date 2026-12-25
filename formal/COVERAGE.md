@@ -548,3 +548,94 @@ That TLC run exits 12.
 TLC violates `NonAsciiRefused` at state 2.
 That state has `byte = "nonAscii"`, `utf8 = TRUE`, `shellVer = TRUE` and `shellVar = TRUE`.
 That TLC run exits 12.
+`formal/ListSize.lean` and `formal/ListSize.tla` cover `moduleBytes` and `listedSizeTotal` in `src/main.zig`.
+`cmdList` calls both when `--size` is set.
+`listed` is the four sizes `4`, `14`, `6` and `7`.
+`reportedTotal` adds those sizes.
+`reported_total_is_sum` says that total is `4 + 14 + 6 + 7`.
+`reported_total_is_sum_any` says `reportedTotal` is the sum of any list of sizes.
+`moduleBytes` sums regular files.
+A symbolic link adds nothing, a directory adds nothing, and a file on another device adds nothing.
+A same-device bind mount adds nothing.
+A second name of one inode adds nothing.
+`barZen2` is a module file of 4 bytes and a symbolic link of 50 bytes, and `moduleBytes` reports 4.
+`demoZen2` is that module file, a 10-byte file, and a symbolic link, and `moduleBytes` reports 14.
+`demoZen4` names one 2-byte file twice, and `moduleBytes` reports 6.
+`fooZen4` is the module file, a directory, a 3-byte file, and a 100-byte file on another device, and `moduleBytes` reports 7.
+`link_adds_nothing`, `mount_adds_nothing`, `bind_mount_adds_nothing`, and `dir_adds_nothing` state those skips for any size.
+`one_file` says one regular file contributes its size.
+`second_name_once` says the second name of that file adds nothing.
+`present` drops an absent cell.
+`absent_adds_nothing` says an absent cell leaves the reported total unchanged.
+`columns_sum_to_reported` says the sum of two target totals equals the reported total of both targets' cells.
+`zen2Cells` holds `4`, `14`, and an absent cell, and `zen4Cells` holds an absent cell, `6`, and `7`.
+`seeded_columns` says those targets total 18 and 13.
+`seeded_columns_are_grand` says 18 and 13 add to the reported total of `listed`.
+`formal/ListSize.cfg` sets `RecordWrite`, `DropLast`, `CountTwice`, `FollowLink`, `CrossDevice`, `BindMount`, and `IncludeAbsent` to `FALSE`.
+`WritesNothing` says the listing writes nothing.
+`TotalIsSum` says a finished listing totals `4 + 14 + 6 + 7`.
+`HardLinkOnce` says the second target's `Demo/1.0` is 6 bytes.
+`LinkSkipped` says `Bar/1.0` is 4 bytes and the first target's `Demo/1.0` is 14 bytes.
+`MountSkipped` says `Foo/2.0` is 7 bytes.
+`BindMountSkipped` says `Foo/2.0` is 7 bytes when that module holds a same-device bind mount.
+`AbsentExcluded` says each target total is the sum of the modules present on that target.
+The passing run generates 3 states, finds 2 distinct states, and reaches depth 2, with no error.
+The average outdegree is 1, the minimum is 0, the maximum is 1, and the 95th percentile is 1.
+The fingerprint estimate is 1.1E-19.
+`formal/ListSize-broken.lean` reports only the first size.
+`decide` rejects `reportedTotal listed = 4 + 14 + 6 + 7`.
+`simp` leaves `reported_total_is_sum_any` unsolved, with goal `xs.head?.getD 0 = sumOf xs`.
+That Lean run exits 1.
+`formal/ListSize-broken-link.lean` adds the size of a symbolic link.
+`decide` rejects `moduleBytes demoZen2 = 14`.
+That Lean run exits 1.
+`formal/ListSize-broken-inode.lean` counts the second name of one file.
+`decide` rejects `moduleBytes demoZen4 = 6`.
+That Lean run exits 1.
+`formal/ListSize-broken-device.lean` counts a file on another device.
+`decide` rejects `moduleBytes fooZen4 = 7`.
+That Lean run exits 1.
+`formal/ListSize-broken-bind.lean` counts a same-device bind mount.
+`decide` rejects `moduleBytes [.bindMount 100] = 0`.
+`bind_mount_adds_nothing` stays word for word from `formal/ListSize.lean`.
+`simp` leaves `bind_mount_adds_nothing` unsolved, with goal `size = 0`.
+That Lean run exits 1.
+`formal/ListSize-broken-absent.lean` counts an absent cell as 1 byte.
+`decide` rejects `seeded_columns`.
+That Lean run exits 1.
+`formal/ListSize-broken.cfg` sets `RecordWrite = TRUE`.
+The model checker reports that `WritesNothing` is violated.
+That state has `phase = "listed"`, `written = TRUE`, and `total = 31`.
+That run generates 2 states, finds 2 distinct states, and reaches depth 2.
+That run exits 12.
+`formal/ListSize-broken-total.cfg` sets `DropLast = TRUE`.
+The model checker reports that `TotalIsSum` is violated.
+That state has `phase = "listed"`, `written = FALSE`, and `total = 24`.
+The target totals in that state are 18 and 13.
+That run generates 2 states, finds 2 distinct states, and reaches depth 2.
+That run exits 12.
+`formal/ListSize-broken-link.cfg` sets `FollowLink = TRUE`.
+The model checker reports that `LinkSkipped` is violated.
+That state has `bar = 54`, `demoZen2 = 64`, and `total = 131`.
+That run generates 2 states, finds 2 distinct states, and reaches depth 2.
+That run exits 12.
+`formal/ListSize-broken-inode.cfg` sets `CountTwice = TRUE`.
+The model checker reports that `HardLinkOnce` is violated.
+That state has `demoZen4 = 8` and `total = 33`.
+That run generates 2 states, finds 2 distinct states, and reaches depth 2.
+That run exits 12.
+`formal/ListSize-broken-device.cfg` sets `CrossDevice = TRUE`.
+The model checker reports that `MountSkipped` is violated.
+That state has `foo = 107` and `total = 131`.
+That run generates 2 states, finds 2 distinct states, and reaches depth 2.
+That run exits 12.
+`formal/ListSize-broken-bind.cfg` sets `BindMount = TRUE`.
+The model checker reports that `BindMountSkipped` is violated.
+That state has `foo = 107` and `total = 131`.
+That run generates 2 states, finds 2 distinct states, and reaches depth 2.
+That run exits 12.
+`formal/ListSize-broken-absent.cfg` sets `IncludeAbsent = TRUE`.
+The model checker reports that `AbsentExcluded` is violated.
+That state has `zen2 = 19`, `zen4 = 14`, and `total = 31`.
+That run generates 2 states, finds 2 distinct states, and reaches depth 2.
+That run exits 12.
