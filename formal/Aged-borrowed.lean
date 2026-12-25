@@ -38,8 +38,8 @@ def childEntries : List Entry :=
 def agedInit : Aged :=
   { buf := [.file, .other, .sub], recorded := prior, listed := [] }
 
-def agedDrain (copy : Bool) (s : Aged) : Aged :=
-  { s with listed := childEntries.map (fun e => { e with owned := copy }) }
+def agedDrain (_copy : Bool) (s : Aged) : Aged :=
+  { s with listed := childEntries.map (fun e => { e with owned := false }), recorded := [] }
 
 def agedScan (s : Aged) : Aged :=
   { s with buf := [.sub, .none, .none] }
@@ -48,9 +48,6 @@ def agedAppend (cutoff : Nat) (s : Aged) : Aged :=
   { s with recorded := s.recorded ++ ((s.listed.filter (fun e => decide (e.newest < cutoff))).map
       (fun e => { e with name := readEntry s.buf e })) }
 
-def agedDrainFalse (s : Aged) : Aged :=
-  { s with listed := childEntries, recorded := [] }
-
 def agedRun (returnAtOnce copy : Bool) (cutoff : Nat) (s : Aged) : Aged :=
   if returnAtOnce then s else agedAppend cutoff (agedScan (agedDrain copy s))
 
@@ -58,10 +55,10 @@ def Names (es : List Entry) : List Name :=
   es.map (fun e => e.name)
 
 theorem aged_listing_survives_scan :
-    (agedScan (agedDrain false agedInit)).listed.map (readEntry (agedScan (agedDrain false agedInit)).buf)
+    (agedScan (agedDrain true agedInit)).listed.map (readEntry (agedScan (agedDrain true agedInit)).buf)
       = Names childEntries := by
   decide
 
-theorem aged_drain_keeps_recorded :
-    (agedDrainFalse agedInit).recorded = agedInit.recorded := by
-  decide
+theorem aged_drain_keeps_recorded (copy : Bool) (s : Aged) :
+    (agedDrain copy s).recorded = s.recorded := by
+  rfl

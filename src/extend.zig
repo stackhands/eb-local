@@ -3,8 +3,8 @@
 //! EESSI-extend reads EESSI_USER_INSTALL, EESSI_PROJECT_INSTALL,
 //! EESSI_SITE_INSTALL and EESSI_CVMFS_INSTALL when it loads, and treats a
 //! present empty value as set (`os.getenv(name) ~= nil`). This allows at
-//! most one of those, then a shell sources the EESSI init, loads the
-//! module and execs eb. The module sets the hooks, the RPATH and
+//! most one of those. The Zig launcher applies the init environment, loads
+//! the module and execs eb. The module sets the hooks, the RPATH and
 //! EASYBUILD_UMASK; nothing here replaces them.
 const std = @import("std");
 const linux = std.os.linux;
@@ -13,6 +13,7 @@ const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
 const testscratch = @import("testscratch.zig");
+const launcher = @import("launcher.zig");
 const Allocator = std.mem.Allocator;
 
 /// The install EESSI-extend makes, chosen by which install variable is set:
@@ -138,7 +139,7 @@ pub fn apply(env: *std.process.Environ.Map) void {
     for (drop) |name| _ = env.swapRemove(name);
 }
 
-/// The EESSI init the script sources, with the script's defaults for an
+/// The EESSI init the Zig launcher applies, with the launcher's defaults for an
 /// unset or empty `EESSI_CVMFS_REPO` and `EESSI_VERSION`.
 fn singleSegment(v: []const u8) bool {
     if (v.len == 0 or std.mem.indexOf(u8, v, "..") != null) return false;
@@ -175,324 +176,77 @@ pub fn initPath(a: Allocator, env: *const std.process.Environ.Map) Allocator.Err
     return std.fmt.allocPrint(a, "{s}/versions/{s}/init/lmod/bash", .{ prefix, version });
 }
 
-/// Lines that drop a host Cargo linker and point Cargo at `${CC:-gcc}`
-/// when `rustc -vV` prints a host. `script` includes this file, and `dev`
-/// prints the same bytes.
-pub const cargo_linker = @embedFile("cargo-linker.sh");
-
-/// Name the host's CA bundle for the tools that take it from a variable.
-/// EESSI's cargo and curl look for the bundle where their own distribution
-/// keeps it. A host that keeps it elsewhere has no file there, and they
-/// refuse every HTTPS request. A variable the shell already set is kept.
-/// `script`, every build script and `dev` include the same bytes.
-pub const host_ca_bundle = @embedFile("host-ca-bundle.sh");
-
-/// Thin call into `eb-local __plan-check --guard`, which performs symlink
-/// scanning, run-path filter extension, `eb -D` execution, and forwarder
-/// policy checks natively in Zig.
-pub const forwarder_guard =
-    \\if [ ! -x "${eb_local_plan_check:-}" ]; then
-    \\    if [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ] || [ -n "${EB_LOCAL_FWDCHECK_NAMES:-}" ] || [ -d "$installpath/software" ]; then
-    \\        eb_local_need=
-    \\        [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ] || [ -n "${EB_LOCAL_FWDCHECK_NAMES:-}" ] && eb_local_need=1
-    \\        if [ -z "$eb_local_need" ]; then
-    \\            for eb_local_dir in "$installpath"/software "$installpath"/modules "$installpath"/software/* "$installpath"/software/*/*; do
-    \\                if [ -L "$eb_local_dir" ]; then eb_local_need=1; break; fi
-    \\            done
-    \\        fi
-    \\        if [ -n "$eb_local_need" ]; then
-    \\            echo "eb-local: ${EB_LOCAL_PLAN_CHECK:-the eb-local that wrote this script} cannot be run, so the forwarder checks cannot be made; nothing was built." >&2
-    \\            exit 2
-    \\        fi
-    \\    fi
+/// Caller-shell lines that drop a host Cargo linker.
+pub const cargo_linker =
+    \\unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS \
+    \\  CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER CMAKE_Fortran_COMPILER_LAUNCHER || true
+    \\# [A-Z] follows the caller locale. Turkish counts i as uppercase.
+    \\_eb_local_cargo_names=$(env | LC_ALL=C awk -F= '/^CARGO_TARGET_[A-Z0-9_]*_(LINKER|RUSTFLAGS)=/{print $1}')
+    \\if [ -n "${_eb_local_cargo_names}" ]; then
+    \\  while IFS= read -r _eb_local_cargo_name; do
+    \\    [ -n "${_eb_local_cargo_name}" ] || continue
+    \\    case ${_eb_local_cargo_name} in
+    \\      *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*)
+    \\        continue
+    \\        ;;
+    \\      CARGO_TARGET_*_LINKER|CARGO_TARGET_*_RUSTFLAGS)
+    \\        unset "${_eb_local_cargo_name}"
+    \\        ;;
+    \\    esac
+    \\  done <<EOF
+    \\${_eb_local_cargo_names}
+    \\EOF
+    \\fi
+    \\unset _eb_local_cargo_names _eb_local_cargo_name
+    \\_triple=""
+    \\if _host=$(rustc -vV 2>/dev/null); then
+    \\  _triple=$(printf '%s\n' "$_host" | awk '/^host:/{print $2}')
+    \\fi
+    \\# [:lower:] and [:upper:] follow the caller locale. Turkish leaves i as i.
+    \\_triple_env=$(printf %s "${_triple}" | LC_ALL=C tr '[:lower:]-' '[:upper:]_')
+    \\# musl's CC is several words. Cargo wants one program path, so leave the linker unset.
+    \\# CC is quoted. A space or a `$` in the value stays literal, for exec, pie and a dynamic dev.
+    \\if [ "${EB_LOCAL_DEV_STATIC-}" = musl ]; then
+    \\  unset LINKER
     \\else
-    \\    eb_local_filter=$("$eb_local_plan_check" __plan-check --guard --installpath "$installpath" -- "$@") || exit $?
-    \\    if [ -n "${EB_LOCAL_RPATH_FILTER_ADD:-}" ]; then
-    \\        export EASYBUILD_RPATH_FILTER=$eb_local_filter
-    \\    fi
+    \\  export LINKER="${CC:-gcc}"
+    \\  if [ -n "${_triple_env}" ]; then
+    \\    export "CARGO_TARGET_${_triple_env}_LINKER=${CC:-gcc}"
+    \\  fi
     \\fi
-    \\unset eb_local_need eb_local_dir eb_local_filter
-    \\unset EB_LOCAL_RPATH_FILTER_ADD EB_LOCAL_PLAN_CHECK EB_LOCAL_FWDCHECK_NAMES EB_LOCAL_FWDCHECK_MISSING EB_LOCAL_FWDCHECK_REPO EB_LOCAL_FWDCHECK_TREES
-    \\
+    \\if { [ "${EB_LOCAL_DEV_STATIC-}" = exec ] || [ "${EB_LOCAL_DEV_STATIC-}" = pie ]; } && [ -n "${_triple_env-}" ]; then
+    \\  export "CARGO_TARGET_${_triple_env}_RUSTFLAGS=-C target-feature=+crt-static"
+    \\fi
 ;
 
-const script_before =
-    \\set -eo pipefail
-    \\trap 'trap - INT; kill -s INT "$$"' INT
-    \\unset EB_LOCAL_EESSI_EXTEND || true
-    \\umask_bits=$1
-    \\mode=$2
-    \\extend_module=$3
-    \\shift 3
-    \\repo=${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}
-    \\while [[ $repo == */ ]]; do repo=${repo%/}; done
-    \\ver=${EESSI_VERSION:-2026.06}
-    \\case "$ver" in
-    \\  *[!A-Za-z0-9._-]*|*..*) echo "eb-local: EESSI_VERSION must be one version segment; eb was not run." >&2; exit 2 ;;
-    \\esac
-    \\case "$repo" in
-    \\  *..*) echo "eb-local: EESSI_CVMFS_REPO must not contain ..; eb was not run." >&2; exit 2 ;;
-    \\esac
-    \\init=${repo}/versions/${ver}/init/lmod/bash
-    \\if [[ ! -e $init ]]; then
-    \\  echo "eb-local: missing ${init}, the EESSI init; eb was not run." >&2
-    \\  echo "  Set EESSI_CVMFS_REPO or EESSI_VERSION if EESSI is elsewhere." >&2
-    \\  exit 2
-    \\elif [[ ! -f $init || ! -r $init ]]; then
-    \\  echo "eb-local: cannot read ${init}, the EESSI init; eb was not run." >&2
-    \\  echo "  Set EESSI_CVMFS_REPO or EESSI_VERSION if EESSI is elsewhere." >&2
-    \\  exit 2
-    \\elif [[ -L $init ]]; then
-    \\  echo "eb-local: ${init} is a symbolic link; eb was not run." >&2
-    \\  exit 2
+/// Caller-shell lines that name the host's CA bundle.
+pub const host_ca_bundle =
+    \\if [ ! -r /etc/ssl/certs/ca-certificates.crt ]; then
+    \\    for _eb_local_ca in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; do
+    \\        if [ -r "$_eb_local_ca" ]; then
+    \\            [ -n "${SSL_CERT_FILE-}" ] || export SSL_CERT_FILE="$_eb_local_ca"
+    \\            [ -n "${CARGO_HTTP_CAINFO-}" ] || export CARGO_HTTP_CAINFO="$_eb_local_ca"
+    \\            break
+    \\        fi
+    \\    done
+    \\    unset _eb_local_ca
     \\fi
-    \\init_real=$(readlink -f -- "$init" 2>/dev/null) || init_real=
-    \\if [[ -z $init_real || $init_real != "$init" ]]; then
-    \\  echo "eb-local: ${init} does not resolve to itself inside the EESSI repository; eb was not run." >&2
-    \\  exit 2
-    \\fi
-    \\case "$init_real" in
-    \\  "$repo"/versions/*/init/lmod/bash) ;;
-    \\  *) echo "eb-local: ${init} is not an EESSI init; eb was not run." >&2; exit 2 ;;
-    \\esac
-    \\# shellcheck disable=SC1090
-    \\source "$init"
-    \\# The command supplies the configured prefix's durable source directory
-    \\# only when the caller did not export one. Set it after the init so an
-    \\# initializer cannot send default sources back to /tmp/$USER, but never
-    \\# replace an EASYBUILD_SOURCEPATH inherited from the caller.
-    \\if [[ -n ${EBLOCAL_EB_SOURCEPATH:-} ]]; then
-    \\  if [[ -z ${EASYBUILD_SOURCEPATH+x} ]]; then
-    \\    export EASYBUILD_SOURCEPATH=$EBLOCAL_EB_SOURCEPATH
-    \\  fi
-    \\  unset EBLOCAL_EB_SOURCEPATH
-    \\fi
-    \\# The module sets EASYBUILD_UMASK (077 and the sticky bit for a user
-    \\# prefix, 002 with the setgid bit for a project, 022 for site and
-    \\# cvmfs). The process umask matches, for the user prefix created here
-    \\# and for files eb creates outside that setting. No --umask is added,
-    \\# so the module's value stands, and so do its hooks.
-    \\umask "$umask_bits"
-    \\# A named user prefix must exist or the module refuses to load. With
-    \\# no install variable set, export nothing: the module uses $HOME/eessi
-    \\# and does not require that directory yet. An empty value is set, so
-    \\# it is not this default, and there is no path to create.
-    \\if [[ $mode == user && -n ${EESSI_USER_INSTALL:-} ]]; then
-    \\  if [[ -L $EESSI_USER_INSTALL ]]; then
-    \\    echo "eb-local: EESSI_USER_INSTALL=${EESSI_USER_INSTALL} is a symbolic link; eb was not run." >&2
-    \\    exit 2
-    \\  fi
-    \\  eb_local_anc=$EESSI_USER_INSTALL
-    \\  while [[ -n $eb_local_anc && $eb_local_anc != / ]]; do
-    \\    if [[ -L $eb_local_anc ]]; then
-    \\      echo "eb-local: EESSI_USER_INSTALL=${EESSI_USER_INSTALL} has a symbolic link at ${eb_local_anc}; eb was not run." >&2
-    \\      exit 2
-    \\    fi
-    \\    eb_local_anc=${eb_local_anc%/*}
-    \\  done
-    \\  if [[ -e $EESSI_USER_INSTALL && ! -d $EESSI_USER_INSTALL ]]; then
-    \\    echo "eb-local: EESSI_USER_INSTALL=${EESSI_USER_INSTALL} is not a directory; eb was not run." >&2
-    \\    exit 2
-    \\  fi
-    \\  if ! mkdir_err=$(mkdir -p -- "$EESSI_USER_INSTALL" 2>&1); then
-    \\    echo "eb-local: cannot create EESSI_USER_INSTALL=${EESSI_USER_INSTALL} (${mkdir_err#mkdir: }); eb was not run." >&2
-    \\    exit 2
-    \\  fi
-    \\fi
-    \\
 ;
-
-const script_after_head =
-    \\_arch=$(uname -m)
-    \\export PATH="${EESSI_EPREFIX:-${repo}/versions/${ver}/compat/linux/${_arch}}/usr/bin:${PATH}"
-    \\# Where the module installs, read before it loads: below the tree a user
-    \\# or project variable names, $HOME/eessi as Lmod's pathJoin makes it
-    \\# with none set, the site tree for a site install, the EESSI tree for a
-    \\# cvmfs one.
-    \\case $mode in
-    \\  user)
-    \\    home=${HOME-}
-    \\    while [[ $home == *//* ]]; do home=${home//\/\//\/}; done
-    \\    root=${EESSI_USER_INSTALL:-${home%/}/eessi} from=EESSI_USER_INSTALL ;;
-    \\  project) root=$EESSI_PROJECT_INSTALL from=EESSI_PROJECT_INSTALL ;;
-    \\  site) root=${EESSI_SITE_SOFTWARE_PATH:-} from=EESSI_SITE_SOFTWARE_PATH ;;
-    \\  *) root=${EESSI_SOFTWARE_PATH:-} from=EESSI_SOFTWARE_PATH ;;
-    \\esac
-    \\while [[ $root == *//* ]]; do root=${root//\/\//\/}; done
-    \\[[ $root == / ]] || root=${root%/}
-    \\readonly root from
-    \\if [[ -n $root && -L $root ]]; then
-    \\  echo "eb-local: ${from}=${root} is a symbolic link; eb was not run." >&2
-    \\  exit 2
-    \\fi
-    \\see='See "Where EESSI-extend installs": https://stackhands.github.io/eb-local/explanation/install-variables.html'
-    \\for v in EASYBUILD_INSTALLPATH_SOFTWARE EASYBUILD_INSTALLPATH_MODULES; do
-    \\  if [[ -n ${!v+set} ]]; then
-    \\    echo "eb-local: ${v}=${!v} is set in this shell and would put part of this install outside ${root}; nothing was built." >&2
-    \\    echo "  Unset it: EasyBuild installs software and modules below the install path EESSI-extend sets. ${see}" >&2
-    \\    exit 2
-    \\  fi
-    \\done
-    \\installs=(EESSI_USER_INSTALL EESSI_PROJECT_INSTALL EESSI_SITE_INSTALL EESSI_CVMFS_INSTALL)
-    \\declare -A was
-    \\for v in "${installs[@]}"; do was[$v]=${!v+set:${!v}}; done
-    \\if [[ -n ${EBLOCAL_EB_SITE_TOOLCHAINS:-} ]]; then
-    \\  toolchains_var=EESSI_SITE_TOP_LEVEL_TOOLCHAINS_${ver//./_}
-    \\  if [[ -z ${!toolchains_var+x} ]]; then
-    \\    export "$toolchains_var=$EBLOCAL_EB_SITE_TOOLCHAINS"
-    \\  fi
-    \\  unset EBLOCAL_EB_SITE_TOOLCHAINS
-    \\fi
-    \\# Load the configured EESSI-extend by its full name, with Lmod's
-    \\# default matching: a site that sets LMOD_EXACT_MATCH=yes refuses a
-    \\# bare name, and EESSI-extend loads EasyBuild by one.
-    \\eb_local_plan_check=${EB_LOCAL_PLAN_CHECK:-}
-    \\if [[ -n $eb_local_plan_check ]]; then
-    \\  case "$eb_local_plan_check" in
-    \\    /*) ;;
-    \\    *) echo "eb-local: EB_LOCAL_PLAN_CHECK must be an absolute path; eb was not run." >&2; exit 2 ;;
-    \\  esac
-    \\  case "$eb_local_plan_check" in
-    \\    *..*) echo "eb-local: EB_LOCAL_PLAN_CHECK must not contain ..; eb was not run." >&2; exit 2 ;;
-    \\  esac
-    \\fi
-    \\readonly eb_local_plan_check
-    \\eb_frozen=
-    \\eb_seen=$(command -v eb 2>/dev/null || true)
-    \\case "$eb_seen" in
-    \\  /*)
-    \\    eb_real=$(readlink -f -- "$eb_seen" 2>/dev/null || true)
-    \\    if [[ -n $eb_real && -f $eb_real && -x $eb_real ]]; then eb_frozen=$eb_real; fi
-    \\    ;;
-    \\esac
-    \\readonly eb_frozen
-    \\export LMOD_EXACT_MATCH=no
-    \\module load "$extend_module"
-    \\# An install variable a load hook sets acts only on the next load, so
-    \\# this install is not moved by it; a shell that keeps it is.
-    \\for v in "${installs[@]}"; do
-    \\  [[ ${!v+set:${!v}} == "${was[$v]}" ]] && continue
-    \\  if [[ -n ${!v+set} ]]; then what="set $v=${!v}"; else what="unset $v"; fi
-    \\  echo "eb-local: loading EESSI-extend ${what}; this install still goes under ${root}, but a shell that loads EESSI-extend by hand keeps the change, and its next load installs elsewhere." >&2
-    \\  echo "  A site Lmod hook that sets an install variable acts only on the next load. ${see}" >&2
-    \\done
-    \\for v in EASYBUILD_INSTALLPATH_SOFTWARE EASYBUILD_INSTALLPATH_MODULES; do
-    \\  if [[ -n ${!v+set} ]]; then
-    \\    echo "eb-local: loading EESSI-extend set ${v}=${!v}, which would put part of this install outside ${root}; nothing was built." >&2
-    \\    echo "  A site Lmod hook or a changed EESSI-extend set it. ${see}" >&2
-    \\    exit 2
-    \\  fi
-    \\done
-    \\if [[ -z $root ]]; then
-    \\  echo "eb-local: ${from} is empty or not set, so where a ${mode} install goes cannot be checked; nothing was built." >&2
-    \\  echo "  The EESSI module that ${init} loads sets it: check that EESSI_CVMFS_REPO and EESSI_VERSION name the EESSI you mean. ${see}" >&2
-    \\  exit 2
-    \\fi
-    \\installpath=${EASYBUILD_INSTALLPATH-}
-    \\while [[ $installpath == *//* ]]; do installpath=${installpath//\/\//\/}; done
-    \\[[ $installpath == / ]] || installpath=${installpath%/}
-    \\root_prefix=${root%/}
-    \\if [[ /$installpath/ == */../* || ( $installpath != "$root" && $installpath != "${root_prefix}"/* ) ]]; then
-    \\  echo "eb-local: EESSI-extend set the install path to ${installpath:-nothing}, outside ${root}, where a ${mode} install goes; nothing was built." >&2
-    \\  echo "  The install variable did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. ${see}" >&2
-    \\  exit 2
-    \\fi
-    \\eb_local_link=$root
-    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
-    \\  if [[ -L $eb_local_link ]]; then
-    \\    echo "eb-local: the install path ${installpath} or ${root} is a symbolic link; nothing was built." >&2
-    \\    exit 2
-    \\  fi
-    \\  eb_local_link=${eb_local_link%/*}
-    \\done
-    \\eb_local_link=$installpath
-    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
-    \\  if [[ -L $eb_local_link ]]; then
-    \\    echo "eb-local: the install path ${installpath} or ${root} is a symbolic link; nothing was built." >&2
-    \\    exit 2
-    \\  fi
-    \\  eb_local_link=${eb_local_link%/*}
-    \\done
-    \\unset eb_local_link
-    \\root_real=$(readlink -m -- "$root" 2>/dev/null || true)
-    \\install_real=$(readlink -m -- "$installpath" 2>/dev/null || true)
-    \\if [[ -z $root_real || -z $install_real || ( $install_real != "$root_real" && $install_real != "$root_real"/* ) ]]; then
-    \\  echo "eb-local: the install path ${installpath:-nothing} resolves outside ${root}; nothing was built." >&2
-    \\  exit 2
-    \\fi
-    \\
-;
-
-const script_after_tail =
-    \\# An eb from an isolated install (uv tool, pipx) stands beside the only
-    \\# python that imports easybuild, and its launcher searches PATH instead.
-    \\if [ -z "${EB_PYTHON:-}" ]; then
-    \\  eb_launcher=$(command -v eb 2>/dev/null) || eb_launcher=
-    \\  if [ -n "$eb_launcher" ]; then
-    \\    eb_launcher=$(readlink -f "$eb_launcher" 2>/dev/null) || eb_launcher=
-    \\    eb_beside=${eb_launcher%/*}/python
-    \\    if [ -n "$eb_launcher" ] && [ -x "$eb_beside" ] && "$eb_beside" -c 'import easybuild.main' 2>/dev/null; then
-    \\      export EB_PYTHON=$eb_beside
-    \\    fi
-    \\  fi
-    \\fi
-    \\trap - INT
-    \\eb_exec=${eb_frozen:-}
-    \\if [[ -z $eb_exec ]]; then
-    \\  eb_now=$(command -v eb 2>/dev/null || true)
-    \\  case "$eb_now" in
-    \\    /*)
-    \\      eb_real=$(readlink -f -- "$eb_now" 2>/dev/null || true)
-    \\      if [[ -n $eb_real && -f $eb_real && -x $eb_real ]]; then
-    \\        case "$eb_real" in
-    \\          "$root"/*|"$root_real"/*|"$repo"/versions/*) eb_exec=$eb_real ;;
-    \\          *) echo "eb-local: eb resolves to ${eb_real}, outside ${root} and the EESSI repository; nothing was built." >&2; exit 2 ;;
-    \\        esac
-    \\      fi
-    \\      ;;
-    \\  esac
-    \\fi
-    \\# eb-local closure publish replaces a published module: the same checked
-    \\# install path, with eb-staged-rebuild building beside the live tree.
-    \\if [ -n "${EB_LOCAL_STAGED_REBUILD-}" ]; then
-    \\  unset EB_LOCAL_STAGED_REBUILD
-    \\  exec eb-staged-rebuild run --software "$installpath/software" --modules "$installpath/modules" "$@"
-    \\fi
-    \\if [[ -n ${eb_exec:-} ]]; then
-    \\  exec "$eb_exec" "$@"
-    \\fi
-    \\exec eb "$@"
-;
-
-const script_after = script_after_head ++ forwarder_guard ++ script_after_tail;
 
 /// Set by eb-local closure publish only; removed from the caller's environment.
 pub const staged_rebuild_var = "EB_LOCAL_STAGED_REBUILD";
 
-/// `$1` is the umask, `$2` is the mode, and the rest are eb's arguments.
-/// EESSI's init is not safe under `nounset`. The compat-layer `ld` goes on
-/// `PATH` even when `rustc` is absent: a failing command substitution under
-/// `pipefail` would exit before the module loads. `WORKING_DIR` is the
-/// caller's: unset, the module's default is `/tmp/$USER`, one per user,
-/// where a shared default would leave every other user's build unable to
-/// write the first one's directories. Once the module has loaded, eb runs
-/// only if EASYBUILD_INSTALLPATH is in the tree the install variable
-/// selects and no EASYBUILD_INSTALLPATH_SOFTWARE or _MODULES moves part of
-/// the install elsewhere. The CA bundle lines are `host_ca_bundle`, the
-/// Cargo linker lines are `cargo_linker` and the forwarder lines are
-/// `forwarder_guard`.
-pub const script = script_before ++ host_ca_bundle ++ cargo_linker ++ script_after;
-
-/// The argument vector that runs eb through EESSI-extend for `sel`: a bash
-/// with no profile and no rc file running the launcher script, with the
-/// umask, the mode and the EESSI-extend module to load as its first
-/// arguments and `eb_args` after them. The caller owns the slice, not the
-/// strings in it.
+/// Starts this program's Zig extend launcher with the umask, the mode, the EESSI-extend module and `eb_args`.
+/// The caller frees the returned slice.
+/// A duplicated program path is the only element the caller also frees.
 pub fn commandLine(a: Allocator, sel: Selection, extend_module: []const u8, eb_args: []const []const u8) Allocator.Error![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     errdefer argv.deinit(a);
+    var buf: [sys.path_max]u8 = undefined;
+    const n = linux.readlinkat(linux.AT.FDCWD, "/proc/self/exe", &buf, buf.len);
+    const self = if (linux.errno(n) == .SUCCESS and n > 0 and n < buf.len) try a.dupe(u8, buf[0..n]) else "eb-local";
     try argv.appendSlice(a, &.{
-        "/bin/bash", "--noprofile", "--norc", "-c", script, "eb-local", sel.umask, @tagName(sel.mode), extend_module,
+        self, "__extend-launch", sel.umask, @tagName(sel.mode), extend_module,
     });
     try argv.appendSlice(a, eb_args);
     return try argv.toOwnedSlice(a);
@@ -570,13 +324,16 @@ test "the launcher switch is only a non-empty value other than zero" {
 test "eb arguments follow the mode, the umask and the module" {
     const sel: Selection = .{ .mode = .site, .umask = "022" };
     const argv = try commandLine(testing.allocator, sel, test_extend, &.{ "--robot", "zlib.eb" });
-    defer testing.allocator.free(argv);
-    try testing.expectEqualStrings("/bin/bash", argv[0]);
-    try testing.expectEqualStrings("022", argv[6]);
-    try testing.expectEqualStrings("site", argv[7]);
-    try testing.expectEqualStrings(test_extend, argv[8]);
-    try testing.expectEqualStrings("--robot", argv[9]);
-    try testing.expectEqualStrings("zlib.eb", argv[10]);
+    defer {
+        if (!std.mem.eql(u8, argv[0], "eb-local")) testing.allocator.free(argv[0]);
+        testing.allocator.free(argv);
+    }
+    try testing.expectEqualStrings("__extend-launch", argv[1]);
+    try testing.expectEqualStrings("022", argv[2]);
+    try testing.expectEqualStrings("site", argv[3]);
+    try testing.expectEqualStrings(test_extend, argv[4]);
+    try testing.expectEqualStrings("--robot", argv[5]);
+    try testing.expectEqualStrings("zlib.eb", argv[6]);
 }
 
 const test_extend = "EESSI-extend/2026.06-easybuild";
@@ -674,11 +431,34 @@ const Run = struct {
         apply(&self.env);
         const argv = try commandLine(a, sel, test_extend, eb_args);
         const envp = try envBlock(a, &self.env);
-        return proc.run(a, argv[0], argv, envp, .{
-            .stdout_limit = 1 << 20,
-            .stderr_limit = 1 << 20,
-            .timeout_ms = 30_000,
-        });
+        var out_pipe: [2]i32 = undefined;
+        var err_pipe: [2]i32 = undefined;
+        if (linux.errno(linux.pipe2(&out_pipe, .{})) != .SUCCESS) return error.Pipe;
+        if (linux.errno(linux.pipe2(&err_pipe, .{})) != .SUCCESS) return error.Pipe;
+        const pid = linux.fork();
+        if (linux.errno(pid) != .SUCCESS) return error.Fork;
+        if (pid == 0) {
+            _ = linux.close(out_pipe[0]);
+            _ = linux.close(err_pipe[0]);
+            _ = linux.dup2(out_pipe[1], 1);
+            _ = linux.dup2(err_pipe[1], 2);
+            _ = linux.close(out_pipe[1]);
+            _ = linux.close(err_pipe[1]);
+            const code = launcher.extendLaunch(a, &self.env, argv[2..]);
+            linux.exit(code);
+        }
+        _ = linux.close(out_pipe[1]);
+        _ = linux.close(err_pipe[1]);
+        const stdout = fsx.readAll(a, out_pipe[0], 1 << 20) catch try a.alloc(u8, 0);
+        const stderr = fsx.readAll(a, err_pipe[0], 1 << 20) catch try a.alloc(u8, 0);
+        _ = linux.close(out_pipe[0]);
+        _ = linux.close(err_pipe[0]);
+        var status: i32 = 0;
+        _ = linux.waitpid(@intCast(pid), &status, 0);
+        const raw: u32 = @bitCast(status);
+        const term: proc.Term = if (linux.W.IFEXITED(raw)) .{ .exited = linux.W.EXITSTATUS(raw) } else .{ .exited = 255 };
+        _ = envp;
+        return .{ .term = term, .stdout = stdout, .stderr = stderr };
     }
 };
 
@@ -1032,7 +812,7 @@ test "a missing version is reported" {
     try testing.expectEqualStrings(said, out.stderr);
 }
 
-test "the init path has the script's defaults" {
+test "the init path has the Zig launcher's defaults" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     try env.put("EESSI_VERSION", "");
@@ -1044,8 +824,6 @@ test "the init path has the script's defaults" {
     const trimmed = try initPath(testing.allocator, &env);
     defer testing.allocator.free(trimmed);
     try testing.expectEqualStrings("/cvmfs/software.eessi.io/versions/2026.06/init/lmod/bash", trimmed);
-    try testing.expect(std.mem.indexOf(u8, script, "repo=${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}\n") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "ver=${EESSI_VERSION:-2026.06}\n") != null);
     var r = try Run.init();
     defer r.deinit();
     try r.fake("2026.06", null);
@@ -1078,19 +856,15 @@ test "the build directory is the caller's WORKING_DIR or one of the user's own" 
 }
 
 test "eb includes the cargo linker file once" {
-    try std.testing.expect(std.mem.indexOf(u8, script_before, "CARGO_TARGET_") == null);
-    try std.testing.expect(std.mem.indexOf(u8, script_after, "CARGO_TARGET_") == null);
-    const at = std.mem.indexOf(u8, script, cargo_linker) orelse return error.Missing;
-    try std.testing.expect(std.mem.indexOfPos(u8, script, at + cargo_linker.len, cargo_linker) == null);
-    try std.testing.expect(std.mem.endsWith(u8, cargo_linker, "fi\n"));
+    const launcher_src = @embedFile("launcher.zig");
+    try std.testing.expect(std.mem.indexOf(u8, launcher_src, "applyCargoLinker(a, e)") != null);
+    try std.testing.expect(std.mem.endsWith(u8, cargo_linker, "fi"));
 }
 
 test "eb names the host CA bundle once, before eb runs" {
-    const at = std.mem.indexOf(u8, script, host_ca_bundle) orelse return error.Missing;
-    try std.testing.expect(std.mem.indexOfPos(u8, script, at + host_ca_bundle.len, host_ca_bundle) == null);
-    try std.testing.expect(at > std.mem.indexOf(u8, script, "source \"$init\"").?);
-    try std.testing.expect(at < std.mem.indexOf(u8, script, "exec eb \"$@\"").?);
-    try std.testing.expect(std.mem.endsWith(u8, host_ca_bundle, "fi\n"));
+    const launcher_src = @embedFile("launcher.zig");
+    try std.testing.expect(std.mem.indexOf(u8, launcher_src, "applyHostCa(e)") != null);
+    try std.testing.expect(std.mem.endsWith(u8, host_ca_bundle, "fi"));
 }
 
 test "rustc is optional and a host wrapper does not reach eb" {

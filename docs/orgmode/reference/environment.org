@@ -54,8 +54,8 @@ The site settings, =storage.*=, =build.site_toolchains= and =build.node_types=, 
 | =EB_LOCAL_CONFIG=                                                                         | Names a configuration file to read when =--config= does not.                                                                                  |
 | =EB_LOCAL_PIN_BUILDENV_PYTHON=                                                            | =1= prepends the stable private compatibility-layer =python3= directory after =dev= loads a build environment.                                 |
 | =EB_LOCAL_KEEP_WORK=                                                                      | =1= keeps the workspace of a build that succeeds.                                                                                             |
-| =EB_LOCAL_CPU_TARGET=, =EB_LOCAL_MASK_ROUTE=, =EB_LOCAL_ALLOW_ARCHSPEC=, =EB_LOCAL_PROBE=, =EB_LOCAL_SELF=, =EB_LOCAL_HOOKS_FILE=, =EB_LOCAL_BASE_HOOKS= | Set by a build with =--cpu-target= for its script, as the target, the route, whether the preflight accepts another archspec name (1 with =--mask-allow-archspec-mismatch=), the CPUID probe, this program, the EasyBuild hooks file and the hooks the stack set; a value in your shell is dropped. |
-| =EB_LOCAL_VARIANT=, =EB_LOCAL_VARIANT_BLOCK=                                              | Set by a build with =--variant= for its script, which unsets them; a value in your shell is dropped. |
+| =EB_LOCAL_CPU_TARGET=, =EB_LOCAL_MASK_ROUTE=, =EB_LOCAL_ALLOW_ARCHSPEC=, =EB_LOCAL_PROBE=, =EB_LOCAL_SELF=, =EB_LOCAL_HOOKS_FILE=, =EB_LOCAL_BASE_HOOKS= | Set by a build with =--cpu-target= for the Zig launcher, as the target, the route, whether the preflight accepts another archspec name (1 with =--mask-allow-archspec-mismatch=), the CPUID probe, this program, the EasyBuild hooks file and the hooks the stack set; a value in your shell is dropped. |
+| =EB_LOCAL_VARIANT=, =EB_LOCAL_VARIANT_BLOCK=                                              | Set by a build with =--variant= for the Zig launcher, which unsets them; a value in your shell is dropped. |
 | =EB_LOCAL_QEMU_DIR=, =EB_LOCAL_VIRTIOFSD=                                                 | Where the internal =__vm-run= finds =qemu-system-ARCH=, =qemu-ARCH= and =virtiofsd=: a directory searched before =PATH=, and the path of =virtiofsd=. |
 | =EB_LOCAL_VM_KERNEL=, =EB_LOCAL_VM_DIR=, =EB_LOCAL_VM_KEEP=                               | =__vm-run= under =kvm=: the kernel image to boot, with virtiofs and virtio-pci built in, where the running kernel's image is not readable; the directory for the job, on the root file system, skipped when it or a directory above it belongs to another user or is writable by group or others without the sticky bit; =1= keeps the job directory. |
 | =EB_LOCAL_VM_CVMFS_REPOS=, =EB_LOCAL_VM_GCC=                                              | =__vm-run=: the CernVM-FS repositories to mount in the guest, each one directory name under =/cvmfs=, default =software.eessi.io=; the compiler the CPU check asks, in place of the =GCCcore= module's. |
@@ -128,7 +128,7 @@ EESSI's =cargo= and =curl= look for the CA bundle at =/etc/ssl/certs/ca-certific
 
 * Set for a build
 
-The script a build runs gets eb-local's environment without the variables =env= unsets, =BASH_ENV=, =ENV=, =SHELLOPTS=, =BASHOPTS=, =LD_LIBRARY_PATH=, =LD_PRELOAD= and =LD_AUDIT=.
+The Zig launcher a build runs gets eb-local's environment without the variables =env= unsets, =BASH_ENV=, =ENV=, =SHELLOPTS=, =BASHOPTS=, =LD_LIBRARY_PATH=, =LD_PRELOAD= and =LD_AUDIT=.
 With =build.clear_foreign_prefixes= or =EB_LOCAL_BUILD_CLEAR_FOREIGN_PREFIXES= set, it also drops entries of =PERL5LIB=, =PYTHONPATH=, =R_LIBS*=, =JULIA_LOAD_PATH=, =JULIA_DEPOT_PATH=, =NODE_PATH=, =CMAKE_PREFIX_PATH= and =PKG_CONFIG_PATH= that lie outside the approved prefixes, and unsets a compiler-wrapper variable, a =CARGO_TARGET_*_LINKER=, or =R_MAKEVARS_USER= or =R_MAKEVARS_SITE=, that resolves outside them.
 Off, which is the default, a build keeps those variables.
 The approved prefixes are the EESSI repository, the install prefix, the four EESSI install variables, =doctor.approved_prefixes= and eb-local's RPATH wrapper directory.
@@ -146,14 +146,21 @@ It sets these, where =W= is the workspace the build makes in its job's node-loca
 | =EASYBUILD_TMP_LOGDIR=                       | =<prefix>/.eb-local/logs=     |
 | =LMOD_EXACT_MATCH=                           | =no=                          |
 
-When the selected prefix, or a layer under it, holds a forwarder whose target is the EESSI base or a generation adopted from it, the script also sets =EASYBUILD_RPATH_FILTER=: the value in force, or =/lib.*,/usr.*= when none is, then =,<base root>/.*= for each forwarded module, with the =.= and =+= of the path escaped. A value EESSI-extend or the caller sets is extended, never replaced. =EB_LOCAL_RPATH_FILTER_ADD= carries the added expressions into the script, which unsets it before =eb= runs; a value in the shell is replaced. =eb-local eb= does the same, and =--explain= shows both.
-When =forwarders.names= has entries and =forwarders.missing= is not =ignore=, the script also reads =EB_LOCAL_FWDCHECK_NAMES= (the entries, with blanks between them), =EB_LOCAL_FWDCHECK_MISSING= (=warn= or =fail=), =EB_LOCAL_FWDCHECK_REPO= (the base repository) and =EB_LOCAL_FWDCHECK_TREES= (the target trees of the selected layer and the layers under it, with colons between them), and unsets all four before =eb= runs. =eb-local eb= sets them too, and =--explain= shows them.
-The script runs the forwarder checks through the =eb-local= that wrote it: =EB_LOCAL_PLAN_CHECK= holds that program's absolute path, and the script stops with status 2 when it cannot be run. The script unsets it before =eb= runs.
-=eb-local takeover= sets =EB_LOCAL_RUN_TOOL= to the program the script runs in place of =eb=, with the arguments of the build. The script unsets it before it runs that program.
+When the selected prefix, or a layer under it, holds a forwarder whose target is the EESSI base or a generation adopted from it, the Zig launcher also sets =EASYBUILD_RPATH_FILTER=: the value in force, or =/lib.*,/usr.*= when none is, then =,<base root>/.*= for each forwarded module, with the =.= and =+= of the path escaped.
+A value EESSI-extend or the caller sets is extended, never replaced.
+=EB_LOCAL_RPATH_FILTER_ADD= carries the added expressions into the launcher, which unsets it before =eb= runs; a value in the shell is replaced.
+=eb-local eb= does the same, and =--explain= shows both.
+When =forwarders.names= has entries and =forwarders.missing= is not =ignore=, the Zig launcher also reads =EB_LOCAL_FWDCHECK_NAMES= (the entries, with blanks between them), =EB_LOCAL_FWDCHECK_MISSING= (=warn= or =fail=), =EB_LOCAL_FWDCHECK_REPO= (the base repository) and =EB_LOCAL_FWDCHECK_TREES= (the target trees of the selected layer and the layers under it, with colons between them), and unsets all four before =eb= runs.
+=eb-local eb= sets them too, and =--explain= shows them.
+The Zig launcher runs the forwarder checks through the =eb-local= named by =EB_LOCAL_PLAN_CHECK=.
+That variable holds this program's absolute path, and the launcher stops with status 2 when it cannot be run.
+The launcher unsets it before =eb= runs.
+=eb-local takeover= sets =EB_LOCAL_RUN_TOOL= to the program the Zig launcher runs in place of =eb=, with the arguments of the build.
+The launcher unsets it before it runs that program.
 It also sets the install variable, each =[eessi]= variable and the site toolchains as =env= does, and loads the EESSI and EESSI-extend modules; after each load it sets the variables above again, whatever the module set.
 Before =eb= runs it sets =SSL_CERT_FILE= and =CARGO_HTTP_CAINFO= to the host's CA bundle as =dev= does, when the host has none at =/etc/ssl/certs/ca-certificates.crt= and the variable is not set, so =cargo= and =curl= from EESSI reach HTTPS servers from inside a build, such as a Meson subproject that fetches crates.
 The secrets reach =eb='s environment only.
-=eb-local --explain= prints the script and this environment for one build, without running it.
+=eb-local --explain= prints a shell replay of the Zig launcher and this environment for one build, without running it.
 
 * See also
 

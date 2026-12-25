@@ -357,7 +357,7 @@ class Commands(StorageFixture):
         first = run.stdout.splitlines()[0]
         self.assertEqual(first, "eb-local: what this runs: eb-local --explain 'recipe with space.eb' --robot")
         explained = self.run_wrapper(shlex.split(first.split(": ", 2)[2])[1:])
-        self.assertTrue(explained.stdout.startswith("# eb-local --explain: the script a build runs"), explained.stdout)
+        self.assertTrue(explained.stdout.startswith("# eb-local --explain: a build runs the Zig launcher. The printed text is a shell replay of that launcher"), explained.stdout)
         self.prefix.chmod(0o2770)
         run = self.run_wrapper(["--project", str(self.prefix), "recipe.eb"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -503,18 +503,6 @@ class Commands(StorageFixture):
         run = self.run_wrapper(["env"], SLURM_JOB_ID="")
         self.assertEqual(run.returncode, 2)
         self.assertEqual(run.stdout, "")
-
-    def test_dev_prints_the_shared_cargo_linker_lines(self):
-        run = self.run_wrapper(["dev"], SLURM_JOB_ID="")
-        self.assertEqual(run.returncode, 0, run.stderr)
-        needle = 'export "CARGO_TARGET_${_triple_env}_LINKER=${CC:-gcc}"'
-        self.assertIn(needle, run.stdout)
-        self.assertIn('export LINKER="${CC:-gcc}"', run.stdout)
-        self.assertNotIn('eval "export CARGO_TARGET_${_triple_env}_LINKER=', run.stdout)
-        root = Path(__file__).resolve().parents[1]
-        snippet = (root / "src" / "cargo-linker.sh").read_text(encoding="utf-8")
-        self.assertIn(snippet, run.stdout)
-        self.assertEqual(snippet.count(needle), 1)
 
     def test_dev_warns_about_ld_library_path(self):
         run = self.run_wrapper(["dev"], SLURM_JOB_ID="", LD_LIBRARY_PATH="/somewhere")

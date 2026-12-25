@@ -28,10 +28,12 @@ That state still has one buffer.
 The copied names stay.
 The second directory allocates another buffer, so `OneBuffer` fails.
 
-`formal/DirBuffer-borrowed.lean` claims a borrowed name still matches the listing.
-Lean rejects that claim.
-`formal/DirBuffer-fresh.lean` claims a fresh buffer still counts as one buffer.
-Lean rejects that claim.
+`formal/DirBuffer-borrowed.lean` keeps `borrowed_walk_loses_name` and makes `readName` return the stored name of a borrowed handle.
+`decide` rejects `List.map (readName borrowedWalk.buf) borrowedWalk.recorded ≠ borrowedWalk.listed` at `DirBuffer-borrowed.lean:42:2`.
+That Lean run exits 1.
+`formal/DirBuffer-fresh.lean` keeps `fresh_walk_two_buffers` and leaves the buffer count unchanged on a fresh buffer.
+`decide` rejects `(listInto false (record false start 0) [Nm.none, Nm.b]).buffers = 2` at `DirBuffer-fresh.lean:36:2`.
+That Lean run exits 1.
 The `formal` build step requires each broken variant to fail on its intended property.
 
 `formal/Aged.lean` and `formal/Aged.tla` cover `Collect.aged` in `src/main.zig`.
@@ -39,26 +41,39 @@ A child whose newest time is below the cutoff is recorded.
 `Collect.aged` starts from the three paths `file.txt`, `other.txt` and `sub/file.txt` that `Collect.files` recorded.
 `Init` sets `recorded` to those three paths and `listed` to the empty sequence.
 `Drain` stores owned copies of the children `file`, `other` and `sub` in `listed`.
+With `BorrowListed = TRUE`, `Drain` stores those children unowned.
 Only `sub` has `dir` set.
 `Scan` reuses `buf` for `sub` and leaves `listed` unchanged.
 `Record` appends `listed` onto `recorded`.
 `Return` leaves `recorded` as the three prior paths.
 `AgedRecordsChildren` says that a done phase has `recorded` equal to the prior paths followed by the children.
 `ListedStays` says the owned children stay listed after `buf` is reused.
-`formal/Aged.cfg` sets `ReturnAtOnce = FALSE`.
+`formal/Aged.cfg` sets `ReturnAtOnce = FALSE` and `BorrowListed = FALSE`.
 Both invariants are satisfied on that config.
-`formal/Aged-broken.cfg` sets `ReturnAtOnce = TRUE`.
+`formal/Aged-broken.cfg` sets `ReturnAtOnce = TRUE` and `BorrowListed = FALSE`.
 The model checker reports a violation of `AgedRecordsChildren` with the three prior paths still recorded.
-`formal/Aged-broken.lean` claims that `aged` records none of those children.
-Lean rejects that claim.
-`formal/Aged-return.lean` claims that an immediate return still appends the children onto the three prior paths.
-Lean rejects that claim.
-`formal/Aged-borrowed.lean` claims that borrowed children survive the reuse of `buf`.
-The same file claims that a drain clearing `recorded` keeps the prior paths.
-Lean rejects both claims.
-`formal/Aged-replace.lean` claims that replacing `recorded` with the children keeps the prior paths.
-The same file claims that a scan clearing `listed` keeps the listed children.
-Lean rejects both claims.
+`formal/Aged-broken-listed.cfg` sets `ReturnAtOnce = FALSE` and `BorrowListed = TRUE`.
+The model checker reports a violation of `ListedStays` at state 2.
+That state has `phase = "drained"`, `buf = "none"` and the three children unowned in `listed`.
+That TLC run exits 12.
+`formal/Aged-broken.lean` keeps `aged_records_clean_children` and makes `agedKeeps` keep only children newer than the cutoff.
+`decide` rejects `agedRecords cleanChildren 2 = cleanChildren` at `Aged-broken.lean:17:2`.
+That Lean run exits 1.
+`formal/Aged-return.lean` keeps `aged_appends_listed_children`, `aged_records_six` and `aged_records_sub_directory`, and `agedRun` returns at once on the `false` path.
+`decide` rejects `(agedRun false true 2 agedInit).recorded = prior ++ childEntries` at `Aged-return.lean:56:2`.
+`decide` rejects `(agedRun false true 2 agedInit).recorded.length = 6` at `Aged-return.lean:60:2`.
+`decide` rejects `((agedRun false true 2 agedInit).recorded.any fun e => e.dir && e.name == Name.sub) = true` at `Aged-return.lean:64:2`.
+That Lean run exits 1.
+`formal/Aged-borrowed.lean` keeps `aged_listing_survives_scan` and `aged_drain_keeps_recorded`, and `agedDrain` stores borrowed children and clears `recorded`.
+`decide` rejects `List.map (readEntry (agedScan (agedDrain true agedInit)).buf) (agedScan (agedDrain true agedInit)).listed = Names childEntries` at `Aged-borrowed.lean:60:2`.
+`rfl` rejects `(agedDrain copy s).recorded = s.recorded` at `Aged-borrowed.lean:64:2`.
+That Lean run exits 1.
+`formal/Aged-replace.lean` keeps `aged_keeps_prior`, `aged_scan_keeps_listed` and `aged_append_keeps_prior`.
+`agedScan` clears `listed`, and `agedAppend` replaces `recorded` with the children.
+`decide` rejects `List.take prior.length (agedRun false true 2 agedInit).recorded = prior` at `Aged-replace.lean:56:2`.
+`rfl` rejects `(agedScan s).listed = s.listed` at `Aged-replace.lean:60:2`.
+`simp` leaves `(agedAppend cutoff s).recorded.take s.recorded.length = s.recorded` unsolved at `Aged-replace.lean:63:74`.
+That Lean run exits 1.
 The `lean --version` run in `formal/` must report Lean 4.34.1.
 
 `formal/ClosureSwap.tla` covers `performImport` in `src/closure.zig`.
@@ -74,7 +89,7 @@ A failed import still has that install.
 That failure returns `NeedsIntervention` while `landedStop` is still false.
 `FailedAfterExchangeKeepsBackup` says the previous install remains when `Failed` follows the exchange.
 `formal/ClosureSwap-broken.cfg` sets `KeepLandedBackup = FALSE`.
-That config deletes the backup after a landed swap.
+That config deletes the backup after a swap that has already succeeded.
 The model checker must report that `PreviousInstallRemains` fails.
 `formal/ClosureSwap-broken-live.cfg` sets `RecordExchange = FALSE`.
 The model checker must report that `LiveIsNewAfterExchange` fails.
@@ -98,6 +113,22 @@ A missing previous install keeps the backup.
 Each `formal/broken-*.lean` file breaks one of those statements.
 `formal/broken-failed-after.lean` removes the backup for `Failed` and `Refused` without comparing the live device and inode.
 Lean must reject each of those files.
+`decide` rejects `dropUnlandedBackup SwapError.needsIntervention false false = false` at `broken-exchanged.lean:14:2`.
+That Lean run exits 1.
+`decide` rejects `removesBackup failedAfterExchange = false` at `broken-failed-after.lean:25:2`.
+That Lean run exits 1.
+`decide` rejects `dropUnlandedBackup SwapError.failed false true = true` at `broken-failed.lean:13:2`.
+That Lean run exits 1.
+`decide` rejects `removesBackup intentClearAfterExchange = false` at `broken-intent.lean:26:2`.
+That Lean run exits 1.
+`decide` rejects `dropUnlandedBackup SwapError.refused true false = false` at `broken-landed.lean:15:15`.
+`decide` rejects `dropUnlandedBackup SwapError.failed true false = false` at `broken-landed.lean:15:15`.
+`decide` rejects `dropUnlandedBackup SwapError.needsIntervention true false = false` at `broken-landed.lean:15:15`.
+That Lean run exits 1.
+`decide` rejects `dropUnlandedBackup SwapError.needsIntervention false true = true` at `broken-prerename.lean:13:2`.
+That Lean run exits 1.
+`decide` rejects `dropUnlandedBackup SwapError.refused false true = true` at `broken-refused.lean:13:2`.
+That Lean run exits 1.
 `zig build formal` runs `lean --version` in `formal/` before the other Lean checks.
 Every later Lean check depends on that run, and each Lean command runs in `formal/`.
 `zig build formal` also runs each model-checker config.
@@ -121,9 +152,12 @@ The classification sample is `400` ms, which finishes inside that budget.
 `remains_until_the_budget` says time remains until the deadline and is gone at the deadline.
 `deadline_fits` says the deadline stays inside that signed range.
 `formal/SettleGrace-broken-until.lean` ends the deadline one millisecond early.
-`decide` rejects `remains_until_the_budget`.
-`formal/SettleGrace-broken-fits.lean` adds one millisecond to the deadline.
-`decide` rejects `deadline_fits`.
+`decide` rejects `(400 < graceDeadline 400 graceBudget) = (true = true) ∧ (400 + graceBudget - 1 < graceDeadline 400 graceBudget) = (true = true) ∧ (400 + graceBudget < graceDeadline 400 graceBudget) = (false = true)` at `SettleGrace-broken-until.lean:10:2`.
+That Lean run exits 1.
+`formal/SettleGrace-broken-fits.lean` keeps `remaining_at_arm` and `deadline_fits` and adds one millisecond to the deadline.
+`decide` rejects `remaining 400 400 graceBudget = graceBudget` at `SettleGrace-broken-fits.lean:13:2`.
+`omega` rejects `graceDeadline armed budget - armed = budget ∧ 0 ≤ graceDeadline armed budget ∧ graceDeadline armed budget ≤ maxMillis` at `SettleGrace-broken-fits.lean:21:2`.
+That Lean run exits 1.
 `formal/SettleGrace-broken.lean` samples the deadline before classification.
 `decide` rejects `earlyRemaining 400 0 graceBudget = graceBudget` at `SettleGrace-broken.lean:8:2`.
 `decide` rejects `remaining 400 400 graceBudget = graceBudget` at `SettleGrace-broken.lean:18:2`.
@@ -149,11 +183,14 @@ The result ignores that zombie.
 A true result means the group is not reported empty.
 `exit_between_scans_is_collected` says a confirming zombie look collects an exit the first two looks missed.
 `formal/SettleReap-broken-first.lean` ignores the first zombie look.
-`decide` rejects `first_zombie_is_collected`.
+`decide` rejects `reapBesideLeader true false false false = true` at `SettleReap-broken-first.lean:6:2`.
+That Lean run exits 1.
 `formal/SettleReap-broken-live.lean` ignores the live look.
-`decide` rejects `live_member_is_not_empty`.
+`decide` rejects `reapBesideLeader false true false false = true` at `SettleReap-broken-live.lean:6:2`.
+That Lean run exits 1.
 `formal/SettleReap-broken-none.lean` reports a member when none was seen.
-`decide` rejects `no_member_is_empty`.
+`decide` rejects `reapBesideLeader false false false false = false` at `SettleReap-broken-none.lean:6:2`.
+That Lean run exits 1.
 `formal/SettleReap-broken.lean` ignores the confirming look.
 `decide` rejects `reapBesideLeader false false true false = true` at `SettleReap-broken.lean:6:2`.
 That Lean run exits 1.
@@ -171,7 +208,8 @@ That state has `member = "zombie"`, `phase = "done"`, and `reported = "empty"`.
 That TLC run exits 12.
 `foreign_zombie_keeps_a_live_member` says a live member stays when the foreign zombie is set.
 `formal/SettleReap-broken-ignores.lean` treats a foreign zombie as an empty group.
-`decide` rejects `ignores_foreign_zombie` at `SettleReap-broken-ignores.lean:8:2`.
+`decide` rejects `∀ (sawZombie sawLive confirmZombie foreignZombie : Bool), reapBesideLeader sawZombie sawLive confirmZombie foreignZombie = (sawZombie || sawLive || confirmZombie)` at `SettleReap-broken-ignores.lean:8:2`.
+That Lean run exits 1.
 `formal/SettleReap-broken-foreign.lean` treats that zombie as an empty group.
 `decide` rejects `reapBesideLeader false true false true = true` at `SettleReap-broken-foreign.lean:6:2`.
 That Lean run exits 1.
@@ -200,21 +238,29 @@ The pattern is `[1, 1]` and the marker is `[2]`.
 `decide` rejects `straddle_matches` with `run [0, 0, 1, 1] = some (spec [0, 0, 1, 1])` at `ModuleHash-broken.lean:76:2`.
 That Lean run exits 1.
 `formal/ModuleHash-broken-chunk.lean` halves `chunkLen`.
-`decide` rejects `chunk_is_64k`.
+`decide` rejects `chunkLen = 64 * 1024` at `ModuleHash-broken-chunk.lean:4:2`.
+That Lean run exits 1.
 `formal/ModuleHash-broken-bytes.lean` halves `moduleByteLimit`.
-`decide` rejects `limit_is_16m`.
+`decide` rejects `moduleByteLimit = 16 * 1024 * 1024` at `ModuleHash-broken-bytes.lean:4:2`.
+That Lean run exits 1.
 `formal/ModuleHash-broken-model.lean` sets `modelChunk` to `chunkLen`.
-`decide` rejects `model_is_smaller`.
+`decide` rejects `modelChunk < chunkLen ∧ modelLimit < moduleByteLimit` at `ModuleHash-broken-model.lean:11:2`.
+That Lean run exits 1.
 `formal/ModuleHash-broken-empty.lean` refuses an empty file.
-`decide` rejects `empty_matches`.
+`decide` rejects `run [] = some (spec [])` at `ModuleHash-broken-empty.lean:70:2`.
+That Lean run exits 1.
 `formal/ModuleHash-broken-overlap.lean` drops the overlap between chunks.
-`decide` rejects `overlap_matches`.
+`decide` rejects `run [1, 1, 1, 1] = some (spec [1, 1, 1, 1])` at `ModuleHash-broken-overlap.lean:69:2`.
+That Lean run exits 1.
 `formal/ModuleHash-broken-triple.lean` leaves the file unreplaced.
-`decide` rejects `triple_matches`.
+`decide` rejects `run [1, 1, 1] = some (spec [1, 1, 1])` at `ModuleHash-broken-triple.lean:69:2`.
+That Lean run exits 1.
 `formal/ModuleHash-broken-exact.lean` refuses a file of length 4.
-`decide` rejects `exact_model_limit`.
+`decide` rejects `run [0, 0, 0, 0] = some (spec [0, 0, 0, 0])` at `ModuleHash-broken-exact.lean:69:2`.
+That Lean run exits 1.
 `formal/ModuleHash-broken-every.lean` drops the overlap between chunks.
-`decide` rejects `every_file_within_bound`.
+`decide` rejects `(through 5).all agrees = true` at `ModuleHash-broken-every.lean:83:2`.
+That Lean run exits 1.
 `formal/ModuleHash-limit.lean` accepts one byte past the cap.
 `decide` rejects `runLate [0, 0, 0, 0, 0] = none` at `ModuleHash-limit.lean:67:2`.
 `decide` rejects `one_past_model_limit` with `run [0, 0, 0, 0, 0] = none` at `ModuleHash-limit.lean:73:2`.
@@ -250,13 +296,17 @@ The passing run generates 7 states, finds 5 distinct states, and reaches depth 4
 `early_delivery_reports` says a signal delivered before the wait produces the report.
 `delivery_during_poll_reports` says a signal delivered during the wait produces the report.
 `formal/ReparentReport-broken-seen.lean` leaves the pipe empty when the signal arrives early.
-`decide` rejects `early_delivery_is_seen`.
+`decide` rejects `(enter (deliverEarly armed)).phase = Phase.seen` at `ReparentReport-broken-seen.lean:51:2`.
+That Lean run exits 1.
 `formal/ReparentReport-broken-reports.lean` drops the report after an early signal.
 `decide` rejects `(report (enter (deliverEarly armed))).reported = true` at `ReparentReport-broken-reports.lean:39:2`.
+That Lean run exits 1.
 `formal/ReparentReport-broken-poll.lean` leaves the worker waiting when the signal arrives during the wait.
-`decide` rejects `delivery_during_poll_reports`.
+`decide` rejects `(report (deliverDuring (enter armed))).reported = true` at `ReparentReport-broken-poll.lean:51:2`.
+That Lean run exits 1.
 `formal/ReparentReport-broken-lost.lean` ends the wait after the signal is seen.
-`decide` rejects `armed_wait_is_not_lost`.
+`decide` rejects `(lost (enter (deliverEarly armed))).phase = Phase.seen` at `ReparentReport-broken-lost.lean:51:2`.
+That Lean run exits 1.
 `formal/ReparentReport-broken.cfg` sets `Wakeup = FALSE` and `WriteReport = TRUE`.
 TLC violates `WorkerReportsReparent` at state 4.
 That state has `phase = "done"`, `reported = FALSE`, `delivered = TRUE`, and `pipe = FALSE`.
@@ -266,5 +316,235 @@ That TLC run exits 12.
 TLC violates `WorkerReportsReparent` at state 4.
 That state has `phase = "done"`, `reported = FALSE`, `delivered = TRUE`, and `pipe = TRUE`.
 That TLC run exits 12.
-`decide` rejects `(lost (enter (deliverEarly bare))).reported = true` at `ReparentReport-broken.lean:39:2`.
+`formal/ReparentReport-broken.lean` keeps `armed_wait_is_not_lost` and ends the wait after the signal is seen.
+`decide` rejects `(lost (enter (deliverEarly armed))).phase = Phase.seen` at `ReparentReport-broken.lean:39:2`.
 That Lean run exits 1.
+
+`formal/Launcher.lean` covers `buildLaunch`, `extendLaunch` and `Saved.restore` in `src/launcher.zig`.
+`build_restores_kept_value` says the kept build variables return after a module load.
+`build_refuses_outside_versions` and `build_refuses_dotdot` say a build install path outside the checked versions tree, or with `..`, is refused.
+`extend_refuses_outside_root` says an extend install path outside the selected root is refused.
+`extend_slash_root_accepts_absolute` says an extend root of `/` holds an absolute install path.
+`extend_failed_load_keeps_status` says a failed extend load returns the nonzero Lmod status.
+`extend_load_hides_plan_check` says `extendLaunch` does not write `eb_local_plan_check` before EESSI-extend loads.
+`restore_reports_stderr` says the initial EESSI restore prints Lmod's stderr.
+`formal/Launcher-broken-restore.lean` keeps `build_restores_kept_value` and leaves the loaded value in place.
+`decide` rejects `(afterLoad sample 2).current = sample.saved` at `Launcher-broken-restore.lean:29:2`.
+That Lean run exits 1.
+`formal/Launcher-broken-build.lean` keeps `build_refuses_outside_versions` and accepts an install path outside the versions tree.
+`decide` rejects `underVersions 2 1 false = false` at `Launcher-broken-build.lean:6:2`.
+That Lean run exits 1.
+`formal/Launcher-broken-dotdot.lean` keeps `build_refuses_dotdot` and accepts a `..` component.
+`decide` rejects `underVersions 1 1 true = false` at `Launcher-broken-dotdot.lean:6:2`.
+That Lean run exits 1.
+`formal/Launcher-broken-extend.lean` keeps `extend_refuses_outside_root` and accepts an install path outside the selected root.
+`decide` rejects `extendInside 1 2 false = false` at `Launcher-broken-extend.lean:6:2`.
+That Lean run exits 1.
+`formal/Launcher-broken-slash.lean` keeps `extend_slash_root_accepts_absolute` and applies the prefix check to a root of `/`.
+`decide` rejects `extendRootInside true true 1 2 false = true` at `Launcher-broken-slash.lean:9:2`.
+That Lean run exits 1.
+`formal/Launcher-broken-status.lean` keeps `extend_failed_load_keeps_status` and returns 1 for every failed load.
+`decide` rejects `extendLoadStatus 99 = 99` at `Launcher-broken-status.lean:6:2`.
+That Lean run exits 1.
+`formal/Launcher-broken-plan.lean` keeps `extend_load_hides_plan_check` and writes `eb_local_plan_check` before the load.
+`decide` rejects `(extendBeforeLoad ["PATH"]).contains "eb_local_plan_check" = false` at `Launcher-broken-plan.lean:6:2`.
+That Lean run exits 1.
+`formal/Launcher-broken-stderr.lean` keeps `restore_reports_stderr` and drops Lmod's stderr.
+`decide` rejects `restoreStderr [4, 5] = [4, 5]` at `Launcher-broken-stderr.lean:6:2`.
+That Lean run exits 1.
+
+The Temporal Logic of Actions model `formal/Launcher.tla` covers the same restore and install-path refusal.
+`KeptRestored` says the kept value is restored before exec.
+`OutsideRefused` says exec happens only when the install path is inside the checked tree.
+`SlashRootAccepted` says an absolute install path under a root of `/` is not refused.
+`PlanUnseen` says the extend load does not see `eb_local_plan_check`.
+`FailedLoadStatus` says a failed extend load returns the Lmod status.
+`StderrReported` says the initial EESSI restore prints Lmod's stderr.
+`formal/Launcher.cfg` sets `RestoreKept = TRUE`, `CheckInstall = TRUE`, `SlashRoot = TRUE`, `PlanHidden = TRUE`, `LmodStatus = TRUE` and `ReportStderr = TRUE`.
+TLC accepts that config with 37 states generated and 25 distinct states.
+`formal/Launcher-broken-restore.cfg` sets `RestoreKept = FALSE`.
+TLC violates `KeptRestored` at state 3.
+That state has `phase = "checked"`, `saved = 1` and `current = 2`.
+That TLC run exits 12.
+`formal/Launcher-broken-outside.cfg` sets `CheckInstall = FALSE`.
+TLC violates `OutsideRefused` at state 4.
+That state has `phase = "exec"`, `root = "tree"`, `install = "relative"` and `refused = FALSE`.
+That TLC run exits 12.
+`formal/Launcher-broken-slash.cfg` sets `SlashRoot = FALSE`.
+TLC violates `SlashRootAccepted` at state 3.
+That state has `phase = "checked"`, `root = "slash"`, `install = "inside"` and `refused = TRUE`.
+That TLC run exits 12.
+`formal/Launcher-broken-plan.cfg` sets `PlanHidden = FALSE`.
+TLC violates `PlanUnseen` at state 2.
+That state has `phase = "loaded"` and `planSeen = TRUE`.
+That TLC run exits 12.
+`formal/Launcher-broken-status.cfg` sets `LmodStatus = FALSE`.
+TLC violates `FailedLoadStatus` at state 3.
+That state has `phase = "failed"` and `status = 1`.
+That TLC run exits 12.
+`formal/Launcher-broken-stderr.cfg` sets `ReportStderr = FALSE`.
+TLC violates `StderrReported` at state 2.
+That state has `phase = "loaded"` and `stderrShown = FALSE`.
+That TLC run exits 12.
+
+`formal/FixtureDouble.lean` covers `fixtureInstallPath` and `fixtureOp` in `src/launcher.zig`.
+`control_install_is_honoured` says an explicit control path wins over the CVMFS software path.
+`cvmfs_install_uses_software` says a set CVMFS install uses the software path when no control path is set.
+`load_starts_no_shell` says none of the operations `fixtureOp` performs starts a shell.
+`formal/FixtureDouble-broken-control.lean` keeps `control_install_is_honoured` and ignores the control path.
+`decide` rejects `installPath { control := some 7, cvmfs := true, software := 3 } = 7` at `FixtureDouble-broken-control.lean:12:2`.
+That Lean run exits 1.
+`formal/FixtureDouble-broken-cvmfs.lean` keeps `cvmfs_install_uses_software` and returns 0 when control is none and CVMFS is set.
+`decide` rejects `installPath { control := none, cvmfs := true, software := 3 } = 3` at `FixtureDouble-broken-cvmfs.lean:18:2`.
+That Lean run exits 1.
+`formal/FixtureDouble-broken-shell.lean` keeps `load_starts_no_shell` and marks the load operation as starting a shell.
+`decide` rejects `(fixtureOps.all fun op => !startsShell op) = true` at `FixtureDouble-broken-shell.lean:49:2`.
+That Lean run exits 1.
+The Temporal Logic of Actions model `formal/FixtureDouble.tla` covers the same load.
+`NoShell` says the load leaves the shell flag false.
+`ReachExec` says a load that applies the fixture is at exec once the phase is stopped or exec.
+`formal/FixtureDouble.cfg` sets `ApplyFixture = TRUE`, `StartShell = FALSE` and `ToExec = TRUE`.
+TLC accepts that config with 4 states generated and 3 distinct states.
+`formal/FixtureDouble-broken-shell.cfg` sets `StartShell = TRUE` and `ToExec = TRUE`.
+TLC violates `NoShell` at state 2.
+That state has `phase = "loaded"` and `shell = TRUE`.
+That TLC run exits 12.
+`formal/FixtureDouble-broken-fixture.cfg` sets `ApplyFixture = TRUE` and `ToExec = FALSE`.
+TLC violates `ReachExec` at state 3.
+The trace starts at start, loads the fixture, and ends at stopped while the fixture stays applied.
+That state has `phase = "stopped"` and `shell = FALSE`.
+That TLC run exits 12.
+
+`formal/LmodInits.lean` covers `locateLmod`, `eessiInit` and `buildLaunch` in `src/launcher.zig`.
+It covers `lmodInits`, `doctor` and `explainBuild` in `src/main.zig`, and `build_head` of the build replay in `src/legacy_explain.zig`.
+`doctor_eessi_is_locate_eessi` says the EESSI entry of `lmodInits` is the EESSI init `locateLmod` tries.
+`rejected_repo_is_absent` says a repository containing `..` gives an empty EESSI init.
+`rejected_version_is_absent` says a version that is not one segment gives an empty EESSI init.
+`leading_dot_version_is_absent` says a version that starts with `.` gives an empty EESSI init.
+`unset_values_use_defaults` says an unset repository and an unset version use the defaults.
+`failure_lists_located_order` says the build failure lists the order `locateLmod` built, with an empty EESSI entry as absent.
+`failure_lists_named_order` says that listing keeps a usable `LMOD_PKG` ahead of the EESSI entry.
+`doctor_skips_absent_eessi` says doctor skips an empty EESSI entry.
+`doctor_names_first_defining_init` says doctor names the first readable init whose shell defines `module` and from which the build launcher can run Lmod.
+`replay_failure_lists_recorded_order` says the `--explain` build replay lists the order that replay recorded before it sourced an init.
+`formal/LmodInits-broken-doctor.lean` keeps `doctor_eessi_is_locate_eessi` and gives `lmodInits` the default EESSI init for a refused repository or version.
+`decide` rejects `lmodInitsEessi .dotdot .plain = eessiInit .dotdot .plain` at `LmodInits-broken-doctor.lean:69:2`.
+That Lean run exits 1.
+`formal/LmodInits-broken-repo.lean` keeps `rejected_repo_is_absent` and substitutes the default EESSI init for a repository containing `..`.
+`decide` rejects `eessiInit .dotdot .plain = .absent` at `LmodInits-broken-repo.lean:71:2`.
+That Lean run exits 1.
+`formal/LmodInits-broken-version.lean` keeps `rejected_version_is_absent` and substitutes the default version for a refused version.
+`decide` rejects `eessiInit .plain .dotdot = .absent ∧ eessiInit .plain .slash = .absent` at `LmodInits-broken-version.lean:75:2`.
+That Lean run exits 1.
+`formal/LmodInits-broken-dot.lean` keeps `leading_dot_version_is_absent` and accepts a version that starts with `.`.
+`decide` rejects `eessiInit .plain .leadingDot = .absent` at `LmodInits-broken-dot.lean:79:2`.
+That Lean run exits 1.
+`formal/LmodInits-broken-default.lean` keeps `unset_values_use_defaults` and refuses an unset repository.
+`decide` rejects `eessiInit .unset .unset = .eessi .plain .plain` at `LmodInits-broken-default.lean:84:2`.
+That Lean run exits 1.
+`formal/LmodInits-broken-failure.lean` keeps `failure_lists_located_order` and lists the default EESSI init for an empty EESSI entry.
+`decide` rejects `failureListing false .plain .leadingDot = [.absent, .host, .profile]` at `LmodInits-broken-failure.lean:87:2`.
+That Lean run exits 1.
+`formal/LmodInits-broken-named.lean` keeps `failure_lists_named_order` and puts the EESSI entry ahead of a usable `LMOD_PKG`.
+`decide` rejects `failureListing true .dotdot .plain = [.host, .absent, .profile]` at `LmodInits-broken-named.lean:91:2`.
+That Lean run exits 1.
+`formal/LmodInits-broken-skip.lean` keeps `doctor_skips_absent_eessi` and lets doctor name an empty EESSI entry.
+`decide` rejects `doctorNames (order false (lmodInitsEessi .plain .leadingDot)) [.eessi .plain .plain, .host] = .host` at `LmodInits-broken-skip.lean:95:2`.
+That Lean run exits 1.
+`formal/LmodInits-broken-first.lean` keeps `doctor_names_first_defining_init` and lets doctor name the last readable init whose shell defines `module`.
+`decide` rejects `doctorNames (order false (lmodInitsEessi .plain .plain)) [.eessi .plain .plain, .host] = .eessi .plain .plain` at `LmodInits-broken-first.lean:99:2`.
+That Lean run exits 1.
+`formal/LmodInits-broken-replay.lean` keeps `replay_failure_lists_recorded_order` and lists the order recomputed after an init is sourced.
+`decide` rejects `replayListing (order false (eessiInit .plain .plain)) (order false (eessiInit .plain .dotdot)) = [.eessi .plain .plain, .host, .profile]` at `LmodInits-broken-replay.lean:106:2`.
+That Lean run exits 1.
+
+The Temporal Logic of Actions model `formal/LmodInits.tla` covers `locateLmod`, `eessiInit`, `buildLaunch` and `runsLmodFrom` in `src/launcher.zig` and `lmodInits`, `doctor` and `explainBuild` in `src/main.zig`, and `build_head` in `src/legacy_explain.zig`.
+`DoctorMatchesLocate` says the EESSI entry of `lmodInits` is the EESSI init `locateLmod` tries.
+`RejectedAbsent` says a refused repository or version gives an empty EESSI init.
+`UnsetDefault` says an unset repository and an unset version use the defaults.
+`FailureListsLocated` says the build failure lists the order `locateLmod` built.
+`DoctorNamesFirst` says doctor names the first readable init in that order whose shell defines `module` and from which the build launcher can run Lmod.
+`hostDef`, `eessiDef` and `profileDef` record which of the three inits define `module`, and an absent EESSI entry does not.
+`hostRuns`, `eessiRuns` and `profileRuns` record from which of the three inits `runsLmodFrom` finds the Lmod executable `locateLmod` would run.
+`DoctorPickRuns` says the build launcher can run Lmod from the init doctor names.
+A usable `LMOD_PKG` puts the host init first in that order.
+`ReplayListsRecorded` says the `--explain` build replay lists the order that replay recorded.
+`formal/LmodInits.cfg` sets `DoctorRules = TRUE`, `RefuseRepo = TRUE`, `RefuseVersion = TRUE`, `RefuseDot = TRUE`, `DefaultUnset = TRUE`, `FailureOrder = TRUE`, `DoctorFirst = TRUE`, `ReplayRecorded = TRUE` and `DoctorRuns = TRUE`.
+TLC accepts that config with 3841 states generated and 1921 distinct states.
+`formal/LmodInits-broken-doctor.cfg` sets `DoctorRules = FALSE`.
+TLC violates `DoctorMatchesLocate` at state 2.
+That state has `repo = "unset"`, `ver = "dotdot"` and `doctorEessi = "eessi-plain-plain"`.
+That TLC run exits 12.
+`formal/LmodInits-broken-repo.cfg` sets `RefuseRepo = FALSE`.
+TLC violates `RejectedAbsent` at state 2.
+That state has `repo = "dotdot"` and `located = <<"eessi-plain-plain", "host", "profile">>`.
+That TLC run exits 12.
+`formal/LmodInits-broken-version.cfg` sets `RefuseVersion = FALSE`.
+TLC violates `RejectedAbsent` at state 2.
+That state has `ver = "dotdot"` and `located = <<"eessi-plain-plain", "host", "profile">>`.
+That TLC run exits 12.
+`formal/LmodInits-broken-dot.cfg` sets `RefuseDot = FALSE`.
+TLC violates `RejectedAbsent` at state 2.
+That state has `ver = "leadingDot"` and `located = <<"eessi-plain-plain", "host", "profile">>`.
+That TLC run exits 12.
+`formal/LmodInits-broken-default.cfg` sets `DefaultUnset = FALSE`.
+TLC violates `UnsetDefault` at state 2.
+That state has `repo = "unset"`, `ver = "unset"` and `located = <<"absent", "host", "profile">>`.
+That TLC run exits 12.
+`formal/LmodInits-broken-failure.cfg` sets `FailureOrder = FALSE`.
+TLC violates `FailureListsLocated` at state 2.
+That state has `located = <<"absent", "host", "profile">>` and `listed = <<"eessi-plain-plain", "host", "profile">>`.
+That TLC run exits 12.
+`formal/LmodInits-broken-first.cfg` sets `DoctorFirst = FALSE`.
+TLC violates `DoctorNamesFirst` at state 2.
+That state has `named = FALSE`, `hostDef = FALSE`, `eessiDef = TRUE`, `profileDef = TRUE` and `doctorPick = "profile"`.
+That TLC run exits 12.
+`formal/LmodInits-broken-replay.cfg` sets `ReplayRecorded = FALSE`.
+TLC violates `ReplayListsRecorded` at state 2.
+That state has `located = <<"eessi-plain-plain", "host", "profile">>` and `replayed = <<"absent", "host", "profile">>`.
+That TLC run exits 12.
+`formal/LmodInits-broken-runs.cfg` sets `DoctorRuns = FALSE`.
+TLC violates `DoctorPickRuns` at state 2.
+That state has `profileDef = TRUE`, `profileRuns = FALSE` and `doctorPick = "profile"`.
+That TLC run exits 12.
+
+`formal/VersionClass.lean` covers `oneSegment` and `variantOk` in `src/launcher.zig`, `lmod_init` in `src/main.zig`, and `build_head`, `build_tail` and `extend_script` in `src/legacy_explain.zig`.
+`spelled_version_matches_zig` says the spelled ASCII version class keeps a byte only when `oneSegment` keeps it.
+`spelled_variant_matches_zig` says the spelled ASCII variant class keeps a byte only when `variantOk` keeps it.
+`utf8_nonascii_version_is_refused` says a non-ASCII version byte is refused by the spelled class under `en_US.UTF-8`.
+`utf8_nonascii_variant_is_refused` says a non-ASCII variant byte is refused by the spelled class under `en_US.UTF-8`.
+`ascii_version_is_kept` says ASCII version bytes are kept.
+`formal/VersionClass-broken-version.lean` keeps `spelled_version_matches_zig` and classifies the version with a locale range.
+`rfl` rejects `shellVersion .spelled loc v = zigVersionOk v` at `VersionClass-broken-version.lean:54:28`.
+That Lean run exits 1.
+`formal/VersionClass-broken-variant.lean` keeps `spelled_variant_matches_zig` and classifies the variant with a locale range.
+`rfl` rejects `shellVariant .spelled loc v = zigVariantOk v` at `VersionClass-broken-variant.lean:61:28`.
+That Lean run exits 1.
+`formal/VersionClass-broken-nonascii.lean` keeps `utf8_nonascii_version_is_refused` and keeps a non-ASCII byte under `en_US.UTF-8` for either class.
+`decide` rejects `shellVersion .spelled .utf8 [.nonAscii] = false ∧ zigVersionOk [.nonAscii] = false` at `VersionClass-broken-nonascii.lean:65:2`.
+That Lean run exits 1.
+`formal/VersionClass-broken-nonascii-variant.lean` keeps `utf8_nonascii_variant_is_refused` and classifies the variant with a locale range under `en_US.UTF-8`.
+`decide` rejects `shellVariant .spelled .utf8 [.nonAscii] = false ∧ zigVariantOk [.nonAscii] = false` at `VersionClass-broken-nonascii-variant.lean:69:2`.
+That Lean run exits 1.
+`formal/VersionClass-broken-ascii.lean` keeps `ascii_version_is_kept` and refuses an ASCII byte.
+`decide` rejects `shellVersion .spelled .utf8 [.ascii, .ascii] = true ∧ zigVersionOk [.ascii, .ascii] = true` at `VersionClass-broken-ascii.lean:73:2`.
+That Lean run exits 1.
+
+The Temporal Logic of Actions model `formal/VersionClass.tla` covers the same version and variant classes.
+`VersionAgrees` says the shell version class agrees with `oneSegment`.
+`VariantAgrees` says the shell variant class agrees with `variantOk`.
+`NonAsciiRefused` says a non-ASCII byte is refused by both shell classes.
+`formal/VersionClass.cfg` sets `SpelledVersion = TRUE` and `SpelledVariant = TRUE`.
+TLC accepts that config with 17 states generated and 9 distinct states.
+`formal/VersionClass-broken-version.cfg` sets `SpelledVersion = FALSE`.
+TLC violates `VersionAgrees` at state 2.
+That state has `byte = "nonAscii"`, `utf8 = TRUE` and `shellVer = TRUE`.
+That TLC run exits 12.
+`formal/VersionClass-broken-variant.cfg` sets `SpelledVariant = FALSE`.
+TLC violates `VariantAgrees` at state 2.
+That state has `byte = "nonAscii"`, `utf8 = TRUE` and `shellVar = TRUE`.
+That TLC run exits 12.
+`formal/VersionClass-broken-nonascii.cfg` sets `SpelledVersion = FALSE` and `SpelledVariant = FALSE` and checks `NonAsciiRefused`.
+TLC violates `NonAsciiRefused` at state 2.
+That state has `byte = "nonAscii"`, `utf8 = TRUE`, `shellVer = TRUE` and `shellVar = TRUE`.
+That TLC run exits 12.

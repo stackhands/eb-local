@@ -1,4 +1,7 @@
 ---- MODULE DirBuffer ----
+\* Models walkElfsOn, Collect.walk, newestBelowOn, removeEmptyDirsOn, findTreesOn,
+\* findInstallsOn, findDependentsOn, makeWritableOn, makeReadOnlyOn, installedSince,
+\* treeModules and originPlanOn in src/main.zig.
 EXTENDS Integers, Sequences
 
 CONSTANTS CopyName, ReuseBuffer

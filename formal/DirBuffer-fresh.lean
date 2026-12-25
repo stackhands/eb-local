@@ -21,7 +21,7 @@ structure Walk where
   deriving DecidableEq, Repr
 
 def listInto (reuse : Bool) (w : Walk) (batch : List Nm) : Walk :=
-  { w with buf := batch, buffers := if reuse then w.buffers else w.buffers + 1 }
+  { w with buf := batch, buffers := if reuse then w.buffers else w.buffers }
 
 def record (copy : Bool) (w : Walk) (slot : Nat) : Walk :=
   { w with
@@ -31,6 +31,6 @@ def record (copy : Bool) (w : Walk) (slot : Nat) : Walk :=
 def start : Walk :=
   { buf := [.a, .none], buffers := 1, recorded := [], listed := [] }
 
-theorem fresh_buffer_stays_one :
-    (listInto false (record true start 0) [.none, .b]).buffers = 1 := by
+theorem fresh_walk_two_buffers :
+    (listInto false (record false start 0) [.none, .b]).buffers = 2 := by
   decide

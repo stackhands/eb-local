@@ -474,7 +474,7 @@ const NsKind = enum { hide, inject_site };
 const control_clear = "EESSI_CVMFS_INSTALL EESSI_SITE_INSTALL EESSI_USER_INSTALL EESSI_PROJECT_INSTALL EESSI_SITE_SOFTWARE_PREFIX EESSI_SOFTWARE_SUBDIR_OVERRIDE EESSI_ACCELERATOR_TARGET_OVERRIDE EESSI_OVERRIDE_GPU_CHECK EASYBUILD_INSTALLPATH EASYBUILD_INSTALLPATH_SOFTWARE EASYBUILD_INSTALLPATH_MODULES EASYBUILD_PREFIX";
 
 /// Shell functions a build actually calls.
-/// `module load` must return 0 and set `EASYBUILD_INSTALLPATH` under the prefix the script just exported.
+/// `module load` must return 0 and set `EASYBUILD_INSTALLPATH` under the prefix the Zig launcher just exported.
 /// Every other subcommand returns 99.
 /// `module unload` is allowed to fail (`|| true`).
 /// `module is-avail` runs inside a conditional.

@@ -49,16 +49,16 @@ def agedAppend (cutoff : Nat) (s : Aged) : Aged :=
       (fun e => { e with name := readEntry s.buf e })) }
 
 def agedRun (returnAtOnce copy : Bool) (cutoff : Nat) (s : Aged) : Aged :=
-  if returnAtOnce then s else agedAppend cutoff (agedScan (agedDrain copy s))
+  if returnAtOnce then agedAppend cutoff (agedScan (agedDrain copy s)) else s
 
 theorem aged_appends_listed_children :
-    (agedRun true true 2 agedInit).recorded = prior ++ childEntries := by
+    (agedRun false true 2 agedInit).recorded = prior ++ childEntries := by
   decide
 
 theorem aged_records_six :
-    (agedRun true true 2 agedInit).recorded.length = 6 := by
+    (agedRun false true 2 agedInit).recorded.length = 6 := by
   decide
 
 theorem aged_records_sub_directory :
-    (agedRun true true 2 agedInit).recorded.any (fun e => e.dir && e.name == .sub) = true := by
+    (agedRun false true 2 agedInit).recorded.any (fun e => e.dir && e.name == .sub) = true := by
   decide

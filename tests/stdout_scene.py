@@ -154,7 +154,7 @@ class Scene:
     def building(self, *, secret=None):
         """A job that can run `build recipe.eb` through to the end.
 
-        The test build sources a prelude into the build script, which gives it
+        The test build gives the Zig launcher a prelude, which gives it
         `module`; the `eb` double writes a log. With a SECRET the site file
         names it, and the double writes it to the log for `build` to redact.
         """

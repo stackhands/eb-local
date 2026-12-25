@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`SIGINT` during bash setup in `build_script` and `extend.script` stops before `exec eb`."""
+"""`SIGINT` during bash setup in the build launcher and the extend launcher stops before `exec eb`."""
 
 import os
 from pathlib import Path

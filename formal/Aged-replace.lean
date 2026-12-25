@@ -42,31 +42,23 @@ def agedDrain (copy : Bool) (s : Aged) : Aged :=
   { s with listed := childEntries.map (fun e => { e with owned := copy }) }
 
 def agedScan (s : Aged) : Aged :=
-  { s with buf := [.sub, .none, .none] }
+  { s with buf := [.sub, .none, .none], listed := [] }
 
 def agedAppend (cutoff : Nat) (s : Aged) : Aged :=
-  { s with recorded := s.recorded ++ ((s.listed.filter (fun e => decide (e.newest < cutoff))).map
+  { s with recorded := ((s.listed.filter (fun e => decide (e.newest < cutoff))).map
       (fun e => { e with name := readEntry s.buf e })) }
 
 def agedRun (returnAtOnce copy : Bool) (cutoff : Nat) (s : Aged) : Aged :=
   if returnAtOnce then s else agedAppend cutoff (agedScan (agedDrain copy s))
 
-def agedReplace (cutoff : Nat) (s : Aged) : Aged :=
-  let t := agedScan (agedDrain true s)
-  { t with recorded := ((t.listed.filter (fun e => decide (e.newest < cutoff))).map
-      (fun e => { e with name := readEntry t.buf e })) }
-
-def agedScanDrop (s : Aged) : Aged :=
-  { s with buf := [.sub, .none, .none], listed := [] }
-
 theorem aged_keeps_prior :
-    (agedReplace 2 agedInit).recorded.take prior.length = prior := by
+    (agedRun false true 2 agedInit).recorded.take prior.length = prior := by
   decide
 
-theorem aged_append_keeps_prior :
-    (agedReplace 2 agedInit).recorded.take agedInit.recorded.length = agedInit.recorded := by
-  decide
+theorem aged_scan_keeps_listed (s : Aged) :
+    (agedScan s).listed = s.listed := by
+  rfl
 
-theorem aged_scan_keeps_listed :
-    (agedScanDrop (agedDrain true agedInit)).listed = (agedDrain true agedInit).listed := by
-  decide
+theorem aged_append_keeps_prior (cutoff : Nat) (s : Aged) :
+    (agedAppend cutoff s).recorded.take s.recorded.length = s.recorded := by
+  simp [agedAppend]

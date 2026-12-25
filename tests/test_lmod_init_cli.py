@@ -35,7 +35,7 @@ class EessiLmod(StorageFixture):
             self.env.pop(name, None)
         self.env.update(PATH=f"{bin_dir}:/usr/bin:/bin", LMOD_PKG=str(self.root / "no-lmod"),
                         EESSI_CVMFS_REPO=str(self.root / "repo"))
-        self.tried = f"{self.root}/no-lmod/init/bash, /etc/profile.d/lmod.sh or {self.init}"
+        self.tried = f"{self.root}/no-lmod/init/bash, {self.init} or /etc/profile.d/lmod.sh"
 
     def eessi_init(self):
         self.init.parent.mkdir(parents=True)
@@ -104,8 +104,27 @@ class EessiLmod(StorageFixture):
             f"FAIL no module command in this shell, and none of {self.tried} defined one; builds stop there",
             doctor.stdout,
         )
-        self.assertNotIn(f"builds source {host_init}", doctor.stdout)
+        self.assertNotIn(f"builds apply {host_init}", doctor.stdout)
         self.assertTrue(doctor.stdout.rstrip().endswith("Something above says FAIL; builds stop there."), doctor.stdout)
+
+        build = self.run_wrapper()
+        self.assertEqual(build.returncode, 1, build.stdout + build.stderr)
+        self.assertIn(f"eb-local: no module command found; none of {self.tried} defined one\n", build.stderr)
+
+    def test_doctor_does_not_name_an_init_the_build_cannot_run_lmod_from(self):
+        if not hostile_fs.enter_without_host_paths(self, self.HOST_PATHS):
+            return
+        host_init = self.root / "no-lmod" / "init" / "bash"
+        host_init.parent.mkdir(parents=True)
+        host_init.write_text("function module { :; }\n")
+
+        doctor = self.run_wrapper(["doctor"])
+        self.assertEqual(doctor.returncode, 1, doctor.stdout + doctor.stderr)
+        self.assertNotIn(f"builds apply {host_init}", doctor.stdout)
+        self.assertIn(
+            f"FAIL no module command in this shell; {host_init} defines one, but builds find no Lmod executable for it and stop there\n",
+            doctor.stdout,
+        )
 
         build = self.run_wrapper()
         self.assertEqual(build.returncode, 1, build.stdout + build.stderr)
@@ -121,8 +140,8 @@ class EessiLmod(StorageFixture):
 
         run = self.run_wrapper(["doctor"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn(f"info no module command in this shell; builds source {self.init}\n", run.stdout)
-        self.assertNotIn(f"builds source {host_init}", run.stdout)
+        self.assertIn(f"info no module command in this shell; builds apply {self.init}\n", run.stdout)
+        self.assertNotIn(f"builds apply {host_init}", run.stdout)
 
     def test_doctor_names_the_init_a_build_sources_and_fails_without_one(self):
         if not hostile_fs.enter_without_host_paths(self, self.HOST_PATHS):
@@ -136,7 +155,7 @@ class EessiLmod(StorageFixture):
         self.eessi_init()
         run = self.run_wrapper(["doctor"])
         self.assertEqual(run.returncode, 0, run.stdout)
-        self.assertIn(f"info no module command in this shell; builds source {self.init}\n", run.stdout)
+        self.assertIn(f"info no module command in this shell; builds apply {self.init}\n", run.stdout)
         self.assertNotIn("FAIL", run.stdout)
 
     def test_doctor_without_a_site_file_warns_that_env_and_dev_need_a_module_command(self):
@@ -157,8 +176,8 @@ class EessiLmod(StorageFixture):
 
         doc = self.run_wrapper(["doctor"])
         self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
-        self.assertIn(f"info no module command in this shell; builds source {self.init}\n", doc.stdout)
-        self.assertNotIn(f"source {dir_init}", doc.stdout)
+        self.assertIn(f"info no module command in this shell; builds apply {self.init}\n", doc.stdout)
+        self.assertNotIn(f"apply {dir_init}", doc.stdout)
 
         env_run = self.run_wrapper(["env"], SLURM_JOB_ID="")
         self.assertEqual(env_run.returncode, 0, env_run.stderr)

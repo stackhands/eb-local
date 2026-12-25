@@ -28,6 +28,9 @@ pub const elfcheck = @import("elfcheck.zig");
 pub const isa_audit = @import("isa_audit.zig");
 /// `eb-local eb`: EasyBuild through EESSI-extend, without a site file.
 pub const extend = @import("extend.zig");
+/// `eb-local __build-launch` and `__extend-launch` run Lmod and eb with no shell.
+pub const launcher = @import("launcher.zig");
+const legacy_explain = @import("legacy_explain.zig");
 /// `eb-local lmod-cache`: the spider cache Lmod trusts.
 pub const lmodcache = @import("lmodcache.zig");
 /// `eb-local modulerc`: operator-selected Lmod defaults, aliases and hides.
@@ -46,7 +49,7 @@ pub const cpumask = @import("cpumask.zig");
 pub const recipe_overlay = @import("recipe_overlay.zig");
 /// `eb-local __vm-run`: a command under a virtual CPU that presents a target.
 pub const vm = @import("vm.zig");
-/// `eb-local __plan-check`: what a build script decides from `eb -D`.
+/// `eb-local __plan-check`: what the Zig launcher decides from `eb -D`.
 pub const plan_check = @import("plan_check.zig");
 /// `eb-local mirror`: a partial EESSI copy for a host without CernVM-FS.
 pub const mirror = @import("mirror.zig");
@@ -87,7 +90,7 @@ const usage_text =
     \\
     \\  eb-local <easyconfig> [eb options]   build and install with EasyBuild
     \\  eb-local --explain <easyconfig> [eb options]
-    \\                                       the commands that build runs, as shell lines,
+    \\                                       a shell replay of the Zig launcher a build runs,
     \\                                       its checks as comments; creates and runs nothing
     \\  eb-local --variant perf|debug <easyconfig> [eb options]
     \\                                       build that easyconfig with debug symbols and frame
@@ -111,7 +114,7 @@ const usage_text =
     \\                                       eb runs only if the module's install path is in the
     \\                                       tree that variable selects
     \\  eb-local --explain eb [--] [eb options]
-    \\                                       the script eb runs, with its arguments; runs nothing
+    \\                                       a shell replay of the Zig launcher eb-local eb runs; runs nothing
     \\  eb-local env [--strict] [--json]       lines that make your installed modules visible;
     \\                                       --strict exits when the EESSI init file is missing
     \\                                       (also when EB_LOCAL_ENV_STRICT=1)
@@ -615,6 +618,8 @@ fn environmentPrelude(c: Ctx, s: config.Settings, p: Place, pure: bool, setup: [
     const add = struct {
         fn f(al: Allocator, o: *std.ArrayList(u8), text: []const u8) void {
             o.appendSlice(al, text) catch oom();
+            // A Zig multiline string does not keep a newline after its last line.
+            if (text.len > 0 and text[text.len - 1] != '\n') o.append(al, '\n') catch oom();
         }
     }.f;
     add(a, &out, lmod_init);
@@ -870,7 +875,7 @@ const Global = struct {
     project: ?[]const u8 = null,
     config_file: ?[]const u8 = null,
     buildenv: ?[]const u8 = null,
-    /// Print what a build would run, as shell commands, and run nothing.
+    /// Print a shell replay of the Zig launcher a build or `eb-local eb` runs, and run nothing.
     explain: bool = false,
     /// Force a managed build to use this machine's private local storage.
     workstation: bool = false,
@@ -902,7 +907,7 @@ const Global = struct {
     locked: bool = false,
     /// `dev --static[=MODE]`. Null leaves dev.static. A bare flag is exec.
     static_mode: ?[]const u8 = null,
-    /// `takeover`: the program the build script runs in place of eb, with the
+    /// `takeover`: the program the Zig launcher runs in place of eb, with the
     /// build's arguments.
     run_tool: ?[]const u8 = null,
     /// `takeover`: the words after the options that rerun it, for a batch job.
@@ -2090,13 +2095,13 @@ fn lockedLines(c: Ctx, s: config.Settings, g: Global, installed: Place) u8 {
     if (mode == .off) out.appendSlice(a, lockedRpathWrapperLines(c, s, lock.modules)) catch oom();
     if (guard) |held| out.appendSlice(a, staticProbeLines(c, s, mode, held.on_fail)) catch oom();
     out.appendSlice(a, installed_rpath_settings) catch oom();
-    out.appendSlice(a, host_ca_bundle) catch oom();
+    appendShell(a, &out, host_ca_bundle);
     const dev_root = std.fs.path.join(a, &.{ installed.prefix, "dev" }) catch oom();
     out.appendSlice(a, str(a, "export EB_LOCAL_DEV_PREFIX={s}\"/${{EESSI_VERSION-}}/${{EESSI_SOFTWARE_SUBDIR-}}${{EESSI_ACCELERATOR_TARGET:+/$EESSI_ACCELERATOR_TARGET}}\"\n", .{q(a, dev_root)})) catch oom();
     if (mode != .off) out.appendSlice(a, staticExportLines(c, mode)) catch oom();
-    out.appendSlice(a, dev_cargo_note) catch oom();
-    out.appendSlice(a, extend.cargo_linker) catch oom();
-    out.appendSlice(a, dev_lang_dirs) catch oom();
+    appendShell(a, &out, dev_cargo_note);
+    appendShell(a, &out, extend.cargo_linker);
+    appendShell(a, &out, dev_lang_dirs);
     out.appendSlice(a, "fi\n") catch oom();
     const lines = emittedLines(a, envStrict(c, g), out.items);
     if (g.json_out) return emitEnvChange(c, "dev", lines);
@@ -2114,7 +2119,7 @@ fn replacePrelude(c: Ctx, saved: DevSaved) []const u8 {
     out.appendSlice(c.a, str(c.a, "local eb_local_dev_saved_base={s}\n", .{q(c.a, saved.base)})) catch oom();
     // Before the stack and the caller's modules load, so a name a module
     // sets is not recorded as the caller's.
-    out.appendSlice(c.a, dev_cargo_note) catch oom();
+    appendShell(c.a, &out, dev_cargo_note);
     var wrote_unload = false;
     var it = std.mem.splitScalar(u8, saved.active, ':');
     while (it.next()) |module| {
@@ -2426,7 +2431,65 @@ fn refuseOutsideCvmfs(c: Ctx, s: config.Settings) void {
         die("EESSI is mounted at {s} but its programs need {s}; run inside `cvmfsexec {s} -- ...` (or bind {s} to /cvmfs/{s})", .{ p.at, p.interp, p.name, p.at, p.name });
 }
 
-const dev_cargo_note = @embedFile("dev-cargo-note.sh");
+const dev_cargo_note =
+    \\# The Cargo linker lines that follow replace these variables.
+    \\# eb_local_dev_saved_base is set only for dev --replace.
+    \\if [ -n "${eb_local_dev_saved_base+x}" ]; then
+    \\    _eb_local_cargo_hex() {
+    \\        printf '%s' "$1" | od -v -An -tx1 | tr -d ' \n'
+    \\    }
+    \\    _eb_local_cargo_note() {
+    \\        _eb_local_cargo_name=$1
+    \\        # An explicit ASCII set. [A-Z] matches i under a Turkish locale.
+    \\        case ${_eb_local_cargo_name} in
+    \\            [ABCDEFGHIJKLMNOPQRSTUVWXYZ_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*) ;;
+    \\            *) return 0 ;;
+    \\        esac
+    \\        case "
+    \\${eb_local_dev_saved_base}
+    \\" in
+    \\            *"
+    \\${_eb_local_cargo_name}:"*)
+    \\                return 0
+    \\                ;;
+    \\        esac
+    \\        _eb_local_cargo_present=
+    \\        eval "_eb_local_cargo_present=\${${_eb_local_cargo_name}+x}"
+    \\        if [ -n "${_eb_local_cargo_present}" ]; then
+    \\            _eb_local_cargo_value=
+    \\            eval "_eb_local_cargo_value=\"\${${_eb_local_cargo_name}}\""
+    \\            _eb_local_cargo_encoded=$(_eb_local_cargo_hex "$_eb_local_cargo_value")
+    \\            eb_local_dev_saved_base="${eb_local_dev_saved_base}
+    \\${_eb_local_cargo_name}:s${_eb_local_cargo_encoded}"
+    \\        else
+    \\            eb_local_dev_saved_base="${eb_local_dev_saved_base}
+    \\${_eb_local_cargo_name}:u"
+    \\        fi
+    \\    }
+    \\    _eb_local_cargo_saved=$(env | LC_ALL=C awk -F= '/^CARGO_TARGET_[A-Z0-9_]*_(LINKER|RUSTFLAGS)=/{print $1}')
+    \\    if [ -n "${_eb_local_cargo_saved}" ]; then
+    \\        while IFS= read -r _eb_local_cargo_name; do
+    \\            [ -n "${_eb_local_cargo_name}" ] || continue
+    \\            _eb_local_cargo_note "${_eb_local_cargo_name}"
+    \\        done <<EOF
+    \\${_eb_local_cargo_saved}
+    \\EOF
+    \\    fi
+    \\    _eb_local_triple=""
+    \\    if _eb_local_host=$(rustc -vV 2>/dev/null); then
+    \\        _eb_local_triple=$(printf '%s\n' "$_eb_local_host" | awk '/^host:/{print $2}')
+    \\    fi
+    \\    # [:lower:] and [:upper:] follow the caller locale. Turkish leaves i as i.
+    \\    _eb_local_triple_env=$(printf '%s' "${_eb_local_triple}" | LC_ALL=C tr '[:lower:]-' '[:upper:]_')
+    \\    if [ -n "${_eb_local_triple_env}" ]; then
+    \\        _eb_local_cargo_note "CARGO_TARGET_${_eb_local_triple_env}_LINKER"
+    \\        _eb_local_cargo_note "CARGO_TARGET_${_eb_local_triple_env}_RUSTFLAGS"
+    \\    fi
+    \\    unset -f _eb_local_cargo_hex _eb_local_cargo_note
+    \\    unset _eb_local_cargo_name _eb_local_cargo_present _eb_local_cargo_value _eb_local_cargo_encoded \
+    \\        _eb_local_cargo_saved _eb_local_triple _eb_local_host _eb_local_triple_env
+    \\fi
+;
 
 const record_active_modules =
     \\EB_LOCAL_DEV_SAVED=$(printf '%s\nactive:%s' "$eb_local_dev_saved_base" "${LOADEDMODULES-}")
@@ -2504,17 +2567,17 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     out.appendSlice(a, buildenvLines(c, s, mode == .off)) catch oom();
     if (guard) |held| out.appendSlice(a, staticProbeLines(c, s, mode, held.on_fail)) catch oom();
     out.appendSlice(a, installed_rpath_settings) catch oom();
-    out.appendSlice(a, host_ca_bundle) catch oom();
+    appendShell(a, &out, host_ca_bundle);
     // A program linked here belongs to this shell's CPU (and GPU) target, so
     // its install directory names them; the shell fills them in once EESSI
     // has picked them.
     const dev_root = std.fs.path.join(a, &.{ installed.prefix, "dev" }) catch oom();
     out.appendSlice(a, str(a, "export EB_LOCAL_DEV_PREFIX={s}\"/${{EESSI_VERSION-}}/${{EESSI_SOFTWARE_SUBDIR-}}${{EESSI_ACCELERATOR_TARGET:+/$EESSI_ACCELERATOR_TARGET}}\"\n", .{q(a, dev_root)})) catch oom();
     if (mode != .off) out.appendSlice(a, staticExportLines(c, mode)) catch oom();
-    // Same bytes as eb: src/cargo-linker.sh, embedded as extend.cargo_linker.
+    // Same bytes as eb: extend.cargo_linker.
     // Host Cargo names were recorded in the replace prelude, before modules.
-    out.appendSlice(a, extend.cargo_linker) catch oom();
-    out.appendSlice(a, dev_lang_dirs) catch oom();
+    appendShell(a, &out, extend.cargo_linker);
+    appendShell(a, &out, dev_lang_dirs);
     if (g.replace) out.appendSlice(a, record_active_modules) catch oom();
     const lines = emittedLines(a, envStrict(c, g), out.items);
     if (g.lock) return writeLock(c, s, lines);
@@ -2626,6 +2689,13 @@ const drop_rpath_wrappers =
     \\
 ;
 
+/// A Zig multiline string does not keep a newline after its last line.
+fn appendShell(a: Allocator, out: *std.ArrayList(u8), text: []const u8) void {
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') out.append(a, '\n') catch oom();
+    out.appendSlice(a, text) catch oom();
+    if (text.len == 0 or text[text.len - 1] != '\n') out.append(a, '\n') catch oom();
+}
+
 /// Name the host's CA bundle for the tools that take it from a variable:
 /// `extend.host_ca_bundle`, the lines `eb` and every build also run.
 const host_ca_bundle = extend.host_ca_bundle;
@@ -2717,6 +2787,8 @@ fn buildenvLines(c: Ctx, s: config.Settings, wrappers: bool) []const u8 {
     const add = struct {
         fn f(al: Allocator, o: *std.ArrayList(u8), text: []const u8) void {
             o.appendSlice(al, text) catch oom();
+            // A Zig multiline string does not keep a newline after its last line.
+            if (text.len > 0 and text[text.len - 1] != '\n') o.append(al, '\n') catch oom();
         }
     }.f;
     add(a, &out, familyDetectLines(a));
@@ -5823,27 +5895,113 @@ fn cmdClean(c: Ctx, s: config.Settings, g: Global, o: CleanOpts, json: bool) u8 
 
 // ---- build ----------------------------------------------------------------
 
-/// The part of a build that needs Lmod runs in bash. The stack, extension,
-/// install variable, prefix and mode come as arguments and the easyconfig
-/// arguments after them, so nothing a user typed is part of the script.
-const test_prelude =
-    \\if [ -n "${EB_LOCAL_TEST_PRELUDE:-}" ]; then
-    \\    # The test artifact's stand-in for BASH_ENV. A release build has no
-    \\    # such seam: bash would run BASH_ENV before this script.
-    \\    source "$EB_LOCAL_TEST_PRELUDE"
-    \\    unset EB_LOCAL_TEST_PRELUDE
+const lmod_init =
+    \\if ! type module >/dev/null 2>&1; then
+    \\    if [ -n "${ZSH_VERSION-}" ]; then
+    \\        eb_local_shell=zsh
+    \\    elif [ -n "${BASH_VERSION-}" ]; then
+    \\        eb_local_shell=bash
+    \\    else
+    \\        eb_local_shell=sh
+    \\    fi
+    \\    eb_local_profile_init=
+    \\    if [ "$eb_local_shell" = bash ]; then
+    \\        eb_local_profile_init=/etc/profile.d/lmod.sh
+    \\    fi
+    \\    # One path segment. A slash or `..` would source a file outside the repository.
+    \\    # The letters are spelled out. A range follows the caller locale and would keep a version Zig refuses.
+    \\    eb_local_eessi_ver=${EESSI_VERSION:-2026.06}
+    \\    case "$eb_local_eessi_ver" in
+    \\        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*|*..*|.*) eb_local_eessi_ver= ;;
+    \\    esac
+    \\    case "${EESSI_CVMFS_REPO-}" in
+    \\        *..*) eb_local_eessi_ver= ;;
+    \\    esac
+    \\    eb_local_eessi_init=
+    \\    if [ -n "$eb_local_eessi_ver" ]; then
+    \\        eb_local_eessi_init="${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}/versions/${eb_local_eessi_ver}/init/lmod/$eb_local_shell"
+    \\    fi
+    \\    # An explicit LMOD_PKG is the init the caller named. When it is unset, the
+    \\    # repository init comes before the host default, which does not know that
+    \\    # repository and would hide it. A package path with `..` is not sourced.
+    \\    eb_local_pkg=${LMOD_PKG-}
+    \\    case $eb_local_pkg in
+    \\        *'
+    \\'*|*..*) eb_local_pkg= ;;
+    \\    esac
+    \\    eb_local_host_init="${eb_local_pkg:-/usr/share/lmod/lmod}/init/$eb_local_shell"
+    \\    if [ -n "$eb_local_pkg" ]; then
+    \\        eb_local_first="$eb_local_host_init"
+    \\        eb_local_second="$eb_local_eessi_init"
+    \\    else
+    \\        eb_local_first="$eb_local_eessi_init"
+    \\        eb_local_second="$eb_local_host_init"
+    \\    fi
+    \\    for eb_local_init in "$eb_local_first" "$eb_local_second" "$eb_local_profile_init"; do
+    \\        # shellcheck source=/dev/null
+    \\        if [ -n "$eb_local_init" ] && [ -f "$eb_local_init" ] && [ -r "$eb_local_init" ]; then
+    \\            . "$eb_local_init" >/dev/null || :
+    \\            type module >/dev/null 2>&1 && break
+    \\        fi
+    \\    done
+    \\    unset eb_local_init eb_local_profile_init eb_local_shell eb_local_eessi_ver eb_local_eessi_init \
+    \\        eb_local_pkg eb_local_host_init eb_local_first eb_local_second
     \\fi
     \\
 ;
 
-/// What a shell without a module command sources for one.
-const lmod_init = @embedFile("lmod-init.sh");
-const dev_lang_dirs = @embedFile("dev-lang-dirs.sh");
+const dev_lang_dirs =
+    \\# A prefix that is a path list, or that contains a newline, would add a
+    \\# directory the caller did not name. Skip the exports. Do not return: these
+    \\# lines run inside eb_local_apply, and a return would leave the rest of that
+    \\# function unrun.
+    \\eb_local_dev_prefix_ok=1
+    \\case ${EB_LOCAL_DEV_PREFIX-} in
+    \\  *:*) eb_local_dev_prefix_ok= ;;
+    \\esac
+    \\case ${EB_LOCAL_DEV_PREFIX-} in
+    \\  *'
+    \\'*) eb_local_dev_prefix_ok= ;;
+    \\esac
+    \\if [ -n "${eb_local_dev_prefix_ok}" ]; then
+    \\# A caller who set either variable, even to empty, keeps that value.
+    \\# ${name+x} and ${name-} do not trip nounset when the variable is unset.
+    \\if [ -z "${JULIA_DEPOT_PATH+x}" ] && [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
+    \\  # A trailing colon keeps Julia's bundled depots after this one.
+    \\  export JULIA_DEPOT_PATH="${EB_LOCAL_DEV_PREFIX}/julia:"
+    \\fi
+    \\if [ -z "${R_LIBS_USER+x}" ] && [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
+    \\  # R expands %p to its platform and %v to major.minor, its own library layout.
+    \\  export R_LIBS_USER="${EB_LOCAL_DEV_PREFIX}/R/%p-library/%v"
+    \\fi
+    \\if [ -z "${PYTHONUSERBASE+x}" ] && [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
+    \\  # pip's user install writes under this directory, per Python version.
+    \\  export PYTHONUSERBASE="${EB_LOCAL_DEV_PREFIX}/python"
+    \\fi
+    \\if [ -n "${EB_LOCAL_DEV_GO_PREFIX-}" ]; then
+    \\  case ${GOPATH-} in "${EB_LOCAL_DEV_GO_PREFIX}/go") unset GOPATH ;; esac
+    \\  case ${GOMODCACHE-} in "${EB_LOCAL_DEV_GO_PREFIX}/go/pkg/mod") unset GOMODCACHE ;; esac
+    \\fi
+    \\if [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
+    \\  if [ -z "${GOPATH+x}" ] && [ -z "${GOMODCACHE+x}" ]; then
+    \\    GOPATH="${EB_LOCAL_DEV_PREFIX}/go"
+    \\    GOMODCACHE="${GOPATH}/pkg/mod"
+    \\  elif [ -z "${GOPATH+x}" ]; then
+    \\    case ${GOMODCACHE} in
+    \\      ?*/pkg/mod) GOPATH=${GOMODCACHE%/pkg/mod} ;;
+    \\      *) GOPATH="${EB_LOCAL_DEV_PREFIX}/go" ;;
+    \\    esac
+    \\  elif [ -z "${GOMODCACHE+x}" ] && [ -n "${GOPATH%%:*}" ]; then
+    \\    GOMODCACHE="${GOPATH%%:*}/pkg/mod"
+    \\  fi
+    \\  export GOPATH
+    \\  if [ -n "${GOMODCACHE+x}" ]; then export GOMODCACHE; fi
+    \\  export EB_LOCAL_DEV_GO_PREFIX="${EB_LOCAL_DEV_PREFIX}"
+    \\fi
+    \\fi
+    \\unset eb_local_dev_prefix_ok
+;
 
-/// A shell whose `module` is a host Lmod, such as a distribution's package
-/// sets up in every login shell, sourced no init that puts EESSI's modules
-/// on MODULEPATH. Where `$eb_local_stack` is not on MODULEPATH, EESSI's own
-/// module directory goes first; a site's directory that holds it stays as is.
 const eessi_modules =
     \\if ! module is-avail "$eb_local_stack" >/dev/null 2>&1 &&
     \\    [ -d "${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}/init/modules" ]; then
@@ -5852,15 +6010,18 @@ const eessi_modules =
     \\
 ;
 
-/// The files an internal Bash build tries, in order. Doctor reports this list
-/// for builds; env and dev select the evaluating shell through `lmod_init`.
+/// The order `locateLmod` tries.
+/// The EESSI entry follows the rules of `launcher.eessiInitOf`, so a refused repository or version is an empty string.
+/// Doctor names the first readable file in this order whose shell defines `module` and from which the build launcher can run Lmod.
+/// A usable `LMOD_PKG` puts the package init ahead of EESSI's init, and
+/// an unset, empty or `..` `LMOD_PKG`, or one with a newline, puts EESSI's init first.
 fn lmodInits(a: Allocator, env: *const std.process.Environ.Map) [3][]const u8 {
-    const pkg = nonEmpty(env.get("LMOD_PKG")) orelse "/usr/share/lmod/lmod";
-    return .{
-        std.fs.path.join(a, &.{ pkg, "init", "bash" }) catch oom(),
-        "/etc/profile.d/lmod.sh",
-        extend.initPath(a, env) catch oom(),
-    };
+    const raw = env.get("LMOD_PKG") orelse "";
+    const named = raw.len > 0 and std.mem.indexOf(u8, raw, "..") == null and std.mem.indexOfScalar(u8, raw, '\n') == null;
+    const host = std.fs.path.join(a, &.{ if (named) raw else "/usr/share/lmod/lmod", "init", "bash" }) catch oom();
+    const eessi = launcher.eessiInitOf(a, env.get("EESSI_CVMFS_REPO"), env.get("EESSI_VERSION"));
+    if (named) return .{ host, eessi, "/etc/profile.d/lmod.sh" };
+    return .{ eessi, host, "/etc/profile.d/lmod.sh" };
 }
 
 /// Whether a directory on `modulepath` holds the module `name`: a Lua file,
@@ -5884,9 +6045,9 @@ fn readable(path: []const u8) bool {
     return linux.errno(linux.faccessat(linux.AT.FDCWD, zp.ptr, linux.R_OK, 0)) == .SUCCESS;
 }
 
-/// Whether sourcing `file` in the shell a build starts leaves a `module`
-/// command. Startup files are already out of `envp`, as they are out of
-/// that shell.
+/// Whether sourcing `file` in a clean bash leaves a `module` command.
+/// Startup files are already out of `envp`, as they are out of a build's
+/// environment.
 fn initDefinesModule(c: Ctx, envp: proc.Envp, file: []const u8) bool {
     const a = c.a;
     const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
@@ -5899,227 +6060,6 @@ fn initDefinesModule(c: Ctx, envp: proc.Envp, file: []const u8) bool {
     return r.term.code() == 0;
 }
 
-const build_script_head = "set -eo pipefail\n" ++ (if (build_options.test_ops) test_prelude else "") ++
-    \\trap 'trap - INT; kill -s INT "$$"' INT
-    \\stack=$1 extend=$2 install_var=$3 prefix=$4 mode=$5
-    \\shift 5
-    \\keep=(WORKING_DIR TMPDIR TMP TEMP EASYBUILD_BUILDPATH EASYBUILD_TMPDIR XDG_CACHE_HOME CARGO_HOME EASYBUILD_SOURCEPATH EASYBUILD_TMP_LOGDIR)
-    \\declare -A saved
-    \\for v in "${keep[@]}"; do saved[$v]=${!v}; done
-    \\restore() { for v in "${keep[@]}"; do export "$v=${saved[$v]}"; done; }
-    \\# A load that works fills stderr with the modules' own messages; one that
-    \\# fails leaves Lmod's reason there, so only a failed load shows it.
-    \\load() {
-    \\    local err line
-    \\    err=$(mktemp "${saved[EASYBUILD_TMPDIR]}/module-load.err.XXXXXX") || exit 1
-    \\    chmod 600 "$err" || exit 1
-    \\    if module load "$1" >/dev/null 2>"$err"; then rm -f "$err"; return; fi
-    \\    echo "eb-local: could not load $1:" >&2
-    \\    while IFS= read -r line; do echo "${line:+  $line}" >&2; done < "$err"
-    \\    rm -f "$err"
-    \\    exit 1
-    \\}
-    \\
-++ lmod_init ++
-    \\type module >/dev/null 2>&1 || {
-    \\    echo "eb-local: no module command found; none of ${LMOD_PKG:-/usr/share/lmod/lmod}/init/bash, /etc/profile.d/lmod.sh or ${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}/versions/${EESSI_VERSION:-2026.06}/init/lmod/bash defined one" >&2
-    \\    exit 1
-    \\}
-    \\eb_local_stack=$stack
-    \\
-++ eessi_modules ++
-    \\# EESSI-extend reads the variables when it loads, so it is loaded fresh.
-    \\module unload "$extend" >/dev/null 2>&1 || true
-    \\
-;
-
-const build_script_tail_a =
-    \\restore
-    \\export "$install_var=$prefix"
-    \\# Lmod finds every module of a load before it loads any; the extension
-    \\# is on MODULEPATH only once the stack is loaded. The extension reads
-    \\# WORKING_DIR and EASYBUILD_SOURCEPATH as it loads, so whatever the
-    \\# stack module set, the paths go back first.
-    \\load "$stack"
-    \\restore
-    \\# Tasks run with the CPU target eessi-arch-guard selects, which can be
-    \\# below the one EESSI detects: on a CPU without a flag GCC enables for the
-    \\# detected target, the guard takes the next one. Where the guard is
-    \\# installed, the build installs for its target, and a guard that cannot
-    \\# select one stops the build. --strict restores in a private directory,
-    \\# which the workspace is.
-    \\if command -v eessi-arch-guard >/dev/null 2>&1; then
-    \\    delta=$(EESSI_ARCH_GUARD_WORKDIR="${saved[EASYBUILD_BUILDPATH]%/build}" eessi-arch-guard --strict --shell) || {
-    \\        echo "eb-local: eessi-arch-guard could not select this node's target; nothing was built" >&2
-    \\        exit 1
-    \\    }
-    \\    eval "$delta"
-    \\    restore
-    \\fi
-    \\load "$extend"
-    \\restore
-    \\# EESSI-extend chose the install path as it loaded. eb-local checked the
-    \\# prefix's versions tree, lists it and cleans its logs of secrets, so an
-    \\# install path anything else chose stops the build. An install variable
-    \\# a load hook sets acts only on the next load.
-    \\see='See "Where EESSI-extend installs": https://stackhands.github.io/eb-local/explanation/install-variables.html'
-    \\for v in EESSI_USER_INSTALL EESSI_PROJECT_INSTALL EESSI_SITE_INSTALL EESSI_CVMFS_INSTALL; do
-    \\    if [ "$v" = "$install_var" ]; then want=set:$prefix; else want=; fi
-    \\    [ "${!v+set:${!v}}" = "$want" ] && continue
-    \\    if [ -n "${!v+set}" ]; then what="set $v=${!v}"; else what="unset $v"; fi
-    \\    echo "eb-local: loading $extend $what; this build still installs into $prefix, but a shell that loads EESSI-extend by hand keeps the change, and its next load installs elsewhere." >&2
-    \\    echo "  A site Lmod hook that sets an install variable acts only on the next load. $see" >&2
-    \\done
-    \\for v in EASYBUILD_INSTALLPATH_SOFTWARE EASYBUILD_INSTALLPATH_MODULES; do
-    \\    if [ -n "${!v+set}" ]; then
-    \\        echo "eb-local: loading $extend set $v=${!v}, which would put part of the install outside $prefix/versions, the tree eb-local checked; nothing was built." >&2
-    \\        echo "  A site Lmod hook or a changed EESSI-extend set it. $see" >&2
-    \\        exit 2
-    \\    fi
-    \\done
-    \\installpath=${EASYBUILD_INSTALLPATH-}
-    \\if [[ /$installpath/ == */../* || $installpath != "$prefix"/versions/?* ]]; then
-    \\    echo "eb-local: loading $extend set the install path to ${installpath:-nothing}, outside $prefix/versions, the tree eb-local checked; nothing was built." >&2
-    \\    echo "  $install_var did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. $see" >&2
-    \\    exit 2
-    \\fi
-    \\eb_local_link=$prefix
-    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
-    \\    if [[ -L $eb_local_link ]]; then
-    \\        echo "eb-local: the install path ${installpath} or ${prefix} is a symbolic link; nothing was built." >&2
-    \\        exit 2
-    \\    fi
-    \\    eb_local_link=${eb_local_link%/*}
-    \\done
-    \\eb_local_link=$installpath
-    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
-    \\    if [[ -L $eb_local_link ]]; then
-    \\        echo "eb-local: the install path ${installpath} or ${prefix} is a symbolic link; nothing was built." >&2
-    \\        exit 2
-    \\    fi
-    \\    eb_local_link=${eb_local_link%/*}
-    \\done
-    \\unset eb_local_link
-    \\prefix_real=$(readlink -m -- "$prefix" 2>/dev/null || true)
-    \\install_real=$(readlink -m -- "$installpath" 2>/dev/null || true)
-    \\if [[ -z $prefix_real || -z $install_real || $install_real != "$prefix_real"/versions/?* ]]; then
-    \\    echo "eb-local: loading $extend set the install path to ${installpath:-nothing}, outside $prefix/versions, the tree eb-local checked; nothing was built." >&2
-    \\    echo "  $install_var did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. $see" >&2
-    \\    exit 2
-    \\fi
-    \\# The hooks of EESSI $EESSI_VERSION accept these toolchains besides foss and lfoss.
-    \\if [ -n "${EB_LOCAL_SITE_TOOLCHAINS:-}" ]; then
-    \\    [ -n "${EESSI_VERSION:-}" ] || { echo "eb-local: $stack set no EESSI_VERSION; cannot apply build.site_toolchains" >&2; exit 1; }
-    \\    export "EESSI_SITE_TOP_LEVEL_TOOLCHAINS_${EESSI_VERSION//./_}=$EB_LOCAL_SITE_TOOLCHAINS"
-    \\fi
-    \\unset EB_LOCAL_SITE_TOOLCHAINS
-    \\echo "eb-local: installing into $prefix ($mode)"
-    \\echo "eb-local: target $EESSI_SOFTWARE_SUBDIR${EESSI_ACCELERATOR_TARGET:+ + $EESSI_ACCELERATOR_TARGET}, build space ${saved[EASYBUILD_BUILDPATH]%/build}"
-    \\# EasyBuild keeps the umask EESSI-extend sets for the install, 077 and the
-    \\# sticky bit for a user one, 002 and the setgid bit for a project.
-    \\# eb replaces this shell, so the program eb-local waits for, and passes
-    \\# a signal on to, is EasyBuild, which writes the logs it then cleans.
-    \\# --variant: a copy of the named easyconfig with the variant's block
-    \\# appended, so only that easyconfig is built with the variant's flags and
-    \\# its module version ends in the variant's name.
-    \\if [ -n "${EB_LOCAL_VARIANT:-}" ]; then
-    \\    case $EB_LOCAL_VARIANT in
-    \\        *[!A-Za-z0-9._+-]*|""|-*|.*) echo "eb-local: variant name must be one path component" >&2; exit 2 ;;
-    \\    esac
-    \\    [ "${#EB_LOCAL_VARIANT}" -le 32 ] || { echo "eb-local: variant name must be one path component" >&2; exit 2; }
-    \\    vdir="${saved[EASYBUILD_BUILDPATH]%/build}/variant"
-    \\    mkdir -p "$vdir"
-    \\    ec=$1
-    \\    shift
-    \\    if [[ $ec == */* ]]; then
-    \\        base=$ec
-    \\    else
-    \\        base="$vdir/base.eb"
-    \\        eb --copy-ec "$ec" "$base" >/dev/null || {
-    \\            echo "eb-local: eb found no easyconfig $ec to make the $EB_LOCAL_VARIANT variant of; nothing was built" >&2
-    \\            exit 1
-    \\        }
-    \\    fi
-    \\    out="$vdir/${ec##*/}"
-    \\    out="${out%.eb}-$EB_LOCAL_VARIANT.eb"
-    \\    { cat "$base"; printf '\n%s\n' "$EB_LOCAL_VARIANT_BLOCK"; } > "$out"
-    \\    echo "eb-local: building the $EB_LOCAL_VARIANT variant from $out; its module version ends in -$EB_LOCAL_VARIANT"
-    \\    set -- "$out" "$@"
-    \\fi
-    \\unset EB_LOCAL_VARIANT EB_LOCAL_VARIANT_BLOCK
-    \\# --cpu-target: EasyBuild runs the site's hooks and one more rule (the
-    \\# GROMACS SIMD level follows the target). When the build presents another
-    \\# CPU, every detector the build uses must name the target before eb starts.
-    \\if [ -n "${EB_LOCAL_CPU_TARGET:-}" ]; then
-    \\    export EB_LOCAL_BASE_HOOKS=${EASYBUILD_HOOKS-}
-    \\    export EASYBUILD_HOOKS=$EB_LOCAL_HOOKS_FILE
-    \\    case ${EB_LOCAL_MASK_ROUTE:-} in
-    \\        cpuid | kvm | tcg)
-    \\            pf_fd=no
-    \\            [ -d /dev/fd ] && pf_fd=yes
-    \\            pf_ad=$(env -u EESSI_SOFTWARE_SUBDIR_OVERRIDE bash "${EESSI_INIT_DIR_PATH:-${EESSI_PREFIX:-/nonexistent}/init}/eessi_archdetect.sh" cpupath 2>/dev/null) || pf_ad=
-    \\            pf_sp=$(python3 -c 'import archspec.cpu as c; print(c.host())' 2>/dev/null) || pf_sp=
-    \\            case $EB_LOCAL_CPU_TARGET in
-    \\                aarch64/*) pf_flag=-mcpu pf_key=-mcpu= ;;
-    \\                *) pf_flag=-march pf_key=-march= ;;
-    \\            esac
-    \\            pf_gcc=$(gcc "$pf_flag=native" -Q --help=target 2>/dev/null | awk -v k="$pf_key" '$1 == k { v = $2 } END { print v }') || pf_gcc=
-    \\            # The cpuid route compiles a probe; a virtual machine's CPUID is the
-    \\            # guest's own, so its vendor is what /proc/cpuinfo reports there.
-    \\            if [ "$EB_LOCAL_MASK_ROUTE" = cpuid ]; then
-    \\                pf_probe=$("${EB_LOCAL_PROBE:-/nonexistent}" 2>/dev/null) || pf_probe=
-    \\            else
-    \\                pf_probe=vendor=$(sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1)
-    \\            fi
-    \\            pf_allow=
-    \\            [ "${EB_LOCAL_ALLOW_ARCHSPEC:-}" = 1 ] && pf_allow=allow-archspec
-    \\            "$EB_LOCAL_SELF" __mask-preflight "$EB_LOCAL_CPU_TARGET" "$EB_LOCAL_MASK_ROUTE" "$pf_fd" "$pf_ad" "$pf_sp" "$pf_gcc" "$pf_probe" ${pf_allow:+"$pf_allow"} || exit 1
-    \\            ;;
-    \\    esac
-    \\fi
-    \\eb_local_plan_check=${EB_LOCAL_PLAN_CHECK:-}
-    \\if [[ -n $eb_local_plan_check ]]; then
-    \\    case "$eb_local_plan_check" in
-    \\        /*) ;;
-    \\        *) echo "eb-local: EB_LOCAL_PLAN_CHECK must be an absolute path; nothing was built." >&2; exit 2 ;;
-    \\    esac
-    \\    case "$eb_local_plan_check" in
-    \\        *..*) echo "eb-local: EB_LOCAL_PLAN_CHECK must not contain ..; nothing was built." >&2; exit 2 ;;
-    \\    esac
-    \\fi
-    \\readonly eb_local_plan_check
-    \\
-;
-
-const build_script_tail_b =
-    \\# An eb from an isolated install (uv tool, pipx) stands beside the only
-    \\# python that imports easybuild, and its launcher searches PATH instead.
-    \\if [ -z "${EB_PYTHON:-}" ]; then
-    \\    eb_launcher=$(command -v eb 2>/dev/null) || eb_launcher=
-    \\    if [ -n "$eb_launcher" ]; then
-    \\        eb_launcher=$(readlink -f "$eb_launcher" 2>/dev/null) || eb_launcher=
-    \\        eb_beside=${eb_launcher%/*}/python
-    \\        if [ -n "$eb_launcher" ] && [ -x "$eb_beside" ] && "$eb_beside" -c 'import easybuild.main' 2>/dev/null; then
-    \\            export EB_PYTHON=$eb_beside
-    \\        fi
-    \\    fi
-    \\fi
-    \\trap - INT
-    \\# A take over runs the program EB_LOCAL_RUN_TOOL names, with the arguments given.
-    \\if [ -n "${EB_LOCAL_RUN_TOOL:-}" ]; then
-    \\    eb_local_run_tool=$EB_LOCAL_RUN_TOOL
-    \\    unset EB_LOCAL_RUN_TOOL
-    \\    exec "$eb_local_run_tool" "$@"
-    \\fi
-    \\exec eb "$@"
-;
-
-const build_script_tail = build_script_tail_a ++ extend.forwarder_guard ++ build_script_tail_b;
-
-/// The easyconfig lines `--variant NAME` appends, or null for an unknown NAME.
-/// Both keep a SYSTEM-toolchain easyconfig's options, which has none, and add
-/// the variant's name to `versionsuffix`, so the module does not replace the
-/// optimised one.
 fn variantBlock(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "perf")) return variant_perf;
     if (std.mem.eql(u8, name, "debug")) return variant_debug;
@@ -6146,16 +6086,8 @@ const variant_debug =
     \\versionsuffix = (locals().get('versionsuffix') or '') + '-debug'
 ;
 
-/// `build_script_head`, the `unset` lines for `names`, the host CA bundle
-/// lines, then `build_script_tail`. Cargo and curl from EESSI run inside eb
-/// (a Meson subproject that fetches crates, a source download), so a build
-/// names the host's bundle as `dev` does.
-fn buildScript(a: Allocator, names: []const []const u8) []const u8 {
-    return std.mem.concat(a, u8, &.{ build_script_head, installUnsetLines(a, names), host_ca_bundle, build_script_tail }) catch oom();
-}
-
-/// What bash would run before the script could unset it: bash runs BASH_ENV
-/// first, and SHELLOPTS=xtrace prints the commands into the job log.
+/// What a bash that a build starts would act on first: bash runs BASH_ENV,
+/// and SHELLOPTS=xtrace prints the commands into the job log.
 const shell_startup = [_][]const u8{ "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS" };
 
 /// Host loader settings, which select libraries ahead of the toolchain's
@@ -6175,7 +6107,7 @@ fn onlyXalt(value: []const u8) bool {
     return seen;
 }
 
-/// The variables a build sets for its script: build and temporary space in
+/// The variables a build sets for the Zig launcher: build and temporary space in
 /// the workspace `work`, sources and logs beside the install.
 fn buildVariables(a: Allocator, work: []const u8, d: Durable) [11][2][]const u8 {
     const tmp = std.fs.path.join(a, &.{ work, "tmp" }) catch oom();
@@ -6198,17 +6130,19 @@ fn buildUmask(p: Place) u32 {
     return if (configuredInstall(p).mode == .project) 0o002 else 0o077;
 }
 
-/// The command a build runs: `buildScript` in a clean bash, with the stack,
+/// The command a build runs: this program's Zig launcher, with the stack,
 /// the extension, the install variable, the prefix and the mode as its first
 /// five arguments, and eb's after them.
 fn buildCommand(a: Allocator, c: Ctx, s: config.Settings, p: Place, args: []const []const u8) []const []const u8 {
-    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
+    _ = c;
+    const self = planCheckPath(a) orelse "eb-local";
     const install = configuredInstall(p);
-    const build_script = buildScript(a, installNames(a, c));
     var argv: std.ArrayList([]const u8) = .empty;
     argv.appendSlice(a, &.{
-        bash,                 "--noprofile",         "--norc",           "-c",           build_script,           "eb-local",
-        s.stack_module.value, s.extend_module.value, install.variable(), install.prefix, @tagName(install.mode),
+        self,                   "__build-launch",
+        s.stack_module.value,   s.extend_module.value,
+        install.variable(),     install.prefix,
+        @tagName(install.mode),
     }) catch oom();
     argv.appendSlice(a, args) catch oom();
     return argv.items;
@@ -6410,7 +6344,7 @@ test "a virtual machine preflight has a profile for a target that has no cpuid p
 }
 
 /// `__mask-preflight TARGET ROUTE DEVFD ARCHDETECT ARCHSPEC GCC PROBE`: what the
-/// build script saw inside the mask, checked against the target. Prints one
+/// build saw inside the mask, checked against the target. Prints one
 /// line per check and exits 1 when any fails.
 fn cmdMaskPreflight(c: Ctx, args: []const []const u8) u8 {
     if (args.len != 7 and args.len != 8) die("__mask-preflight takes TARGET ROUTE DEVFD ARCHDETECT ARCHSPEC GCC PROBE [allow-archspec]", .{});
@@ -6636,19 +6570,19 @@ fn maskAfterBuild(c: Ctx, g: Global, plan: MaskPlan, prefix: []const u8, started
     return !failed;
 }
 
-/// What a build runs: its script, after the variables eb-local sets for it
-/// and a `set --` line with its arguments, and the checks eb-local makes
-/// first as comments. Nothing is created and nothing runs, so it also works
-/// outside an allocation. $W stands for the workspace a build makes in the
-/// selected local workspace root.
+/// A build runs the Zig launcher. The printed text is a shell replay of
+/// that launcher, after the variables eb-local sets for it and a `set --`
+/// line with its arguments, and the checks eb-local makes first as comments.
+/// Nothing is created and nothing runs, so it also works outside an
+/// allocation. $W stands for the workspace a build makes in the selected
+/// local workspace root.
 fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8, mask_plan: ?MaskPlan) u8 {
     const a = c.a;
     const p = place(c, s);
     const install = configuredInstall(p);
-    const build_script = buildScript(a, installNames(a, c));
     const d = durableDirs(c, p.prefix, "a build would stop here");
     var out: std.ArrayList(u8) = .empty;
-    out.appendSlice(a, "# eb-local --explain: the script a build runs, with its environment and arguments. Nothing was created or run.\n") catch oom();
+    out.appendSlice(a, "# eb-local --explain: a build runs the Zig launcher. The printed text is a shell replay of that launcher, with its environment and arguments. Nothing was created or run.\n") catch oom();
     out.print(a, "# Installs as a {s} install into {s} (prefix from {s}).\n", .{
         @tagName(install.mode), install.prefix, if (install.mode == .project) s.project.from else s.prefix.from,
     }) catch oom();
@@ -6678,7 +6612,7 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
             out.append(a, '\n') catch oom();
         }
     }
-    out.appendSlice(a, "# The script gets this environment without the install variables and") catch oom();
+    out.appendSlice(a, "# The Zig launcher gets this environment without the install variables and") catch oom();
     for (shell_startup ++ host_loader) |name| out.print(a, " {s}", .{name}) catch oom();
     if (s.clear_foreign_prefixes.value)
         out.appendSlice(a, ",\n# and, because build.clear_foreign_prefixes is set, without entries of PERL5LIB, PYTHONPATH, R_LIBS*, JULIA_LOAD_PATH, JULIA_DEPOT_PATH, NODE_PATH, CMAKE_PREFIX_PATH and PKG_CONFIG_PATH outside the approved prefixes, and without a compiler-wrapper, Cargo linker or Makevars variable that resolves outside them") catch oom();
@@ -6699,14 +6633,14 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
     }
     const fwd_filter = forwarderFilter(c, p, if (mask_plan) |m| m.subdir else nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR")));
     if (fwd_filter.add.len > 0) {
-        out.print(a, "# {d} forwarded module(s) in the selected prefix: the script sets EASYBUILD_RPATH_FILTER={s}\n", .{ fwd_filter.count, q(a, filterValue(c, fwd_filter)) }) catch oom();
+        out.print(a, "# {d} forwarded module(s) in the selected prefix: the Zig launcher sets EASYBUILD_RPATH_FILTER={s}\n", .{ fwd_filter.count, q(a, filterValue(c, fwd_filter)) }) catch oom();
         out.appendSlice(a, "# A value EESSI-extend or the caller sets is kept and extended, never replaced.\n") catch oom();
         out.print(a, "export EB_LOCAL_RPATH_FILTER_ADD={s}\n", .{q(a, fwd_filter.add)}) catch oom();
     }
-    if (g.run_tool) |tool_path| out.print(a, "# A take over: in place of eb, the script runs {s} with the arguments below, and makes no plan with eb -D.\nexport EB_LOCAL_RUN_TOOL={s}\n", .{ q(a, tool_path), q(a, tool_path) }) catch oom();
+    if (g.run_tool) |tool_path| out.print(a, "# A take over: in place of eb, the Zig launcher runs {s} with the arguments below, and makes no plan with eb -D.\nexport EB_LOCAL_RUN_TOOL={s}\n", .{ q(a, tool_path), q(a, tool_path) }) catch oom();
     if (planCheckPath(a)) |exe| out.print(a, "# The forwarder checks run `{s} __plan-check` on the plan of one eb -D run.\nexport EB_LOCAL_PLAN_CHECK={s}\n", .{ exe, q(a, exe) }) catch oom();
     if (forwardPolicy(c, s, p)) |fp| {
-        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is {s} [{s}]: before eb runs, the script plans the build with eb -D\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, fp.missing, s.forwarders_missing.from }) catch oom();
+        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is {s} [{s}]: before eb runs, the Zig launcher plans the build with eb -D\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, fp.missing, s.forwarders_missing.from }) catch oom();
         out.appendSlice(a, "# and takes each module the plan marks x that the base provides for this CPU target, that a listed entry covers and that has no forwarder\n") catch oom();
         out.appendSlice(a, "# in this prefix or below it. With fail the build stops with status 2; with warn it prints the list on stderr and goes on.\n") catch oom();
         for (fp.pairs()) |kv| out.print(a, "export {s}={s}\n", .{ kv[0], q(a, kv[1]) }) catch oom();
@@ -6731,13 +6665,20 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
     }
     out.print(a, "umask {o:0>3}\n", .{buildUmask(p)}) catch oom();
     const argv = buildCommand(a, c, s, p, args);
-    out.appendSlice(a, "# It runs in a clean bash (no profile, no rc file):\n#  ") catch oom();
-    for (argv[0..4]) |x| out.print(a, " {s}", .{x}) catch oom();
-    out.appendSlice(a, " \"$SCRIPT\"") catch oom();
-    for (argv[5..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
-    out.appendSlice(a, "\n# where SCRIPT is everything after the next line.\nset --") catch oom();
-    for (argv[6..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
-    out.print(a, "\n{s}\n", .{build_script}) catch oom();
+    out.appendSlice(a, "# The build itself runs this program's Zig launcher. The shell replay below takes the same steps.\n#  ") catch oom();
+    for (argv) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
+    out.print(a, "\n# The shell replay runs in a clean bash (no profile, no rc file):\n#   {s} --noprofile --norc -c \"$REPLAY\"", .{bash}) catch oom();
+    out.print(a, " {s}", .{qSingleLine(a, "eb-local")}) catch oom();
+    for (argv[2..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    out.appendSlice(a, "\n# where REPLAY is the shell replay after the next line.\nset --") catch oom();
+    for (argv[2..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    out.append(a, '\n') catch oom();
+    out.appendSlice(a, legacy_explain.build_head) catch oom();
+    out.append(a, '\n') catch oom();
+    out.appendSlice(a, installUnsetLines(a, installNames(a, c))) catch oom();
+    out.appendSlice(a, legacy_explain.build_tail) catch oom();
+    out.append(a, '\n') catch oom();
     return if (emit(out.items)) 0 else 1;
 }
 
@@ -6782,8 +6723,8 @@ fn buildTrees(c: Ctx, refused: []const RefusedTree, prefix: []const u8) Durable 
     return d;
 }
 
-/// The program the build scripts call for the forwarder checks: this one.
-/// Null when its own path cannot be read; the script then refuses to go on.
+/// The program the Zig launcher calls for the forwarder checks: this one.
+/// Null when its own path cannot be read; the launcher then refuses to go on.
 fn planCheckPath(a: Allocator) ?[]const u8 {
     var buf: [sys.path_max]u8 = undefined;
     return a.dupe(u8, selfExe(&buf) orelse return null) catch oom();
@@ -6809,17 +6750,17 @@ fn forwarderFilter(c: Ctx, p: Place, cpu_target: ?[]const u8) ForwardFilter {
     return .{ .add = add, .count = if (add.len == 0) 0 else std.mem.count(u8, add, ",") + 1 };
 }
 
-/// The value the build script gives EASYBUILD_RPATH_FILTER, from what the
-/// caller's environment holds now. The script extends whatever is set once
+/// The value the Zig launcher gives EASYBUILD_RPATH_FILTER, from what the
+/// caller's environment holds now. The launcher extends whatever is set once
 /// EESSI-extend has loaded.
 fn filterValue(c: Ctx, f: ForwardFilter) []const u8 {
     return providers.rpathFilterValue(c.a, c.env.get("EASYBUILD_RPATH_FILTER"), f.add);
 }
 
-/// What the build script's forwarded-names check reads: the policy of
+/// What the Zig launcher's forwarded-names check reads: the policy of
 /// `[forwarders]`, the base repository, and the target trees of the selected
 /// layer and the layers under it, colon separated. Null when the policy has
-/// no names or `missing` is `ignore`: the script then runs no plan for it.
+/// no names or `missing` is `ignore`: the launcher then runs no plan for it.
 const ForwardPolicy = struct {
     names: []const u8,
     missing: []const u8,
@@ -9782,7 +9723,7 @@ test "variant blocks are known by name only" {
     try std.testing.expect(std.mem.indexOf(u8, variantBlock("debug").?, "toolchainopts['noopt'] = True") != null);
     try std.testing.expect(std.mem.endsWith(u8, variantBlock("debug").?, "+ '-debug'"));
     try std.testing.expect(variantBlock("asan") == null);
-    try std.testing.expect(std.mem.indexOf(u8, build_script_tail, "EB_LOCAL_VARIANT_BLOCK") != null);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("launcher.zig"), "EB_LOCAL_VARIANT_BLOCK") != null);
 }
 
 fn reportMpi(c: Ctx, s: config.Settings, out: *std.ArrayList(u8), json_lines: ?*std.ArrayList(DoctorLine)) void {
@@ -10049,7 +9990,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
             note(a, &out, lines_ptr, eb_stop, "{s} cannot be read, so `eb-local eb` stops; set EESSI_CVMFS_REPO or EESSI_VERSION if EESSI is elsewhere", .{init});
             if (!site) failed = true;
         } else {
-            note(a, &out, lines_ptr, "ok  ", "`eb-local eb` sources {s}", .{init});
+            note(a, &out, lines_ptr, "ok  ", "`eb-local eb` applies {s}", .{init});
         }
     } else |_| {
         note(a, &out, lines_ptr, eb_stop, "{s} is missing, so `eb-local eb` stops; set EESSI_CVMFS_REPO or EESSI_VERSION if EESSI is elsewhere", .{init});
@@ -10157,33 +10098,39 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     } else |_| {}
     if (nonEmpty(c.env.get("LMOD_CMD")) == null and nonEmpty(c.env.get("MODULESHOME")) == null) {
         const inits = lmodInits(a, c.env);
-        // A build sources each readable initializer and keeps going until
-        // one defines the module command. Reading the file is not enough.
+        // Reading the file is not enough: the shell must define the module command, and the build launcher must find an Lmod executable for that init.
         var env = c.env.clone(a) catch oom();
         for (shell_startup) |name| _ = env.swapRemove(name);
         const envp = envpOf(a, &env);
         var defined: ?[]const u8 = null;
+        var shell_only: ?[]const u8 = null;
         var any_readable = false;
         for (inits) |file| {
             if (!readable(file)) continue;
             any_readable = true;
             if (initDefinesModule(c, envp, file)) {
-                defined = file;
-                break;
+                if (launcher.runsLmodFrom(a, c.env, file)) {
+                    defined = file;
+                    break;
+                }
+                if (shell_only == null) shell_only = file;
             }
         }
         if (defined) |file| {
-            note(a, &out, lines_ptr, "info", "no module command in this shell; builds source {s}", .{file});
+            note(a, &out, lines_ptr, "info", "no module command in this shell; builds apply {s}", .{file});
+        } else if (shell_only) |file| {
+            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell; {s} defines one, but builds find no Lmod executable for it and stop there", .{file});
+            if (site) failed = true;
         } else if (!any_readable) {
-            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell, and none of {s}, {s} or {s} can be read; builds stop there, and the module commands env and dev print do not run", .{ inits[0], inits[1], inits[2] });
+            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell, and none of {s}, {s} or {s} can be read; builds stop there, and the module commands env and dev print do not run", .{ launcher.listedInit(inits[0]), launcher.listedInit(inits[1]), launcher.listedInit(inits[2]) });
             if (site) failed = true;
         } else {
-            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell, and none of {s}, {s} or {s} defined one; builds stop there, and the module commands env and dev print do not run", .{ inits[0], inits[1], inits[2] });
+            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell, and none of {s}, {s} or {s} defined one; builds stop there, and the module commands env and dev print do not run", .{ launcher.listedInit(inits[0]), launcher.listedInit(inits[1]), launcher.listedInit(inits[2]) });
             if (site) failed = true;
         }
     } else if (!onModulePath(a, c.env.get("MODULEPATH") orelse "", s.stack_module.value)) {
         // A build keeps the shell's module command, and with it MODULEPATH,
-        // and sources no init that would put EESSI's modules there; it adds
+        // and applies no init that would put EESSI's modules there; it adds
         // EESSI's module directory when that holds the stack.
         const repo = nonEmpty(c.env.get("EESSI_CVMFS_REPO")) orelse "/cvmfs/software.eessi.io";
         const eessi_dir = std.fs.path.join(a, &.{ repo, "init", "modules" }) catch oom();
@@ -11598,6 +11545,23 @@ fn runMain(init: std.process.Init) u8 {
     }
     // PID 1 inside a KVM guest (`init=<rundir>/init` symlinked to eb-local) or
     // explicit `__vm-init` / `__vm-tcg-ns` internal VM helpers.
+    if (comptime build_options.test_ops) {
+        if (argv_all.len > 1 and std.mem.eql(u8, std.fs.path.basename(argv_all[0]), "lmod")) {
+            const rest = a.alloc([]const u8, argv_all.len - 1) catch die("out of memory", .{});
+            for (argv_all[1..], 0..) |arg, n| rest[n] = arg;
+            return launcher.lmodDouble(a, c.env, rest);
+        }
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__build-launch")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch die("out of memory", .{});
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return launcher.buildLaunch(a, c.env, rest);
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__extend-launch")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch die("out of memory", .{});
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return launcher.extendLaunch(a, c.env, rest);
+    }
     if (linux.getpid() == 1 or (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-init"))) {
         return vm.runGuestInit(a);
     }
@@ -11640,7 +11604,7 @@ fn runMain(init: std.process.Init) u8 {
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return cpumask.runMaskNs(a, c.env, c.envp, rest);
     }
-    // The internal helper `__plan-check` is what the build scripts call with
+    // The internal helper `__plan-check` is what the Zig launcher calls with
     // the plan `eb -D` printed; it is not a documented command either.
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__plan-check")) {
         const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
@@ -12490,6 +12454,13 @@ fn cmdOverlayEbStack(c: Ctx, sub: []const u8, eb_stack: []const u8, forward: []c
     return stop(runAttached(c.a, argv.items, c.envp));
 }
 
+test "env and dev spell the same ASCII version class as the build replay" {
+    const spelled = "[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]";
+    try std.testing.expect(std.mem.indexOf(u8, lmod_init, "[!A-Za-z0-9._-]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lmod_init, spelled) != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_explain.build_head, spelled) != null);
+}
+
 test {
     _ = toml;
     _ = config;
@@ -12499,6 +12470,8 @@ test {
     _ = rpath;
     _ = elfcheck;
     _ = extend;
+    _ = launcher;
+    _ = legacy_explain;
     _ = plan_check;
     _ = forward_map;
     _ = hook_trust;
@@ -12520,24 +12493,6 @@ test {
     _ = closure_plan;
     _ = closure;
     _ = isa_audit;
-}
-
-test "a build script names the host CA bundle once, before eb runs" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const script = buildScript(arena.allocator(), &install_vars);
-    const at = std.mem.indexOf(u8, script, host_ca_bundle) orelse return error.Missing;
-    try std.testing.expect(std.mem.indexOfPos(u8, script, at + host_ca_bundle.len, host_ca_bundle) == null);
-    try std.testing.expect(at < std.mem.indexOf(u8, script, "eb --copy-ec").?);
-    try std.testing.expect(at < std.mem.indexOf(u8, script, "exec eb \"$@\"").?);
-}
-
-test "a build script selects no MPI transport" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const script = buildScript(arena.allocator(), &install_vars);
-    try std.testing.expect(std.mem.indexOf(u8, script, "OMPI_MCA") == null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "FI_PROVIDER") == null);
 }
 
 const extend_source_var = "EBLOCAL_EB_SOURCEPATH";
@@ -12833,10 +12788,10 @@ fn cmdExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
     return stop(runAttached(c.a, argv, envpOf(c.a, &ext.env)));
 }
 
-/// What eb-local eb would run: the configured environment exports and the
-/// launcher's own script after a `set --` line with the arguments it would
-/// get, so the text runs as the launcher does. Nothing runs and nothing is
-/// created.
+/// eb-local eb runs the Zig launcher. The printed text is a shell replay of
+/// that launcher: the configured environment exports and the launcher's
+/// steps after a `set --` line with the arguments it would get.
+/// Nothing runs and nothing is created.
 fn explainExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
     refuseOutsideCvmfs(c, s);
     const a = c.a;
@@ -12851,22 +12806,26 @@ fn explainExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
     };
     const argv = extend.commandLine(a, sel, s.extend_module.value, eb_args) catch oom();
     var out: std.ArrayList(u8) = .empty;
-    out.appendSlice(a, "# eb-local --explain eb: the script eb-local eb runs, with its arguments. Nothing was run.\n") catch oom();
+    out.appendSlice(a, "# eb-local --explain eb: eb-local eb runs the Zig launcher. The printed text is a shell replay of that launcher, with its arguments. Nothing was run.\n") catch oom();
     const name = extend.variable(sel.mode);
     const val = ext.env.get(name).?;
     out.print(a, "# {s}={s} selects a {s} install; the process umask is {s}.\n", .{ name, qSingleLine(a, val), @tagName(sel.mode), sel.umask }) catch oom();
     if (ext.exports.len > 0 or ext.env.get("EB_LOCAL_PLAN_CHECK") != null) {
-        out.appendSlice(a, "# The script gets these environment variables:\n") catch oom();
+        out.appendSlice(a, "# The Zig launcher gets these environment variables:\n") catch oom();
         for (ext.exports) |kv| out.print(a, "export {s}={s}\n", .{ kv[0], q(a, kv[1]) }) catch oom();
         if (ext.env.get("EB_LOCAL_PLAN_CHECK")) |exe| out.print(a, "export EB_LOCAL_PLAN_CHECK={s}\n", .{q(a, exe)}) catch oom();
     }
-    out.appendSlice(a, "# It runs in a clean bash (no profile, no rc file):\n#  ") catch oom();
-    for (argv[0..4]) |x| out.print(a, " {s}", .{x}) catch oom();
-    out.appendSlice(a, " \"$SCRIPT\"") catch oom();
-    for (argv[5..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
-    out.appendSlice(a, "\n# where SCRIPT is everything after the next line.\nset --") catch oom();
-    for (argv[6..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
-    out.print(a, "\n{s}\n", .{extend.script}) catch oom();
+    out.appendSlice(a, "# eb-local eb itself runs this program's Zig launcher. The shell replay below takes the same steps.\n#  ") catch oom();
+    for (argv) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
+    out.print(a, "\n# The shell replay runs in a clean bash (no profile, no rc file):\n#   {s} --noprofile --norc -c \"$REPLAY\"", .{bash}) catch oom();
+    out.print(a, " {s}", .{qSingleLine(a, "eb-local")}) catch oom();
+    for (argv[2..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    out.appendSlice(a, "\n# where REPLAY is the shell replay after the next line.\nset --") catch oom();
+    for (argv[2..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    out.append(a, '\n') catch oom();
+    out.appendSlice(a, legacy_explain.extend_script) catch oom();
+    out.append(a, '\n') catch oom();
     return if (emit(out.items)) 0 else 1;
 }
 

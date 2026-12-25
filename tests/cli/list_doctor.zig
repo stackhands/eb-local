@@ -566,7 +566,7 @@ test "doctor without a site file judges eb local eb" {
             const ready = try withoutSiteFile(fx, &.{});
             try expectCode(ready, 0);
             try expectLacks(ready, "FAIL");
-            const sources = try std.fmt.allocPrint(fx.a, "ok   `eb-local eb` sources {s}", .{init});
+            const sources = try std.fmt.allocPrint(fx.a, "ok   `eb-local eb` applies {s}", .{init});
             try expectHas(ready, sources);
             const quoted = try shlexQuote(fx.a, fx.prefix);
             const exported = try std.fmt.allocPrint(fx.a, "ok   `eb-local eb` exports EESSI_USER_INSTALL={s}, the prefix selected by configuration", .{quoted});
