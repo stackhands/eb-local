@@ -44,6 +44,8 @@ class EnvironmentReference(unittest.TestCase):
         # closure publish sets it for its own launcher; eb-local removes it
         # from what a caller passes.
         internal.add("EB_LOCAL_STAGED_REBUILD")
+        # The positional usage placeholder of check_arm_mask.sh, not a variable.
+        internal.add("EB_LOCAL_BINARY")
         self.assertIn("EB_LOCAL_EESSI_EXTEND", mentioned(self.source))
         self.assertEqual(sorted(mentioned(self.source) - internal - mentioned(self.page)), [])
 

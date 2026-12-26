@@ -88,7 +88,7 @@ Each takes a directory, =EB_LOCAL_TEST_ROOT=, that holds the configuration as =e
 | =rtrash-job.sh= | In a batch job: =clean= and =uninstall= with the real rtrash, and =restore=, which brings an installation back read-only.                                                                             |
 
 #+begin_src bash
-EB_LOCAL_TEST_ROOT=DIR EB_LOCAL_BIN=/path/eb-local bash tests/site/dev-tasks.sh
+EB_LOCAL_TEST_ROOT=DIR EB_LOCAL_BIN=/path/eb-local tests/site/dev-tasks.sh
 EB_LOCAL_TEST_ROOT=DIR EB_LOCAL_BIN=/path/eb-local sbatch -p PARTITION --output=DIR/job-%j.out --export=ALL tests/site/build-job.sh
 sbatch -p PARTITION --output=DIR/job-%j.out --export=ALL,EB_LOCAL_TEST_ROOT=DIR,EB_LOCAL_BIN=/path/eb-local,RTRASH=/path/rtrash tests/site/rtrash-job.sh
 #+end_src

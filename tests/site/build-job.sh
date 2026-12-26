@@ -1,4 +1,5 @@
-#!/bin/bash
+#!/bin/sh
+# eb-local POSIX delegation shim
 # Site acceptance in an allocation on a node with a node-local disk; give the
 # partition, and the feature that selects such a node, if the site needs them:
 #
@@ -14,57 +15,95 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=8
 #SBATCH --time=00:30:00
-# No -u: the Lmod init reads unset variables.
-set -eo pipefail
-module purge
-T=${EB_LOCAL_TEST_ROOT:?set EB_LOCAL_TEST_ROOT}
-HERE=$(dirname "$(readlink -f "${SLURM_SUBMIT_DIR:-.}/tests/site/build-job.sh" 2>/dev/null || readlink -f "$0")")
-EL=${EB_LOCAL_BIN:-$HERE/../../eb-local}
-export EB_LOCAL_CONFIG=$T/eb-local.conf EB_LOCAL_PREFIX=$T/eessi
-# The allocation's mount, as the site file names it.
-setting() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p" "$EB_LOCAL_CONFIG" | tail -n 1 | sed "s/^[\"']//; s/[\"']$//"; }
-mount=$(setting node_local_mount)
-mount=${mount:-%u.%j}
-mount=${mount//%u/$(id -un)}
-JOB=$(setting node_local_root)/${mount//%j/$SLURM_JOB_ID}
-pass=0; fail=0
-check() { if "$@"; then echo "PASS $*"; pass=$((pass+1)); else echo "FAIL $*"; fail=$((fail+1)); fi; }
-workspaces() { ls -d "$JOB"/eb-local.* 2>/dev/null | wc -l; }
 
-echo "== build pigz"
-rc=0; "$EL" pigz-2.8-GCCcore-15.2.0.eb --robot || rc=$?
-check test "$rc" -eq 0
-check test "$(workspaces)" -eq 0
+case $0 in
+    */*) shim=$0 ;;
+    *)
+        if [ -e "./$0" ] || [ -L "./$0" ]; then
+            shim=./$0
+        else
+            shim=$(command -v -- "$0" 2>/dev/null)
+        fi
+        ;;
+esac
 
-echo "== use it through env, and with no modules"
-rc=0
-( eval "$("$EL" env)"; module load pigz/2.8-GCCcore-15.2.0; pigz --version; command -v pigz > "$T/pigz-path" ) || rc=$?
-check test "$rc" -eq 0
-check env -i PATH=/usr/bin:/bin "$(cat "$T/pigz-path")" --version
+if [ -n "${SLURM_SUBMIT_DIR-}" ] && [ -f "$SLURM_SUBMIT_DIR/tests/site/build-job.sh" ]; then
+    shim=$SLURM_SUBMIT_DIR/tests/site/build-job.sh
+fi
 
-echo "== a failed build keeps its workspace; clean removes it"
-rc=0; "$EL" no-such-easyconfig-1.0.eb || rc=$?
-check test "$rc" -ne 0
-check test "$(workspaces)" -eq 1
-check "$EL" clean --workspaces --no-logs
-check test "$(workspaces)" -eq 0
+if [ -x /usr/bin/readlink ]; then
+    readlink_cmd=/usr/bin/readlink
+elif [ -x /bin/readlink ]; then
+    readlink_cmd=/bin/readlink
+else
+    readlink_cmd=$(command -v readlink 2>/dev/null)
+fi
+real_shim=$("$readlink_cmd" -f -- "$shim" 2>/dev/null) || {
+    printf '%s\n' "build-job.sh: cannot resolve the real path of the shell shim $shim" >&2
+    exit 127
+}
+real_dir=${real_shim%/*}
+root=$("$readlink_cmd" -f -- "$real_dir/../.." 2>/dev/null) || root=$real_dir/../..
+zig_bin=$root/zig-out/bin/eb-local
 
-echo "== clean of old logs without rtrash"
-mkdir -p "$EB_LOCAL_PREFIX/.eb-local/logs/probe"
-log=$EB_LOCAL_PREFIX/.eb-local/logs/probe/old.log
-echo old > "$log"
-# clean takes a directory among the logs whole, once neither it nor anything
-# in it is newer than the cutoff.
-touch -d '40 days ago' "$log" "${log%/*}"
-check "$EL" clean --dry-run
-rc=0; EB_LOCAL_TRASH=none "$EL" clean || rc=$?
-check test "$rc" -eq 1
-check test -e "$log"
-check env EB_LOCAL_TRASH=none "$EL" clean --delete
-check test ! -e "$log"
+is_delegation_shim()
+{
+    marker_lines=0
+    while IFS= read -r marker_line; do
+        [ "$marker_line" = "# eb-local POSIX delegation shim" ] && return 0
+        marker_lines=$((marker_lines + 1))
+        [ "$marker_lines" -lt 4 ] || break
+    done < "$1"
+    return 1
+}
 
-echo "== development tasks on a compute node"
-check env EB_LOCAL_BIN="$EL" bash "$HERE/dev-tasks.sh"
+delegate()
+{
+    EB_LOCAL_SITE_SHIM=$real_shim
+    export EB_LOCAL_SITE_SHIM
+    target=$1
+    shift
+    exec "$target" __site build-job "$@"
+}
 
-echo "passed $pass, failed $fail"
-[ "$fail" -eq 0 ]
+if [ -x "$zig_bin" ] && [ ! -d "$zig_bin" ]; then
+    delegate "$zig_bin" "$@"
+fi
+
+for named in "${EB_LOCAL_SITE_BIN-}" "${EB_LOCAL_BIN-}"; do
+    if [ -n "$named" ] && [ -x "$named" ] && [ ! -d "$named" ]; then
+        delegate "$named" "$@"
+    fi
+done
+
+searched=
+path_left=${PATH-}
+while :; do
+    case $path_left in
+        *:*) dir=${path_left%%:*}; path_left=${path_left#*:}; last=false ;;
+        *) dir=$path_left; path_left=; last=true ;;
+    esac
+    [ -n "$dir" ] || dir=.
+    if absolute_dir=$(unset CDPATH; cd -P -- "$dir" 2>/dev/null && pwd); then
+        :
+    else
+        case $dir in
+            /*) absolute_dir=$dir ;;
+            *) absolute_dir=$PWD/$dir ;;
+        esac
+    fi
+    searched="${searched}
+  PATH directory: $absolute_dir"
+    candidate=$absolute_dir/eb-local
+    if [ -x "$candidate" ] && [ ! -d "$candidate" ] &&
+        ! is_delegation_shim "$candidate"; then
+        delegate "$candidate" "$@"
+    fi
+    [ "$last" = false ] || break
+done
+
+printf '%s\n' \
+    "build-job.sh: Zig binary not found" \
+    "  real script directory: $real_dir" \
+    "  Zig build: $zig_bin${searched}" >&2
+exit 127

@@ -828,3 +828,177 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/VmGuest-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+
+`formal/SiteShim.lean` and `formal/SiteShim.tla` cover `main`, `underRepo` and `failStatus` in `src/site.zig`.
+They also cover `setting` in `src/site_jobs.zig`.
+They also cover `keptHwcap` and `releasePrepare` in `src/site_tools.zig` and `delegate` in the site shims.
+`shim_keeps_argv` says a site shim hands the Zig program the argv it received.
+`shim_runs_zig` says a site shim execs the Zig program.
+`missing_binary_has_no_bash_fallback` says a site shim exits 127 when no Zig program is found.
+`setting_strips_quotes` says the setting parser drops one quote on each side of a value.
+`under_repo_needs_slash` says a path lies under the EESSI repository only when a slash follows the repository.
+`failure_tally_exits_nonzero` says a failed check makes the exit status 1.
+`release_refuses_same_version` says release preparation refuses the version the tree already names.
+`mask_keeps_only_profile_bits` says the masked hwcap word keeps only bits of the profile.
+`scratch_removed_on_exit` says the site tool removes its scratch directory when it ends.
+The Temporal Logic of Actions model `formal/SiteShim.tla` covers those same steps.
+`ShimKeepsArgv` says the delegated argv is the caller's.
+`ShimRunsZig` says a running site tool is the Zig program.
+`MissingHasNoFallback` says a missing Zig program exits 127.
+`SettingStripsQuotes` says the setting parser strips quotes.
+`UnderRepoNeedsSlash` says repository membership needs a slash.
+`FailureTallyExitsNonzero` says a failed check exits 1.
+`ReleaseRefusesSameVersion` says the same release version is refused.
+`MaskKeepsOnlyProfileBits` says the mask keeps only the profile bits.
+`ScratchRemovedOnExit` says the scratch directory is gone at the end.
+`formal/SiteShim.cfg` sets `KeepArgv = TRUE`, `ZigTarget = TRUE`, `NoFallback = TRUE`, `StripQuotes = TRUE`, `NeedSlash = TRUE`, `FailExits = TRUE`, `RefuseSame = TRUE`, `MaskBits = TRUE`, `ClearScratch = TRUE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config.
+The broken Lean files keep the original theorem and change the model.
+The broken Temporal Logic of Actions configs violate one property each.
+`formal/SiteShim-broken-argv.cfg` sets `KeepArgv = FALSE`.
+The model checker reports a violation of `ShimKeepsArgv`.
+`formal/SiteShim-broken-zig.cfg` sets `ZigTarget = FALSE`.
+The model checker reports a violation of `ShimRunsZig`.
+`formal/SiteShim-broken-fallback.cfg` sets `NoFallback = FALSE`.
+The model checker reports a violation of `MissingHasNoFallback`.
+`formal/SiteShim-broken-setting.cfg` sets `StripQuotes = FALSE`.
+The model checker reports a violation of `SettingStripsQuotes`.
+`formal/SiteShim-broken-repo.cfg` sets `NeedSlash = FALSE`.
+The model checker reports a violation of `UnderRepoNeedsSlash`.
+`formal/SiteShim-broken-tally.cfg` sets `FailExits = FALSE`.
+The model checker reports a violation of `FailureTallyExitsNonzero`.
+`formal/SiteShim-broken-release.cfg` sets `RefuseSame = FALSE`.
+The model checker reports a violation of `ReleaseRefusesSameVersion`.
+`formal/SiteShim-broken-mask.cfg` sets `MaskBits = FALSE`.
+The model checker reports a violation of `MaskKeepsOnlyProfileBits`.
+`formal/SiteShim-broken-scratch.cfg` sets `ClearScratch = FALSE`.
+The model checker reports a violation of `ScratchRemovedOnExit`.
+`formal/SiteShim-broken-argv.lean` keeps `shim_keeps_argv` and drops the first argument.
+Lean rejects that model.
+`formal/SiteShim-broken-zig.lean` keeps `shim_runs_zig` and makes the shim run Bash.
+Lean rejects that model.
+`formal/SiteShim-broken-fallback.lean` keeps `missing_binary_has_no_bash_fallback` and falls back to Bash.
+Lean rejects that model.
+`formal/SiteShim-broken-setting.lean` keeps `setting_strips_quotes` and leaves the quotes.
+Lean rejects that model.
+`formal/SiteShim-broken-repo.lean` keeps `under_repo_needs_slash` and accepts any prefix.
+Lean rejects that model.
+`formal/SiteShim-broken-tally.lean` keeps `failure_tally_exits_nonzero` and exits 0 after a failure.
+Lean rejects that model.
+`formal/SiteShim-broken-release.lean` keeps `release_refuses_same_version` and accepts the same version.
+Lean rejects that model.
+`formal/SiteShim-broken-mask.lean` keeps `mask_keeps_only_profile_bits` and joins the host and profile bits.
+Lean rejects that model.
+`formal/SiteShim-broken-scratch.lean` keeps `scratch_removed_on_exit` and leaves the scratch directory.
+Lean rejects that model.
+`TypeOK` says each variable holds a value of its type.
+`formal/SiteShim-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config.
+
+`formal/SiteBytes.lean` and `formal/SiteBytes.tla` cover the fixtures in `src/site_fixtures.zig`.
+They also cover `sMountrepo` in `src/site_dev.zig` and `pigzThroughModule` in `src/site_jobs.zig`.
+`fixture_keeps_heredoc_newline` says a fixture is the bytes of its here-document, including the newline after the last line.
+`mountrepo_status_is_grep` says the mountrepo task takes the status of grep.
+`failed_lookup_replaces_pigz_path` says a finished lookup replaces pigz-path, including a lookup that fails.
+`early_pigz_failure_keeps_path` says a failure before `command -v` leaves pigz-path as it was.
+The Temporal Logic of Actions model `formal/SiteBytes.tla` covers those same steps.
+`FixtureKeepsNewline` says a written fixture ends with a newline.
+`MountrepoFollowsGrep` says the mountrepo status is the grep status.
+`FailedLookupReplacesPigzPath` says a failed lookup empties pigz-path.
+`EarlyPigzFailureKeepsPath` says an earlier failure keeps the older pigz-path.
+`formal/SiteBytes.cfg` sets `KeepNewline = TRUE`, `GrepDecides = TRUE`, `ReplaceLookup = TRUE`, `KeepEarly = TRUE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config.
+The broken Lean files keep the original theorem and change the model.
+The broken Temporal Logic of Actions configs violate one property each.
+`formal/SiteBytes-broken-fixture.cfg` sets `KeepNewline = FALSE`.
+The model checker reports a violation of `FixtureKeepsNewline`.
+`formal/SiteBytes-broken-mountrepo.cfg` sets `GrepDecides = FALSE`.
+The model checker reports a violation of `MountrepoFollowsGrep`.
+`formal/SiteBytes-broken-pigz.cfg` sets `ReplaceLookup = FALSE`.
+The model checker reports a violation of `FailedLookupReplacesPigzPath`.
+`formal/SiteBytes-broken-early.cfg` sets `KeepEarly = FALSE`.
+The model checker reports a violation of `EarlyPigzFailureKeepsPath`.
+`formal/SiteBytes-broken-fixture.lean` keeps `fixture_keeps_heredoc_newline` and drops the final newline.
+Lean rejects that model.
+`formal/SiteBytes-broken-mountrepo.lean` keeps `mountrepo_status_is_grep` and returns the doctor status.
+Lean rejects that model.
+`formal/SiteBytes-broken-pigz.lean` keeps `failed_lookup_replaces_pigz_path` and leaves the older pigz-path.
+Lean rejects that model.
+`formal/SiteBytes-broken-early.lean` keeps `early_pigz_failure_keeps_path` and rewrites pigz-path after an earlier failure.
+Lean rejects that model.
+`TypeOK` says each variable holds a value of its type.
+`formal/SiteBytes-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config.
+
+`formal/ReleaseHook.lean` and `formal/ReleaseHook.tla` cover `tools/release-prepare`.
+`release_hook_runs_this_tree` says a successful build of this tree is the binary the release hook runs.
+That holds for every earlier binary and for another `eb-local` on `PATH`.
+`release_hook_stops_without_build` says the release hook stops when `zig` is absent or the build fails.
+The Temporal Logic of Actions model `formal/ReleaseHook.tla` covers those same steps.
+`ReleaseHookRunsThisTree` says a finished hook after a successful build runs this tree's binary.
+`ReleaseHookStopsWithoutBuild` says a finished hook without a successful build stops.
+`formal/ReleaseHook.cfg` sets `Rebuild = TRUE`, `StopFailed = TRUE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 72 states generated and 48 distinct states.
+`formal/ReleaseHook-broken-tree.cfg` sets `Rebuild = FALSE`.
+The model checker reports a violation of `ReleaseHookRunsThisTree`.
+`formal/ReleaseHook-broken-stop.cfg` sets `StopFailed = FALSE`.
+The model checker reports a violation of `ReleaseHookStopsWithoutBuild`.
+`formal/ReleaseHook-broken-tree.lean` keeps `release_hook_runs_this_tree` and runs a stale or `PATH` binary.
+Lean rejects that model.
+`formal/ReleaseHook-broken-stop.lean` keeps `release_hook_stops_without_build` and runs the binary after a failed build.
+Lean rejects that model.
+`TypeOK` says each variable holds a value of its type.
+`formal/ReleaseHook-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config.
+
+`formal/ShimPath.lean` and `formal/ShimPath.tla` cover the `case $0` lookup in the eleven POSIX shims.
+The Lean 4 model reads `$0` as a list of characters.
+The model computes the shim path from that list, the current-directory entries and the PATH directories.
+`bare_name_in_cwd_resolves_here` says every name without a slash that the current directory holds resolves to `./` followed by that name.
+`slashed_arg0_is_kept` says every `$0` that contains a slash is the result.
+`bare_name_absent_uses_path` says every name without a slash that is absent from the current directory resolves to the PATH lookup.
+The Temporal Logic of Actions model `formal/ShimPath.tla` enumerates `$0` strings of up to two characters.
+Those characters are `a`, `b`, `/`, `.` and `-`.
+The model also enumerates the subsets of four current-directory names and two PATH directories.
+One of those names is `-a`, so the three invariants are checked on a bare name that starts with a dash.
+`BareNameInCwdResolvesHere` says a finished lookup of a bare name in the current directory gives `./` followed by that name.
+`SlashedArg0IsKept` says a finished lookup of a slashed `$0` gives that `$0`.
+`BareNameAbsentUsesPath` says a finished lookup of a bare name absent from the current directory gives the PATH lookup.
+`formal/ShimPath.cfg` sets `CwdFirst = TRUE`, `KeepSlash = TRUE`, `UsePath = TRUE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 95232 states generated and 63488 distinct states.
+`formal/ShimPath-broken-cwd.cfg` sets `CwdFirst = FALSE`.
+The model checker reports a violation of `BareNameInCwdResolvesHere` after 35905 states generated and 35905 distinct states.
+`formal/ShimPath-broken-slash.cfg` sets `KeepSlash = FALSE`.
+The model checker reports a violation of `SlashedArg0IsKept` after 33793 states generated and 33793 distinct states.
+`formal/ShimPath-broken-path.cfg` sets `UsePath = FALSE`.
+The model checker reports a violation of `BareNameAbsentUsesPath` after 31745 states generated and 31745 distinct states.
+`formal/ShimPath-broken-cwd.lean` keeps `bare_name_in_cwd_resolves_here` and searches only PATH for a bare name.
+Lean rejects that model.
+`formal/ShimPath-broken-slash.lean` keeps `slashed_arg0_is_kept` and prefixes `./` to a slashed `$0`.
+Lean rejects that model.
+`formal/ShimPath-broken-path.lean` keeps `bare_name_absent_uses_path` and prefixes `./` to a bare name absent from the current directory.
+Lean rejects that model.
+`TypeOK` says each variable holds a value of its type.
+`formal/ShimPath-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config after 31745 states generated and 31745 distinct states.
+`tests/cli/site_shim_cwd.zig` replays the three Lean 4 cases on all eleven shims.
+The same file runs a bare name that starts with a dash from its own directory and from PATH, and a broken symlink of the shim's name in the current directory, under `/bin/sh` and `/bin/bash`.
+`tests/cli/release_hook.zig` runs `tools/release-prepare` as `sh release-prepare` from `tools/` and checks that the hook builds this tree.
+
+`formal/MaskLookup.lean` and `formal/MaskLookup.tla` cover the binary lookup of `tools/mask/check_arm_mask.sh`.
+`maskBinary` chooses `zig-out/bin/eb-local`, then `EB_LOCAL_SITE_BIN`, then `EB_LOCAL_BIN`, then an executable first argument whose basename is `eb-local`, then an `eb-local` on PATH.
+`mask_argument_follows_site_binaries` says that order holds for every combination of present candidates and that the chosen binary receives the shim's arguments.
+`formal/MaskLookup-broken-order.lean` keeps `mask_argument_follows_site_binaries` and reads the first argument before `EB_LOCAL_SITE_BIN` and `EB_LOCAL_BIN`.
+Lean rejects that model.
+The Temporal Logic of Actions model enumerates the 32 combinations of the five candidates and three argument lists.
+`MaskArgumentFollowsSiteBinaries` says a finished lookup follows that order.
+`MaskForwardsArguments` says a finished lookup forwards the shim's arguments.
+`formal/MaskLookup.cfg` sets `ArgBeforeEnv = FALSE`, `DropArgs = FALSE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 288 states generated and 192 distinct states.
+`formal/MaskLookup-broken-order.cfg` sets `ArgBeforeEnv = TRUE`.
+The model checker reports a violation of `MaskArgumentFollowsSiteBinaries` after 115 states generated and 115 distinct states.
+`formal/MaskLookup-broken-args.cfg` sets `DropArgs = TRUE`.
+The model checker reports a violation of `MaskForwardsArguments` after 98 states generated and 98 distinct states.
+`formal/MaskLookup-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config after 97 states generated and 97 distinct states.
+`tests/cli/site_shim_cwd.zig` runs the mask shim under `/bin/sh` and `/bin/bash` in five lookup orders.

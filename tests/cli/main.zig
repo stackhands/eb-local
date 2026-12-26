@@ -24,4 +24,6 @@ test {
     _ = @import("mirror_load.zig");
     _ = @import("env_apply.zig");
     _ = @import("vm_guest.zig");
+    _ = @import("release_hook.zig");
+    _ = @import("site_shim_cwd.zig");
 }
