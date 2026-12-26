@@ -1,0 +1,12 @@
+# eb-local
+
+> Compile C, C++ and Fortran programs against EESSI libraries, set the runtime search path and install EasyBuild recipes in a personal prefix.
+
+## Documentation
+
+- [Overview](https://stackhands.github.io/eb-local/)
+- [Tutorials](https://stackhands.github.io/eb-local/tutorials/index.html)
+- [How-to guides](https://stackhands.github.io/eb-local/howto/index.html)
+- [Reference](https://stackhands.github.io/eb-local/reference/index.html)
+- [Design](https://stackhands.github.io/eb-local/explanation/index.html)
+- [Source](https://github.com/stackhands/eb-local)
