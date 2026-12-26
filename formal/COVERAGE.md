@@ -707,3 +707,61 @@ The model checker violates `SuccessReported` on that config.
 The model checker violates `TypeOK` on that config.
 `tests/cli/mirror_load.zig` checks `eb-local mirror plan` against a Zig Lmod double.
 That plan loads modules through `python load`, and a module Lmod refuses fails the plan.
+
+`formal/EnvApply.lean` and `formal/EnvApply.tla` cover `prelude`, `apply` and `restore` in `src/envapply.zig`.
+`pure_clears_loader` says a pure dev clears the loader variables before the stack loads.
+`guard_failure_skips_extend` says a failed arch-guard leaves the extension unloaded.
+`apply_starts_no_shell` says the environment changes start no shell.
+`assignment_stays_unexported` says an unexported assignment stays out of the captured environment.
+`probe_failure_restores` says a failed static probe puts back the environment from before the changes.
+The Temporal Logic of Actions model `formal/EnvApply.tla` covers those same steps.
+`NoShell` says the environment changes leave the shell flag false.
+`PureClearsLoader` says a pure dev clears the loader variables.
+`GuardFailureSkipsExtend` says a failed arch-guard leaves the extension unloaded.
+`AssignmentStaysUnexported` says an unexported assignment is not exported.
+`ProbeFailureRestores` says a failed static probe restores the earlier environment.
+`formal/EnvApply.cfg` sets `PureClears = TRUE`, `GuardStops = TRUE`, `StartShell = FALSE`, `KeepLocal = TRUE` and `RestoreProbe = TRUE`.
+The Temporal Logic of Actions checker accepts that config.
+The broken Lean files keep the original theorem and change the model.
+The broken Temporal Logic of Actions configs violate one property each.
+`TypeOK` says each variable holds a value of its type.
+`formal/EnvApply-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config.
+
+`formal/DevLock.lean` and `formal/DevLock.tla` cover `staticCache`, `staticProbe`, `staticExport` and `lockedBody` in `src/envapply.zig`.
+`cache_refusal_skips_assign` says a refused static cache leaves the dev assignments unset.
+`cpu_mismatch_skips_lock` says a lock whose CPU target differs loads none of the lock's modules.
+`version_mismatch_skips_lock` says a lock whose recorded EESSI version differs loads none of the lock's modules.
+`probe_failure_restores` says a failed static probe restores the earlier environment and leaves the static flags unset.
+`match_loads_lock` says a matching lock loads the named modules.
+`apply_starts_no_shell` says those steps start no shell.
+The Temporal Logic of Actions model `formal/DevLock.tla` covers the same order.
+`CacheRefusalSkipsAssign` says a refused cache finishes with no dev assignment.
+`CpuMismatchSkipsLock` says a CPU mismatch leaves the lock unloaded.
+`VersionMismatchSkipsLock` says a version mismatch leaves the lock unloaded.
+`ProbeFailureRestores` says a failed probe restores the earlier environment and skips the static export.
+`MatchLoadsLock` says a matching lock finishes loaded.
+`NoShell` says the shell flag stays false.
+`Init` picks `cacheOk`, `cpuMatches`, `versionMatches` and `probeOk` from `BOOLEAN`.
+Every action keeps those four inputs unchanged.
+`TypeOK` covers those four inputs.
+The DevLock configs leave those four inputs to `Init`.
+The checker then covers every refused cache, CPU mismatch, version mismatch and failed probe.
+`formal/DevLock.cfg` sets `HonourCache`, `HonourCpu`, `HonourVersion`, `RestoreProbe` and `LoadLock` to `TRUE`, and `StartShell` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 66 states generated and 50 distinct states.
+The broken Lean files keep the original theorem and change the model.
+The broken Temporal Logic of Actions configs violate one property each.
+`TypeOK` says each variable holds a value of its type.
+`formal/DevLock-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config.
+
+`formal/StaticProbe.lean` and `formal/StaticProbe.tla` cover `staticProbe` in `src/envapply.zig`.
+`static_probe_runs_a_relative_compiler` says a static dev apply starts the absolute path of a gcc named by a relative PATH entry.
+`RelativeCompilerRuns` says a finished probe has status 0.
+`formal/StaticProbe.cfg` sets `Resolves` to `TRUE`.
+The Temporal Logic of Actions checker accepts that config.
+`formal/StaticProbe-broken.lean` keeps that theorem word for word and leaves the relative compiler unresolved.
+`formal/StaticProbe-broken.cfg` sets `Resolves` to `FALSE` and violates `RelativeCompilerRuns`.
+`TypeOK` says each variable holds a value of its type.
+`formal/StaticProbe-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config.
