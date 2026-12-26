@@ -6049,19 +6049,9 @@ fn readable(path: []const u8) bool {
     return linux.errno(linux.faccessat(linux.AT.FDCWD, zp.ptr, linux.R_OK, 0)) == .SUCCESS;
 }
 
-/// Whether sourcing `file` in a clean bash leaves a `module` command.
-/// Startup files are already out of `envp`, as they are out of a build's
-/// environment.
-fn initDefinesModule(c: Ctx, envp: proc.Envp, file: []const u8) bool {
-    const a = c.a;
-    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
-    const script = ". \"$1\" >/dev/null || :\ntype module >/dev/null 2>&1\n";
-    const r = proc.run(a, bash, &.{ bash, "--noprofile", "--norc", "-c", script, "eb-local", file }, envp, .{
-        .stdout_limit = 4096,
-        .stderr_limit = 4096,
-        .timeout_ms = 30_000,
-    }) catch return false;
-    return r.term.code() == 0;
+/// Whether `file` defines Lmod's module command.
+fn initDefinesModule(c: Ctx, env: *const std.process.Environ.Map, file: []const u8) bool {
+    return launcher.probeInit(c.a, env, file);
 }
 
 fn variantBlock(name: []const u8) ?[]const u8 {
@@ -10384,17 +10374,16 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     } else |_| {}
     if (nonEmpty(c.env.get("LMOD_CMD")) == null and nonEmpty(c.env.get("MODULESHOME")) == null) {
         const inits = lmodInits(a, c.env);
-        // Reading the file is not enough: the shell must define the module command, and the build launcher must find an Lmod executable for that init.
+        // The init must define the module command, and the build launcher must find an Lmod executable for that init.
         var env = c.env.clone(a) catch oom();
         for (shell_startup) |name| _ = env.swapRemove(name);
-        const envp = envpOf(a, &env);
         var defined: ?[]const u8 = null;
         var shell_only: ?[]const u8 = null;
         var any_readable = false;
         for (inits) |file| {
             if (!readable(file)) continue;
             any_readable = true;
-            if (initDefinesModule(c, envp, file)) {
+            if (initDefinesModule(c, &env, file)) {
                 if (launcher.runsLmodFrom(a, c.env, file)) {
                     defined = file;
                     break;

@@ -13,6 +13,7 @@ const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
 const cli = common.cli;
+const testscratch = @import("testscratch.zig");
 const Allocator = std.mem.Allocator;
 const Builder = common.env.Builder;
 
@@ -440,6 +441,19 @@ fn locateLmod(a: Allocator, e: Env, quiet_eessi: bool, tried: *[3][]const u8) ?[
         }
     }
     return null;
+}
+
+/// Whether `init_file` defines Lmod's module command, without a shell.
+/// True when `runsLmodFrom` holds, or when the init or a file it sources defines `module` as a function or alias.
+pub fn probeInit(a: Allocator, env: *const std.process.Environ.Map, init_file: []const u8) bool {
+    if (init_file.len == 0 or !isReadable(init_file)) return false;
+    if (runsLmodFrom(a, env, init_file)) return true;
+    var builder = builderFrom(a, env);
+    defer builder.deinit();
+    const e: Env = .{ .b = &builder };
+    const text = readText(a, init_file) orelse return false;
+    if (textDefinesModule(text)) return true;
+    return followSourceWith(a, e, text, textDefinesModule) != null;
 }
 
 /// The install variables a build clears. The test artifact can name another list.
@@ -1330,6 +1344,31 @@ fn fixtureDefines(a: Allocator, path: []const u8) bool {
     return textHas(text, "module()");
 }
 
+/// Whether text defines the shell function or alias module.
+fn textDefinesModule(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len == 0 or t[0] == '#') continue;
+        if (std.mem.startsWith(u8, t, "function ")) {
+            const rest = std.mem.trimStart(u8, t["function ".len..], " \t");
+            if (std.mem.startsWith(u8, rest, "module")) {
+                const after = rest["module".len..];
+                if (after.len == 0 or after[0] == ' ' or after[0] == '\t' or after[0] == '(' or after[0] == '{') return true;
+            }
+        }
+        if (std.mem.startsWith(u8, t, "module")) {
+            const rest = std.mem.trimStart(u8, t["module".len..], " \t");
+            if (std.mem.startsWith(u8, rest, "()")) return true;
+        }
+        if (std.mem.startsWith(u8, t, "alias ")) {
+            const rest = std.mem.trimStart(u8, t["alias ".len..], " \t");
+            if (std.mem.startsWith(u8, rest, "module=")) return true;
+        }
+    }
+    return false;
+}
+
 fn installDouble(a: Allocator, e: Env) ?[]u8 {
     var self_buf: [sys.path_max]u8 = undefined;
     const self = selfPath(&self_buf) orelse return null;
@@ -1348,6 +1387,15 @@ fn installDouble(a: Allocator, e: Env) ?[]u8 {
 }
 
 fn followSource(a: Allocator, e: Env, text: []const u8) ?[]const u8 {
+    return followSourceWith(a, e, text, fixtureText);
+}
+
+fn fixtureText(text: []const u8) bool {
+    return textHas(text, "module()");
+}
+
+/// The first file `text` sources whose body `defines` accepts.
+fn followSourceWith(a: Allocator, e: Env, text: []const u8, comptime defines: fn ([]const u8) bool) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t");
@@ -1365,7 +1413,7 @@ fn followSource(a: Allocator, e: Env, text: []const u8) ?[]const u8 {
         const path = expandToken(a, e, tok);
         if (path.len == 0 or std.mem.indexOf(u8, path, "..") != null or std.mem.indexOfAny(u8, path, "$`") != null) continue;
         const body = readText(a, path) orelse continue;
-        if (textHas(body, "module()")) return path;
+        if (defines(body)) return path;
     }
     return null;
 }
@@ -2090,4 +2138,49 @@ test "runsLmodFrom needs the Lmod executable locateLmod would run" {
     const eessi_fd = try sys.openat(fsx.cwd, eessi, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
     sys.close(eessi_fd);
     try std.testing.expect(!runsLmodFrom(a, &env, eessi));
+}
+
+fn probeTestFile(path: []const u8, data: []const u8, mode: u32) !void {
+    const dir = std.fs.path.dirname(path) orelse return error.NoDir;
+    try common.atomic.makedirs(dir);
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @intCast(mode));
+    defer sys.close(fd);
+    try sys.fchmod(fd, @intCast(mode));
+    try sys.writeAll(fd, data);
+}
+
+test "doctor's Lmod probe finds Lmod beside an init and reads a fixture init" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try testscratch.dir(a, "lmod-probe");
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("CONTROL_ROOT", root);
+
+    const host_init = try std.fmt.allocPrint(a, "{s}/host/init/bash", .{root});
+    try probeTestFile(host_init, "true\n", 0o644);
+    try std.testing.expect(!probeInit(a, &env, host_init));
+
+    const host_lmod = try std.fmt.allocPrint(a, "{s}/host/libexec/lmod", .{root});
+    try probeTestFile(host_lmod, "lmod\n", 0o755);
+    try std.testing.expect(probeInit(a, &env, host_init));
+
+    const fixture_init = try std.fmt.allocPrint(a, "{s}/fixture/init/bash", .{root});
+    try probeTestFile(fixture_init, "module() {\n    return 0\n}\n", 0o644);
+    try std.testing.expect(probeInit(a, &env, fixture_init));
+
+    const sourced = try std.fmt.allocPrint(a, "{s}/doubles.sh", .{root});
+    try probeTestFile(sourced, "function module {\n    return 0\n}\n", 0o644);
+    const sourced_init = try std.fmt.allocPrint(a, "{s}/sourced/init/bash", .{root});
+    const sourced_text = try std.fmt.allocPrint(a, "source {s}\n", .{sourced});
+    try probeTestFile(sourced_init, sourced_text, 0o644);
+    try std.testing.expect(probeInit(a, &env, sourced_init));
+
+    const alias_init = try std.fmt.allocPrint(a, "{s}/alias/init/bash", .{root});
+    try probeTestFile(alias_init, "alias module=lmod\n", 0o644);
+    try std.testing.expect(probeInit(a, &env, alias_init));
+
+    const missing = try std.fmt.allocPrint(a, "{s}/absent/init/bash", .{root});
+    try std.testing.expect(!probeInit(a, &env, missing));
 }

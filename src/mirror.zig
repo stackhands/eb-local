@@ -13,6 +13,7 @@
 //! the module files Lmod loaded with the `.modulerc.lua`, `.modulerc`,
 //! `.version` and `default` files beside them, and every `EBROOT*`
 //! directory they set.
+//! That load goes through `zig_common.lmod` and starts no shell.
 //!
 //! `sync` copies the paths of a plan with rsync, or writes them to standard
 //! output as a tar stream for hosts that cannot reach each other. The
@@ -158,131 +159,6 @@ fn isOption(x: []const u8, name: []const u8) bool {
 
 // ---------------------------------------------------------------- plan
 
-/// One statement of Lmod's python output: a variable set, or removed when
-/// `value` is null.
-pub const Change = struct {
-    name: []const u8,
-    value: ?[]const u8,
-};
-
-/// Read a string Lmod quoted at `text[pos.*]` with Lua's `%q`: `"` or `'`,
-/// where a backslash followed by up to three decimal digits is that byte,
-/// `\r`, `\n`, `\t` and `\0`-style letters are their control bytes, and a
-/// backslash before any other byte, a newline included, makes it literal.
-fn quoted(a: Allocator, text: []const u8, pos: *usize) Allocator.Error!?[]u8 {
-    if (pos.* >= text.len) return null;
-    const q = text[pos.*];
-    if (q != '"' and q != '\'') return null;
-    var out: std.ArrayList(u8) = .empty;
-    var i = pos.* + 1;
-    while (i < text.len) : (i += 1) {
-        const ch = text[i];
-        if (ch == '\\') {
-            i += 1;
-            if (i >= text.len) return null;
-            if (std.ascii.isDigit(text[i])) {
-                var v: u16 = 0;
-                var n: usize = 0;
-                while (n < 3 and i < text.len and std.ascii.isDigit(text[i])) : (n += 1) {
-                    v = v * 10 + (text[i] - '0');
-                    i += 1;
-                }
-                if (v > 255) return null;
-                i -= 1;
-                try out.append(a, @intCast(v));
-            } else {
-                try out.append(a, switch (text[i]) {
-                    'a' => 0x07,
-                    'b' => 0x08,
-                    'f' => 0x0c,
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    'v' => 0x0b,
-                    else => text[i],
-                });
-            }
-        } else if (ch == q) {
-            pos.* = i + 1;
-            return try out.toOwnedSlice(a);
-        } else {
-            try out.append(a, ch);
-        }
-    }
-    return null;
-}
-
-fn skipSpaces(text: []const u8, pos: *usize) void {
-    while (pos.* < text.len and text[pos.*] == ' ') pos.* += 1;
-}
-
-fn expect(text: []const u8, pos: *usize, word: []const u8) bool {
-    if (!std.mem.startsWith(u8, text[pos.*..], word)) return false;
-    pos.* += word.len;
-    return true;
-}
-
-/// The variable changes in `lmod python` output, in order. A statement it
-/// cannot read is skipped up to the end of its line.
-pub fn parseLmodPython(a: Allocator, text: []const u8) Allocator.Error![]Change {
-    var out: std.ArrayList(Change) = .empty;
-    var pos: usize = 0;
-    while (pos < text.len) {
-        const line_start = pos;
-        const del = expect(text, &pos, "del os.environ[");
-        const set = !del and expect(text, &pos, "os.environ[");
-        parsed: {
-            if (!del and !set) break :parsed;
-            const name = (try quoted(a, text, &pos)) orelse break :parsed;
-            if (!expect(text, &pos, "]")) break :parsed;
-            if (del) {
-                try out.append(a, .{ .name = name, .value = null });
-            } else {
-                skipSpaces(text, &pos);
-                if (!expect(text, &pos, "=")) break :parsed;
-                skipSpaces(text, &pos);
-                const value = (try quoted(a, text, &pos)) orelse break :parsed;
-                try out.append(a, .{ .name = name, .value = value });
-            }
-        }
-        // Go on after the statement, or after the line it could not read.
-        if (pos == line_start or (pos < text.len and text[pos] != '\n' and text[pos] != ';')) {
-            pos = if (std.mem.indexOfScalarPos(u8, text, pos, '\n')) |nl| nl + 1 else text.len;
-        } else {
-            while (pos < text.len and (text[pos] == ';' or text[pos] == '\n')) pos += 1;
-        }
-    }
-    return out.toOwnedSlice(a);
-}
-
-test "parseLmodPython reads sets, removals and Lua %q escapes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const text =
-        \\import os
-        \\os.environ["EBROOTGCC"] = "/cvmfs/r/versions/v/software/GCC/15.2.0";
-        \\del os.environ["OLD"];
-        \\os.environ['Q'] = 'say \'hi\'';
-        \\os.environ["__LMOD_LAST_ERROR"] = "two\
-        \\lines";
-        \\garbage
-        \\os.environ["LAST"] = "x";
-        \\os.environ["CTL"] = "a\9b\0091\r\\";
-        \\
-    ;
-    const got = try parseLmodPython(a, text);
-    try std.testing.expectEqual(@as(usize, 6), got.len);
-    try std.testing.expectEqualStrings("EBROOTGCC", got[0].name);
-    try std.testing.expectEqualStrings("/cvmfs/r/versions/v/software/GCC/15.2.0", got[0].value.?);
-    try std.testing.expectEqualStrings("OLD", got[1].name);
-    try std.testing.expect(got[1].value == null);
-    try std.testing.expectEqualStrings("say 'hi'", got[2].value.?);
-    try std.testing.expectEqualStrings("two\nlines", got[3].value.?);
-    try std.testing.expectEqualStrings("LAST", got[4].name);
-    try std.testing.expectEqualStrings("a\tb\t1\r\\", got[5].value.?);
-}
-
 /// The architecture part of a target such as `x86_64/intel/icelake`.
 fn targetArch(target: []const u8) ?[]const u8 {
     const slash = std.mem.indexOfScalar(u8, target, '/') orelse return null;
@@ -291,26 +167,15 @@ fn targetArch(target: []const u8) ?[]const u8 {
     return target[0..slash];
 }
 
-/// Run Lmod once with `env` and apply what it set to `env`.
+/// Load `modules` through `zig_common.lmod` and apply the changes to `env`.
+/// The load starts no shell.
 fn lmodLoad(a: Allocator, lmod: []const u8, env: *common.env.Builder, modules: []const []const u8, target: []const u8) bool {
-    var argv: std.ArrayList([]const u8) = .empty;
-    argv.appendSlice(a, &.{ lmod, "python", "load" }) catch return false;
-    argv.appendSlice(a, modules) catch return false;
-    const block = env.envp() catch {
-        err("cannot pass the Lmod environment", .{});
-        return false;
-    };
-    const r = proc.run(a, lmod, argv.items, block, .{ .stdout_limit = 16 << 20, .stderr_limit = 64 << 10, .timeout_ms = 600_000 }) catch |e| {
+    const r = common.lmod.applyOp(a, lmod, env, "load", modules, .{ .stdout_limit = 16 << 20, .stderr_limit = 64 << 10, .timeout_ms = 600_000 }) catch |e| {
         err("{s}: cannot run {s}: {s}", .{ target, lmod, @errorName(e) });
         return false;
     };
-    const changes = parseLmodPython(a, r.stdout) catch return false;
-    var failed = r.term.code() != 0;
-    for (changes) |c| {
-        if (std.mem.eql(u8, c.name, "__LMOD_LAST_ERROR") and c.value != null) failed = true;
-        if (c.value) |v| env.set(c.name, v) catch return false else env.unset(c.name);
-    }
-    if (failed) {
+    defer r.deinit(a);
+    if (r.failed) {
         err("{s}: Lmod could not load {s}:\n{s}", .{ target, std.mem.join(a, " ", modules) catch "", std.mem.trim(u8, r.stderr, "\n") });
         return false;
     }

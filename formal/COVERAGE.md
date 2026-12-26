@@ -639,3 +639,71 @@ The model checker reports that `AbsentExcluded` is violated.
 That state has `zen2 = 19`, `zen4 = 14`, and `total = 31`.
 That run generates 2 states, finds 2 distinct states, and reaches depth 2.
 That run exits 12.
+
+`formal/LmodProbe.lean` and `formal/LmodProbe.tla` cover `initDefinesModule` in `src/main.zig` and `probeInit` in `src/launcher.zig`.
+`doctor_skips_init_without_module` says doctor passes over an init that leaves the module command undefined.
+`doctor_skips_unreadable_init` says an unreadable init is passed over.
+`doctor_names_first_defining_init` says the first readable init that defines module is the one doctor names.
+`probe_starts_no_shell` says the probe starts no shell.
+An init defines module for doctor when `probeInit` finds the module command and `runsLmodFrom` finds the Lmod executable the build launcher runs.
+The Temporal Logic of Actions model `formal/LmodProbe.tla` covers the order of those probes.
+`NoShell` says the probe leaves the shell flag false.
+`NamesFirstDefining` says doctor names the first readable init that defines module.
+In the checked run that init is the third candidate.
+`TypeOK` says the phase, the index, the chosen init and the shell flag stay inside their domains.
+`formal/LmodProbe.cfg` sets `HonourReadable = TRUE`, `HonourDefines = TRUE`, `StartShell = FALSE`, `KeepFirst = TRUE` and `LoseType = FALSE`.
+The model checker accepts that config.
+The broken Lean files keep the original theorem and change the model.
+`formal/LmodProbe-broken-skip.lean` keeps `doctor_skips_init_without_module` and treats a readable init as defining module.
+`formal/LmodProbe-broken-unreadable.lean` keeps `doctor_skips_unreadable_init` and ignores readability.
+`formal/LmodProbe-broken-order.lean` keeps `doctor_names_first_defining_init` and names the later defining init.
+`formal/LmodProbe-broken-shell.lean` keeps `probe_starts_no_shell` and sets the shell flag.
+`formal/LmodProbe-broken-shell.cfg` sets `StartShell = TRUE`.
+The model checker violates `NoShell` on that config.
+`formal/LmodProbe-broken-order.cfg` sets `KeepFirst = FALSE`.
+The model checker violates `NamesFirstDefining` on that config.
+`formal/LmodProbe-broken-unreadable.cfg` sets `HonourReadable = FALSE`.
+The model checker violates `NamesFirstDefining` on that config.
+`formal/LmodProbe-broken-defines.cfg` sets `HonourDefines = FALSE`.
+The model checker violates `NamesFirstDefining` on that config.
+`formal/LmodProbe-broken-type.cfg` sets `LoseType = TRUE`, so the index moves to 9.
+The model checker violates `TypeOK` on that config.
+`tests/cli/lmod_probe.zig` checks that order on `eb-local doctor`.
+An init file is read as data, so the probe starts no Bash.
+
+`formal/MirrorLoad.lean` and `formal/MirrorLoad.tla` cover `lmodLoad` in `src/mirror.zig`.
+`eb-local mirror plan` loads a module through `zig_common.lmod`.
+`lmodLoad` runs Lmod through `zig_common.lmod.applyOp`.
+`mirror_load_starts_no_shell` says that load starts no shell.
+`mirror_load_applies_in_order` says a later set of the same name replaces the earlier value.
+`mirror_load_unsets` says `del os.environ` removes the name.
+`mirror_load_reports_last_error` says a set `__LMOD_LAST_ERROR` is a failed load.
+`mirror_load_reports_nonzero` says a nonzero Lmod status is a failed load.
+`mirror_load_reports_success` says a zero status with no `__LMOD_LAST_ERROR` is a successful load.
+`NoShell` says the shell flag stays false.
+`ChangesApplied` says a finished successful load stores the module root.
+`FailureReported` says a finished load with a nonzero status is reported as failure.
+`SuccessReported` says a finished load with status 0 is reported as success.
+Status 1 is a nonzero exit.
+Status 2 stores the error environment `err`.
+`TypeOK` says the phase, the shell flag, the environment, the status and the report stay inside their domains.
+`formal/MirrorLoad.cfg` sets `DirectExec = TRUE`, `ApplyChanges = TRUE`, `HonourFailure = TRUE`, `ReportSuccess = TRUE` and `LoseType = FALSE`.
+The model checker accepts that config.
+`formal/MirrorLoad-broken-shell.lean` keeps `mirror_load_starts_no_shell` and sets the shell flag.
+`formal/MirrorLoad-broken-order.lean` keeps `mirror_load_applies_in_order` and keeps the first value of a name.
+`formal/MirrorLoad-broken-unset.lean` keeps `mirror_load_unsets` and leaves an unset name in place.
+`formal/MirrorLoad-broken-error.lean` keeps `mirror_load_reports_last_error` and ignores `__LMOD_LAST_ERROR`.
+`formal/MirrorLoad-broken-nonzero.lean` keeps `mirror_load_reports_nonzero` and ignores a nonzero status.
+`formal/MirrorLoad-broken-success.lean` keeps `mirror_load_reports_success` and reports every load as failure.
+`formal/MirrorLoad-broken-shell.cfg` sets `DirectExec = FALSE`.
+The model checker violates `NoShell` on that config.
+`formal/MirrorLoad-broken-apply.cfg` sets `ApplyChanges = FALSE`.
+The model checker violates `ChangesApplied` on that config.
+`formal/MirrorLoad-broken-failure.cfg` sets `HonourFailure = FALSE`.
+The model checker violates `FailureReported` on that config.
+`formal/MirrorLoad-broken-success.cfg` sets `ReportSuccess = FALSE`.
+The model checker violates `SuccessReported` on that config.
+`formal/MirrorLoad-broken-type.cfg` sets `LoseType = TRUE`, so the phase moves to `lost`.
+The model checker violates `TypeOK` on that config.
+`tests/cli/mirror_load.zig` checks `eb-local mirror plan` against a Zig Lmod double.
+That plan loads modules through `python load`, and a module Lmod refuses fails the plan.
