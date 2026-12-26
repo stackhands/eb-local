@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 import binary
+import support
 
 
 def run_dev_full(argv, *, env, cwd):
@@ -93,7 +94,7 @@ class StdoutWriteErrorsCli(unittest.TestCase):
 
     def base_env(self, **extra):
         env = {
-            "PATH": f"{self.bins}:/usr/bin:/bin",
+            "PATH": f"{self.bins}:{support.host_tools(self.root)}",
             "HOME": str(self.root),
             "XDG_CACHE_HOME": str(self.root / "cache"),
             "EB_LOCAL_CONFIG": str(self.site),

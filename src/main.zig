@@ -1273,7 +1273,9 @@ test "applyEnvPlan keeps descriptors on failure and success" {
     sys.close(fd);
 
     var map: std.process.Environ.Map = .init(a);
-    try map.put("PATH", "/usr/bin:/bin");
+    const tools = try std.fs.path.join(a, &.{ scratch, "tools" });
+    try testscratch.linkTools(a, tools, testscratch.callerPath(), &.{ "bash", "env", "chmod" });
+    try map.put("PATH", tools);
     try map.put("TMPDIR", scratch);
     try map.put("EB_LOCAL_TEST_PRELUDE", prelude);
     try map.put("DEMO_KEY", "ok");

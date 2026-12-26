@@ -1,9 +1,13 @@
 # Comparator challenges
 
 `formal/ComparatorChallenges/EnvUndoModel.lean` is the vocabulary for the env undo and dev language theorems.
+`formal/ComparatorChallenges/LookupPathModel.lean` is the vocabulary for the lookup PATH.
+`formal/ComparatorChallenges/SessionEnvModel.lean` is the vocabulary for the env path the site session records.
 Another Comparator challenge keeps its own model file beside it.
 Each challenge module imports it and states its theorems with `sorry`.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
+`formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
+`formal/SessionEnv.lean` imports `formal/ComparatorChallenges/SessionEnvModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -11,6 +15,8 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 |---|---|
 | `EnvUndo.lean` | `undo_restores_unchanged`, `undo_keeps_later_change`, `undo_reports_later_change`, `undo_is_idempotent` |
 | `DevLang.lean` | `guard_fills_unset`, `guard_keeps_user`, `node_needs_module`, `node_fills_unset`, `cabal_needs_ghc`, `cabal_keeps_user`, `cabal_writes_when_loaded`, `cabal_ghc_options_in_section`, `scrub_off_unchanged`, `scrub_on_cleans` |
+| `LookupPath.lean` | `failed_lookup_stays_failed`, `bin_pigz_is_found`, `failed_guard_lookup_stays_failed`, `bin_guard_is_found` |
+| `SessionEnv.lean` | `session_env_survives_narrowed_path`, `session_env_keeps_recorded` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

@@ -16,6 +16,7 @@ import time
 import unittest
 
 import binary
+import support
 from elffix import elf
 from test_json_cli import load_schema, validate
 from test_storage import StorageFixture, DOUBLE
@@ -71,7 +72,7 @@ class Fixture(unittest.TestCase):
         self.config.write_text("")
         self.config.chmod(0o600)
         self.env = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": support.host_tools(self.root),
             "HOME": str(self.root),
             "EB_LOCAL_CONFIG": str(self.config),
             "EB_LOCAL_PREFIX": str(self.user),
@@ -458,7 +459,7 @@ class BuildRecord(StorageFixture):
         names = [(b["module"], b["kinds"][0]["kind"]) for b in doc["binds"] if b["root"] is None]
         self.assertEqual(names, [("zlib/1.3.1", "module")])
         # a consumers query now reads the record
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.root), "EB_LOCAL_CONFIG": str(self.config),
+        env = {"PATH": support.host_tools(self.root), "HOME": str(self.root), "EB_LOCAL_CONFIG": str(self.config),
                "EB_LOCAL_PREFIX": str(self.root / "one"), "EESSI_CVMFS_REPO": str(repo)}
         run = subprocess.run([binary.ZIG, "consumers", "zlib/1.3.1", "--json"], capture_output=True, text=True, cwd=self.root, env=env)
         self.assertEqual(run.returncode, 0, run.stderr)

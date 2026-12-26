@@ -14,6 +14,7 @@ import subprocess
 import unittest
 
 import binary
+import support
 from test_storage import StorageFixture
 
 MODULE = r'''
@@ -147,7 +148,7 @@ class DevBuildenv(StorageFixture):
                 EPREFIX=str(compat),
                 EB_LOCAL_PIN_BUILDENV_PYTHON="1",
                 XDG_RUNTIME_DIR=str(runtime),
-                PATH=f"{self.bin}:/usr/bin:/bin",
+                PATH=f"{self.bin}:{support.private_tools(self.root, optional=('ln',))}",
             ),
             cwd=self.root,
             text=True,
@@ -531,7 +532,10 @@ gcc main.c -L"{lib}" "{versioned}" -o prog-duplicate
         _, replay = self.dev(
             "NVHPC/26.7",
             after=after,
-            PATH=os.environ["PATH"],
+            PATH=support.private_tools(
+                self.root,
+                optional=("gcc", "cc", "c++", "g++", "cmake", "make", "readelf", "ld", "as", "ar", "ranlib"),
+            ),
             LIBRARY_PATH=str(search),
             LD_LIBRARY_PATH="",
         )

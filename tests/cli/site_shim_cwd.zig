@@ -70,6 +70,8 @@ const shims = [_]Shim{
 
 const release_shim = Shim{ .path = "tools/release-prepare", .tool = "release-prepare" };
 
+const shim_tools = [_][]const u8{ "bash", "env", "chmod", "mkdir", "cat", "readlink" };
+
 test "a site shim run by name from its own directory runs this tree's eb-local" {
     for (shims) |shim| try check(shim);
 }
@@ -92,11 +94,12 @@ fn check(shim: Shim) !void {
     try writeExe(copy, bytes);
     try writeExe(try std.fs.path.join(a, &.{ root, "zig-out/bin/eb-local" }), recorder);
 
+    const tools = try harness.privateTools(a, try std.fs.path.join(a, &.{ root, "tools" }), &shim_tools);
     var env = try std.testing.environ.createMap(a);
     _ = env.swapRemove("EB_LOCAL_SITE_BIN");
     _ = env.swapRemove("EB_LOCAL_BIN");
     _ = env.swapRemove("SLURM_SUBMIT_DIR");
-    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("PATH", tools);
 
     const ran = try std.process.run(a, io, .{
         .argv = &.{ "/bin/sh", std.fs.path.basename(shim.path), "a b", "c" },
@@ -145,6 +148,7 @@ fn replay(shim: Shim) !void {
     const dir = std.fs.path.dirname(copy).?;
     const decoys = try std.fs.path.join(a, &.{ root, "decoy" });
     try writeExe(try std.fs.path.join(a, &.{ decoys, name }), decoy);
+    const tools = try harness.privateTools(a, try std.fs.path.join(a, &.{ root, "tools" }), &shim_tools);
 
     const want = try std.fmt.allocPrint(a, "{s}\n__site\n{s}\na b\nc\n", .{ copy, shim.tool });
     const forms = [_]Form{ .bare_in_cwd, .slashed_relative, .slashed_absolute, .bare_on_path };
@@ -156,14 +160,14 @@ fn replay(shim: Shim) !void {
         const relative = try std.fmt.allocPrint(a, "./{s}", .{name});
         var argv: [4][]const u8 = .{ "/bin/sh", name, "a b", "c" };
         var cwd: []const u8 = dir;
-        var path = try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{fake});
+        var path = try std.fmt.allocPrint(a, "{s}:{s}", .{ fake, tools });
         switch (form) {
             .bare_in_cwd => {
-                path = try std.fmt.allocPrint(a, "{s}:{s}:/usr/bin:/bin", .{ decoys, fake });
+                path = try std.fmt.allocPrint(a, "{s}:{s}:{s}", .{ decoys, fake, tools });
             },
             .slashed_relative => {
                 argv[1] = relative;
-                path = try std.fmt.allocPrint(a, "{s}:{s}:/usr/bin:/bin", .{ decoys, fake });
+                path = try std.fmt.allocPrint(a, "{s}:{s}:{s}", .{ decoys, fake, tools });
             },
             .slashed_absolute => {
                 argv[1] = copy;
@@ -172,7 +176,7 @@ fn replay(shim: Shim) !void {
             .bare_on_path => {
                 argv[0] = "/bin/bash";
                 cwd = empty;
-                path = try std.fmt.allocPrint(a, "{s}:{s}:/usr/bin:/bin", .{ dir, fake });
+                path = try std.fmt.allocPrint(a, "{s}:{s}:{s}", .{ dir, fake, tools });
             },
         }
         try env.put("PATH", path);
@@ -243,6 +247,7 @@ fn dashLookup(shim: Shim, shell: []const u8, on_path: bool) !void {
     try std.Io.Dir.cwd().createDirPath(io, empty);
     const pathbin = try std.fs.path.join(a, &.{ root, "pathbin" });
     try std.Io.Dir.cwd().createDirPath(io, pathbin);
+    const tools = try harness.privateTools(a, try std.fs.path.join(a, &.{ root, "tools" }), &shim_tools);
 
     const cwd = if (on_path) empty else dir;
     if (on_path) {
@@ -256,9 +261,9 @@ fn dashLookup(shim: Shim, shell: []const u8, on_path: bool) !void {
     _ = env.swapRemove("EB_LOCAL_BIN");
     _ = env.swapRemove("SLURM_SUBMIT_DIR");
     const path = if (on_path)
-        try std.fmt.allocPrint(a, "{s}:{s}:/usr/bin:/bin", .{ pathbin, fake })
+        try std.fmt.allocPrint(a, "{s}:{s}:{s}", .{ pathbin, fake, tools })
     else
-        try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{fake});
+        try std.fmt.allocPrint(a, "{s}:{s}", .{ fake, tools });
     try env.put("PATH", path);
     // POSIX `.` takes no arguments, so the positional parameters are set before the source.
     const cmd = "script=$1; set -- \"a b\" c; . \"$script\"";
@@ -301,12 +306,14 @@ fn brokenSymlink(shim: Shim, shell: []const u8) !void {
     try writeExe(try std.fs.path.join(a, &.{ decoys, name }), decoy);
     const fake = try std.fs.path.join(a, &.{ root, "fake" });
     try writeExe(try std.fs.path.join(a, &.{ fake, "zig" }), "#!/bin/sh\nprintf 'prefix=%s\\n' \"$3\"\nexit 1\n");
+    const tools = try harness.privateTools(a, try std.fs.path.join(a, &.{ root, "tools" }), &shim_tools);
+    try writeExe(try std.fs.path.join(a, &.{ root, "host", "eb-local" }), decoy);
 
     var env = try std.testing.environ.createMap(a);
     _ = env.swapRemove("EB_LOCAL_SITE_BIN");
     _ = env.swapRemove("EB_LOCAL_BIN");
     _ = env.swapRemove("SLURM_SUBMIT_DIR");
-    try env.put("PATH", try std.fmt.allocPrint(a, "{s}:{s}:/usr/bin:/bin", .{ decoys, fake }));
+    try env.put("PATH", try std.fmt.allocPrint(a, "{s}:{s}:{s}", .{ decoys, fake, tools }));
     const cmd = try std.fmt.allocPrint(a, ". \"{s}\"", .{copy});
     const ran = try std.process.run(a, io, .{
         .argv = &.{ shell, "-c", cmd, name },
@@ -373,6 +380,7 @@ fn maskArgument(shell: []const u8, mask_case: MaskCase) !void {
     try writeExe(site, try taggedRecorder(a, "FROM-SITE"));
     try writeExe(local, try taggedRecorder(a, "FROM-LOCAL"));
     try writeExe(try std.fs.path.join(a, &.{ pathdir, "eb-local" }), try taggedRecorder(a, "FROM-PATH"));
+    const tools = try harness.privateTools(a, try std.fs.path.join(a, &.{ root, "tools" }), &shim_tools);
     if (mask_case == .tree) try writeExe(tree, try taggedRecorder(a, "FROM-TREE"));
     const inspected = if (mask_case == .path) try std.fs.path.join(a, &.{ root, "arg", "other" }) else argb;
     try writeExe(inspected, try taggedRecorder(a, "FROM-ARG"));
@@ -393,7 +401,7 @@ fn maskArgument(shell: []const u8, mask_case: MaskCase) !void {
             _ = env.swapRemove("EB_LOCAL_BIN");
         },
     }
-    try env.put("PATH", try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{pathdir}));
+    try env.put("PATH", try std.fmt.allocPrint(a, "{s}:{s}", .{ pathdir, tools }));
     const ran = try std.process.run(a, io, .{
         .argv = &.{ shell, "check_arm_mask.sh", inspected, "target" },
         .cwd = .{ .path = std.fs.path.dirname(copy).? },

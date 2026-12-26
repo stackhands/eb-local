@@ -13,6 +13,7 @@ import textwrap
 import unittest
 
 import binary
+import support
 
 GCC = shutil.which("gcc")
 ZIG = shutil.which("zig")
@@ -161,7 +162,7 @@ class StaticDev(unittest.TestCase):
         self.log = self.root / "gcc-args"
         self.self_log = self.root / "gcc-self"
         self.env = {
-            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "PATH": f"{self.bin}:{support.host_tools(self.root)}",
             "HOME": str(self.home),
             "EB_LOCAL_GCC_LOG": str(self.log),
             "EB_LOCAL_GCC_SELF": str(self.self_log),
@@ -413,7 +414,7 @@ class StaticDev(unittest.TestCase):
             gcc = folder / "gcc"
             gcc.write_bytes((self.bin / "gcc").read_bytes())
             gcc.chmod(0o755)
-            path = f"{folder}:{self.bin}:/usr/bin:/bin"
+            path = f"{folder}:{self.bin}:{support.host_tools(self.root)}"
             for mode in ("exec", "pie"):
                 with self.subTest(mode=mode, label=label):
                     got, found = self.apply(["dev", f"--static={mode}"], trailer, PATH=path)
@@ -910,7 +911,7 @@ class StaticDev(unittest.TestCase):
                             export XDG_CACHE_HOME={shlex.quote(str(ok))}
                             if [ -d "$saved_cache" ]; then /bin/chmod 755 "$saved_cache" || true; fi
                             dev2=$({eb} dev --replace) || exit 1
-                            PATH="/usr/bin:/bin:$PATH" eval "$dev2"
+                            PATH={shlex.quote(support.host_tools(self.root))}:"$PATH" eval "$dev2"
                             left=$({eb} leave) || exit 1
                             eval "$left"
                             export XDG_CACHE_HOME=$saved_cache
@@ -1368,7 +1369,7 @@ class StaticDev(unittest.TestCase):
         self.apply(
             ["dev", "--static"],
             f"gcc hello.c -Wl,-rpath -Wl,/tmp/LEAKDIR -Wl,--rpath -Wl,/tmp/LEAK2 -o {out}\n",
-            PATH=f"{Path(GCC).parent}:/usr/bin:/bin",
+            PATH=support.host_tools(self.root),
         )
         self.assertTrue(out.is_file())
         info = subprocess.run([readelf, "-d", str(out)], text=True, capture_output=True, check=False)
@@ -1614,7 +1615,7 @@ class StaticDev(unittest.TestCase):
             ["dev", "--static=pie"],
             f"LD_RUN_PATH={leak} gcc hello.c -o {out}\n"
             "printf 'RUN=%s\\n' \"${LD_RUN_PATH-unset}\"\n",
-            PATH=f"{Path(GCC).parent}:/usr/bin:/bin",
+            PATH=support.host_tools(self.root),
             LD_RUN_PATH=leak,
         )
         self.assertIn("unset LD_RUN_PATH\n", got.stdout)
@@ -1673,7 +1674,7 @@ class StaticCheck(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.root)}
+        self.env = {"PATH": support.host_tools(self.root), "HOME": str(self.root)}
         (self.root / "hello.c").write_text("int main(void) { return 0; }\n")
         (self.root / "net.c").write_text(
             "#include <netdb.h>\n"
@@ -2013,7 +2014,7 @@ class MountKinds(unittest.TestCase):
         (modules / "EESSI").mkdir(parents=True)
         (modules / "EESSI" / "2026.06.lua").write_text("-- module\n")
         self.env = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": support.host_tools(self.root),
             "HOME": str(self.home),
             "LMOD_CMD": "/usr/share/lmod/lmod/libexec/lmod",
             "MODULEPATH": str(modules),

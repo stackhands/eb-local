@@ -20,6 +20,7 @@ import subprocess
 import unittest
 
 import binary
+import support
 import hostile_fs
 from test_storage import StorageFixture
 
@@ -127,7 +128,7 @@ class Hardening(StorageFixture):
     def test_clean_says_what_it_removed(self):
         kept = self.run_tool(["recipe.eb"], CONTROL_EB_STATUS="5")
         self.assertEqual(kept.returncode, 5)
-        run = self.run_tool(["clean", "--workspaces", "--no-logs"], PATH="/usr/bin:/bin")
+        run = self.run_tool(["clean", "--workspaces", "--no-logs"], PATH=support.host_tools(self.root))
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("removed 1 build workspace(s)", run.stdout)
         self.assertNotIn("nothing", run.stdout + run.stderr)

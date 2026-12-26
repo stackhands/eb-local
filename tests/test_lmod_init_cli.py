@@ -12,6 +12,7 @@ import subprocess
 import unittest
 
 import binary
+import support
 import hostile_fs
 from test_storage import StorageFixture
 
@@ -33,7 +34,7 @@ class EessiLmod(StorageFixture):
             del self.env[name]
         for name in ("BASH_ENV", "LMOD_CMD", "MODULESHOME", "MODULEPATH", "EESSI_VERSION"):
             self.env.pop(name, None)
-        self.env.update(PATH=f"{bin_dir}:/usr/bin:/bin", LMOD_PKG=str(self.root / "no-lmod"),
+        self.env.update(PATH=f"{bin_dir}:{support.host_tools(self.root)}", LMOD_PKG=str(self.root / "no-lmod"),
                         EESSI_CVMFS_REPO=str(self.root / "repo"))
         self.tried = f"{self.root}/no-lmod/init/bash, {self.init} or /etc/profile.d/lmod.sh"
 

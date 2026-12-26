@@ -1,0 +1,17 @@
+{
+  "challenge_module": "ComparatorChallenges.LookupPath",
+  "solution_module": "LookupPath",
+  "theorem_names": [
+    "failed_lookup_stays_failed",
+    "bin_pigz_is_found",
+    "failed_guard_lookup_stays_failed",
+    "bin_guard_is_found"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

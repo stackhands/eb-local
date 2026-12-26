@@ -1,0 +1,15 @@
+{
+  "challenge_module": "ComparatorChallenges.SessionEnv",
+  "solution_module": "SessionEnv",
+  "theorem_names": [
+    "session_env_survives_narrowed_path",
+    "session_env_keeps_recorded"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

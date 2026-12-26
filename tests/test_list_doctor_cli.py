@@ -47,6 +47,7 @@ class ListAndDoctor(StorageFixture):
     def setUp(self):
         super().setUp()
         self.env = support.isolated_env(self.env)
+        self.env["PATH"] = support.private_tools(self.root)
         # The module double stands in for Lmod's, whose init sets LMOD_CMD,
         # and EESSI's init puts the directory of the EESSI module on MODULEPATH.
         self.env["LMOD_CMD"] = "/usr/share/lmod/lmod/libexec/lmod"
@@ -169,7 +170,7 @@ class ListAndDoctor(StorageFixture):
     def login(self, home, **extra):
         """What the guide's login script leaves in EESSI_USER_INSTALL."""
         script = guide_block("sh") + 'printf %s "${EESSI_USER_INSTALL-unset}"\n'
-        run = subprocess.run(["sh", "-c", script], env={"PATH": os.environ["PATH"], "HOME": str(home), **extra},
+        run = subprocess.run(["sh", "-c", script], env={"PATH": support.private_tools(home), "HOME": str(home), **extra},
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
@@ -206,7 +207,7 @@ class ListAndDoctor(StorageFixture):
         bin.mkdir()
         (bin / "eessi-arch-guard").write_text(GUARD)
         (bin / "eessi-arch-guard").chmod(0o755)
-        return f"{bin}:/usr/bin:/bin"
+        return f"{bin}:{support.private_tools(self.root)}"
 
     def test_doctor_shows_the_target_eessi_arch_guard_selects_in_a_job(self):
         loaded = dict(EESSI_ARCH_GUARD="", PATH=self.guard_path(), EESSI_VERSION="2026.06",
@@ -240,7 +241,7 @@ class ListAndDoctor(StorageFixture):
         run = self.run_tool(["doctor"], **dict(on_path, EESSI_ARCH_GUARD="0"))
         self.assertIn("info eessi-arch-guard is on PATH, and EESSI_ARCH_GUARD=0 turns it off\n", run.stdout)
         self.assertFalse((self.root / "guard-args").exists())
-        run = self.run_tool(["doctor"], EESSI_ARCH_GUARD="", PATH="/usr/bin:/bin")
+        run = self.run_tool(["doctor"], EESSI_ARCH_GUARD="", PATH=support.private_tools(self.root))
         self.assertIn("info eessi-arch-guard is not on PATH; builds, env and dev load EESSI for the target EESSI"
                       " detects\n", run.stdout)
 

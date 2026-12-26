@@ -7,6 +7,7 @@ import subprocess
 import unittest
 
 import binary
+import support
 from test_storage import StorageFixture
 
 
@@ -103,7 +104,7 @@ class ErrnoStderrParity(StorageFixture):
         clean_got = self.run_bin(
             ["clean", "--no-logs", "--sources", "--delete"],
             SLURM_JOB_ID="",
-            PATH="/usr/bin:/bin",
+            PATH=support.host_tools(self.root),
         )
         self.assertEqual(clean_got.returncode, 1, clean_got.stdout + clean_got.stderr)
         self.assertIn("[Errno 13] Permission denied", clean_got.stderr)
@@ -120,7 +121,7 @@ class ErrnoStderrParity(StorageFixture):
         return self.run_bin(
             ["clean", "--no-logs", "--sources", "--delete"],
             SLURM_JOB_ID="",
-            PATH="/usr/bin:/bin",
+            PATH=support.host_tools(self.root),
             **extra,
         )
 
@@ -156,7 +157,7 @@ class ErrnoStderrParity(StorageFixture):
         dry = self.run_bin(
             ["clean", "--no-logs", "--sources", "--delete", "--dry-run"],
             SLURM_JOB_ID="",
-            PATH="/usr/bin:/bin",
+            PATH=support.host_tools(self.root),
         )
         self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
         writes = len(dry.stdout.splitlines())
@@ -232,7 +233,7 @@ class ErrnoStderrParity(StorageFixture):
                 "--spider", str(spider),
             ],
             SLURM_JOB_ID="",
-            PATH="/usr/bin:/bin",
+            PATH=support.host_tools(self.root),
             **extra,
         )
         return cache, got
