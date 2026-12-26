@@ -11928,8 +11928,6 @@ fn runMain(init: std.process.Init) u8 {
         if (nonEmpty(c.env.get("EB_LOCAL_TEST_WRITE_ERRNO"))) |v| storage.test_write_errno = storage.testErrno(v);
         if (nonEmpty(c.env.get("EB_LOCAL_TEST_GROUP_GRACE_MS"))) |v| test_group_grace_ms = std.fmt.parseInt(i64, v, 10) catch 0;
     }
-    // PID 1 inside a KVM guest (`init=<rundir>/init` symlinked to eb-local) or
-    // explicit `__vm-init` / `__vm-tcg-ns` internal VM helpers.
     if (comptime build_options.test_ops) {
         if (argv_all.len > 1 and std.mem.eql(u8, std.fs.path.basename(argv_all[0]), "lmod")) {
             const rest = a.alloc([]const u8, argv_all.len - 1) catch die("out of memory", .{});
@@ -11947,11 +11945,18 @@ fn runMain(init: std.process.Init) u8 {
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return launcher.extendLaunch(a, c.env, rest);
     }
+    // PID 1 inside a KVM guest (`init=<rundir>/init` symlinked to eb-local) or
+    // explicit `__vm-init` / `__vm-tcg-ns` / `__vm-guest` internal VM helpers.
     if (linux.getpid() == 1 or (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-init"))) {
         return vm.runGuestInit(a);
     }
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-tcg-ns")) {
         return vm.runTcgNs(a, c.env);
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-guest")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch die("out of memory", .{});
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return vm.runGuest(a, c.env, rest);
     }
     if (argv_all.len > 0) {
         const invoked = std.fs.path.basename(argv_all[0]);

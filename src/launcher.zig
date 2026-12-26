@@ -42,12 +42,14 @@ pub const Env = struct {
     }
 };
 
-fn nonempty(v: ?[]const u8) ?[]const u8 {
+/// `v` when it is a non-empty string, otherwise null.
+pub fn nonempty(v: ?[]const u8) ?[]const u8 {
     const x = v orelse return null;
     return if (x.len == 0) null else x;
 }
 
-fn fmt(a: Allocator, comptime f: []const u8, args: anytype) []u8 {
+/// Format `f` into an allocated string, and exit with status 1 when allocation fails.
+pub fn fmt(a: Allocator, comptime f: []const u8, args: anytype) []u8 {
     return std.fmt.allocPrint(a, f, args) catch std.process.exit(1);
 }
 
@@ -90,7 +92,8 @@ pub fn exists(path: []const u8) bool {
     return true;
 }
 
-fn which(a: Allocator, e: Env, name: []const u8) ?[]u8 {
+/// The executable for `name` on `PATH`, or the absolute path of `name` when it contains a slash; null when no executable file is found.
+pub fn which(a: Allocator, e: Env, name: []const u8) ?[]u8 {
     if (std.mem.indexOfScalar(u8, name, '/') != null) {
         return proc.resolveExecutable(a, name, null) catch null;
     }
@@ -172,7 +175,8 @@ fn execProgram(a: Allocator, e: Env, argv: []const []const u8) u8 {
     return 126;
 }
 
-fn runCaptured(a: Allocator, e: Env, argv: []const []const u8) ?proc.Result {
+/// Run `argv` and keep its output, or null when it cannot start.
+pub fn runCaptured(a: Allocator, e: Env, argv: []const []const u8) ?proc.Result {
     const exe = which(a, e, argv[0]) orelse return null;
     return proc.run(a, exe, argv, e.envp(), .{
         .stdout_limit = 1 << 20,
@@ -297,8 +301,8 @@ fn eessiVersionFor(e: Env, version: []const u8) []const u8 {
     return if (eessiAlready(e)) version else (nonempty(e.get("EESSI_VERSION")) orelse default_version);
 }
 
-/// Reproduce EESSI's own Lmod init in Zig and return EESSI's Lmod executable.
-fn applyEessiInit(a: Allocator, e: Env, init_file: []const u8, quiet: bool) ?[]u8 {
+/// Reproduce EESSI's own Lmod init in Zig and return EESSI's Lmod executable, or null when `init_file` leads to no EESSI Lmod executable.
+pub fn applyEessiInit(a: Allocator, e: Env, init_file: []const u8, quiet: bool) ?[]u8 {
     const at = eessiInitAt(init_file) orelse return null;
     const repo = at.repo;
     const already = eessiAlready(e);
@@ -718,7 +722,8 @@ fn applyGuardDelta(a: Allocator, e: Env, text: []const u8) void {
     }
 }
 
-fn runExternal(a: Allocator, e: Env, file: []const u8, arg: []const u8) ?proc.Result {
+/// Run FILE directly with ARG and return its result, or null when FILE is not executable or does not start.
+pub fn runExternal(a: Allocator, e: Env, file: []const u8, arg: []const u8) ?proc.Result {
     // EESSI's eessi_archdetect.sh is EESSI's own program.
     // Run that file directly. This launcher does not start a shell for it.
     if (!isExec(file)) return null;

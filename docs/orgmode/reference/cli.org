@@ -661,6 +661,14 @@ eb-local __vm-run --mode kvm|tcg --cpu-target TARGET [--memory MiB] [--cpus N]
 
 Run COMMAND, in the working directory, as the caller's user and group, with the environment variables EasyBuild and EESSI read, inside a virtual CPU that presents TARGET, an EESSI software subdirectory such as =x86_64/amd/zen4=, =x86_64/intel/icelake= or =aarch64/neoverse_n1=.
 Before COMMAND starts, the guest checks that the CPU vendor, EESSI archdetect, archspec and =gcc -march=native= (=gcc -mcpu=native= on aarch64) all name TARGET, and that =/dev/fd= exists, and COMMAND does not run when one does not.
+The guest setup runs in Zig.
+Zig reads the job document, checks the CPU view, and execs COMMAND with its own arguments.
+A COMMAND that is itself a shell command still runs that shell.
+The archdetect script stays an external Bash file.
+COMMAND receives the environment of the job document, so the PATH and EESSI variables that the CPU check writes stay in that check.
+COMMAND also receives =PWD=, which names the working directory.
+The CPU check reads =/proc/cpuinfo= through =cat= on the job PATH, so QEMU user mode supplies the target CPU view.
+The CPU check reads that file directly when =cat= fails to start or prints nothing.
 =--mode kvm= is for a target of the host's architecture and boots the host kernel under QEMU with KVM, a named CPU model and =enforce=; it never uses the host CPU.
 =--mode tcg= is for a target of the other architecture and runs COMMAND in qemu user mode with =QEMU_CPU= set, on the EESSI compatibility layer of that architecture.
 [[file:../howto/build-under-qemu.org][Build under a virtual CPU with the Quick Emulator (QEMU)]] describes both and what each needs.
@@ -686,7 +694,8 @@ Exit status:
 | 125    | The VM or the emulation failed and COMMAND reported no status; the console log of a failed =kvm= run is kept and its path printed.                |
 | 126    | The guest refused: its CPU view does not name TARGET. COMMAND did not run, and stderr says which check failed.                                      |
 
-The job directory, which holds the guest's init, the job script and the virtiofsd sockets, is created with mode 0700 in =EB_LOCAL_VM_DIR=, =TMPDIR=, =/var/tmp= or =/tmp=.
+eb-local creates the job directory with mode 0700 in =EB_LOCAL_VM_DIR=, =TMPDIR=, =/var/tmp= or =/tmp=.
+That directory contains the guest's init, the job document and the virtiofsd sockets.
 A candidate is skipped, with a line on stderr, when it or a directory above it belongs to a user other than the caller or root, or is writable by group or others without the sticky bit: QEMU and the guest reach the job directory by its path, and whoever can rename it chooses what the guest runs.
 The helper writes and reads the files in it through one descriptor, never follows a symbolic link there, and removes the directory afterwards only when its path still names the directory it created.
 
