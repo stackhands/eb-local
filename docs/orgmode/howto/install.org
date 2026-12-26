@@ -4,6 +4,7 @@ Install the =eb-local= program for your account, from a release or from source.
 On a cluster whose site installs eb-local, load the site's module, or use the =eb-local= already on =PATH=, and skip this page.
 
 These pages describe release 3.17.2.
+Release 3.17.4 and earlier can fail in =eb-local dev= with =cannot write RPATH wrappers ... (Unsafe)= when two calls for one prefix start together and the wrapper directory of their build environment does not exist yet; run the first call alone there.
 Release 3.15.0 and earlier make the job directory of =__vm-run=, which a build for another CPU with =--mask kvm= or =--mask tcg= uses, in =EB_LOCAL_VM_DIR= or =TMPDIR= whoever owns or writes that directory, and reach it by path, so in a directory the project group writes another member can swap it and choose what the guest runs; they also pass an =EESSI_VERSION= with a =/=, an =EB_LOCAL_VM_CVMFS_REPOS= entry that leaves =/cvmfs=, a =--memory= above the host's and an emulator path with a colon to the guest unchecked.
 A =rebind= of theirs that finishes an interrupted run publishes a recovery file over every hard link of its target, also from a directory that group or others write.
 Release 3.14.2 and earlier lack the checks a prefix that other users write needs: with =forwarders.hook= =env= they export =LD_AUDIT= for a loader hook whoever writes the hook directory can replace; =closure import= and =closure promote= stage in a directory the project group writes, follow a link an archive carries in place of a module file, and use the path fields of a manifest unchecked, so an archive with an edited manifest keeps its =closure_id= and installs outside the prefix; =closure verify= passes an archive with a failed frame checksum; =mirror sync= lets a plan line that starts with =-= reach tar as an option; and a build goes on when =software/NAME= is a symbolic link or =eb -D= makes no plan to check.
@@ -38,14 +39,14 @@ A build from the main branch prints the version of the last release, with its ow
 1. Download the binary for this host's architecture and the release's checksums, and check the binary:
 
    #+begin_src bash
-   v=3.17.4; f=eb-local-$v-$(uname -m)-linux-musl
+   v=3.17.5; f=eb-local-$v-$(uname -m)-linux-musl
    mkdir -p ~/.local/bin && cd ~/.local/bin
    curl -fLO "https://github.com/stackhands/eb-local/releases/download/v$v/$f"
    curl -fL "https://github.com/stackhands/eb-local/releases/download/v$v/SHA256SUMS" | sha256sum -c --ignore-missing
    #+end_src
 
    #+begin_example
-   eb-local-3.17.4-x86_64-linux-musl: OK
+   eb-local-3.17.5-x86_64-linux-musl: OK
    #+end_example
 
 2. With the GitHub CLI, you can also check the build provenance attestation of the binary, and that of its CycloneDX software bill of materials (SBOM), =$f.cdx.json= in the release:
@@ -85,7 +86,7 @@ eb-local --version
 
 #+begin_example
 /home/alice/.local/bin/eb-local
-eb-local 3.17.4 (x86_64-linux-musl, safe, zig 0.17.1, 0123abc)
+eb-local 3.17.5 (x86_64-linux-musl, safe, zig 0.17.1, 0123abc)
 #+end_example
 
 The last part of the version line is the commit the binary was built from: the release commit for a release binary, and your checkout's for a build from source.
@@ -99,7 +100,7 @@ A build with EasyBuild also needs a site file, which [[file:write-a-site-file.or
 
 | Message                                                                                        | Cause                                                                                  | What to do                                                                  |
 |------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------+-----------------------------------------------------------------------------|
-| =eb-local-3.17.4-x86_64-linux-musl: FAILED= and =sha256sum: WARNING: 1 computed checksum did NOT match= | The file is not the one the checksums name, as after a broken download.               | Download it again, and check it again.                                      |
+| =eb-local-3.17.5-x86_64-linux-musl: FAILED= and =sha256sum: WARNING: 1 computed checksum did NOT match= | The file is not the one the checksums name, as after a broken download.               | Download it again, and check it again.                                      |
 | =curl: (22) The requested URL returned error: 404=                                             | The release has no binary of that name: the architecture is neither x86_64 nor aarch64, or =v= names no release. | Install from source, or set =v= to a release.                               |
 | =eb-local: FILE:1: unknown key build.node_types=                                               | Release 3.1.0 reads a site file written for 3.2.0.                                    | Install release 3.2.0, or name the table =[build.targets]= for 3.1.0.      |
 | The shell does not find =eb-local=                                                             | =~/.local/bin= is not on =PATH=.                                                       | Add it to =PATH= in your shell's startup file.                              |
