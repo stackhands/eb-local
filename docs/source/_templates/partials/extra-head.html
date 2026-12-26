@@ -1,3 +1,24 @@
+{% if pagename in ("search", "genindex", "py-modindex") %}
+  {% include "components/meta-opengraph.html" %}
+{% endif %}
+<meta name="twitter:image" content="{{ (meta.cover or meta.image)|e }}">
+{% if pagename == "index" %}
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="eb-local documentation">
+<meta name="twitter:image:alt" content="eb-local documentation">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "eb-local",
+  "description": "Compile C, C++ and Fortran programs against EESSI libraries, set the runtime search path and install EasyBuild recipes in a personal prefix.",
+  "url": "https://stackhands.github.io/eb-local/",
+  "image": "https://stackhands.github.io/eb-local/_static/preview.png",
+  "codeRepository": "https://github.com/stackhands/eb-local"
+}
+</script>
+{% endif %}
 <!-- antics:begin -->
 <script defer src="https://antics-api.turtletech.us/antics.js" data-token="6550f59ed4da4d9e801d82348fa33ffc" data-errors="true"></script>
 <script>window.antics=window.antics||{event:function(){}};document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.hostname&&a.hostname!==location.hostname)antics.event('Outbound Link',{url:a.href});});</script>
