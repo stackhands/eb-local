@@ -578,30 +578,47 @@ fn putLink(path: []const u8, target: []const u8) Error!void {
     if (comptime build_options.test_ops) {
         if (storage.takeWriteErrno()) |e| return storage.injectedSysError(e);
     }
-    if (fsx.statAt(fsx.cwd, path, false)) |st| {
-        if (!st.isLink() or st.uid != linux.getuid()) return error.Unsafe;
-        var lbuf: [sys.path_max]u8 = undefined;
-        var pzb: [sys.path_max:0]u8 = undefined;
-        const pzp = try sys.z(&pzb, path);
-        const rc = linux.readlinkat(linux.AT.FDCWD, pzp.ptr, &lbuf, lbuf.len);
-        if (linux.errno(rc) != .SUCCESS) return error.Unsafe;
-        if (std.mem.eql(u8, lbuf[0..rc], target)) return;
-        return error.Unsafe;
-    } else |err| switch (err) {
-        error.NotFound => {},
+    if (try sameLink(path, target)) return;
+    return makeLink(path, target);
+}
+
+/// Whether `path` is this user's symbolic link to `target`. An absent path
+/// is false; anything else at `path` is refused.
+fn sameLink(path: []const u8, target: []const u8) Error!bool {
+    const st = fsx.statAt(fsx.cwd, path, false) catch |err| switch (err) {
+        error.NotFound => return false,
         else => return error.Unsafe,
-    }
+    };
+    if (!st.isLink() or st.uid != linux.getuid()) return error.Unsafe;
+    var lbuf: [sys.path_max]u8 = undefined;
+    var pzb: [sys.path_max:0]u8 = undefined;
+    const pzp = try sys.z(&pzb, path);
+    const rc = linux.readlinkat(linux.AT.FDCWD, pzp.ptr, &lbuf, lbuf.len);
+    if (linux.errno(rc) != .SUCCESS) return error.Unsafe;
+    if (!std.mem.eql(u8, lbuf[0..rc], target)) return error.Unsafe;
+    return true;
+}
+
+/// Creates the link `path` to `target`. Two eb-local processes of one build
+/// environment write the same directory at the same moment, so a link that
+/// appears between the check and this call passes when it is this user's
+/// link to `target`.
+fn makeLink(path: []const u8, target: []const u8) Error!void {
     var tzb: [sys.path_max:0]u8 = undefined;
     var pzb: [sys.path_max:0]u8 = undefined;
     const tzp = try sys.z(&tzb, target);
     const pzp = try sys.z(&pzb, path);
     const rc = linux.symlinkat(tzp.ptr, linux.AT.FDCWD, pzp.ptr);
-    return switch (linux.errno(rc)) {
-        .SUCCESS => {},
-        .NOSPC => error.NoSpace,
-        .ACCES, .PERM, .ROFS => error.AccessDenied,
-        else => error.Unsafe,
-    };
+    switch (linux.errno(rc)) {
+        .SUCCESS => return,
+        .EXIST => {
+            if (try sameLink(path, target)) return;
+            return error.Unsafe;
+        },
+        .NOSPC => return error.NoSpace,
+        .ACCES, .PERM, .ROFS => return error.AccessDenied,
+        else => return error.Unsafe,
+    }
 }
 
 fn put(a: Allocator, path: []const u8, bytes: []const u8, mode: u32) Error!void {
@@ -652,6 +669,57 @@ test "a wrapper that cannot be written frees the reason" {
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink((try sys.z(&tb, root)).ptr, (try sys.z(&lb, link)).ptr)));
     try std.testing.expectError(error.Unsafe, put(std.testing.allocator, link, wrapper_abi_tag, 0o700));
     try std.testing.expectError(error.Unsafe, putLink(link, "/nonexistent/eb-local"));
+}
+
+test "a link that another writer made first passes, and one to another target is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try testscratch.dir(a, "rpath-race");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try common.atomic.makedirs(root);
+    const link = try std.fs.path.join(a, &.{ root, "clang" });
+    const target = "/nonexistent/eb-local";
+    var tb: [sys.path_max:0]u8 = undefined;
+    var lb: [sys.path_max:0]u8 = undefined;
+    // The state after another process won the race: the link is there when
+    // symlinkat runs.
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink((try sys.z(&tb, target)).ptr, (try sys.z(&lb, link)).ptr)));
+    try makeLink(link, target);
+    try std.testing.expectError(error.Unsafe, makeLink(link, "/nonexistent/other"));
+    try std.testing.expect(try sameLink(link, target));
+    try std.testing.expect(!try sameLink(try std.fs.path.join(a, &.{ root, "absent" }), target));
+}
+
+test "two processes that write one wrapper directory both succeed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try testscratch.dir(a, "rpath-two");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try common.atomic.makedirs(root);
+    var exe_buf: [sys.path_max]u8 = undefined;
+    const self_exe = fsx.selfExe(&exe_buf) orelse return error.SkipZigTest;
+    var round: usize = 0;
+    while (round < 50) : (round += 1) {
+        const dir = try std.fmt.allocPrint(a, "{s}/eb-local/rpath-{d}", .{ root, round });
+        const pid: isize = @bitCast(linux.fork());
+        if (pid < 0) return error.Unexpected;
+        if (pid == 0) {
+            var child = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            write(child.allocator(), dir, &names) catch linux.exit_group(1);
+            linux.exit_group(0);
+        }
+        const mine = write(a, dir, &names);
+        var status: i32 = 0;
+        while (linux.errno(linux.wait4(@intCast(pid), &status, 0, null)) == .INTR) {}
+        const word: u32 = @bitCast(status);
+        const code = if (word & 0x7f == 0) linux.W.EXITSTATUS(word) else 0xff;
+        try std.testing.expectEqual(@as(u32, 0), code);
+        try mine;
+        for (names) |n| try std.testing.expect(try sameLink(try std.fs.path.join(a, &.{ dir, n }), self_exe));
+        _ = try fsx.statAt(fsx.cwd, try std.fs.path.join(a, &.{ dir, marker }), false);
+    }
 }
 
 test "failed wrapper write leaves no marker or newly created directory" {
