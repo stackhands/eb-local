@@ -23,4 +23,5 @@ test {
     _ = @import("lmod_probe.zig");
     _ = @import("mirror_load.zig");
     _ = @import("env_apply.zig");
+    _ = @import("vm_guest.zig");
 }

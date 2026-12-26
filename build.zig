@@ -380,6 +380,35 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/StaticProbe.tla", "formal/StaticProbe.cfg", ".zig-cache/tlc-staticprobe", 0, "");
     addTlc(b, formal, tla_jar, "formal/StaticProbe.tla", "formal/StaticProbe-broken.cfg", ".zig-cache/tlc-staticprobe-broken", 12, "Invariant RelativeCompilerRuns is violated");
     addTlc(b, formal, tla_jar, "formal/StaticProbe.tla", "formal/StaticProbe-broken-type.cfg", ".zig-cache/tlc-staticprobe-type", 12, "Invariant TypeOK is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest.lean", false);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-shell.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-refusal.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-argv.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-arch.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-verified.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-env.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-root.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-gcc.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-host.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-skip.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-require.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-view.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-pwd.lean", true);
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest.cfg", ".zig-cache/tlc-vmguest", 0, "");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-shell.cfg", ".zig-cache/tlc-vmguest-shell", 12, "Invariant NoShell is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-refusal.cfg", ".zig-cache/tlc-vmguest-refusal", 12, "Invariant RefusalSkipsCommand is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-argv.cfg", ".zig-cache/tlc-vmguest-argv", 12, "Invariant UserCommandKeepsArgv is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-arch.cfg", ".zig-cache/tlc-vmguest-arch", 12, "Invariant ArchdetectStaysExternal is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-verified.cfg", ".zig-cache/tlc-vmguest-verified", 12, "Invariant VerifiedCommandRuns is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-env.cfg", ".zig-cache/tlc-vmguest-env", 12, "Invariant CommandKeepsForwardedEnv is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-root.cfg", ".zig-cache/tlc-vmguest-root", 12, "Invariant GuestRootShowsCvmfs is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-gcc.cfg", ".zig-cache/tlc-vmguest-gcc", 12, "Invariant CommandKeepsForwardedGcc is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-host.cfg", ".zig-cache/tlc-vmguest-host", 12, "Invariant GuestRootLeavesHost is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-skip.cfg", ".zig-cache/tlc-vmguest-skip", 12, "Invariant RefusedNamespaceSkips is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-require.cfg", ".zig-cache/tlc-vmguest-require", 12, "Invariant RequiredToolsFailRefusal is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-view.cfg", ".zig-cache/tlc-vmguest-view", 12, "Invariant VerifiedReadsJobView is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-pwd.cfg", ".zig-cache/tlc-vmguest-pwd", 12, "Invariant CommandGetsWorkingDirectory is violated");
+    addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-type.cfg", ".zig-cache/tlc-vmguest-type", 12, "Invariant TypeOK is violated");
 
     const formal_dir = b.path("formal");
     const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });
@@ -568,4 +597,12 @@ pub fn build(b: *std.Build) void {
     const mirror_lmod_exe = b.addExecutable(.{ .name = "mirror-lmod", .root_module = mirror_lmod_mod });
     cli_options.addOptionPath("mirror_lmod", mirror_lmod_exe.getEmittedBin());
     cli_run.step.dependOn(&mirror_lmod_exe.step);
+    const guest_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/vm_guest_double.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const guest_exe = b.addExecutable(.{ .name = "vm-guest-double", .root_module = guest_mod });
+    cli_options.addOptionPath("vm_guest_double", guest_exe.getEmittedBin());
+    cli_run.step.dependOn(&guest_exe.step);
 }

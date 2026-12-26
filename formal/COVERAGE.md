@@ -765,3 +765,66 @@ The Temporal Logic of Actions checker accepts that config.
 `TypeOK` says each variable holds a value of its type.
 `formal/StaticProbe-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+
+`formal/VmGuest.lean` and `formal/VmGuest.tla` cover `verify`, `cpuView` and `run` in `src/vmguest.zig`.
+They also cover `enterGuestRoot`, `inNamespaceRoot` and `childEnter` in `tests/cli/vm_guest.zig` and `skipOrFail` in `tests/cli/harness.zig`.
+`guest_starts_no_shell` says the guest setup starts no shell.
+`refusal_skips_command` says a refused guest skips COMMAND.
+`user_command_keeps_argv` says COMMAND keeps the argv the caller gave.
+`archdetect_stays_external` says the archdetect script of the European Environment for Scientific Software Installations (EESSI) stays an external file.
+`verified_command_runs` says a guest whose CPU view names the target runs COMMAND.
+`command_keeps_forwarded_env` says COMMAND keeps the PATH and EESSI_SOFTWARE_SUBDIR of the job document after the CPU check rewrites its own.
+`command_keeps_forwarded_gcc` says COMMAND keeps the forwarded EBVM_GCC_BIN after the CPU check replaces its own.
+`guest_root_needs_no_host_cvmfs` says the guest root of the verified guest tests shows /cvmfs when the host has no /cvmfs.
+`guest_root_leaves_host_cvmfs` says that guest root shows the fixture /cvmfs while the host /cvmfs flag stays false.
+`refused_user_namespace_skips` says a refused user namespace skips the test when EB_LOCAL_REQUIRE_TOOLS is not 1.
+`refused_private_mount_skips` says a refused recursive private mount of / skips the test when EB_LOCAL_REQUIRE_TOOLS is not 1.
+`required_tools_fail_refused_user_namespace` says a refused user namespace fails the test when EB_LOCAL_REQUIRE_TOOLS is 1.
+`required_tools_fail_refused_private_mount` says a refused recursive private mount of / fails the test when EB_LOCAL_REQUIRE_TOOLS is 1.
+`verified_reads_job_cpu_view` says a verified guest read /proc/cpuinfo through a program on the job PATH.
+`command_gets_working_directory` says COMMAND receives `PWD` naming the working directory.
+The Temporal Logic of Actions model `formal/VmGuest.tla` covers those same steps.
+`NoShell` says the guest setup leaves the shell flag false.
+`RefusalSkipsCommand` says a refused guest skips COMMAND.
+`UserCommandKeepsArgv` says COMMAND keeps its argv.
+`ArchdetectStaysExternal` says that archdetect script stays external.
+`VerifiedCommandRuns` says a verified guest runs COMMAND.
+`CommandKeepsForwardedEnv` says COMMAND keeps the environment of the job document.
+`GuestRootShowsCvmfs` says the guest root shows /cvmfs.
+`CommandKeepsForwardedGcc` says COMMAND keeps the forwarded gcc bin.
+`GuestRootLeavesHost` says the guest root leaves the host /cvmfs flag false.
+`RefusedNamespaceSkips` says a refused user namespace or recursive private mount of / skips the test when EB_LOCAL_REQUIRE_TOOLS is not 1.
+`RequiredToolsFailRefusal` says a refused user namespace or recursive private mount of / fails the test when EB_LOCAL_REQUIRE_TOOLS is 1.
+`VerifiedReadsJobView` says a verified guest read /proc/cpuinfo through a program on the job PATH.
+`CommandGetsWorkingDirectory` says a COMMAND that ran receives `PWD` naming the working directory.
+`formal/VmGuest.cfg` sets `StartShell = FALSE`, `RefusalStops = TRUE`, `KeepArgv = TRUE`, `ExternalArch = TRUE`, `VerifiedRuns = TRUE`, `KeepEnv = TRUE`, `RootCvmfs = TRUE`, `KeepGcc = TRUE`, `SkipRefusal = TRUE`, `RequireFails = TRUE`, `JobView = TRUE`, `HostMount = FALSE`, `SetPwd = TRUE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config.
+The broken Lean files keep the original theorem and change the model.
+The broken Temporal Logic of Actions configs violate one property each.
+`formal/VmGuest-broken-gcc.cfg` sets `KeepGcc = FALSE`.
+The model checker reports a violation of `CommandKeepsForwardedGcc`.
+`formal/VmGuest-broken-host.cfg` sets `HostMount = TRUE`.
+The model checker reports a violation of `GuestRootLeavesHost`.
+`formal/VmGuest-broken-gcc.lean` keeps `command_keeps_forwarded_gcc` and copies the check's gcc bin onto COMMAND.
+Lean rejects that model.
+`formal/VmGuest-broken-host.lean` keeps `guest_root_leaves_host_cvmfs` and sets the host /cvmfs flag while entering the root.
+Lean rejects that model.
+`formal/VmGuest-broken-skip.cfg` sets `SkipRefusal = FALSE`.
+The model checker reports a violation of `RefusedNamespaceSkips`.
+`formal/VmGuest-broken-require.cfg` sets `RequireFails = FALSE`.
+The model checker reports a violation of `RequiredToolsFailRefusal`.
+`formal/VmGuest-broken-skip.lean` keeps `refused_user_namespace_skips` and `refused_private_mount_skips` and makes `skipOrFail` return failed when EB_LOCAL_REQUIRE_TOOLS is not 1.
+Lean rejects that model.
+`formal/VmGuest-broken-require.lean` keeps `required_tools_fail_refused_user_namespace` and `required_tools_fail_refused_private_mount` and makes `skipOrFail` return skipped when EB_LOCAL_REQUIRE_TOOLS is 1.
+Lean rejects that model.
+`formal/VmGuest-broken-view.cfg` sets `JobView = FALSE`.
+The model checker reports a violation of `VerifiedReadsJobView`.
+`formal/VmGuest-broken-view.lean` keeps `verified_reads_job_cpu_view` and makes the check read the host /proc/cpuinfo.
+Lean rejects that model.
+`formal/VmGuest-broken-pwd.cfg` sets `SetPwd = FALSE`.
+The model checker reports a violation of `CommandGetsWorkingDirectory`.
+`formal/VmGuest-broken-pwd.lean` keeps `command_gets_working_directory` and leaves `PWD` unset.
+Lean rejects that model.
+`TypeOK` says each variable holds a value of its type.
+`formal/VmGuest-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config.

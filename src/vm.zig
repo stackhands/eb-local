@@ -24,7 +24,7 @@ const storage = @import("storage.zig");
 const mount_table = @import("mountinfo.zig");
 const hook_trust = @import("hook_trust.zig");
 
-const verify_script = @embedFile("vm/verify.sh");
+const vmguest = @import("vmguest.zig");
 
 /// One parsed entry from `/run/ebvm/mounts`.
 pub const MountEntry = struct {
@@ -99,7 +99,7 @@ fn enterUserNsRaw(inner_uid: linux.uid_t, outer_uid: linux.uid_t, inner_gid: lin
 /// First stage of `eb-local __vm-run --mode tcg` when the host has no
 /// `binfmt_misc` entry for the emulator: enters a user+mount namespace,
 /// registers the emulator in `binfmt_misc`, enters a nested user namespace
-/// under the caller's uid/gid, and execs the job script without `unshare`
+/// under the caller's uid/gid, and execs `__vm-guest` without `unshare`
 /// or `tcg-ns.sh`.
 pub fn runTcgNs(a: Allocator, env: *const std.process.Environ.Map) u8 {
     const arch = env.get("EBVM_ARCH") orelse return 125;
@@ -109,7 +109,11 @@ pub fn runTcgNs(a: Allocator, env: *const std.process.Environ.Map) u8 {
     const gid_s = env.get("EBVM_GID") orelse return 125;
     const job = env.get("EBVM_JOB") orelse return 125;
     const path = env.get("EBVM_PATH") orelse "/usr/bin:/bin";
-    const bash = env.get("EBVM_BASH") orelse "/bin/bash";
+    var self_buf: [sys.path_max]u8 = undefined;
+    const self_exe = fsx.selfExe(&self_buf) orelse {
+        err("cannot locate eb-local executable for __vm-guest", .{});
+        return 125;
+    };
     const want_uid = std.fmt.parseInt(linux.uid_t, uid_s, 10) catch return 125;
     const want_gid = std.fmt.parseInt(linux.gid_t, gid_s, 10) catch return 125;
 
@@ -144,13 +148,13 @@ pub fn runTcgNs(a: Allocator, env: *const std.process.Environ.Map) u8 {
     envb.set("QEMU_CPU", cpu) catch return 125;
     envb.set("PATH", path) catch return 125;
     const envp = envb.envp() catch return 125;
-    const bash_z = a.allocSentinel(u8, bash.len, 0) catch return 125;
-    @memcpy(bash_z, bash);
+    const self_z = a.allocSentinel(u8, self_exe.len, 0) catch return 125;
+    @memcpy(self_z, self_exe);
     const job_z = a.allocSentinel(u8, job.len, 0) catch return 125;
     @memcpy(job_z, job);
-    const argv = [_:null]?[*:0]const u8{ bash_z.ptr, job_z.ptr };
-    _ = linux.execve(bash_z.ptr, &argv, envp);
-    err("cannot exec {s} {s}", .{ bash, job });
+    const argv = [_:null]?[*:0]const u8{ self_z.ptr, "__vm-guest", job_z.ptr };
+    _ = linux.execve(self_z.ptr, &argv, envp);
+    err("cannot exec {s} __vm-guest {s}", .{ self_exe, job });
     return 125;
 }
 
@@ -217,8 +221,8 @@ fn appendGuestLog(msg: []const u8) void {
 /// and virtiofs shares via direct `mount(2)`, brings up `lo` and raw serial
 /// consoles via `ioctl(2)`, parses `/run/ebvm/mounts` and `/run/ebvm/ids`
 /// directly in Zig without any shell or `eval`, drops privileges to the
-/// caller's uid/gid/groups, runs `/run/ebvm/job.sh`, records the status, and
-/// powers off the VM cleanly.
+/// caller's uid/gid/groups, execs `__vm-guest` on the job document, records
+/// the status, and powers off the VM.
 pub fn runGuestInit(a: Allocator) u8 {
     _ = linux.mount("proc", "/proc", "proc", 0, 0);
     _ = linux.mount("sys", "/sys", "sysfs", 0, 0);
@@ -325,12 +329,11 @@ pub fn runGuestInit(a: Allocator) u8 {
                 _ = linux.dup2(@intCast(err_fd), linux.STDERR_FILENO);
                 if (@as(sys.fd_t, @intCast(err_fd)) > 2) sys.close(@intCast(err_fd));
             }
-            const argv = [_:null]?[*:0]const u8{ "/bin/bash", "/run/ebvm/job.sh" };
+            const argv = [_:null]?[*:0]const u8{ "/run/ebvm/init", "__vm-guest", "/run/ebvm/job.sh" };
             const envp = [_:null]?[*:0]const u8{
                 "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             };
-            _ = linux.execve("/bin/bash", &argv, &envp);
-            _ = linux.execve("/usr/bin/bash", &argv, &envp);
+            _ = linux.execve("/run/ebvm/init", &argv, &envp);
             linux.exit_group(127);
         }
         _ = linux.setpgid(pid, pid);
@@ -715,8 +718,8 @@ pub fn virtiofsdArgv(a: Allocator, virtiofsd: []const u8, rundir: []const u8, s:
 const MountWriteError = Allocator.Error || error{BadField};
 
 /// One mounts record: each field is a single shell word, so a path may
-/// contain spaces and quotes. The guest reads the line with `set --`.
-/// A field `oneLinePath` rejects is refused before it is quoted.
+/// contain spaces and quotes. A field `oneLinePath` rejects is refused
+/// before it is quoted.
 fn appendMount(a: Allocator, out: *std.ArrayList(u8), fields: []const []const u8) MountWriteError!void {
     for (fields) |f| if (!oneLinePath(f)) return error.BadField;
     for (fields, 0..) |f, i| {
@@ -862,7 +865,7 @@ pub fn shellQuote(a: Allocator, s: []const u8) Allocator.Error![]u8 {
     return out.toOwnedSlice(a);
 }
 
-/// The values the job script exports for the verification and the command.
+/// The values the job document carries for the CPU check and the command.
 pub const Job = struct {
     /// The job directory as the command sees it.
     dir: []const u8,
@@ -876,14 +879,8 @@ pub const Job = struct {
     command: []const []const u8,
 };
 
-/// The script the guest runs as the caller: the environment, the working directory, the CPU check, then the command.
-pub fn jobScript(a: Allocator, j: Job) error{ BadEnv, OutOfMemory }![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, "#!/bin/bash\n");
-    for (j.env) |kv| {
-        if (!common.env.validName(kv[0])) return error.BadEnv;
-        try out.print(a, "export {s}={s}\n", .{ kv[0], try shellQuote(a, kv[1]) });
-    }
+/// The job document the guest reads: the environment, the working directory and the command.
+pub fn jobDocument(a: Allocator, j: Job) error{ BadEnv, OutOfMemory }![]u8 {
     const arch = @tagName(j.t.arch);
     const pairs = [_][2][]const u8{
         .{ "EBVM_DIR", j.dir },
@@ -896,13 +893,12 @@ pub fn jobScript(a: Allocator, j: Job) error{ BadEnv, OutOfMemory }![]u8 {
         .{ "EBVM_ALLOW_ARCHSPEC", if (j.allow_archspec_mismatch) "1" else "0" },
         .{ "EBVM_GCC_BIN", j.gcc_bin },
     };
-    for (pairs) |kv| try out.print(a, "export {s}={s}\n", .{ kv[0], try shellQuote(a, kv[1]) });
-    try out.print(a, "cd {s} || {{ echo 'eb-local: vm-run: cannot enter the working directory' >&2; exit 127; }}\n", .{try shellQuote(a, j.cwd)});
-    try out.appendSlice(a, "bash \"$EBVM_DIR/verify.sh\" || exit 126\n");
-    try out.appendSlice(a, "exec");
-    for (j.command) |x| try out.print(a, " {s}", .{try shellQuote(a, x)});
-    try out.append(a, '\n');
-    return out.toOwnedSlice(a);
+    return vmguest.encodeJob(a, j.env, &pairs, j.cwd, j.command);
+}
+
+/// `eb-local __vm-guest JOB`: the guest setup, then COMMAND.
+pub fn runGuest(a: Allocator, env: *const std.process.Environ.Map, args: []const []const u8) u8 {
+    return vmguest.run(a, env, args);
 }
 
 /// What the guest left in the job directory.
@@ -1988,7 +1984,7 @@ const Rundir = struct { path: []const u8, fd: fsx.fd_t };
 /// not writable by group or others, a directory with the sticky bit
 /// excepted. QEMU, virtiofsd and the guest reach the job directory by its
 /// path, so whoever can rename a component of that path chooses the init
-/// and the job script the guest runs with the caller's writable shares.
+/// and the job document the guest reads with the caller's writable shares.
 fn privateParent(dir: []const u8, uid: linux.uid_t) bool {
     var buf: [sys.path_max]u8 = undefined;
     var at: []const u8 = fsx.realpath(fsx.cwd, dir, &buf) catch return false;
@@ -2365,7 +2361,7 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         .value => |pairs| pairs,
     };
     const gcc_bin = if (env.get("EB_LOCAL_VM_GCC")) |v| v else "";
-    const job = switch (oomStatus([]u8, jobScript(a, .{
+    const job = switch (oomStatus([]u8, jobDocument(a, .{
         .dir = "/run/ebvm",
         .cwd = cwd,
         .t = t,
@@ -2396,7 +2392,6 @@ fn runKvm(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
     }
 
     const files = [_]struct { name: []const u8, bytes: []const u8, mode: linux.mode_t }{
-        .{ .name = "verify.sh", .bytes = verify_script, .mode = 0o755 },
         .{ .name = "job.sh", .bytes = job, .mode = 0o700 },
         .{ .name = "mounts", .bytes = mount_text, .mode = 0o600 },
         .{ .name = "ids", .bytes = ids_bytes, .mode = 0o600 },
@@ -2604,7 +2599,7 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
     };
     if (!has_path) _ = oomTake(void, fwd.append(a, .{ "PATH", path })) orelse return status_failed;
     _ = oomTake(void, fwd.append(a, .{ "QEMU_CPU", cpu })) orelse return status_failed;
-    const job = oomTake([]u8, jobScript(a, .{
+    const job = oomTake([]u8, jobDocument(a, .{
         .dir = rundir,
         .cwd = cwd,
         .t = t,
@@ -2615,7 +2610,6 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         .command = req.command,
     })) orelse return status_failed;
     const files = [_]struct { name: []const u8, bytes: []const u8, mode: linux.mode_t }{
-        .{ .name = "verify.sh", .bytes = verify_script, .mode = 0o755 },
         .{ .name = "job.sh", .bytes = job, .mode = 0o700 },
     };
     for (files) |f| {
@@ -2626,10 +2620,12 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
         };
     }
     const job_path = oomTake([]u8, std.fs.path.join(a, &.{ rundir, "job.sh" })) orelse return status_failed;
-    const bash = locate(a, env, "bash", &.{ "/usr/bin", "/bin" }) orelse {
-        err("bash not found", .{});
-        return status_refused;
+    var guest_buf: [sys.path_max]u8 = undefined;
+    const guest_raw = fsx.selfExe(&guest_buf) orelse {
+        err("cannot locate eb-local executable for __vm-guest", .{});
+        return status_failed;
     };
+    const guest_exe = oomTake([]u8, a.dupe(u8, guest_raw)) orelse return status_failed;
 
     const registered = oomTake([]u8, std.fmt.allocPrint(a, "/proc/sys/fs/binfmt_misc/qemu-{s}", .{arch})) orelse return status_failed;
     const have_binfmt = if (fsx.statAt(fsx.cwd, registered, true)) |_| true else |_| false;
@@ -2637,7 +2633,7 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
     var extra: std.ArrayList([2][]const u8) = .empty;
     _ = oomTake(void, extra.append(a, .{ "QEMU_CPU", cpu })) orelse return status_failed;
     if (have_binfmt) {
-        _ = oomTake(void, argv.appendSlice(a, &.{ bash, job_path })) orelse return status_failed;
+        _ = oomTake(void, argv.appendSlice(a, &.{ guest_exe, "__vm-guest", job_path })) orelse return status_failed;
         _ = oomTake(void, extra.append(a, .{ "PATH", path })) orelse return status_failed;
     } else {
         if (!binfmtInterpreter(qemu)) {
@@ -2661,7 +2657,6 @@ fn runTcg(a: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, re
             .{ "EBVM_GID", gid_text },
             .{ "EBVM_JOB", job_path },
             .{ "EBVM_PATH", path },
-            .{ "EBVM_BASH", bash },
         };
         _ = oomTake(void, extra.appendSlice(a, &idv)) orelse return status_failed;
     }
@@ -3086,7 +3081,7 @@ test "running out of memory while writing the ids file prints out of memory" {
 
 fn oomJobChild() u8 {
     var failing = std.testing.FailingAllocator.init(std.heap.page_allocator, .{ .fail_index = 0 });
-    return switch (oomStatus([]u8, jobScript(failing.allocator(), .{
+    return switch (oomStatus([]u8, jobDocument(failing.allocator(), .{
         .dir = "/run/ebvm",
         .cwd = "/",
         .t = &targets[0],
@@ -6404,26 +6399,41 @@ test "exit status: the command's own, 126 for a refusal, 125 for no report" {
     try testing.expectEqual(@as(u8, 137), termStatus(9));
 }
 
-test "the job script quotes every word and checks the CPU before the command" {
+test "the job document names the target and keeps the command argv" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const script = try jobScript(a, .{
+    const doc_bytes = try jobDocument(a, .{
         .dir = "/run/ebvm",
         .cwd = "/home/u/it's",
         .t = testTarget("x86_64/amd/zen4"),
         .eessi_version = "2025.06",
         .allow_archspec_mismatch = false,
-        .env = &.{.{ "FOO", "a b$c" }},
+        .env = &.{ .{ "EBVM_VENDOR", "fake" }, .{ "FOO", "a b$c" } },
         .command = &.{ "eb", "--robot", "a;b" },
     });
-    try testing.expect(std.mem.indexOf(u8, script, "export FOO='a b$c'\n") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "export EBVM_VENDOR='AuthenticAMD'\n") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "export EBVM_GCC='znver4'\n") != null);
-    try testing.expect(std.mem.indexOf(u8, script, "cd '/home/u/it'\\''s'") != null);
-    const verify = std.mem.indexOf(u8, script, "verify.sh").?;
-    const exec = std.mem.indexOf(u8, script, "exec 'eb' '--robot' 'a;b'\n").?;
-    try testing.expect(verify < exec);
+    try testing.expect(std.mem.indexOf(u8, doc_bytes, "#!/bin/bash") == null);
+    const doc = try vmguest.decodeJob(a, doc_bytes);
+    try testing.expectEqual(@as(usize, 11), doc.env.len);
+    try testing.expectEqualStrings("EBVM_VENDOR", doc.env[0][0]);
+    try testing.expectEqualStrings("fake", doc.env[0][1]);
+    try testing.expectEqualStrings("FOO", doc.env[1][0]);
+    try testing.expectEqualStrings("a b$c", doc.env[1][1]);
+    try testing.expectEqualStrings("EBVM_TARGET", doc.env[4][0]);
+    try testing.expectEqualStrings("x86_64/amd/zen4", doc.env[4][1]);
+    var vendor: []const u8 = "";
+    var gcc: []const u8 = "";
+    for (doc.env) |kv| {
+        if (std.mem.eql(u8, kv[0], "EBVM_VENDOR")) vendor = kv[1];
+        if (std.mem.eql(u8, kv[0], "EBVM_GCC")) gcc = kv[1];
+    }
+    try testing.expectEqualStrings("AuthenticAMD", vendor);
+    try testing.expectEqualStrings("znver4", gcc);
+    try testing.expectEqualStrings("/home/u/it's", doc.cwd);
+    try testing.expectEqual(@as(usize, 3), doc.command.len);
+    try testing.expectEqualStrings("eb", doc.command[0]);
+    try testing.expectEqualStrings("--robot", doc.command[1]);
+    try testing.expectEqualStrings("a;b", doc.command[2]);
 }
 
 test "only the named variables reach the guest" {
@@ -6484,13 +6494,16 @@ test "a console log within one mebibyte keeps its final bytes" {
     try testing.expect(std.mem.endsWith(u8, tail, "MIDDLE"));
 }
 
-test "the guest scripts check every detector and refuse" {
-    try testing.expect(std.mem.indexOf(u8, verify_script, "/dev/fd/0") != null);
-    try testing.expect(std.mem.indexOf(u8, verify_script, "eessi_archdetect.sh") != null);
-    try testing.expect(std.mem.indexOf(u8, verify_script, "archspec.cpu") != null);
-    try testing.expect(std.mem.indexOf(u8, verify_script, "-march=native") != null);
-    try testing.expect(std.mem.indexOf(u8, verify_script, "-mcpu=native") != null);
-    try testing.expect(std.mem.indexOf(u8, verify_script, "vendor_id") != null);
+test "the guest setup reads every detector from data" {
+    try testing.expectEqualStrings("GenuineIntel", vmguest.cpuField("vendor_id\t: GenuineIntel\n", "vendor_id"));
+    try testing.expectEqualStrings("znver4", vmguest.marchOf("  -march=\t\tznver4\n"));
+    try testing.expectEqualStrings("neoverse-v1", vmguest.mcpuOf("-mcpu=neoverse-v1+sve"));
+    try testing.expect(vmguest.listed("znver2 znver3", "znver3"));
+    try testing.expect(!vmguest.listed("znver2 znver3", "znver4"));
+}
+
+test {
+    _ = vmguest;
 }
 
 test "readInterpreter reads the loader of either class and byte order" {
