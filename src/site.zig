@@ -376,13 +376,14 @@ const session_driver =
     \\exec 0</dev/null
     \\set +e
     \\set -o pipefail
+    \\__site_env=$(command -v env)
     \\while IFS= read -r __site_cmd <&3; do
     \\  [ "$__site_cmd" = quit ] && break
     \\  . "$__site_cmd"
     \\  __site_st=$?
     \\  printf '%s\n' "$__site_st" >&4
     \\  pwd -P >&4
-    \\  env -0 >&4
+    \\  "$__site_env" -0 >&4
     \\  printf '\0' >&4
     \\done
 ;

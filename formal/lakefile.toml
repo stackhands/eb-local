@@ -1,0 +1,13 @@
+name = "eb_local_formal"
+version = "0.1.0"
+defaultTargets = ["EnvUndo", "DevLang", "ComparatorChallenges"]
+
+[[lean_lib]]
+name = "EnvUndo"
+
+[[lean_lib]]
+name = "DevLang"
+
+[[lean_lib]]
+name = "ComparatorChallenges"
+globs = ["ComparatorChallenges.+"]

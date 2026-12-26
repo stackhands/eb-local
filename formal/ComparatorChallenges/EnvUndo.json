@@ -1,0 +1,17 @@
+{
+  "challenge_module": "ComparatorChallenges.EnvUndo",
+  "solution_module": "EnvUndo",
+  "theorem_names": [
+    "undo_restores_unchanged",
+    "undo_keeps_later_change",
+    "undo_reports_later_change",
+    "undo_is_idempotent"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

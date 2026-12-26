@@ -182,6 +182,7 @@ fn pigzThroughModule(s: *Site, el: []const u8, pigz_path: []const u8) u8 {
     if (mod != 0) return mod;
     const ran = s.run(&.{ "pigz", "--version" }, .inherit).code;
     if (ran != 0) return ran;
+    _ = s.shell("hash -d pigz 2>/dev/null || true");
     const found = s.commandV("pigz");
     const wrote = s.write(pigz_path, lookupBytes(s.a, found));
     if (wrote != 0) return wrote;
@@ -439,6 +440,8 @@ test "a failed command -v still replaces pigz-path" {
     try std.testing.expectEqualStrings("/old/pigz\n", s.read(pigz_path) orelse return error.ReadFailed);
 
     try fx.testScript(&s, pigz, "#!/bin/sh\n/bin/rm -f \"$0\"\nexit 0\n");
+    try std.testing.expect(s.session != null);
+    s.set("PATH", bin);
     try std.testing.expectEqual(@as(u8, 0), s.write(pigz_path, "/old/pigz\n"));
     try std.testing.expectEqual(@as(u8, 1), pigzThroughModule(&s, el, pigz_path));
     try std.testing.expectEqualStrings("", s.read(pigz_path) orelse return error.ReadFailed);

@@ -31,6 +31,7 @@ pub const extend = @import("extend.zig");
 /// `eb-local __build-launch` and `__extend-launch` run Lmod and eb with no shell.
 pub const launcher = @import("launcher.zig");
 const envapply = @import("envapply.zig");
+const envundo = @import("envundo.zig");
 const legacy_explain = @import("legacy_explain.zig");
 /// `eb-local lmod-cache`: the spider cache Lmod trusts.
 pub const lmodcache = @import("lmodcache.zig");
@@ -118,9 +119,12 @@ const usage_text =
     \\                                       tree that variable selects
     \\  eb-local --explain eb [--] [eb options]
     \\                                       a shell replay of the Zig launcher eb-local eb runs; runs nothing
-    \\  eb-local env [--strict] [--json]       lines that make your installed modules visible;
+    \\  eb-local env [--strict] [--json] [--record | --undo]
+    \\                                       lines that make your installed modules visible;
     \\                                       --strict exits when the EESSI init file is missing
-    \\                                       (also when EB_LOCAL_ENV_STRICT=1)
+    \\                                       (also when EB_LOCAL_ENV_STRICT=1);
+    \\                                       --record also exports EB_LOCAL_UNDO, the values before and after;
+    \\                                       --undo restores each recorded name that still has its applied value
     \\  eb-local dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
     \\                                       the same, plus MODULEs and a build environment,
     \\                                       so gcc, make, cmake and meson just work;
@@ -900,6 +904,10 @@ const Global = struct {
     mask_allow_archspec: bool = false,
     /// `env --strict`: refuse to print load lines when the EESSI init path is absent.
     env_strict: bool = false,
+    /// `env --record`: also export `EB_LOCAL_UNDO`.
+    env_record: bool = false,
+    /// `env --undo`: print the inverse of `EB_LOCAL_UNDO`.
+    env_undo: bool = false,
     /// One line of JSON on stdout instead of the human report.
     json_out: bool = false,
     /// `dev --envrc`: write the dev line to `.envrc` here, for direnv.
@@ -1130,6 +1138,8 @@ fn envPlan(c: Ctx, s: config.Settings, p: Place, g: Global, kind: envapply.Kind,
         .buildenv_chosen = !std.mem.eql(u8, s.dev_buildenv.from, "default"),
     };
     if (s.site_toolchains.value.len > 0) plan.site_toolchains = config.toolchainsJson(a, s.site_toolchains.value) catch oom();
+    plan.clear_foreign = s.clear_foreign_prefixes.value;
+    plan.approved_prefixes = s.approved_prefixes.value;
     const hook = lines;
     if (hook.len > 0) {
         var emitted = std.mem.splitScalar(u8, hook, '\n');
@@ -1348,13 +1358,146 @@ fn emitEnvChange(c: Ctx, kind: []const u8, plan: envapply.Plan) u8 {
 }
 
 fn cmdEnv(c: Ctx, s: config.Settings, g: Global) u8 {
+    if (g.env_record and g.env_undo) die("env takes --record or --undo, not both", .{});
+    if (g.env_undo) {
+        if (g.env_strict) die("env --undo does not take --strict", .{});
+        return cmdEnvUndo(c, g);
+    }
     refuseOutsideCvmfs(c, s);
     const p = place(c, s);
     if (!shadowGate(c, s, g, p, "env")) return 1;
     const lines = emittedLines(c.a, envStrict(c, g), environmentLines(c, s, p, false, ""));
+    if (g.env_record) return cmdEnvRecord(c, s, g, p, lines);
     if (g.json_out) return emitEnvChange(c, "env", envPlan(c, s, p, g, .env, false, true, lines));
     evalHint(replay(c.a, "env", s, g, p.prefix, &.{}));
     return if (emit(lines)) 0 else 1;
+}
+
+/// The `EB_LOCAL_UNDO` text for the env change `env0` describes.
+fn undoRecord(c: Ctx, env0: []const u8) []const u8 {
+    const a = c.a;
+    const after = envundo.mapOfEnv0(a, env0) catch oom();
+    const prior: []const envundo.Entry = if (c.env.get(envundo.undo_name)) |text|
+        (envundo.decode(a, text) catch oom()) orelse die("EB_LOCAL_UNDO is not a record eb-local can read; unset it and run env --record again", .{})
+    else
+        &.{};
+    const entries = envundo.record(a, c.env, &after, prior, shellOwn) catch oom();
+    return envundo.encode(a, entries) catch oom();
+}
+
+/// `lines` with `export EB_LOCAL_UNDO` as the last step of `eb_local_apply`,
+/// so a failed apply records nothing.
+fn withUndoRecord(a: Allocator, lines: []const u8, record: []const u8) []const u8 {
+    const marker = "}\neb_local_apply\n";
+    const at = std.mem.lastIndexOf(u8, lines, marker) orelse die("env --record cannot place EB_LOCAL_UNDO in the env lines", .{});
+    return str(a, "{s}    export EB_LOCAL_UNDO={s}\n{s}", .{ lines[0..at], q(a, record), lines[at..] });
+}
+
+fn cmdEnvRecord(c: Ctx, s: config.Settings, g: Global, p: Place, lines: []const u8) u8 {
+    const a = c.a;
+    var status: u8 = 1;
+    const env0 = applyEnvPlan(c, "env", envPlan(c, s, p, g, .env, false, true, lines), &status) orelse return status;
+    const record = undoRecord(c, env0);
+    if (g.json_out) return emitRecordedEnvChange(c, env0, record);
+    evalHint(str(a, "{s} --record", .{replay(a, "env", s, g, p.prefix, &.{})}));
+    return if (emit(withUndoRecord(a, lines, record))) 0 else 1;
+}
+
+/// `env --record --json`: the `env --json` document with `EB_LOCAL_UNDO` in `set`.
+fn emitRecordedEnvChange(c: Ctx, env0: []const u8, record: []const u8) u8 {
+    const a = c.a;
+    var set: std.ArrayList(EnvVar) = .empty;
+    var after: std.StringHashMapUnmanaged(void) = .empty;
+    var it = std.mem.splitScalar(u8, env0, 0);
+    while (it.next()) |entry| {
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+        const name = entry[0..eq];
+        const value = entry[eq + 1 ..];
+        if (name.len == 0 or shellOwn(name)) continue;
+        after.put(a, name, {}) catch oom();
+        if (std.mem.eql(u8, name, envundo.undo_name)) continue;
+        if (c.env.get(name)) |before| {
+            if (std.mem.eql(u8, before, value)) continue;
+        }
+        set.append(a, .{ .name = name, .value = value }) catch oom();
+    }
+    after.put(a, envundo.undo_name, {}) catch oom();
+    set.append(a, .{ .name = envundo.undo_name, .value = record }) catch oom();
+    var unset: std.ArrayList([]const u8) = .empty;
+    var before_it = c.env.iterator();
+    while (before_it.next()) |kv| {
+        const name = kv.key_ptr.*;
+        if (shellOwn(name) or after.contains(name)) continue;
+        unset.append(a, name) catch oom();
+    }
+    std.mem.sort(EnvVar, set.items, {}, envVarLess);
+    std.mem.sort([]const u8, unset.items, {}, lessThanStr);
+    jsonout.emit(a, EnvChange{ .kind = "env", .set = set.items, .unset = unset.items });
+    return 0;
+}
+
+/// `env --undo --json`: the inverse of `EB_LOCAL_UNDO` and the names it leaves alone.
+const UndoChange = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "env-undo",
+    /// Variables the inverse sets back, by name.
+    set: []const EnvVar,
+    /// Variables the inverse removes, by name.
+    unset: []const []const u8,
+    /// Recorded names whose current value is no longer the applied value.
+    skipped: []const []const u8,
+};
+
+/// `env --undo`: restore each recorded name whose current value still equals
+/// its applied value. A name changed afterwards is left alone, reported on
+/// stderr and kept in `EB_LOCAL_UNDO`.
+fn cmdEnvUndo(c: Ctx, g: Global) u8 {
+    const a = c.a;
+    const text = c.env.get(envundo.undo_name) orelse
+        die("there is no recorded env to undo; run eb-local env --record first", .{});
+    const entries = (envundo.decode(a, text) catch oom()) orelse
+        die("EB_LOCAL_UNDO is not a record eb-local can read", .{});
+    var out: std.ArrayList(u8) = .empty;
+    var set: std.ArrayList(EnvVar) = .empty;
+    var unset: std.ArrayList([]const u8) = .empty;
+    var kept: std.ArrayList(envundo.Entry) = .empty;
+    var skipped: std.ArrayList([]const u8) = .empty;
+    for (entries) |e| {
+        const current = envundo.Value.of(c.env.get(e.name));
+        switch (envundo.decide(e, current)) {
+            .keep => {
+                warn("{s} changed after env --record; left as it is", .{e.name});
+                kept.append(a, e) catch oom();
+                skipped.append(a, e.name) catch oom();
+            },
+            .restore => {
+                if (e.original.present) {
+                    out.appendSlice(a, str(a, "export {s}={s}\n", .{ e.name, q(a, e.original.text) })) catch oom();
+                    set.append(a, .{ .name = e.name, .value = e.original.text }) catch oom();
+                } else {
+                    out.appendSlice(a, str(a, "unset {s}\n", .{e.name})) catch oom();
+                    unset.append(a, e.name) catch oom();
+                }
+            },
+        }
+    }
+    if (kept.items.len > 0) {
+        const rest = envundo.encode(a, kept.items) catch oom();
+        out.appendSlice(a, str(a, "export EB_LOCAL_UNDO={s}\n", .{q(a, rest)})) catch oom();
+        set.append(a, .{ .name = envundo.undo_name, .value = rest }) catch oom();
+    } else {
+        out.appendSlice(a, "unset EB_LOCAL_UNDO\n") catch oom();
+        unset.append(a, envundo.undo_name) catch oom();
+    }
+    if (g.json_out) {
+        std.mem.sort(EnvVar, set.items, {}, envVarLess);
+        std.mem.sort([]const u8, unset.items, {}, lessThanStr);
+        std.mem.sort([]const u8, skipped.items, {}, lessThanStr);
+        jsonout.emit(a, UndoChange{ .set = set.items, .unset = unset.items, .skipped = skipped.items });
+        return 0;
+    }
+    evalHint("env --undo");
+    return if (emit(out.items)) 0 else 1;
 }
 
 const dev_saved_names_v3 = [_][]const u8{
@@ -1514,7 +1657,7 @@ fn savedName(line: []const u8) []const u8 {
     if (name.len == 0) die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
     for (name, 0..) |ch, i| {
         const ok = switch (ch) {
-            'A'...'Z', '_' => true,
+            'A'...'Z', 'a'...'z', '_' => true,
             '0'...'9' => i > 0,
             else => false,
         };
@@ -1668,6 +1811,60 @@ fn newDevSaved(c: Ctx) DevSaved {
         }
     }
     return .{ .prior = prior, .active = "", .values = values, .base = out.items };
+}
+
+const dev_saved_lang = [_][]const u8{
+    "PYTHONNOUSERSITE",
+    "UV_PYTHON_PREFERENCE",
+    "UV_PYTHON_DOWNLOADS",
+    "npm_package_config_node_gyp_nodedir",
+    "CABAL_CONFIG",
+};
+
+fn savedBaseHas(base: []const u8, name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, base, '\n');
+    while (it.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.mem.eql(u8, line[0..colon], name)) return true;
+    }
+    return false;
+}
+
+fn noteSaved(c: Ctx, out: *std.ArrayList(u8), base: []const u8, name: []const u8) void {
+    if (!envundo.validName(name) or savedBaseHas(base, name)) return;
+    out.append(c.a, '\n') catch oom();
+    out.appendSlice(c.a, name) catch oom();
+    out.append(c.a, ':') catch oom();
+    if (c.env.get(name)) |value| {
+        out.append(c.a, 's') catch oom();
+        out.appendSlice(c.a, hexEncode(c.a, value)) catch oom();
+    } else out.append(c.a, 'u') catch oom();
+}
+
+/// `saved` with the language guards, and with the names `build.clear_foreign_prefixes`
+/// may scrub, recorded as they are now, so `leave` restores them.
+fn withLangSaved(c: Ctx, s: config.Settings, saved: DevSaved) DevSaved {
+    const a = c.a;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, saved.base) catch oom();
+    var values: std.ArrayList(SavedEntry) = .empty;
+    values.appendSlice(a, saved.values) catch oom();
+    var names: std.ArrayList([]const u8) = .empty;
+    names.appendSlice(a, &dev_saved_lang) catch oom();
+    if (s.clear_foreign_prefixes.value) {
+        names.appendSlice(a, &foreign.path_lists) catch oom();
+        var extra: std.ArrayList([]const u8) = .empty;
+        for (c.env.keys()) |k| if (foreign.scrubbedName(k)) extra.append(a, k) catch oom();
+        std.mem.sort([]const u8, extra.items, {}, lessThanStr);
+        names.appendSlice(a, extra.items) catch oom();
+    }
+    for (names.items) |name| {
+        if (!envundo.validName(name) or savedBaseHas(out.items, name)) continue;
+        noteSaved(c, &out, out.items, name);
+        const v = c.env.get(name);
+        values.append(a, .{ .name = name, .value = if (v) |t| .{ .present = true, .value = t } else .{ .present = false } }) catch oom();
+    }
+    return .{ .prior = saved.prior, .active = saved.active, .values = values.items, .base = out.items };
 }
 
 fn currentDevSaved(c: Ctx) DevSaved {
@@ -2146,7 +2343,7 @@ fn lockedLines(c: Ctx, s: config.Settings, g: Global, installed: Place) u8 {
     // started in, without publishing it. The rpath settings and the prefix
     // export follow those probes, the same way `dev` does.
     const mode = s.dev_static.value;
-    const static_saved: ?DevSaved = if (mode == .off) null else newDevSaved(c);
+    const static_saved: ?DevSaved = if (mode == .off) null else withLangSaved(c, s, newDevSaved(c));
     const guard: ?StaticGuard = if (mode == .off) null else staticGuard(c);
     var out: std.ArrayList(u8) = .empty;
     if (guard) |held| out.appendSlice(a, held.open) catch oom();
@@ -2194,7 +2391,7 @@ fn lockedLines(c: Ctx, s: config.Settings, g: Global, installed: Place) u8 {
     if (mode != .off) out.appendSlice(a, staticExportLines(c, mode)) catch oom();
     appendShell(a, &out, dev_cargo_note);
     appendShell(a, &out, extend.cargo_linker);
-    appendShell(a, &out, dev_lang_dirs);
+    devLangLines(a, s, installed.prefix, &out);
     out.appendSlice(a, "fi\n") catch oom();
     const lines = emittedLines(a, envStrict(c, g), out.items);
     if (g.json_out) {
@@ -2644,11 +2841,11 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     // rpath settings. A dynamic dev emits none of the static lines, so its
     // script is unchanged.
     const guard: ?StaticGuard = if (mode == .off) null else staticGuard(c);
-    const static_saved: ?DevSaved = if (mode == .off) null else if (g.replace) currentDevSaved(c) else newDevSaved(c);
+    const static_saved: ?DevSaved = if (mode == .off) null else withLangSaved(c, s, if (g.replace) currentDevSaved(c) else newDevSaved(c));
     if (guard) |held| out.appendSlice(a, held.open) catch oom();
     if (mode != .off) out.appendSlice(a, staticCacheLines(c, mode)) catch oom();
     const setup = if (g.replace) blk: {
-        const saved = if (static_saved) |saved| saved else currentDevSaved(c);
+        const saved = if (static_saved) |saved| saved else withLangSaved(c, s, currentDevSaved(c));
         break :blk replacePrelude(c, saved);
     } else if (static_saved) |saved|
         str(a, "local eb_local_dev_saved_base={s}\n", .{q(a, saved.base)})
@@ -2681,7 +2878,7 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     // Same bytes as eb: extend.cargo_linker.
     // Host Cargo names were recorded in the replace prelude, before modules.
     appendShell(a, &out, extend.cargo_linker);
-    appendShell(a, &out, dev_lang_dirs);
+    devLangLines(a, s, installed.prefix, &out);
     if (g.replace) out.appendSlice(a, record_active_modules) catch oom();
     const lines = emittedLines(a, envStrict(c, g), out.items);
     if (g.lock or g.json_out) {
@@ -2691,7 +2888,7 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
         plan.mods = mods.items;
         plan.replace = g.replace;
         if (g.replace) {
-            const saved = if (static_saved) |saved| saved else currentDevSaved(c);
+            const saved = if (static_saved) |saved| saved else withLangSaved(c, s, currentDevSaved(c));
             plan.saved_base = saved.base;
             plan.replace_unload = replaceUnload(c, saved);
         } else if (static_saved) |saved| plan.saved_base = saved.base;
@@ -6066,6 +6263,22 @@ const lmod_init =
     \\
 ;
 
+/// The dev shell's calls to `__dev-lang`: the foreign-prefix scrub before the
+/// language defaults when `build.clear_foreign_prefixes` is on, and the cabal
+/// config after them when a GHC module is loaded.
+fn devLangLines(a: Allocator, s: config.Settings, install_prefix: []const u8, out: *std.ArrayList(u8)) void {
+    var exe_buf: [sys.path_max]u8 = undefined;
+    const exe = q(a, selfExe(&exe_buf) orelse tool);
+    if (s.clear_foreign_prefixes.value) {
+        var args: std.ArrayList(u8) = .empty;
+        args.appendSlice(a, q(a, install_prefix)) catch oom();
+        for (s.approved_prefixes.value) |one| args.appendSlice(a, str(a, " {s}", .{q(a, one)})) catch oom();
+        appendShell(a, out, str(a, "local _eb_local_scrub\n_eb_local_scrub=$({s} __dev-lang scrub {s}) || return $?\neval \"${{_eb_local_scrub}}\"\nunset _eb_local_scrub\n", .{ exe, args.items }));
+    }
+    appendShell(a, out, dev_lang_dirs);
+    appendShell(a, out, str(a, "if [ -n \"${{EBROOTGHC-}}\" ] && [ -z \"${{CABAL_CONFIG+x}}\" ]; then\n    local _eb_local_cabal\n    _eb_local_cabal=$({s} __dev-lang cabal) || return $?\n    eval \"${{_eb_local_cabal}}\"\n    unset _eb_local_cabal\nfi\n", .{exe}));
+}
+
 const dev_lang_dirs =
     \\# A prefix that is a path list, or that contains a newline, would add a
     \\# directory the caller did not name. Skip the exports. Do not return: these
@@ -6116,7 +6329,32 @@ const dev_lang_dirs =
     \\fi
     \\fi
     \\unset eb_local_dev_prefix_ok
+    \\# These do not name a directory under the dev prefix, so a path-list prefix still sets them.
+    \\if [ -z "${PYTHONNOUSERSITE+x}" ]; then
+    \\  export PYTHONNOUSERSITE=1
+    \\fi
+    \\if [ -z "${UV_PYTHON_PREFERENCE+x}" ]; then
+    \\  export UV_PYTHON_PREFERENCE=only-system
+    \\fi
+    \\if [ -z "${UV_PYTHON_DOWNLOADS+x}" ]; then
+    \\  export UV_PYTHON_DOWNLOADS=never
+    \\fi
+    \\if [ -z "${npm_package_config_node_gyp_nodedir+x}" ] && [ -n "${EBROOTNODEJS-}" ]; then
+    \\  export npm_package_config_node_gyp_nodedir="${EBROOTNODEJS}"
+    \\fi
 ;
+
+test "language guards stay outside the dev prefix check" {
+    const at = std.mem.indexOf(u8, dev_lang_dirs, "unset eb_local_dev_prefix_ok") orelse return error.TestUnexpectedResult;
+    const head = dev_lang_dirs[0..at];
+    const tail = dev_lang_dirs[at..];
+    try std.testing.expect(std.mem.indexOf(u8, head, "export PYTHONNOUSERSITE=1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "JULIA_DEPOT_PATH") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "export PYTHONNOUSERSITE=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "export UV_PYTHON_PREFERENCE=only-system") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "export UV_PYTHON_DOWNLOADS=never") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "npm_package_config_node_gyp_nodedir=\"${EBROOTNODEJS}\"") != null);
+}
 
 const eessi_modules =
     \\if ! module is-avail "$eb_local_stack" >/dev/null 2>&1 &&
@@ -12015,6 +12253,11 @@ fn runMain(init: std.process.Init) u8 {
         return mirror.run(a, c.env, c.envp, cwd, rest);
     }
     // The static shims call back into this program. They are not commands.
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__dev-lang")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return envapply.devLangHelper(a, c.env, rest);
+    }
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__static-shims")) {
         staticlink.install(a, c.env) catch |e| switch (e) {
             error.Symlink => die("refusing to write a static shim: found a symlink", .{}),
@@ -12301,6 +12544,10 @@ fn runMain(init: std.process.Init) u8 {
                     g.env_strict = true;
                 } else if (std.mem.eql(u8, x, "--json")) {
                     g.json_out = true;
+                } else if (std.mem.eql(u8, x, "--record")) {
+                    g.env_record = true;
+                } else if (std.mem.eql(u8, x, "--undo")) {
+                    g.env_undo = true;
                 } else die("env takes only --project, --profile, --config and --strict; got '{s}'", .{x});
             },
             .leave => die("leave takes no arguments; got '{s}'", .{x}),
@@ -12885,6 +13132,7 @@ test {
     _ = cvmfs;
     _ = staticlink;
     _ = envapply;
+    _ = envundo;
     _ = mpi;
     _ = recipe_overlay;
     _ = vm;
