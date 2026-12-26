@@ -21,19 +21,23 @@ const Builder = common.env.Builder;
 pub const Env = struct {
     b: *Builder,
 
-    fn get(e: Env, name: []const u8) ?[]const u8 {
+    /// The value of `name`, or null when it is unset.
+    pub fn get(e: Env, name: []const u8) ?[]const u8 {
         return e.b.get(name);
     }
 
-    fn set(e: Env, name: []const u8, value: []const u8) void {
+    /// Set `name` to `value`.
+    pub fn set(e: Env, name: []const u8, value: []const u8) void {
         e.b.set(name, value) catch std.process.exit(1);
     }
 
-    fn unset(e: Env, name: []const u8) void {
+    /// Remove `name`.
+    pub fn unset(e: Env, name: []const u8) void {
         e.b.unset(name);
     }
 
-    fn envp(e: Env) proc.Envp {
+    /// The environment block passed to a child process.
+    pub fn envp(e: Env) proc.Envp {
         return e.b.envp() catch std.process.exit(1);
     }
 };
@@ -51,7 +55,8 @@ fn say(comptime f: []const u8, args: anytype) void {
     cli.err("eb-local: " ++ f, args);
 }
 
-fn isExec(path: []const u8) bool {
+/// Whether `path` is a regular file the caller may execute.
+pub fn isExec(path: []const u8) bool {
     const st = fsx.statAt(fsx.cwd, path, true) catch return false;
     if (!st.isReg()) return false;
     var zb: [sys.path_max:0]u8 = undefined;
@@ -59,7 +64,8 @@ fn isExec(path: []const u8) bool {
     return linux.errno(linux.faccessat(linux.AT.FDCWD, zp.ptr, linux.X_OK, 0)) == .SUCCESS;
 }
 
-fn isReadable(path: []const u8) bool {
+/// Whether `path` is a regular file the caller may read.
+pub fn isReadable(path: []const u8) bool {
     const st = fsx.statAt(fsx.cwd, path, true) catch return false;
     if (!st.isReg()) return false;
     var zb: [sys.path_max:0]u8 = undefined;
@@ -67,7 +73,8 @@ fn isReadable(path: []const u8) bool {
     return linux.errno(linux.faccessat(linux.AT.FDCWD, zp.ptr, linux.R_OK, 0)) == .SUCCESS;
 }
 
-fn isDir(path: []const u8) bool {
+/// Whether `path` is a directory.
+pub fn isDir(path: []const u8) bool {
     const st = fsx.statAt(fsx.cwd, path, true) catch return false;
     return st.isDir();
 }
@@ -77,7 +84,8 @@ fn isLink(path: []const u8) bool {
     return st.isLink();
 }
 
-fn exists(path: []const u8) bool {
+/// Whether `path` exists, without following a final symbolic link.
+pub fn exists(path: []const u8) bool {
     _ = fsx.statAt(fsx.cwd, path, false) catch return false;
     return true;
 }
@@ -89,7 +97,8 @@ fn which(a: Allocator, e: Env, name: []const u8) ?[]u8 {
     return proc.which(a, name, e.get("PATH") orelse "/usr/bin:/bin") catch null;
 }
 
-fn machine(buf: *[64]u8) []const u8 {
+/// `uname -m`, copied into `buf`.
+pub fn machine(buf: *[64]u8) []const u8 {
     var u: linux.utsname = undefined;
     _ = linux.uname(&u);
     const name = std.mem.sliceTo(&u.machine, 0);
@@ -179,7 +188,8 @@ fn trimNl(text: []const u8) []const u8 {
     return text[0..end];
 }
 
-fn builderFrom(a: Allocator, env: *const std.process.Environ.Map) Builder {
+/// A builder filled with every variable in `env`.
+pub fn builderFrom(a: Allocator, env: *const std.process.Environ.Map) Builder {
     var b: Builder = .init(a);
     var it = env.iterator();
     while (it.next()) |kv| b.set(kv.key_ptr.*, kv.value_ptr.*) catch std.process.exit(1);
@@ -233,7 +243,9 @@ fn bindLmod(a: Allocator, e: Env, lmod_cmd: []const u8) void {
 
 const test_bridge = builtin.is_test or build_options.test_ops;
 
-fn lmodOp(a: Allocator, e: Env, lmod_cmd: []const u8, op: []const u8, args: []const []const u8) ?common.lmod.OpResult {
+/// One Lmod operation, or null when Lmod cannot run.
+/// A test-ops build applies a fixture module function as data.
+pub fn lmodOp(a: Allocator, e: Env, lmod_cmd: []const u8, op: []const u8, args: []const []const u8) ?common.lmod.OpResult {
     var cause: ?anyerror = null;
     return lmodOpCause(a, e, lmod_cmd, op, args, &cause);
 }
@@ -581,7 +593,8 @@ fn applyHostCa(e: Env) void {
     }
 }
 
-fn cargoTargetName(name: []const u8) bool {
+/// Whether `name` is a `CARGO_TARGET_*_LINKER` or `CARGO_TARGET_*_RUSTFLAGS` variable.
+pub fn cargoTargetName(name: []const u8) bool {
     if (!std.mem.startsWith(u8, name, "CARGO_TARGET_")) return false;
     if (!(std.mem.endsWith(u8, name, "_LINKER") or std.mem.endsWith(u8, name, "_RUSTFLAGS"))) return false;
     for (name) |ch| switch (ch) {
@@ -605,7 +618,8 @@ fn rustcHost(a: Allocator, e: Env) []const u8 {
     return "";
 }
 
-fn tripleEnv(a: Allocator, triple: []const u8) []u8 {
+/// `triple` with `-` turned into `_` and letters turned into capitals, for `CARGO_TARGET_` names.
+pub fn tripleEnv(a: Allocator, triple: []const u8) []u8 {
     const out = a.dupe(u8, triple) catch std.process.exit(1);
     for (out) |*ch| {
         if (ch.* == '-') ch.* = '_' else ch.* = std.ascii.toUpper(ch.*);
@@ -1432,7 +1446,9 @@ fn fixtureInit(a: Allocator, e: Env, path: []const u8) ?FixtureInit {
     return .{ .path = use_path, .text = use_text };
 }
 
-fn fixtureAttach(a: Allocator, e: Env, path: []const u8) ?[]u8 {
+/// Attach the test Lmod double to the fixture file `path`.
+/// The double reads that file as data and does not start a shell.
+pub fn fixtureAttach(a: Allocator, e: Env, path: []const u8) ?[]u8 {
     const init = fixtureInit(a, e, path) orelse return null;
     e.set("EB_LOCAL_TEST_LMOD_BRIDGE", init.path);
     applyKnownInit(a, e, init.text);
@@ -1687,7 +1703,111 @@ fn notePlan(a: Allocator, e: Env, text: []const u8) void {
     sys.writeAll(fd, "\n") catch return;
 }
 
-fn fixtureOp(a: Allocator, e: Env, op: []const u8, args: []const []const u8) ?common.lmod.OpResult {
+fn testPrelude(e: Env) ?[]const u8 {
+    if (!test_bridge) return null;
+    if (nonempty(e.get("EB_LOCAL_TEST_PRELUDE"))) |p| return p;
+    return nonempty(e.get("BASH_ENV"));
+}
+
+/// Whether the caller already has a module command.
+pub fn moduleAlreadyDefined(a: Allocator, e: Env) bool {
+    if (e.get("BASH_FUNC_module%%") != null) return true;
+    if (testPrelude(e)) |prelude| {
+        if (textDefinesModule(readText(a, prelude) orelse "")) return true;
+    }
+    if (which(a, e, "module")) |cmd| {
+        a.free(cmd);
+        return true;
+    }
+    return false;
+}
+
+/// Attach the Lmod of the caller shell, or locate Lmod in the order lmod_init tries.
+pub fn envLmod(a: Allocator, e: Env) ?[]u8 {
+    if (test_bridge) {
+        if (testPrelude(e)) |prelude| {
+            if (fixtureAttach(a, e, prelude)) |l| return l;
+        }
+        if (e.get("BASH_FUNC_module%%")) |body| {
+            const tmp = nonempty(e.get("TMPDIR")) orelse "/tmp";
+            const file = fmt(a, "{s}/eb-local-module-{d}", .{ stripTrailingSlashes(tmp), linux.getpid() });
+            const zfile = a.dupeSentinel(u8, file, 0) catch return null;
+            const fd = sys.openat(fsx.cwd, file, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600) catch return null;
+            const text = fmt(a, "module() {s}\n", .{body});
+            sys.writeAll(fd, text) catch {
+                sys.close(fd);
+                return null;
+            };
+            sys.close(fd);
+            if (fixtureAttach(a, e, file)) |l| return l;
+            _ = linux.unlinkat(linux.AT.FDCWD, zfile.ptr, 0);
+        }
+    } else if (e.get("BASH_FUNC_module%%") != null) {
+        if (nonempty(e.get("LMOD_CMD"))) |cmd| {
+            if (proc.resolveExecutable(a, cmd, e.get("PATH")) catch null) |resolved| return resolved;
+        }
+    }
+    var tried: [3][]const u8 = undefined;
+    return locateLmod(a, e, true, &tried);
+}
+
+/// Drop the test-ops Lmod double's scratch directory.
+pub fn dropDouble(a: Allocator, e: Env) void {
+    if (!test_bridge) return;
+    const tmp = nonempty(e.get("TMPDIR")) orelse "/tmp";
+    const dir = fmt(a, "{s}/eb-local-lmod-{d}", .{ stripTrailingSlashes(tmp), linux.getpid() });
+    const link = fmt(a, "{s}/lmod", .{dir});
+    const zlink = a.dupeSentinel(u8, link, 0) catch return;
+    const zdir = a.dupeSentinel(u8, dir, 0) catch return;
+    _ = linux.unlinkat(linux.AT.FDCWD, zlink.ptr, 0);
+    _ = linux.unlinkat(linux.AT.FDCWD, zdir.ptr, linux.AT.REMOVEDIR);
+    const file = fmt(a, "{s}/eb-local-module-{d}", .{ stripTrailingSlashes(tmp), linux.getpid() });
+    const zfile = a.dupeSentinel(u8, file, 0) catch return;
+    _ = linux.unlinkat(linux.AT.FDCWD, zfile.ptr, 0);
+}
+
+fn fixtureProbe(a: Allocator, e: Env, text: []const u8) ?u8 {
+    const at = std.mem.indexOf(u8, text, "python3 '") orelse return null;
+    const rest = text[at + "python3 '".len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '\'') orelse return null;
+    const script = rest[0..end];
+    if (!std.mem.endsWith(u8, script, "fd-probe.py")) return null;
+    const st = runTool(a, e, &.{ "python3", script, "module" }) orelse return 1;
+    return st.code;
+}
+
+fn fixtureLoaded(a: Allocator, e: Env, text: []const u8, op: []const u8, args: []const []const u8) void {
+    if (!textHas(text, "LOADEDMODULES")) return;
+    if (std.mem.eql(u8, op, "load")) {
+        for (args) |name| {
+            const cur = e.get("LOADEDMODULES") orelse "";
+            if (textHas(text, "LOADEDMODULES=EESSI/2026.06:demo/1.0")) {
+                e.set("LOADEDMODULES", "EESSI/2026.06:demo/1.0");
+                return;
+            }
+            if (cur.len == 0) e.set("LOADEDMODULES", name) else e.set("LOADEDMODULES", fmt(a, "{s}:{s}", .{ cur, name }));
+        }
+    } else if (std.mem.eql(u8, op, "unload")) {
+        const cur = e.get("LOADEDMODULES") orelse return;
+        var out: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, cur, ':');
+        while (it.next()) |m| {
+            var drop = false;
+            for (args) |name| if (std.mem.eql(u8, m, name)) {
+                drop = true;
+            };
+            if (drop or m.len == 0) continue;
+            if (out.items.len > 0) out.append(a, ':') catch return;
+            out.appendSlice(a, m) catch return;
+        }
+        e.set("LOADEDMODULES", out.items);
+    } else if (std.mem.eql(u8, op, "purge")) {
+        e.set("LOADEDMODULES", "");
+    }
+}
+
+/// Apply one module operation from the test fixture, or null when no fixture is set.
+pub fn fixtureOp(a: Allocator, e: Env, op: []const u8, args: []const []const u8) ?common.lmod.OpResult {
     const path = e.get("EB_LOCAL_TEST_LMOD_BRIDGE") orelse return null;
     const text = readText(a, path) orelse return null;
     if (std.mem.eql(u8, op, "--initial_load")) {
@@ -1696,6 +1816,46 @@ fn fixtureOp(a: Allocator, e: Env, op: []const u8, args: []const []const u8) ?co
         return resultOf(a, 0, "");
     }
     const strict = textHas(text, ".lua");
+    if (textHas(text, "fd-probe.py")) {
+        if (fixtureProbe(a, e, text)) |code| if (code != 0) return resultOf(a, code, "");
+        if (textHas(text, "FAIL_WITH_BG") and std.mem.eql(u8, e.get("FAIL_WITH_BG") orelse "0", "1")) {
+            if (e.get("BG_PID_FILE")) |bg| {
+                const py = which(a, e, "python3") orelse return resultOf(a, 1, "");
+                // The parent returns only after the child has replaced BG_PID_FILE with its pid.
+                const body =
+                    \\import os, time
+                    \\pid = os.fork()
+                    \\if pid == 0:
+                    \\    for fd in (0, 1, 2):
+                    \\        try: os.close(fd)
+                    \\        except OSError: pass
+                    \\    path = os.environ["BG_PID_FILE"]
+                    \\    tmp = path + ".part"
+                    \\    with open(tmp, "w") as fh:
+                    \\        fh.write(str(os.getpid()))
+                    \\        fh.flush()
+                    \\        os.fsync(fh.fileno())
+                    \\    os.replace(tmp, path)
+                    \\    time.sleep(10)
+                    \\    os._exit(0)
+                    \\path = os.environ["BG_PID_FILE"]
+                    \\for _ in range(50):
+                    \\    try:
+                    \\        if open(path).read().strip():
+                    \\            break
+                    \\    except FileNotFoundError:
+                    \\        pass
+                    \\    time.sleep(0.01)
+                    \\
+                ;
+                _ = bg;
+                const r = proc.run(a, py, &.{ py, "-c", body }, e.envp(), .{ .stdout_limit = 4096, .stderr_limit = 4096, .timeout_ms = 2000, .end_with_leader = true }) catch return resultOf(a, 1, "");
+                r.deinit(a);
+                return resultOf(a, 1, "");
+            }
+            return resultOf(a, 1, "");
+        }
+    }
     if (std.mem.eql(u8, op, "use")) {
         if (args.len == 0) return resultOf(a, 1, "");
         const cur = e.get("MODULEPATH") orelse "";
@@ -1733,9 +1893,13 @@ fn fixtureOp(a: Allocator, e: Env, op: []const u8, args: []const []const u8) ?co
         }
         if (runProbe(a, e, text)) |code| if (code != 0) return resultOf(a, code, "");
         if (runCapture(a, e, text, op, args)) |st| if (st.code != 0) return resultOf(a, st.code, st.stderr);
-        applyLoad(a, e, text, name);
+        for (args) |one| {
+            applyLoad(a, e, text, one);
+            fixtureLoaded(a, e, text, op, &.{one});
+        }
         return resultOf(a, 0, "");
     }
+    fixtureLoaded(a, e, text, op, args);
     if (std.mem.eql(u8, op, "unload") and textHas(text, "restored-by-unload")) {
         if (e.get("CONTROL_CLEAR")) |list| {
             var words = std.mem.tokenizeAny(u8, list, " \t");

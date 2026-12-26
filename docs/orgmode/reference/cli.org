@@ -548,7 +548,9 @@ When the prefix, or the project directory, holds a module that hides the same =N
 The check reads directory listings and makes one =stat= for each module in a layer below; it reads no ELF file.
 =env.shadows= in the configuration chooses =ignore=, =warn= (the default) or =fail=; with =fail=, =env= and =dev= print nothing and exit 1.
 
-With =--json=, eb-local runs the lines in a bash child and prints how that shell's environment then differs from the caller's: ={"schema_version":1,"kind":"env","set":[{"name":...,"value":...}],"unset":[...]}=, both lists sorted by name. A shell that cannot evaluate POSIX lines applies it; in nushell:
+With =--json=, eb-local applies the environment changes in Zig and prints how that environment then differs from the caller's: ={"schema_version":1,"kind":"env","set":[{"name":...,"value":...}],"unset":[...]}=, both lists sorted by name.
+A shell that cannot evaluate POSIX lines applies that JSON.
+Nushell does it this way:
 
 #+begin_src text
 def --env --wrapped eb [...args] {
@@ -560,7 +562,11 @@ eb env
 eb dev FFTW/3.3.10-GCC-15.2.0
 #+end_src
 
-Only variables are in the change. Shell functions and aliases, such as Lmod's =module=, stay in the bash child, so a later =module load= in the other shell is not possible this way; name the modules on the =dev= line. What the lines print goes to stderr. If the lines fail in bash, nothing is printed and the status is 1.
+Only variables are in the change.
+Shell functions and aliases, such as Lmod's =module=, are not part of the change, so a later =module load= in the other shell is not possible this way.
+Name the modules on the =dev= line.
+What the changes print goes to stderr.
+If the changes fail, stdout stays empty and the status is the failure status.
 
 ** dev
 
@@ -596,12 +602,16 @@ eval "$(/path/to/eb-local dev MODULE...)"
 
 The program is named by its own path, and =--config=, =--profile=, =--project= and =--buildenv= are repeated on the line. A block already in the file is replaced and every other line is kept; a file without one gets it appended. A begin line without its end line is refused. Run =direnv allow= once per change. direnv evaluates the file in bash and gives the calling shell the change, so the environment follows the directory in bash, zsh, fish, nushell and the other shells direnv has a hook for, and is taken back on leaving it. As with =--json=, only variables reach the calling shell.
 | =--pure=            | Before anything loads, run =module purge= and unset =LD_LIBRARY_PATH=, =LD_PRELOAD= and =LD_AUDIT=. |
-| =--lock=            | Run the lines in a bash child and write what loaded to =eb-local.lock= in the working directory; print nothing on stdout. |
+| =--lock=            | Apply the dev environment in Zig, write what loaded to =eb-local.lock= in the working directory, and print nothing on stdout. |
 | =--locked=          | Print the lines that load exactly the modules of =eb-local.lock=, from a purged shell. Takes no MODULE. |
 
 =dev --lock MODULE...= records what a dev environment resolved to: =stack.module=, the EESSI version, the CPU target (=EESSI_SOFTWARE_SUBDIR=), the accelerator target, and every loaded module with its version, in load order, the build environment among them. The file is one line of JSON with =kind= =dev-lock=. It is not written when the lines load no module.
 
 =dev --locked= loads that list and nothing else: it purges first, as =--pure= does, and names every module in full, so Lmod resolves nothing. A lock written with another =stack.module= is refused. When the shell's CPU target is not the lock's, the lines say so and load none of its modules; node types with the same CPU target share their binaries, so a lock from one loads on the other. When the lock records an EESSI version and the shell's =EESSI_VERSION= is different, the lines say so and load none of its modules. A lock with no recorded version still loads. =--json= and =--envrc= work with =--locked=: =dev --envrc --locked= writes the locked line to =.envrc=.
+=dev --static= with =--json= or =--lock=, and =dev --locked --json=, apply the static cache, the compiler probe and the static exports in Zig.
+A cache that is not absolute returns 2 before a name changes.
+A failed compiler probe puts the environment back and returns 2.
+A lock whose CPU target or recorded EESSI version differs from the shell's loads none of the lock's modules.
 
 Without =--pure=, the modules the shell already has stay loaded beside the ones =dev= names, and the loader variables stay as they are, with a warning for =LD_LIBRARY_PATH=. With it, the build environment is the stack, the named modules and the build environment only. Sticky modules survive =module purge=. A site that preloads a library for every process (XALT through =LD_PRELOAD=) loses that in this shell.
 

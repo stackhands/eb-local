@@ -30,6 +30,7 @@ pub const isa_audit = @import("isa_audit.zig");
 pub const extend = @import("extend.zig");
 /// `eb-local __build-launch` and `__extend-launch` run Lmod and eb with no shell.
 pub const launcher = @import("launcher.zig");
+const envapply = @import("envapply.zig");
 const legacy_explain = @import("legacy_explain.zig");
 /// `eb-local lmod-cache`: the spider cache Lmod trusts.
 pub const lmodcache = @import("lmodcache.zig");
@@ -1103,52 +1104,115 @@ fn envVarLess(_: void, x: EnvVar, y: EnvVar) bool {
     return std.mem.lessThan(u8, x.name, y.name);
 }
 
-/// Run `lines` in a bash child and return its environment afterwards, as
-/// `env -0` prints it. What the lines print goes to stderr. Null, with a
-/// message, when the child cannot run or the lines fail. `status` is the child
-/// status on failure and zero when the environment is captured.
-fn runLines(c: Ctx, kind: []const u8, lines: []const u8, status: *u8) ?[]const u8 {
-    status.* = 1;
+fn envPlan(c: Ctx, s: config.Settings, p: Place, g: Global, kind: envapply.Kind, pure: bool, load_extend: bool, lines: []const u8) envapply.Plan {
     const a = c.a;
-    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
-    const tmp = nonEmpty(c.env.get("TMPDIR")) orelse "/tmp";
-    const base = if (fsx.statAt(fsx.cwd, tmp, true)) |st| (if (st.isDir()) tmp else "/tmp") else |_| "/tmp";
-    const dir = storage.makeWorkspace(a, base) catch |e| {
-        warn("could not create a temporary directory in {s} for {s}: {s}", .{ base, kind, @errorName(e) });
-        return null;
+    const install = configuredInstall(p);
+    const eessi = a.alloc(envapply.Pair, s.eessi.items.len) catch oom();
+    for (s.eessi.items, 0..) |v, i| eessi[i] = .{ .name = v.name, .value = v.value };
+    var self_buf: [sys.path_max]u8 = undefined;
+    const exe = selfExe(&self_buf) orelse tool;
+    var plan: envapply.Plan = .{
+        .kind = kind,
+        .strict = envStrict(c, g),
+        .pure = pure,
+        .load_extend = load_extend,
+        .stack_module = s.stack_module.value,
+        .extend_module = s.extend_module.value,
+        .install_var = install.variable(),
+        .prefix = p.prefix,
+        .prefix_exists = if (fsx.statAt(fsx.cwd, p.prefix, true)) |st| st.isDir() else |_| false,
+        .install_names = installNames(a, c),
+        .eessi = eessi,
+        .self_exe = a.dupe(u8, exe) catch oom(),
+        .dev_buildenv = s.dev_buildenv.value,
+        .buildenv_chosen = !std.mem.eql(u8, s.dev_buildenv.from, "default"),
     };
-    defer storage.removeTree(a, dir) catch {};
-    const out_path = std.fs.path.join(a, &.{ dir, "env0" }) catch oom();
-    const nl = if (lines.len == 0 or lines[lines.len - 1] != '\n') "\n" else "";
-    const script = str(a, "_eb_local_env0=$1\nshift\nexec 1>&2\n{s}{s}_eb_local_lines_status=$?\n[ \"$_eb_local_lines_status\" -eq 0 ] || exit \"$_eb_local_lines_status\"\nenv -0 >\"$_eb_local_env0\"\n", .{ lines, nl });
-    const r = proc.run(a, bash, &.{ bash, "--noprofile", "--norc", "-c", script, "eb-local", out_path }, c.envp, .{
-        .stdout_limit = 4096,
-        .stderr_limit = 1 << 20,
-        .timeout_ms = 300_000,
-        .new_session = true,
-        .end_with_leader = true,
-    }) catch |e| {
-        warn("could not run the {s} lines in bash: {s}", .{ kind, @errorName(e) });
-        return null;
-    };
-    defer r.deinit(a);
-    if (r.stderr.len > 0) cli.put(2, r.stderr);
-    if (r.term.code() != 0) {
-        status.* = @intCast(r.term.code());
-        warn("the {s} lines failed in bash (status {d}); nothing is written", .{ kind, r.term.code() });
-        return null;
+    if (s.site_toolchains.value.len > 0) plan.site_toolchains = config.toolchainsJson(a, s.site_toolchains.value) catch oom();
+    const hook = lines;
+    if (hook.len > 0) {
+        var emitted = std.mem.splitScalar(u8, hook, '\n');
+        const lines_iter = &emitted;
+        while (lines_iter.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "export ")) continue;
+            const body = line["export ".len..];
+            const eq = std.mem.indexOfScalar(u8, body, '=') orelse continue;
+            const name = body[0..eq];
+            const value = unquoteShell(a, body[eq + 1 ..]);
+            if (std.mem.eql(u8, name, "LD_AUDIT")) plan.hook_audit = value;
+            if (std.mem.eql(u8, name, forward_map.env_name)) plan.hook_map = value;
+        }
     }
-    const opened = fsx.openRegular(fsx.cwd, out_path, false) catch |e| {
-        warn("could not read captured {s} environment: {s}", .{ kind, @errorName(e) });
+    const names = a.alloc([]const u8, s.buildenv_for.len) catch oom();
+    const refused = a.alloc(bool, s.buildenv_for.len) catch oom();
+    for (s.buildenv_for, 0..) |b, i| {
+        names[i] = b.value;
+        refused[i] = b.value.len == 0 and !std.mem.eql(u8, b.from, "default");
+    }
+    plan.buildenv_for = names;
+    plan.buildenv_refused = refused;
+    return plan;
+}
+
+/// The bytes of one shell word after its quotes and backslashes are removed.
+fn unquoteShell(a: Allocator, word: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < word.len) {
+        const ch = word[i];
+        if (ch == '\'') {
+            i += 1;
+            while (i < word.len and word[i] != '\'') : (i += 1) out.append(a, word[i]) catch oom();
+            if (i < word.len) i += 1;
+            continue;
+        }
+        if (ch == '"') {
+            i += 1;
+            while (i < word.len and word[i] != '"') : (i += 1) {
+                if (word[i] == '\\' and i + 1 < word.len) i += 1;
+                out.append(a, word[i]) catch oom();
+            }
+            if (i < word.len) i += 1;
+            continue;
+        }
+        if (ch == '\\' and i + 1 < word.len) {
+            out.append(a, word[i + 1]) catch oom();
+            i += 2;
+            continue;
+        }
+        out.append(a, ch) catch oom();
+        i += 1;
+    }
+    return out.items;
+}
+
+/// Apply `plan` and return the environment as `env -0` bytes.
+/// Null when the changes fail. `status` is that failure status, or zero when the environment is captured.
+fn applyEnvPlan(c: Ctx, kind: []const u8, plan: envapply.Plan, status: *u8) ?[]const u8 {
+    const env0 = envapply.apply(c.a, c.env, plan, status) orelse {
+        warn("the {s} environment failed (status {d}); nothing is written", .{ kind, status.* });
         return null;
     };
-    defer sys.close(opened.fd);
-    const env0 = fsx.readAll(a, opened.fd, 8 << 20) catch |e| {
-        warn("could not read captured {s} environment: {s}", .{ kind, @errorName(e) });
-        return null;
-    };
-    status.* = 0;
     return env0;
+}
+
+fn replaceUnload(c: Ctx, saved: DevSaved) []const []const u8 {
+    const current = c.env.get("LOADEDMODULES") orelse "";
+    var out: std.ArrayList([]const u8) = .empty;
+    var active = std.mem.splitScalar(u8, saved.active, ':');
+    while (active.next()) |module| {
+        if (module.len == 0 or moduleInList(saved.prior, module) or !moduleInList(current, module)) continue;
+        out.append(c.a, module) catch oom();
+    }
+    return out.items;
+}
+
+fn lockedMods(a: Allocator, s: config.Settings, modules: []const []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (modules) |m| {
+        if (isModule(m, s.stack_module.value) or isModule(m, s.extend_module.value)) continue;
+        out.append(a, m) catch oom();
+    }
+    return out.items;
 }
 
 /// The value of `name` in the output of `env -0`, or "" when it is not set.
@@ -1181,25 +1245,46 @@ fn testSelfFdCount() !usize {
     return count - 1;
 }
 
-test "runLines cleans temporary directory and descriptors on failure and success" {
+test "applyEnvPlan keeps descriptors on failure and success" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const scratch = try testscratch.dir(a, "runlines");
+    const scratch = try testscratch.dir(a, "envapply");
     defer storage.removeTree(a, scratch) catch {};
     var cwd_buf: [sys.path_max]u8 = undefined;
     const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
 
+    const prelude = try std.fs.path.join(a, &.{ scratch, "module.sh" });
+    const fd = try sys.openat(fsx.cwd, prelude, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try sys.writeAll(fd, "module() { return 0; }\n");
+    sys.close(fd);
+
     var map: std.process.Environ.Map = .init(a);
     try map.put("PATH", "/usr/bin:/bin");
     try map.put("TMPDIR", scratch);
+    try map.put("EB_LOCAL_TEST_PRELUDE", prelude);
+    try map.put("DEMO_KEY", "ok");
+    try map.put("EESSI_CVMFS_REPO", scratch);
     const ctx: Ctx = .{
         .a = a,
         .io = std.testing.io,
         .cwd = cwd,
         .env = &map,
         .envp = envpOf(a, &map),
+    };
+    var plan: envapply.Plan = .{
+        .kind = .env,
+        .strict = true,
+        .pure = false,
+        .load_extend = false,
+        .stack_module = "EESSI",
+        .extend_module = "EESSI-extend",
+        .install_var = "EESSI_USER_INSTALL",
+        .prefix = scratch,
+        .prefix_exists = true,
+        .install_names = &.{},
+        .eessi = &.{},
     };
 
     const before = try testSelfFdCount();
@@ -1213,24 +1298,26 @@ test "runLines cleans temporary directory and descriptors on failure and success
         _ = linux.dup2(null_fd, 2);
         defer _ = linux.dup2(saved_err, 2);
         var status: u8 = 0;
-        const result = runLines(ctx, "env", "exit 7", &status);
-        try std.testing.expectEqual(@as(u8, 7), status);
+        const result = applyEnvPlan(ctx, "env", plan, &status);
+        try std.testing.expectEqual(@as(u8, 2), status);
         break :blk result;
     };
     try std.testing.expect(failed_res == null);
     try std.testing.expectEqual(before, try testSelfFdCount());
 
+    plan.strict = false;
     var status: u8 = 1;
-    const ok = runLines(ctx, "env", "export DEMO_KEY=ok", &status) orelse return error.TestUnexpectedResult;
+    const ok = applyEnvPlan(ctx, "env", plan, &status) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 0), status);
     try std.testing.expectEqualStrings("ok", env0Value(ok, "DEMO_KEY"));
+    try std.testing.expectEqualStrings(scratch, env0Value(ok, "EESSI_USER_INSTALL"));
     try std.testing.expectEqual(before, try testSelfFdCount());
 }
 
-fn emitEnvChange(c: Ctx, kind: []const u8, lines: []const u8) u8 {
+fn emitEnvChange(c: Ctx, kind: []const u8, plan: envapply.Plan) u8 {
     const a = c.a;
     var status: u8 = 1;
-    const env0 = runLines(c, kind, lines, &status) orelse return status;
+    const env0 = applyEnvPlan(c, kind, plan, &status) orelse return status;
     var set: std.ArrayList(EnvVar) = .empty;
     var after: std.StringHashMapUnmanaged(void) = .empty;
     var it = std.mem.splitScalar(u8, env0, 0);
@@ -1263,7 +1350,7 @@ fn cmdEnv(c: Ctx, s: config.Settings, g: Global) u8 {
     const p = place(c, s);
     if (!shadowGate(c, s, g, p, "env")) return 1;
     const lines = emittedLines(c.a, envStrict(c, g), environmentLines(c, s, p, false, ""));
-    if (g.json_out) return emitEnvChange(c, "env", lines);
+    if (g.json_out) return emitEnvChange(c, "env", envPlan(c, s, p, g, .env, false, true, lines));
     evalHint(replay(c.a, "env", s, g, p.prefix, &.{}));
     return if (emit(lines)) 0 else 1;
 }
@@ -1933,11 +2020,11 @@ fn writeCwdFile(a: Allocator, name: []const u8, text: []const u8) void {
     sys.close(dir);
 }
 
-/// `dev --lock`: run the dev lines in a bash child and record what loaded.
-fn writeLock(c: Ctx, s: config.Settings, lines: []const u8) u8 {
+/// `dev --lock`: apply the dev environment and record what loaded.
+fn writeLock(c: Ctx, s: config.Settings, plan: envapply.Plan) u8 {
     const a = c.a;
     var status: u8 = 1;
-    const env0 = runLines(c, "dev", lines, &status) orelse return status;
+    const env0 = applyEnvPlan(c, "dev", plan, &status) orelse return status;
     var modules: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, env0Value(env0, "LOADEDMODULES"), ':');
     while (it.next()) |m| {
@@ -2108,7 +2195,18 @@ fn lockedLines(c: Ctx, s: config.Settings, g: Global, installed: Place) u8 {
     appendShell(a, &out, dev_lang_dirs);
     out.appendSlice(a, "fi\n") catch oom();
     const lines = emittedLines(a, envStrict(c, g), out.items);
-    if (g.json_out) return emitEnvChange(c, "dev", lines);
+    if (g.json_out) {
+        var plan = envPlan(c, s, installed, g, .locked, true, locked_extend == null, lines);
+        plan.mode = mode;
+        if (mode == .musl) plan.musl_zig = muslZig(c, s);
+        if (static_saved) |saved| plan.saved_base = saved.base;
+        plan.lock_cpu = lock.cpu_target;
+        plan.lock_version = lock.eessi_version;
+        plan.lock_extend = locked_extend;
+        plan.lock_mods = lockedMods(a, s, lock.modules);
+        plan.lock_buildenv = hasBuildenvModule(s, lock.modules);
+        return emitEnvChange(c, "dev", plan);
+    }
     evalHint("dev --locked");
     if (!emit(lines)) return 1;
     staticHint(mode);
@@ -2584,8 +2682,20 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     appendShell(a, &out, dev_lang_dirs);
     if (g.replace) out.appendSlice(a, record_active_modules) catch oom();
     const lines = emittedLines(a, envStrict(c, g), out.items);
-    if (g.lock) return writeLock(c, s, lines);
-    if (g.json_out) return emitEnvChange(c, "dev", lines);
+    if (g.lock or g.json_out) {
+        var plan = envPlan(c, s, installed, g, .dev, g.pure, true, lines);
+        plan.mode = mode;
+        if (mode == .musl) plan.musl_zig = muslZig(c, s);
+        plan.mods = mods.items;
+        plan.replace = g.replace;
+        if (g.replace) {
+            const saved = if (static_saved) |saved| saved else currentDevSaved(c);
+            plan.saved_base = saved.base;
+            plan.replace_unload = replaceUnload(c, saved);
+        } else if (static_saved) |saved| plan.saved_base = saved.base;
+        if (g.lock) return writeLock(c, s, plan);
+        return emitEnvChange(c, "dev", plan);
+    }
     if (!emit(lines)) return 1;
     staticHint(mode);
     if (!g.pure and nonEmpty(c.env.get("LD_LIBRARY_PATH")) != null) {
@@ -12762,6 +12872,7 @@ test {
     _ = foreign;
     _ = cvmfs;
     _ = staticlink;
+    _ = envapply;
     _ = mpi;
     _ = recipe_overlay;
     _ = vm;

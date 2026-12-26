@@ -63,7 +63,8 @@ const TargetCpu = struct {
     rust: []const u8 = "",
 };
 
-fn targetCpu(machine: []const u8) TargetCpu {
+/// The zig arch, the `-mcpu` value, and the musl Rust triple for `machine`.
+pub fn targetCpu(machine: []const u8) TargetCpu {
     for (cpu_rows) |row| if (std.mem.eql(u8, machine, row.uname))
         return .{ .arch = row.arch, .mcpu = row.mcpu, .rust = row.rust };
     return .{ .arch = machine };
