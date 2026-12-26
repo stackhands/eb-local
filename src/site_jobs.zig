@@ -182,6 +182,7 @@ fn pigzThroughModule(s: *Site, el: []const u8, pigz_path: []const u8) u8 {
     if (mod != 0) return mod;
     const ran = s.run(&.{ "pigz", "--version" }, .inherit).code;
     if (ran != 0) return ran;
+    _ = s.shell("hash -d pigz 2>/dev/null || true");
     const found = s.commandV("pigz");
     const wrote = s.write(pigz_path, lookupBytes(s.a, found));
     if (wrote != 0) return wrote;
