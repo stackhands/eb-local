@@ -1,4 +1,5 @@
-#!/bin/bash
+#!/bin/sh
+# eb-local POSIX delegation shim
 # Site acceptance: eb-local with the real rtrash, in an allocation.
 #
 #   sbatch [-p PARTITION] [--constraint=FEATURE] \
@@ -17,58 +18,95 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=8
 #SBATCH --time=00:30:00
-# No -u: the Lmod init reads unset variables.
-set -eo pipefail
-module purge
-# rtrash records the resolved path, so every path here is resolved too.
-T=$(readlink -f "${EB_LOCAL_TEST_ROOT:?set EB_LOCAL_TEST_ROOT}")
-EL=${EB_LOCAL_BIN:?set EB_LOCAL_BIN}
-RT=${RTRASH:?set RTRASH to an rtrash binary}
-RTDIR=$(dirname "$RT")
-export XDG_DATA_HOME=$T/xdg PATH=$RTDIR:$PATH
-export EB_LOCAL_CONFIG=$T/eb-local.conf EB_LOCAL_PREFIX=$T/eessi
-"$EL" --version
-rtrash --version
-pass=0; fail=0
-check() { if "$@"; then echo "PASS $*"; pass=$((pass+1)); else echo "FAIL $*"; fail=$((fail+1)); fi; }
-cd "$T"
 
-echo "== build pigz"
-check "$EL" pigz-2.8-GCCcore-15.2.0.eb --robot
-inst=$(find "$T/eessi/versions" -type d -path '*/software/pigz/2.8-GCCcore-15.2.0' -print -quit)
-mod=$(find "$T/eessi/versions" -type f -path '*/modules/all/pigz/2.8-GCCcore-15.2.0.lua' -print -quit)
-[ -n "$inst" ] && [ -n "$mod" ]
-check test ! -w "$inst"
+case $0 in
+    */*) shim=$0 ;;
+    *)
+        if [ -e "./$0" ] || [ -L "./$0" ]; then
+            shim=./$0
+        else
+            shim=$(command -v -- "$0" 2>/dev/null)
+        fi
+        ;;
+esac
 
-echo "== clean of an old log, and of a directory with nothing newer, goes to the trash"
-log=$EB_LOCAL_PREFIX/.eb-local/logs/old.log
-dir=$EB_LOCAL_PREFIX/.eb-local/logs/reprod_20250101000000_1
-mkdir -p "$dir"; echo old > "$log"; echo old > "$dir/old.eb"
-touch -d '40 days ago' "$log" "$dir/old.eb" "$dir"
-check "$EL" clean
-check test ! -e "$log"
-check test ! -e "$dir"
-check grep -qF "$log" <(rtrash list)
-check rtrash restore "$log"
-check rtrash restore "$dir"
-check test -e "$log"
-check test -e "$dir/old.eb"
+if [ -n "${SLURM_SUBMIT_DIR-}" ] && [ -f "$SLURM_SUBMIT_DIR/tests/site/rtrash-job.sh" ]; then
+    shim=$SLURM_SUBMIT_DIR/tests/site/rtrash-job.sh
+fi
 
-echo "== uninstall goes to the trash, restore brings it back"
-check "$EL" uninstall pigz/2.8-GCCcore-15.2.0
-check test ! -e "$inst"
-check test ! -e "$mod"
-check "$EL" restore pigz/2.8-GCCcore-15.2.0
-check test -e "$mod"
-check test -z "$(find "$inst" -perm /222)"
-check env -i PATH=/usr/bin:/bin "$inst/bin/pigz" --version
-rc=0; ( eval "$("$EL" env)"; module load pigz/2.8-GCCcore-15.2.0; [ "$(command -v pigz)" = "$inst/bin/pigz" ] ) || rc=$?
-check test "$rc" -eq 0
+if [ -x /usr/bin/readlink ]; then
+    readlink_cmd=/usr/bin/readlink
+elif [ -x /bin/readlink ]; then
+    readlink_cmd=/bin/readlink
+else
+    readlink_cmd=$(command -v readlink 2>/dev/null)
+fi
+real_shim=$("$readlink_cmd" -f -- "$shim" 2>/dev/null) || {
+    printf '%s\n' "rtrash-job.sh: cannot resolve the real path of the shell shim $shim" >&2
+    exit 127
+}
+real_dir=${real_shim%/*}
+root=$("$readlink_cmd" -f -- "$real_dir/../.." 2>/dev/null) || root=$real_dir/../..
+zig_bin=$root/zig-out/bin/eb-local
 
-echo "== the trash empties, an installation in it too"
-check "$EL" uninstall pigz/2.8-GCCcore-15.2.0
-check rtrash empty
-check test -z "$(rtrash list 2>/dev/null)"
+is_delegation_shim()
+{
+    marker_lines=0
+    while IFS= read -r marker_line; do
+        [ "$marker_line" = "# eb-local POSIX delegation shim" ] && return 0
+        marker_lines=$((marker_lines + 1))
+        [ "$marker_lines" -lt 4 ] || break
+    done < "$1"
+    return 1
+}
 
-echo "passed $pass, failed $fail"
-[ "$fail" -eq 0 ]
+delegate()
+{
+    EB_LOCAL_SITE_SHIM=$real_shim
+    export EB_LOCAL_SITE_SHIM
+    target=$1
+    shift
+    exec "$target" __site rtrash-job "$@"
+}
+
+if [ -x "$zig_bin" ] && [ ! -d "$zig_bin" ]; then
+    delegate "$zig_bin" "$@"
+fi
+
+for named in "${EB_LOCAL_SITE_BIN-}" "${EB_LOCAL_BIN-}"; do
+    if [ -n "$named" ] && [ -x "$named" ] && [ ! -d "$named" ]; then
+        delegate "$named" "$@"
+    fi
+done
+
+searched=
+path_left=${PATH-}
+while :; do
+    case $path_left in
+        *:*) dir=${path_left%%:*}; path_left=${path_left#*:}; last=false ;;
+        *) dir=$path_left; path_left=; last=true ;;
+    esac
+    [ -n "$dir" ] || dir=.
+    if absolute_dir=$(unset CDPATH; cd -P -- "$dir" 2>/dev/null && pwd); then
+        :
+    else
+        case $dir in
+            /*) absolute_dir=$dir ;;
+            *) absolute_dir=$PWD/$dir ;;
+        esac
+    fi
+    searched="${searched}
+  PATH directory: $absolute_dir"
+    candidate=$absolute_dir/eb-local
+    if [ -x "$candidate" ] && [ ! -d "$candidate" ] &&
+        ! is_delegation_shim "$candidate"; then
+        delegate "$candidate" "$@"
+    fi
+    [ "$last" = false ] || break
+done
+
+printf '%s\n' \
+    "rtrash-job.sh: Zig binary not found" \
+    "  real script directory: $real_dir" \
+    "  Zig build: $zig_bin${searched}" >&2
+exit 127

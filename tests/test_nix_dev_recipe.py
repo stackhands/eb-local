@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """The Nix how-to records the link this machine measured."""
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import unittest
+
+import binary
 
 REPO = Path(__file__).resolve().parents[1]
 PAGE = REPO / "docs" / "orgmode" / "howto" / "nix.org"
@@ -35,8 +38,12 @@ class NixRecipeTests(unittest.TestCase):
         nix = Path.home() / ".nix-profile" / "etc" / "profile.d" / "nix.sh"
         if shutil.which("nix-shell") is None and not nix.is_file():
             return
+        env = dict(os.environ)
+        if binary.ZIG:
+            env["EB_LOCAL_SITE_BIN"] = binary.ZIG
         run = subprocess.run(
-            ["bash", str(SCRIPT)],
+            [str(SCRIPT)],
+            env=env,
             check=True,
             capture_output=True,
             text=True,

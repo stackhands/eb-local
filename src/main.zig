@@ -50,6 +50,8 @@ pub const cpumask = @import("cpumask.zig");
 pub const recipe_overlay = @import("recipe_overlay.zig");
 /// `eb-local __vm-run`: a command under a virtual CPU that presents a target.
 pub const vm = @import("vm.zig");
+/// `eb-local __site`: the site acceptance, replacement and release tools behind the POSIX shims.
+pub const site_shim = @import("site.zig");
 /// `eb-local __plan-check`: what the Zig launcher decides from `eb -D`.
 pub const plan_check = @import("plan_check.zig");
 /// `eb-local mirror`: a partial EESSI copy for a host without CernVM-FS.
@@ -11953,6 +11955,11 @@ fn runMain(init: std.process.Init) u8 {
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-tcg-ns")) {
         return vm.runTcgNs(a, c.env);
     }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__site")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch die("out of memory", .{});
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return site_shim.main(a, c.env, rest);
+    }
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-guest")) {
         const rest = a.alloc([]const u8, argv_all.len - 2) catch die("out of memory", .{});
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
@@ -12881,6 +12888,12 @@ test {
     _ = mpi;
     _ = recipe_overlay;
     _ = vm;
+    _ = site_shim;
+    _ = @import("site_jobs.zig");
+    _ = @import("site_dev.zig");
+    _ = @import("site_replace.zig");
+    _ = @import("site_tools.zig");
+    _ = @import("site_fixtures.zig");
     _ = mirror;
     _ = closure_tar;
     _ = closure_sig;
