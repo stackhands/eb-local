@@ -3,7 +3,7 @@
 //! A recorder is bind-mounted on `/bin/bash` and `/usr/bin/bash`, so an absolute Bash exec is visible.
 //! `eessi_archdetect.sh` stays an external Bash file.
 //! Its interpreter is the only Bash start the guest setup may cause.
-//! The parent writes `uid_map` because the kernel refuses that write from inside the new user namespace.
+//! The parent writes `uid_map`, so the same code works where the kernel refuses that write from inside the new user namespace.
 
 const std = @import("std");
 const linux = std.os.linux;
