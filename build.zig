@@ -1,5 +1,24 @@
 const std = @import("std");
 
+fn addEnvUndoLake(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8) void {
+    const run = b.addSystemCommand(&.{ "lake", "lean", file });
+    run.setCwd(b.path("formal"));
+    run.has_side_effects = true;
+    run.expectExitCode(0);
+    run.step.dependOn(pin);
+    step.dependOn(&run.step);
+}
+
+fn addEnvUndoBroken(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8) void {
+    const run = b.addSystemCommand(&.{ "lean", file });
+    run.setCwd(b.path("formal"));
+    run.has_side_effects = true;
+    run.expectExitCode(1);
+    run.expectStdOutMatch("error");
+    run.step.dependOn(pin);
+    step.dependOn(&run.step);
+}
+
 fn addDirBufferLean(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, broken: bool) void {
     const run = b.addSystemCommand(&.{ "lean", file });
     run.setCwd(b.path("formal"));
@@ -463,6 +482,56 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/MaskLookup.tla", "formal/MaskLookup-broken-order.cfg", ".zig-cache/tlc-masklookup-order", 12, "Invariant MaskArgumentFollowsSiteBinaries is violated");
     addTlc(b, formal, tla_jar, "formal/MaskLookup.tla", "formal/MaskLookup-broken-args.cfg", ".zig-cache/tlc-masklookup-args", 12, "Invariant MaskForwardsArguments is violated");
     addTlc(b, formal, tla_jar, "formal/MaskLookup.tla", "formal/MaskLookup-broken-type.cfg", ".zig-cache/tlc-masklookup-type", 12, "Invariant TypeOK is violated");
+
+    for ([_][]const u8{ "ComparatorChallenges/EnvUndoModel.lean", "EnvUndo.lean", "DevLang.lean", "ComparatorChallenges/EnvUndo.lean", "ComparatorChallenges/DevLang.lean" }) |file| {
+        addEnvUndoLake(b, formal, &lean_pin.step, file);
+    }
+    for ([_][]const u8{
+        "EnvUndo-broken-restore.lean",      "EnvUndo-broken-keep.lean",          "EnvUndo-broken-report.lean",      "EnvUndo-broken-idempotent.lean",
+        "DevLang-broken-unset.lean",        "DevLang-broken-user.lean",          "DevLang-broken-node-absent.lean", "DevLang-broken-node-loaded.lean",
+        "DevLang-broken-cabal-absent.lean", "DevLang-broken-cabal-user.lean",    "DevLang-broken-cabal-write.lean", "DevLang-broken-scrub-off.lean",
+        "DevLang-broken-scrub-on.lean",     "DevLang-broken-cabal-section.lean",
+    }) |file| {
+        addEnvUndoBroken(b, formal, &lean_pin.step, file);
+    }
+    addTlc(b, formal, tla_jar, "formal/EnvUndo.tla", "formal/EnvUndo.cfg", ".zig-cache/tlc-envundo", 0, "");
+    addTlc(b, formal, tla_jar, "formal/EnvUndo.tla", "formal/EnvUndo-broken-restore.cfg", ".zig-cache/tlc-envundo-restore", 12, "Invariant RestoresUnchanged is violated");
+    addTlc(b, formal, tla_jar, "formal/EnvUndo.tla", "formal/EnvUndo-broken-keep.cfg", ".zig-cache/tlc-envundo-keep", 12, "Invariant KeepsLaterChange is violated");
+    addTlc(b, formal, tla_jar, "formal/EnvUndo.tla", "formal/EnvUndo-broken-report.cfg", ".zig-cache/tlc-envundo-report", 12, "Invariant ReportsLaterChange is violated");
+    addTlc(b, formal, tla_jar, "formal/EnvUndo.tla", "formal/EnvUndo-broken-type.cfg", ".zig-cache/tlc-envundo-type", 12, "Invariant TypeOK is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang.cfg", ".zig-cache/tlc-devlang", 0, "");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-unset.cfg", ".zig-cache/tlc-devlang-unset", 12, "Invariant PythonGuarded is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-user.cfg", ".zig-cache/tlc-devlang-user", 12, "Invariant UserPythonStays is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-node-loaded.cfg", ".zig-cache/tlc-devlang-node-loaded", 12, "Invariant NodeGuarded is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-node-absent.cfg", ".zig-cache/tlc-devlang-node-absent", 12, "Invariant NodeUntouchedWithoutModule is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-cabal-absent.cfg", ".zig-cache/tlc-devlang-cabal-absent", 12, "Invariant CabalNeedsGhcModule is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-cabal-write.cfg", ".zig-cache/tlc-devlang-cabal-write", 12, "Invariant CabalWrittenWhenLoaded is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-cabal-user.cfg", ".zig-cache/tlc-devlang-cabal-user", 12, "Invariant CabalKeepsUserConfig is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-cabal-section.cfg", ".zig-cache/tlc-devlang-cabal-section", 12, "Invariant CabalGhcOptionsInSection is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-scrub.cfg", ".zig-cache/tlc-devlang-scrub", 12, "Invariant ForeignScrubFollowsSetting is violated");
+    addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-type.cfg", ".zig-cache/tlc-devlang-type", 12, "Invariant TypeOK is violated");
+
+    const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
+    if (!std.mem.eql(u8, comparator_mode, "auto") and !std.mem.eql(u8, comparator_mode, "comparator") and !std.mem.eql(u8, comparator_mode, "fallback")) {
+        std.debug.print("-Dcomparator-mode must be auto, comparator or fallback, found {s}\n", .{comparator_mode});
+        std.process.exit(1);
+    }
+    const comparator_mod = b.createModule(.{
+        .root_source_file = b.path("formal/comparator_check.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const comparator_run = b.addRunArtifact(b.addExecutable(.{ .name = "comparator-check", .root_module = comparator_mod }));
+    comparator_run.addArg(comparator_mode);
+    comparator_run.setCwd(b.path("formal"));
+    comparator_run.has_side_effects = true;
+    comparator_run.expectExitCode(0);
+    comparator_run.step.dependOn(&lean_pin.step);
+    const comparator_unit = b.addRunArtifact(b.addTest(.{ .root_module = comparator_mod }));
+    const comparator = b.step("comparator", "Check the Lean 4 solutions against formal/ComparatorChallenges/");
+    comparator.dependOn(&comparator_unit.step);
+    comparator.dependOn(&comparator_run.step);
+    formal.dependOn(comparator);
 
     const formal_dir = b.path("formal");
     const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });

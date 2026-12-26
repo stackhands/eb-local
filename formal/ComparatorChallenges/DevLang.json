@@ -1,0 +1,23 @@
+{
+  "challenge_module": "ComparatorChallenges.DevLang",
+  "solution_module": "DevLang",
+  "theorem_names": [
+    "guard_fills_unset",
+    "guard_keeps_user",
+    "node_needs_module",
+    "node_fills_unset",
+    "cabal_needs_ghc",
+    "cabal_keeps_user",
+    "cabal_writes_when_loaded",
+    "cabal_ghc_options_in_section",
+    "scrub_off_unchanged",
+    "scrub_on_cleans"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

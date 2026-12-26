@@ -1,0 +1,43 @@
+import ComparatorChallenges.EnvUndoModel
+
+open EbLocal
+
+theorem guard_fills_unset :
+    guard .unset = .guard := by
+  sorry
+
+theorem guard_keeps_user :
+    guard .user = .user := by
+  sorry
+
+theorem node_needs_module (s : Slot) :
+    nodeDir false s = s := by
+  sorry
+
+theorem node_fills_unset :
+    nodeDir true .unset = .guard := by
+  sorry
+
+theorem cabal_needs_ghc (s : Slot) :
+    (cabal false s).written = false ∧ (cabal false s).config = s := by
+  sorry
+
+theorem cabal_keeps_user :
+    (cabal true .user).written = false ∧ (cabal true .user).config = .user := by
+  sorry
+
+theorem cabal_writes_when_loaded :
+    (cabal true .unset).written = true ∧ (cabal true .unset).config = .guard := by
+  sorry
+
+theorem cabal_ghc_options_in_section :
+    ghcOptionsPlaces (cabalPlaces .top cabalLayout) = [.programDefaultOptions] := by
+  sorry
+
+theorem scrub_off_unchanged (p : Paths) :
+    scrub false p = p := by
+  sorry
+
+theorem scrub_on_cleans (p : Paths) :
+    scrub true p = .clean := by
+  sorry

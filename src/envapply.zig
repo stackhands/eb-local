@@ -18,6 +18,8 @@ const rpath = @import("rpath.zig");
 const forward_map = @import("forward_map.zig");
 const storage = @import("storage.zig");
 const testscratch = @import("testscratch.zig");
+const foreign = @import("foreign.zig");
+const envundo = @import("envundo.zig");
 const Allocator = std.mem.Allocator;
 const Env = launcher.Env;
 
@@ -62,6 +64,9 @@ pub const Plan = struct {
     lock_mods: []const []const u8 = &.{},
     lock_buildenv: bool = false,
     self_exe: []const u8 = "eb-local",
+    /// `build.clear_foreign_prefixes`: drop foreign entries from the dev shell.
+    clear_foreign: bool = false,
+    approved_prefixes: []const []const u8 = &.{},
 };
 
 const Local = struct {
@@ -618,6 +623,163 @@ fn langDirs(s: *S) void {
     s.note(0);
 }
 
+/// The cabal configuration text for the directories in `library_path` and `include_path`.
+/// Cabal applies `ghc-options` only from a `program-default-options` section.
+/// A top-level field of that name is ignored, and the section value is split on spaces.
+pub fn cabalConfig(a: Allocator, library_path: []const u8, include_path: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "extra-lib-dirs:");
+    try cabalDirs(a, &out, library_path);
+    try out.appendSlice(a, "\nextra-include-dirs:");
+    try cabalDirs(a, &out, include_path);
+    try out.appendSlice(a, "\nprogram-default-options\n  ghc-options: -pgmc gcc -pgml gcc\n");
+    return out.items;
+}
+
+fn cabalDirs(a: Allocator, out: *std.ArrayList(u8), list: []const u8) Allocator.Error!void {
+    var it = std.mem.splitScalar(u8, list, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        if (std.mem.indexOfAny(u8, dir, "\"\\\n\r") != null) continue;
+        try out.appendSlice(a, " \"");
+        try out.appendSlice(a, dir);
+        try out.append(a, '"');
+    }
+}
+
+/// Whether `prefix` can hold the dev shell's language files.
+pub fn devPrefixUsable(prefix: []const u8) bool {
+    if (prefix.len == 0 or prefix[0] != '/') return false;
+    return std.mem.indexOfScalar(u8, prefix, ':') == null and std.mem.indexOfScalar(u8, prefix, '\n') == null;
+}
+
+/// Write `<prefix>/cabal/config` and return its path, or null when it cannot be written.
+pub fn writeCabal(a: Allocator, prefix: []const u8, library_path: []const u8, include_path: []const u8) ?[]const u8 {
+    if (!devPrefixUsable(prefix)) return null;
+    const dir = fmt(a, "{s}/cabal", .{prefix});
+    common.atomic.makedirs(dir) catch {
+        say("cannot create {s}; CABAL_CONFIG is not set\n", .{dir});
+        return null;
+    };
+    const path = fmt(a, "{s}/config", .{dir});
+    const body = cabalConfig(a, library_path, include_path) catch std.process.exit(1);
+    const fd = sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true }, 0o644) catch {
+        say("cannot write {s}; CABAL_CONFIG is not set\n", .{path});
+        return null;
+    };
+    defer sys.close(fd);
+    sys.writeAll(fd, body) catch {
+        say("cannot write {s}; CABAL_CONFIG is not set\n", .{path});
+        return null;
+    };
+    return path;
+}
+
+/// Drop foreign entries from `map` with `foreign.scrub`.
+/// `install_prefix` and `extra` are approved, as is `EB_LOCAL_DEV_PREFIX`.
+pub fn scrubForeign(a: Allocator, map: *std.process.Environ.Map, install_prefix: []const u8, extra: []const []const u8) Allocator.Error!void {
+    var approved: std.ArrayList([]const u8) = .empty;
+    try approved.appendSlice(a, extra);
+    if (map.get("EB_LOCAL_DEV_PREFIX")) |d| if (d.len > 0) try approved.append(a, d);
+    const prefs = try foreign.approvedPrefixes(a, map, approved.items, install_prefix);
+    try foreign.scrub(a, map, prefs);
+}
+
+fn scrubDev(s: *S, plan: Plan) void {
+    var map: std.process.Environ.Map = .init(s.a);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (s.e.b.names.items) |name| {
+        const value = s.e.b.get(name) orelse continue;
+        map.put(name, value) catch std.process.exit(1);
+        names.append(s.a, s.a.dupe(u8, name) catch std.process.exit(1)) catch std.process.exit(1);
+    }
+    scrubForeign(s.a, &map, plan.prefix, plan.approved_prefixes) catch std.process.exit(1);
+    for (names.items) |name| {
+        // `__dev-lang scrub` skips a name the shell cannot unset. dev --json skips it too.
+        if (!envundo.validName(name)) continue;
+        const before = s.e.b.get(name) orelse continue;
+        if (map.get(name)) |after| {
+            if (!std.mem.eql(u8, before, after)) s.exportVar(name, after);
+        } else {
+            s.unsetVar(name);
+        }
+    }
+}
+
+fn langGuards(s: *S) void {
+    // These guards do not name a directory under the dev prefix, so a path-list
+    // prefix still receives them. Cabal writes under that prefix, and
+    // devPrefixUsable refuses a path list or a newline.
+    const prefix = s.get("EB_LOCAL_DEV_PREFIX") orelse "";
+    if (s.get("PYTHONNOUSERSITE") == null) s.exportVar("PYTHONNOUSERSITE", "1");
+    if (s.get("UV_PYTHON_PREFERENCE") == null) s.exportVar("UV_PYTHON_PREFERENCE", "only-system");
+    if (s.get("UV_PYTHON_DOWNLOADS") == null) s.exportVar("UV_PYTHON_DOWNLOADS", "never");
+    if (s.get("npm_package_config_node_gyp_nodedir") == null) {
+        if (s.nonempty("EBROOTNODEJS")) |node| s.exportVar("npm_package_config_node_gyp_nodedir", node);
+    }
+    if (s.nonempty("EBROOTGHC") != null and s.get("CABAL_CONFIG") == null and devPrefixUsable(prefix)) {
+        if (writeCabal(s.a, prefix, s.get("LIBRARY_PATH") orelse "", s.get("C_INCLUDE_PATH") orelse "")) |path| {
+            s.exportVar("CABAL_CONFIG", path);
+        }
+    }
+}
+
+/// `eb-local __dev-lang cabal` and `eb-local __dev-lang scrub INSTALL_PREFIX [APPROVED...]`:
+/// the shell lines the dev shell evaluates for the cabal config and for
+/// `build.clear_foreign_prefixes`.
+pub fn devLangHelper(a: Allocator, env: *const std.process.Environ.Map, args: []const []const u8) u8 {
+    if (args.len == 0) {
+        cli.err("eb-local: __dev-lang takes cabal or scrub\n", .{});
+        return 2;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    if (std.mem.eql(u8, args[0], "cabal")) {
+        if (args.len != 1) {
+            cli.err("eb-local: __dev-lang cabal takes no arguments\n", .{});
+            return 2;
+        }
+        const ghc = env.get("EBROOTGHC") orelse "";
+        const prefix = env.get("EB_LOCAL_DEV_PREFIX") orelse "";
+        if (ghc.len > 0 and env.get("CABAL_CONFIG") == null and devPrefixUsable(prefix)) {
+            if (writeCabal(a, prefix, env.get("LIBRARY_PATH") orelse "", env.get("C_INCLUDE_PATH") orelse "")) |path| {
+                const quoted = common.pytext.shellQuote(a, path) catch std.process.exit(1);
+                out.appendSlice(a, fmt(a, "export CABAL_CONFIG={s}\n", .{quoted})) catch std.process.exit(1);
+            }
+        }
+    } else if (std.mem.eql(u8, args[0], "scrub")) {
+        if (args.len < 2) {
+            cli.err("eb-local: __dev-lang scrub takes INSTALL_PREFIX [APPROVED...]\n", .{});
+            return 2;
+        }
+        var map = env.clone(a) catch std.process.exit(1);
+        scrubForeign(a, &map, args[1], args[2..]) catch std.process.exit(1);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (env.keys()) |k| names.append(a, k) catch std.process.exit(1);
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        for (names.items) |name| {
+            const before = env.get(name) orelse continue;
+            // A name the shell cannot unset is left unchanged, as dev --json leaves it.
+            if (!envundo.validName(name)) continue;
+            if (map.get(name)) |after| {
+                if (std.mem.eql(u8, before, after)) continue;
+                const quoted = common.pytext.shellQuote(a, after) catch std.process.exit(1);
+                out.appendSlice(a, fmt(a, "export {s}={s}\n", .{ name, quoted })) catch std.process.exit(1);
+            } else {
+                out.appendSlice(a, fmt(a, "unset {s}\n", .{name})) catch std.process.exit(1);
+            }
+        }
+    } else {
+        cli.err("eb-local: __dev-lang takes cabal or scrub\n", .{});
+        return 2;
+    }
+    cli.put(1, out.items);
+    return 0;
+}
+
 fn devPrefix(s: *S, root: []const u8) void {
     const ver = s.get("EESSI_VERSION") orelse "";
     const sub = s.get("EESSI_SOFTWARE_SUBDIR") orelse "";
@@ -1020,7 +1182,9 @@ fn devBody(s: *S, plan: Plan, snap: ?Snapshot) void {
     devPrefix(s, fmt(s.a, "{s}/dev", .{plan.prefix}));
     if (plan.mode != .off) staticExport(s, plan);
     cargoLinker(s);
+    if (plan.clear_foreign) scrubDev(s, plan);
     langDirs(s);
+    langGuards(s);
     if (plan.replace) {
         if (s.get("eb_local_dev_saved_base")) |base| recordActive(s, base);
     }
@@ -1071,7 +1235,9 @@ fn lockedBody(s: *S, plan: Plan, snap: ?Snapshot) void {
     if (plan.mode != .off) staticExport(s, plan);
     if (plan.saved_base != null) cargoNote(s);
     cargoLinker(s);
+    if (plan.clear_foreign) scrubDev(s, plan);
     langDirs(s);
+    langGuards(s);
 }
 
 /// Apply the env or dev environment changes and return the resulting environment as env -0 bytes.
@@ -1548,4 +1714,200 @@ test "devlock locked match loads the named modules and an empty version still lo
     const env1 = empty.env0 orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 0), empty.status);
     try std.testing.expectEqualStrings("EESSI/2026.06:Demo/1.0", captured(env1, "LOADEDMODULES").?);
+}
+
+fn readSmall(a: Allocator, path: []const u8) ![]u8 {
+    const opened = try fsx.openRegular(fsx.cwd, path, false);
+    defer sys.close(opened.fd);
+    return fsx.readAll(a, opened.fd, 1 << 16);
+}
+
+test "python and node guards still apply when the dev prefix is a path list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stage = try stageOf(a, "lang-colon");
+    var map = try mapOf(a, stage, stage.root, true);
+    try map.put("EESSI_ACCELERATOR_TARGET", "gpu:x");
+    try map.put("EBROOTNODEJS", "/stack/node js");
+    try map.put("EBROOTGHC", "/stack/ghc");
+    try map.put("LIBRARY_PATH", "/stack/lib");
+    try map.put("C_INCLUDE_PATH", "/stack/include");
+    const got = applyMap(a, &map, devPlan(stage, .off));
+    const env0 = got.env0 orelse return error.TestUnexpectedResult;
+    const prefix = try std.fmt.allocPrint(a, "{s}/dev/2026.06/x86_64/amd/zen2/gpu:x", .{stage.root});
+    try std.testing.expectEqualStrings(prefix, captured(env0, "EB_LOCAL_DEV_PREFIX").?);
+    try std.testing.expectEqualStrings("1", captured(env0, "PYTHONNOUSERSITE").?);
+    try std.testing.expectEqualStrings("only-system", captured(env0, "UV_PYTHON_PREFERENCE").?);
+    try std.testing.expectEqualStrings("never", captured(env0, "UV_PYTHON_DOWNLOADS").?);
+    try std.testing.expectEqualStrings("/stack/node js", captured(env0, "npm_package_config_node_gyp_nodedir").?);
+    try std.testing.expect(captured(env0, "JULIA_DEPOT_PATH") == null);
+    try std.testing.expect(captured(env0, "PYTHONUSERBASE") == null);
+    try std.testing.expect(captured(env0, "CABAL_CONFIG") == null);
+    const cabal = try std.fmt.allocPrint(a, "{s}/cabal/config", .{prefix});
+    try std.testing.expect(fileMissing(cabal));
+
+    var kept = try mapOf(a, stage, stage.root, true);
+    try kept.put("EESSI_ACCELERATOR_TARGET", "gpu:x");
+    try kept.put("PYTHONNOUSERSITE", "mine");
+    try kept.put("UV_PYTHON_PREFERENCE", "managed");
+    try kept.put("UV_PYTHON_DOWNLOADS", "automatic");
+    try kept.put("EBROOTNODEJS", "/stack/nodejs");
+    try kept.put("npm_package_config_node_gyp_nodedir", "/mine");
+    const again = applyMap(a, &kept, devPlan(stage, .off));
+    const env1 = again.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(prefix, captured(env1, "EB_LOCAL_DEV_PREFIX").?);
+    try std.testing.expectEqualStrings("mine", captured(env1, "PYTHONNOUSERSITE").?);
+    try std.testing.expectEqualStrings("managed", captured(env1, "UV_PYTHON_PREFERENCE").?);
+    try std.testing.expectEqualStrings("automatic", captured(env1, "UV_PYTHON_DOWNLOADS").?);
+    try std.testing.expectEqualStrings("/mine", captured(env1, "npm_package_config_node_gyp_nodedir").?);
+}
+
+test "dev sets the python and uv guards only when they are unset" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stage = try stageOf(a, "lang-guards");
+    var map = try mapOf(a, stage, stage.root, true);
+    const got = applyMap(a, &map, devPlan(stage, .off));
+    const env0 = got.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("1", captured(env0, "PYTHONNOUSERSITE").?);
+    try std.testing.expectEqualStrings("only-system", captured(env0, "UV_PYTHON_PREFERENCE").?);
+    try std.testing.expectEqualStrings("never", captured(env0, "UV_PYTHON_DOWNLOADS").?);
+    try std.testing.expect(captured(env0, "npm_package_config_node_gyp_nodedir") == null);
+    try std.testing.expect(captured(env0, "CABAL_CONFIG") == null);
+    const cabal = try std.fmt.allocPrint(a, "{s}/dev/2026.06/x86_64/amd/zen2/cabal/config", .{stage.root});
+    try std.testing.expect(fileMissing(cabal));
+
+    var kept = try mapOf(a, stage, stage.root, true);
+    try kept.put("PYTHONNOUSERSITE", "");
+    try kept.put("UV_PYTHON_PREFERENCE", "managed");
+    try kept.put("UV_PYTHON_DOWNLOADS", "automatic");
+    const again = applyMap(a, &kept, devPlan(stage, .off));
+    const env1 = again.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("", captured(env1, "PYTHONNOUSERSITE").?);
+    try std.testing.expectEqualStrings("managed", captured(env1, "UV_PYTHON_PREFERENCE").?);
+    try std.testing.expectEqualStrings("automatic", captured(env1, "UV_PYTHON_DOWNLOADS").?);
+}
+
+test "dev names the node-gyp headers when Node.js is loaded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stage = try stageOf(a, "lang-node");
+    var map = try mapOf(a, stage, stage.root, true);
+    try map.put("EBROOTNODEJS", "/stack/nodejs");
+    const got = applyMap(a, &map, devPlan(stage, .off));
+    const env0 = got.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/stack/nodejs", captured(env0, "npm_package_config_node_gyp_nodedir").?);
+
+    var kept = try mapOf(a, stage, stage.root, true);
+    try kept.put("EBROOTNODEJS", "/stack/nodejs");
+    try kept.put("npm_package_config_node_gyp_nodedir", "/mine");
+    const again = applyMap(a, &kept, lockedPlan(stage, "x86_64/amd/zen2", ""));
+    const env1 = again.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/mine", captured(env1, "npm_package_config_node_gyp_nodedir").?);
+
+    var blank = try mapOf(a, stage, stage.root, true);
+    try blank.put("EBROOTNODEJS", "");
+    const empty = applyMap(a, &blank, devPlan(stage, .off));
+    const env2 = empty.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expect(captured(env2, "npm_package_config_node_gyp_nodedir") == null);
+
+    var spaced = try mapOf(a, stage, stage.root, true);
+    try spaced.put("EBROOTNODEJS", "/stack/node js");
+    const wide = applyMap(a, &spaced, devPlan(stage, .off));
+    const env3 = wide.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/stack/node js", captured(env3, "npm_package_config_node_gyp_nodedir").?);
+}
+
+test "dev writes the cabal config when GHC is loaded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stage = try stageOf(a, "lang-cabal");
+    var map = try mapOf(a, stage, stage.root, true);
+    try map.put("EBROOTGHC", "/stack/ghc");
+    try map.put("LIBRARY_PATH", "/stack/lib::/stack/my lib");
+    try map.put("C_INCLUDE_PATH", "/stack/include");
+    const got = applyMap(a, &map, devPlan(stage, .off));
+    const env0 = got.env0 orelse return error.TestUnexpectedResult;
+    const want = try std.fmt.allocPrint(a, "{s}/dev/2026.06/x86_64/amd/zen2/cabal/config", .{stage.root});
+    try std.testing.expectEqualStrings(want, captured(env0, "CABAL_CONFIG").?);
+    const body = try readSmall(a, want);
+    try std.testing.expectEqualStrings("extra-lib-dirs: \"/stack/lib\" \"/stack/my lib\"\nextra-include-dirs: \"/stack/include\"\nprogram-default-options\n  ghc-options: -pgmc gcc -pgml gcc\n", body);
+
+    var kept = try mapOf(a, stage, stage.root, true);
+    try kept.put("EBROOTGHC", "/stack/ghc");
+    try kept.put("CABAL_CONFIG", "/mine/cabal");
+    const again = applyMap(a, &kept, devPlan(stage, .off));
+    const env1 = again.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/mine/cabal", captured(env1, "CABAL_CONFIG").?);
+
+    var blank_ghc = try mapOf(a, stage, stage.root, true);
+    try blank_ghc.put("EBROOTGHC", "");
+    const no_ghc = applyMap(a, &blank_ghc, devPlan(stage, .off));
+    const env2 = no_ghc.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expect(captured(env2, "CABAL_CONFIG") == null);
+
+    var blank_cfg = try mapOf(a, stage, stage.root, true);
+    try blank_cfg.put("EBROOTGHC", "/stack/ghc");
+    try blank_cfg.put("CABAL_CONFIG", "");
+    const kept_empty = applyMap(a, &blank_cfg, devPlan(stage, .off));
+    const env3 = kept_empty.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("", captured(env3, "CABAL_CONFIG").?);
+}
+
+test "dev scrubs foreign prefixes only when build.clear_foreign_prefixes is on" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stage = try stageOf(a, "lang-scrub");
+    const inside = try std.fmt.allocPrint(a, "{s}/python-libs", .{stage.root});
+    const mixed = try std.fmt.allocPrint(a, "/opt/host/python:{s}", .{inside});
+
+    var off = try mapOf(a, stage, stage.root, true);
+    try off.put("PYTHONPATH", mixed);
+    try off.put("JULIA_DEPOT_PATH", "/opt/host/julia");
+    try off.put("CC", "/opt/host/cc");
+    try off.put("R_LIBS_SITE", "/opt/host/r");
+    try off.put("R_LIBS_A.B", "/opt/host/r");
+    const kept = applyMap(a, &off, devPlan(stage, .off));
+    const env0 = kept.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(mixed, captured(env0, "PYTHONPATH").?);
+    try std.testing.expectEqualStrings("/opt/host/julia", captured(env0, "JULIA_DEPOT_PATH").?);
+    try std.testing.expectEqualStrings("/opt/host/cc", captured(env0, "CC").?);
+    try std.testing.expectEqualStrings("/opt/host/r", captured(env0, "R_LIBS_SITE").?);
+    try std.testing.expectEqualStrings("/opt/host/r", captured(env0, "R_LIBS_A.B").?);
+
+    var on = try mapOf(a, stage, stage.root, true);
+    try on.put("PYTHONPATH", mixed);
+    try on.put("JULIA_DEPOT_PATH", "/opt/host/julia");
+    try on.put("CC", "/opt/host/cc");
+    try on.put("R_LIBS_SITE", "/opt/host/r");
+    try on.put("R_LIBS_A.B", "/opt/host/r");
+    var plan = devPlan(stage, .off);
+    plan.clear_foreign = true;
+    const scrubbed = applyMap(a, &on, plan);
+    const env1 = scrubbed.env0 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(inside, captured(env1, "PYTHONPATH").?);
+    const depot = try std.fmt.allocPrint(a, "{s}/dev/2026.06/x86_64/amd/zen2/julia:", .{stage.root});
+    try std.testing.expectEqualStrings(depot, captured(env1, "JULIA_DEPOT_PATH").?);
+    try std.testing.expect(captured(env1, "CC") == null);
+    try std.testing.expect(captured(env1, "R_LIBS_SITE") == null);
+    try std.testing.expectEqualStrings("/opt/host/r", captured(env1, "R_LIBS_A.B").?);
+}
+
+test "cabal config skips entries it cannot quote" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try cabalConfig(a, "/a:\"/b:/c", "");
+    try std.testing.expectEqualStrings("extra-lib-dirs: \"/a\" \"/c\"\nextra-include-dirs:\nprogram-default-options\n  ghc-options: -pgmc gcc -pgml gcc\n", body);
+    const skipped = try cabalConfig(a, "/ok:/bad\\dir:/has\nline", "");
+    try std.testing.expectEqualStrings("extra-lib-dirs: \"/ok\"\nextra-include-dirs:\nprogram-default-options\n  ghc-options: -pgmc gcc -pgml gcc\n", skipped);
+    try std.testing.expect(!devPrefixUsable(""));
+    try std.testing.expect(!devPrefixUsable("rel"));
+    try std.testing.expect(!devPrefixUsable("/a:/b"));
+    try std.testing.expect(devPrefixUsable("/a b"));
 }

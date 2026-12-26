@@ -1002,3 +1002,26 @@ The model checker reports a violation of `MaskForwardsArguments` after 98 states
 `formal/MaskLookup-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config after 97 states generated and 97 distinct states.
 `tests/cli/site_shim_cwd.zig` runs the mask shim under `/bin/sh` and `/bin/bash` in five lookup orders.
+
+The env undo tests in `tests/cli/env_undo.zig` run the installed binary under `/bin/bash` for `env --record` and `env --undo`.
+`formal/EnvUndo.lean` and `formal/EnvUndo.tla` cover `decide` and `record` in `src/envundo.zig` and `cmdEnvUndo` in `src/main.zig`.
+`undo_restores_unchanged` says a name whose current value still equals the applied value gets its original value back.
+`undo_keeps_later_change` says a name changed afterwards keeps its current value.
+`undo_reports_later_change` says that name is reported.
+`undo_is_idempotent` says undoing the result of an undo leaves that result.
+`formal/EnvUndo.cfg` satisfies `TypeOK`, `RestoresUnchanged`, `KeepsLaterChange` and `ReportsLaterChange`.
+Each `formal/EnvUndo-broken-*.cfg` breaks one of those invariants.
+Each `formal/EnvUndo-broken-*.lean` changes the model and keeps the theorems.
+
+`formal/DevLang.lean` and `formal/DevLang.tla` cover `langGuards`, `scrubDev`, `writeCabal` and `cabalConfig` in `src/envapply.zig`.
+The theorems say an unset guard is filled, a user's value stays, the node-gyp directory needs a loaded Node.js module, the cabal config is written only for a loaded Glasgow Haskell Compiler (GHC) module with `CABAL_CONFIG` unset, and foreign prefixes are scrubbed only when `build.clear_foreign_prefixes` is on.
+`cabal_ghc_options_in_section` says the written cabal configuration places `ghc-options` inside `program-default-options`.
+`formal/DevLang.cfg` satisfies `TypeOK` and the nine invariants beside it.
+`CabalGhcOptionsInSection` says a written cabal configuration places `ghc-options` inside `program-default-options`.
+Each `formal/DevLang-broken-*.cfg` breaks one of those invariants.
+Each `formal/DevLang-broken-*.lean` changes the model and keeps the theorems.
+
+`formal/ComparatorChallenges/EnvUndoModel.lean` defines the vocabulary for these theorems.
+`formal/ComparatorChallenges/` states each of these theorems again.
+`formal/comparator_check.zig` checks every `formal/ComparatorChallenges/*.json`.
+`zig build comparator` checks the solutions against those statements.
