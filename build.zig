@@ -202,6 +202,15 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("forward_hook_so", .{ .root_source_file = hook.getEmittedBin() });
     const exe = b.addExecutable(.{ .name = "eb-local", .root_module = mod, .linkage = .static });
     b.installArtifact(exe);
+    // The readiness probe under its own name, built from the same Zig module.
+    const readiness_mod = b.createModule(.{
+        .root_source_file = b.path("src/readiness_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    const readiness_exe = b.addExecutable(.{ .name = "eb-local-readiness", .root_module = readiness_mod, .linkage = .static });
+    b.installArtifact(readiness_exe);
     // The hook as a file too, for LD_AUDIT and --depaudit set by hand.
     b.installArtifact(hook);
     // The sources and profiles the binary embeds, for reading and for builds
@@ -569,6 +578,104 @@ pub fn build(b: *std.Build) void {
     comparator.dependOn(&comparator_unit.step);
     comparator.dependOn(&comparator_run.step);
     formal.dependOn(comparator);
+    const lake_model = b.addSystemCommand(&.{ "lake", "build", "ComparatorChallenges" });
+    lake_model.setCwd(b.path("formal"));
+    lake_model.has_side_effects = true;
+    lake_model.step.dependOn(&lean_pin.step);
+    formal.dependOn(&lake_model.step);
+    const readiness_lean = [_][]const u8{
+        "Readiness.lean",
+        "ComparatorChallenges/Readiness.lean",
+        "RealPath.lean",
+        "ComparatorChallenges/RealPath.lean",
+        "OptionDigits.lean",
+        "ComparatorChallenges/OptionDigits.lean",
+        "CwdName.lean",
+        "ComparatorChallenges/CwdName.lean",
+        "ProbeText.lean",
+        "ComparatorChallenges/ProbeText.lean",
+    };
+    for (readiness_lean) |file| {
+        const run = b.addSystemCommand(&.{ "lake", "env", "lean", file });
+        run.setCwd(b.path("formal"));
+        run.has_side_effects = true;
+        run.step.dependOn(&lake_model.step);
+        formal.dependOn(&run.step);
+    }
+    addDirBufferLean(b, formal, &lean_pin.step, "Readiness-broken-octal.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Readiness-broken-under.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Readiness-broken-mount.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Readiness-broken-fuse.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Readiness-broken-order.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Readiness-broken-empty.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "Cover-broken-slash.lean", true);
+    const lake_all = b.addSystemCommand(&.{ "lake", "build" });
+    lake_all.setCwd(b.path("formal"));
+    lake_all.has_side_effects = true;
+    lake_all.step.dependOn(&lean_pin.step);
+    const comparator_bin = b.graph.environ_map.get("COMPARATOR") orelse "comparator";
+    if (b.findProgram(.{ .names = &.{comparator_bin} }) != null) {
+        const readiness_comparator = b.addSystemCommand(&.{ "lake", "env", comparator_bin, "ComparatorChallenges/Readiness.json" });
+        readiness_comparator.setCwd(b.path("formal"));
+        readiness_comparator.has_side_effects = true;
+        readiness_comparator.step.dependOn(&lake_all.step);
+        comparator.dependOn(&readiness_comparator.step);
+        const more_challenges = [_][]const u8{ "ComparatorChallenges/RealPath.json", "ComparatorChallenges/OptionDigits.json", "ComparatorChallenges/CwdName.json", "ComparatorChallenges/ProbeText.json" };
+        for (more_challenges) |challenge| {
+            const run = b.addSystemCommand(&.{ "lake", "env", comparator_bin, challenge });
+            run.setCwd(b.path("formal"));
+            run.has_side_effects = true;
+            run.step.dependOn(&lake_all.step);
+            comparator.dependOn(&run.step);
+        }
+    }
+    addTlc(b, formal, tla_jar, "formal/Readiness.tla", "formal/Readiness.cfg", ".zig-cache/tlc-readiness", 0, "");
+    addTlc(b, formal, tla_jar, "formal/Readiness.tla", "formal/Readiness-broken-octal.cfg", ".zig-cache/tlc-readiness-octal", 12, "Invariant OctalEscapeDecodes is violated");
+    addTlc(b, formal, tla_jar, "formal/Readiness.tla", "formal/Readiness-broken-under.cfg", ".zig-cache/tlc-readiness-under", 12, "Invariant UnderStopsAtBoundary is violated");
+    addTlc(b, formal, tla_jar, "formal/Readiness.tla", "formal/Readiness-broken-mount.cfg", ".zig-cache/tlc-readiness-mount", 12, "Invariant LaterEqualMountWins is violated");
+    addTlc(b, formal, tla_jar, "formal/Readiness.tla", "formal/Readiness-broken-fuse.cfg", ".zig-cache/tlc-readiness-fuse", 12, "Invariant FuseCvmfsRecognized is violated");
+    addTlc(b, formal, tla_jar, "formal/Readiness.tla", "formal/Readiness-broken-order.cfg", ".zig-cache/tlc-readiness-order", 12, "Invariant LocalFirstPasses is violated");
+    addTlc(b, formal, tla_jar, "formal/Readiness.tla", "formal/Readiness-broken-empty.cfg", ".zig-cache/tlc-readiness-empty", 12, "Invariant EmptyOptionRefused is violated");
+    addTlc(b, formal, tla_jar, "formal/Readiness.tla", "formal/Readiness-broken-type.cfg", ".zig-cache/tlc-readiness-type", 12, "Invariant TypeOK is violated");
+    addTlc(b, formal, tla_jar, "formal/Cover.tla", "formal/Cover.cfg", ".zig-cache/tlc-cover", 0, "");
+    addTlc(b, formal, tla_jar, "formal/Cover.tla", "formal/Cover-broken-slash.cfg", ".zig-cache/tlc-cover-slash", 12, "Invariant TwoSlashRootStaysOpen is violated");
+    addTlc(b, formal, tla_jar, "formal/Cover.tla", "formal/Cover-broken-type.cfg", ".zig-cache/tlc-cover-type", 12, "Invariant TypeOK is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "RealPath-broken-loop.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "RealPath-broken-climb.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "RealPath-broken-cwd.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "OptionDigits-broken-unicode.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "OptionDigits-broken-underscore.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "OptionDigits-broken-overflow.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "OptionDigits-broken-fuzz.lean", true);
+    addTlc(b, formal, tla_jar, "formal/OptionDigits.tla", "formal/OptionDigits.cfg", ".zig-cache/tlc-optiondigits", 0, "");
+    addTlc(b, formal, tla_jar, "formal/OptionDigits.tla", "formal/OptionDigits-broken-unicode.cfg", ".zig-cache/tlc-optiondigits-unicode", 12, "Invariant UnicodeNegativeIsValue is violated");
+    addTlc(b, formal, tla_jar, "formal/OptionDigits.tla", "formal/OptionDigits-broken-underscore.cfg", ".zig-cache/tlc-optiondigits-underscore", 12, "Invariant SingleUnderscoreSeparates is violated");
+    addTlc(b, formal, tla_jar, "formal/OptionDigits.tla", "formal/OptionDigits-broken-overflow.cfg", ".zig-cache/tlc-optiondigits-overflow", 12, "Invariant OverflowSaturates is violated");
+    addTlc(b, formal, tla_jar, "formal/OptionDigits.tla", "formal/OptionDigits-broken-fuzz.cfg", ".zig-cache/tlc-optiondigits-fuzz", 12, "Invariant FuzzArtifactKeepsCoverage is violated");
+    addTlc(b, formal, tla_jar, "formal/OptionDigits.tla", "formal/OptionDigits-broken-type.cfg", ".zig-cache/tlc-optiondigits-type", 12, "Invariant TypeOK is violated");
+    addTlc(b, formal, tla_jar, "formal/RealPath.tla", "formal/RealPath.cfg", ".zig-cache/tlc-realpath", 0, "");
+    addTlc(b, formal, tla_jar, "formal/RealPath.tla", "formal/RealPath-broken-loop.cfg", ".zig-cache/tlc-realpath-loop", 12, "Invariant LoopRemainderStaysLexical is violated");
+    addTlc(b, formal, tla_jar, "formal/RealPath.tla", "formal/RealPath-broken-type.cfg", ".zig-cache/tlc-realpath-type", 12, "Invariant TypeOK is violated");
+    addTlc(b, formal, tla_jar, "formal/Climb.tla", "formal/Climb.cfg", ".zig-cache/tlc-climb", 0, "");
+    addTlc(b, formal, tla_jar, "formal/Climb.tla", "formal/Climb-broken-climb.cfg", ".zig-cache/tlc-climb-climb", 12, "Invariant ParentStepsKeepCount is violated");
+    addTlc(b, formal, tla_jar, "formal/Climb.tla", "formal/Climb-broken-cwd.cfg", ".zig-cache/tlc-climb-cwd", 12, "Invariant LongDirectoryIsRebuilt is violated");
+    addTlc(b, formal, tla_jar, "formal/Climb.tla", "formal/Climb-broken-type.cfg", ".zig-cache/tlc-climb-type", 12, "Invariant TypeOK is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "CwdName-broken-index.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CwdName-broken-fallback.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CwdName-broken-device.lean", true);
+    addTlc(b, formal, tla_jar, "formal/CwdName.tla", "formal/CwdName.cfg", ".zig-cache/tlc-cwdname", 0, "");
+    addTlc(b, formal, tla_jar, "formal/CwdName.tla", "formal/CwdName-broken-index.cfg", ".zig-cache/tlc-cwdname-index", 12, "Invariant IndexedEntryWinsOverEarlierMount is violated");
+    addTlc(b, formal, tla_jar, "formal/CwdName.tla", "formal/CwdName-broken-fallback.cfg", ".zig-cache/tlc-cwdname-fallback", 12, "Invariant MountIsUsedWhenIndexMisses is violated");
+    addTlc(b, formal, tla_jar, "formal/CwdName.tla", "formal/CwdName-broken-device.cfg", ".zig-cache/tlc-cwdname-device", 12, "Invariant OtherDeviceTakesFirstMatch is violated");
+    addTlc(b, formal, tla_jar, "formal/CwdName.tla", "formal/CwdName-broken-type.cfg", ".zig-cache/tlc-cwdname-type", 12, "Invariant TypeOK is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "ProbeText-broken-quote.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "ProbeText-broken-stderr.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "ProbeText-broken-width.lean", true);
+    addTlc(b, formal, tla_jar, "formal/ProbeText.tla", "formal/ProbeText.cfg", ".zig-cache/tlc-probetext", 0, "");
+    addTlc(b, formal, tla_jar, "formal/ProbeText.tla", "formal/ProbeText-broken-quote.cfg", ".zig-cache/tlc-probetext-quote", 12, "Invariant QuotedFormatIsEscaped is violated");
+    addTlc(b, formal, tla_jar, "formal/ProbeText.tla", "formal/ProbeText-broken-stderr.cfg", ".zig-cache/tlc-probetext-stderr", 12, "Invariant StderrReplacesInvalidByte is violated");
+    addTlc(b, formal, tla_jar, "formal/ProbeText.tla", "formal/ProbeText-broken-width.cfg", ".zig-cache/tlc-probetext-width", 12, "Invariant UsageWidthCountsCodePoints is violated");
+    addTlc(b, formal, tla_jar, "formal/ProbeText.tla", "formal/ProbeText-broken-type.cfg", ".zig-cache/tlc-probetext-type", 12, "Invariant TypeOK is violated");
 
     const formal_dir = b.path("formal");
     const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });
@@ -646,11 +753,24 @@ pub fn build(b: *std.Build) void {
     addMaskFiles(b, unit_mod);
     unit_mod.addAnonymousImport("forward_hook_so", .{ .root_source_file = hook.getEmittedBin() });
     // Zig 0.17.1 fuzz coverage records no program counters unless the test binary uses LLVM.
+    // Zig 0.17.1's self-hosted backend emits an empty fuzz coverage map, so ` zig build test --fuzz ` stops with pcs_len zero.
+    // LLVM emits the counters the fuzzer reads.
     const unit = b.addTest(.{ .root_module = unit_mod, .use_llvm = true });
     const run_unit = b.addRunArtifact(unit);
     // Tests that compile with `zig cc` use this Zig, not whichever is on PATH.
     run_unit.setEnvironmentVariable("EB_LOCAL_TEST_ZIG", b.graph.zig_exe);
     b.step("unit", "Run the unit tests").dependOn(&run_unit.step);
+
+    // The fuzz artifact keeps its debug info and goes through LLVM, so Zig 0.17.1 writes the coverage map the fuzzer reads.
+    const fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("src/readiness.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .strip = false,
+    });
+    const fuzz_test = b.addTest(.{ .name = "readiness-fuzz", .root_module = fuzz_mod, .use_llvm = true });
+    const run_fuzz = b.addRunArtifact(fuzz_test);
+    b.step("fuzz", "Run the readiness tests from an unstripped LLVM build, fuzzing under --fuzz").dependOn(&run_fuzz.step);
 
     // The 1.x command-line suite needs the test artifact. With -Dtest-ops it
     // runs against this binary; without, against a debug build of its own
@@ -699,6 +819,7 @@ pub fn build(b: *std.Build) void {
     const eb_stack_exe = b.addExecutable(.{ .name = "eb-stack-double", .root_module = eb_stack_mod });
     const cli_options = b.addOptions();
     cli_options.addOptionPath("suite_exe", suite_exe.getEmittedBin());
+    cli_options.addOptionPath("readiness_exe", readiness_exe.getEmittedBin());
     cli_options.addOptionPath("eb_double", double_exe.getEmittedBin());
     cli_options.addOptionPath("eb_stack_double", eb_stack_exe.getEmittedBin());
     cli_options.addOptionPathDirectory("repo_root", b.path("."));
@@ -714,6 +835,7 @@ pub fn build(b: *std.Build) void {
     const cli_run = b.addRunArtifact(cli_tests);
     cli_run.has_side_effects = true;
     cli_run.step.dependOn(&suite_exe.step);
+    cli_run.step.dependOn(&readiness_exe.step);
     cli_run.step.dependOn(&double_exe.step);
     cli_run.step.dependOn(&eb_stack_exe.step);
     cli_run.setCwd(b.path("."));

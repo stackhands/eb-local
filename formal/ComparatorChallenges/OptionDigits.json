@@ -1,0 +1,17 @@
+{
+  "challenge_module": "ComparatorChallenges.OptionDigits",
+  "solution_module": "OptionDigits",
+  "theorem_names": [
+    "unicode_negative_number_is_value",
+    "single_underscore_separates_columns",
+    "columns_overflow_saturates",
+    "fuzz_artifact_keeps_coverage"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}
