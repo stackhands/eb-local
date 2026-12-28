@@ -18,6 +18,7 @@ import subprocess
 import unittest
 
 import binary
+import support
 from test_lmod_cache import MODULE
 from test_storage import StorageFixture
 
@@ -252,7 +253,7 @@ class WriteCloseErrors(StorageFixture):
         ]
         if verify:
             args.append("--verify")
-        got = self.run_bin(args, **{"SLURM_JOB_ID": "", "PATH": "/usr/bin:/bin", **extra})
+        got = self.run_bin(args, **{"SLURM_JOB_ID": "", "PATH": support.host_tools(self.root), **extra})
         return cache, stamp, got
 
     def assert_stamp_failed(self, got, stamp):
@@ -420,7 +421,7 @@ class WriteCloseErrors(StorageFixture):
         module.write_text(MODULE)
         module.chmod(module.stat().st_mode | stat.S_IEXEC)
         verify = {
-            "PATH": f"{self.root}:/usr/bin:/bin",
+            "PATH": f"{self.root}:{support.host_tools(self.root)}",
             "EB_LOCAL_MODULE_LOG": str(self.root / "module.log"),
             "EB_LOCAL_CACHED_INVENTORY": "GSL/2.8\n",
             "EB_LOCAL_UNCACHED_INVENTORY": "GSL/2.8\n",

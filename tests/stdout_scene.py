@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 import binary
+import support
 
 REPO = Path(__file__).resolve().parents[1]
 BROKEN_SINKS = {
@@ -113,7 +114,7 @@ class Scene:
         site_file.write_text(site, encoding="utf-8")
         site_file.chmod(0o600)
         self.env = {
-            "PATH": f"{self.bins}:/usr/bin:/bin",
+            "PATH": f"{self.bins}:{support.host_tools(self.root)}",
             "HOME": str(root),
             "XDG_CACHE_HOME": str(root / "cache"),
             "EB_LOCAL_CONFIG": str(site_file),

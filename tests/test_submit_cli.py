@@ -16,6 +16,7 @@ import time
 import unittest
 
 import binary
+import support
 import howto
 from test_storage import StorageFixture
 
@@ -95,7 +96,7 @@ class Submit(StorageFixture):
         self.bin.mkdir()
         (self.bin / "sbatch").write_text(SBATCH)
         (self.bin / "sbatch").chmod(0o755)
-        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
+        self.env["PATH"] = f"{self.bin}:{support.host_tools(self.root)}"
 
     def write_site(self, extra):
         self.site.write_text(

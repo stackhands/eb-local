@@ -10,6 +10,7 @@ import subprocess
 import unittest
 
 import binary
+import support
 from test_forwarders_cli import forward
 from test_providers_cli import Fixture, TARGET, install, tree
 
@@ -33,7 +34,8 @@ class Forwarding(Fixture):
         self.stub.write_text(STUB)
         self.stub.chmod(0o755)
         self.log = self.root / "stub.log"
-        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
+        self.tools = support.private_tools(self.root)
+        self.env["PATH"] = f"{self.bin}:{self.tools}"
         self.env["STUB_LOG"] = str(self.log)
 
     def calls(self):
@@ -133,7 +135,7 @@ class Adopt(Forwarding):
 
     def test_a_missing_tool_prints_the_command_and_exits_2(self):
         self.base_module()
-        self.env["PATH"] = "/usr/bin:/bin"
+        self.env["PATH"] = self.tools
         run = self.run_tool("adopt", "zlib/1.3.1", "--reason", "r")
         self.assertEqual(run.returncode, 2, run.stdout)
         self.assertIn("eb-staged-rebuild is not on PATH", run.stderr)
@@ -142,7 +144,7 @@ class Adopt(Forwarding):
 
     def test_the_setting_names_the_tool(self):
         self.base_module()
-        self.env["PATH"] = "/usr/bin:/bin"
+        self.env["PATH"] = self.tools
         run = self.run_tool("adopt", "zlib/1.3.1", "--reason", "r", EB_LOCAL_TOOLS_EB_STAGED_REBUILD=str(self.stub))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.calls()[0]["argv"], self.argv(self.user, "zlib/1.3.1"))
@@ -172,7 +174,7 @@ class Giveback(Forwarding):
     def test_a_missing_tool_still_prints_the_coverage_and_the_command(self):
         base = self.base_module()
         forward(self.user, "zlib", "1.3.1", base)
-        self.env["PATH"] = "/usr/bin:/bin"
+        self.env["PATH"] = self.tools
         run = self.run_tool("giveback", "zlib/1.3.1", "--reason", "r")
         self.assertEqual(run.returncode, 2, run.stdout)
         self.assertIn("Coverage of ", run.stdout)

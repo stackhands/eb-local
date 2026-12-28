@@ -9,6 +9,7 @@ import time
 import unittest
 
 import binary
+import support
 
 
 @unittest.skipUnless(binary.ZIG, "clean is a feature of the Zig build")
@@ -21,7 +22,7 @@ class CleanCliModes(unittest.TestCase):
 
     def run_clean(self, args, **env_overrides):
         env = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": support.private_tools(self.root),
             "HOME": str(self.root),
             "EB_LOCAL_CONFIG": "",
             "EB_LOCAL_PREFIX": str(self.prefix),
@@ -118,7 +119,7 @@ class CleanCliModes(unittest.TestCase):
         rtrash.write_text("#!/bin/sh\necho 'trash unavailable' >&2\nexit 7\n", encoding="utf-8")
         rtrash.chmod(0o755)
 
-        got = self.run_clean(["clean", "--no-logs", "--sources"], PATH=f"{bin_dir}:/usr/bin:/bin")
+        got = self.run_clean(["clean", "--no-logs", "--sources"], PATH=f"{bin_dir}:{support.private_tools(self.root)}")
         self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
         self.assertIn("rtrash put exited 7", got.stderr)
         self.assertTrue(src.exists())

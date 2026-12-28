@@ -9,6 +9,7 @@ import time
 import unittest
 
 import binary
+import support
 
 HELPER = r'''
 import os, select, signal, sys
@@ -175,7 +176,7 @@ class LmodCacheSignalGuard(unittest.TestCase):
     def test_signals_during_spider_verify_and_prefix_forward_to_pgroup_and_clean_temps(self):
         cache = self.root / "cache"
         stamp = self.root / "system.txt"
-        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.root), "CONTROL_ROOT": str(self.root)}
+        env = {"PATH": support.host_tools(self.root), "HOME": str(self.root), "CONTROL_ROOT": str(self.root)}
 
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(mode="spider", signal=sig.name):
@@ -250,7 +251,7 @@ class LmodCacheSignalGuard(unittest.TestCase):
                         str(fast_spider),
                         "--verify",
                     ],
-                    env={**env, "PATH": f"{bin_dir}:/usr/bin:/bin"},
+                    env={**env, "PATH": f"{bin_dir}:{support.host_tools(self.root)}"},
                     cwd=self.root,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,

@@ -221,8 +221,9 @@ test "a refused EESSI version is an absent Lmod init for a build and for doctor"
             try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(init).?);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = init, .data = extend_init });
             const host = try fx.path(&.{"no-lmod"});
+            const tools = try harness.privateTools(fx.a, try fx.path(&.{"tools"}), &harness.private_tool_names);
             const pairs = [_][2][]const u8{
-                .{ "PATH", "/usr/bin:/bin" },
+                .{ "PATH", tools },
                 .{ "LMOD_PKG", host },
                 .{ "LMOD_CMD", "" },
                 .{ "MODULESHOME", "" },

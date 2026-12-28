@@ -338,6 +338,11 @@ test "eb arguments follow the mode, the umask and the module" {
 
 const test_extend = "EESSI-extend/2026.06-easybuild";
 
+/// `true` when `path` is inside `root`.
+fn underRoot(root: []const u8, path: []const u8) bool {
+    return path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/';
+}
+
 const Run = struct {
     arena: std.heap.ArenaAllocator,
     root: []const u8,
@@ -354,9 +359,14 @@ const Run = struct {
         try common.atomic.makedirs(home);
         const bin = try std.fs.path.join(a, &.{ root, "bin" });
         try common.atomic.makedirs(bin);
+        const tools = try std.fs.path.join(a, &.{ root, "tools" });
+        try testscratch.linkTools(a, tools, testscratch.callerPath(), &.{ "bash", "env", "chmod" });
         try env.put("HOME", home);
-        try env.put("PATH", try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{bin}));
+        try env.put("PATH", try std.fmt.allocPrint(a, "{s}:{s}", .{ bin, tools }));
         try env.put("EESSI_CVMFS_REPO", try std.fs.path.join(a, &.{ root, "repo" }));
+        const search = env.get("PATH").?;
+        try testing.expect((try proc.which(a, "rustc", search)) == null);
+        try testing.expect((try proc.which(a, "eessi-arch-guard", search)) == null);
         return .{ .arena = arena, .root = root, .env = env };
     }
 
@@ -855,6 +865,30 @@ test "the build directory is the caller's WORKING_DIR or one of the user's own" 
     try testing.expectEqualStrings("/local/alice/easybuild", envVar(chosen.stdout, "EASYBUILD_PREFIX").?);
 }
 
+test "extend lookups of eb, rustc and eessi-arch-guard stay inside the fixture" {
+    var r = try Run.init();
+    defer r.deinit();
+    try r.fake("2026.06", null);
+    const a = r.arena.allocator();
+    try r.write("host/rustc", "#!/bin/sh\nprintf '%s\\n' 'host: x86_64-unknown-linux-gnu'\n", 0o755);
+    try r.write("host/eessi-arch-guard", "#!/bin/sh\nprintf 'export HOST_GUARD=1\\n'\n", 0o755);
+    const host = try std.fs.path.join(a, &.{ r.root, "host" });
+    const search = r.env.get("PATH").?;
+    try testing.expect((try proc.which(a, "rustc", host)) != null);
+    try testing.expect((try proc.which(a, "eessi-arch-guard", host)) != null);
+    try testing.expect((try proc.which(a, "rustc", search)) == null);
+    try testing.expect((try proc.which(a, "eessi-arch-guard", search)) == null);
+    const eb = (try proc.which(a, "eb", search)) orelse return error.TestUnexpectedResult;
+    const bin = try std.fs.path.join(a, &.{ r.root, "bin" });
+    try testing.expect(underRoot(bin, eb));
+    try testing.expect(!underRoot(host, eb));
+    const out = try r.launch(&.{});
+    try ok(out);
+    try testing.expectEqualStrings("0077", firstLine(out.stdout));
+    try testing.expect(envVar(out.stdout, "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER") == null);
+    try testing.expect(envVar(out.stdout, "HOST_GUARD") == null);
+}
+
 test "eb includes the cargo linker file once" {
     const launcher_src = @embedFile("launcher.zig");
     try std.testing.expect(std.mem.indexOf(u8, launcher_src, "applyCargoLinker(a, e)") != null);
@@ -876,6 +910,8 @@ test "rustc is optional and a host wrapper does not reach eb" {
         \\printf '%s\n' 'rustc 1.0' 'host: x86_64-unknown-linux-gnu'
         \\
     , 0o755);
+    const found = (try proc.which(r.arena.allocator(), "rustc", r.env.get("PATH").?)).?;
+    try testing.expect(underRoot(r.root, found));
     try r.env.put("RUSTC_WRAPPER", "sccache");
     try r.env.put("CMAKE_C_COMPILER_LAUNCHER", "ccache");
     try r.env.put("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "-C link-arg=-fuse-ld=mold");
@@ -892,9 +928,8 @@ test "without rustc the compat linker is still on PATH" {
     var r = try Run.init();
     defer r.deinit();
     try r.fake("2026.06", null);
-    // Shadow any host /usr/bin/rustc so the test does not depend on whether
-    // rustc is installed on the host.
-    try r.write("bin/rustc", "#!/bin/sh\nexit 127\n", 0o755);
+    const eb = (try proc.which(r.arena.allocator(), "eb", r.env.get("PATH").?)).?;
+    try testing.expect(underRoot(r.root, eb));
     const out = try r.launch(&.{});
     try ok(out);
     try testing.expect(envVar(out.stdout, "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER") == null);

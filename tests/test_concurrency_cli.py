@@ -10,6 +10,7 @@ import time
 import unittest
 
 import binary
+import support
 from test_storage import StorageFixture
 
 
@@ -318,7 +319,7 @@ export -f eb
         argv_u, env_u = binary.command(
             self.script,
             ["uninstall", "demo/1.0", "--delete"],
-            dict(self.env, SLURM_JOB_ID="", PATH="/usr/bin:/bin"),
+            dict(self.env, SLURM_JOB_ID="", PATH=support.host_tools(self.root)),
         )
 
         with subprocess.Popen(argv_b, env=env_b, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as pb:
@@ -360,7 +361,7 @@ export -f eb
         argv_dep, env_dep = binary.command(
             self.script,
             ["uninstall", "base/1.0", "--delete"],
-            dict(self.env, SLURM_JOB_ID="", PATH="/usr/bin:/bin"),
+            dict(self.env, SLURM_JOB_ID="", PATH=support.host_tools(self.root)),
         )
         r_dep = subprocess.run(argv_dep, env=env_dep, cwd=self.root, capture_output=True, text=True, timeout=5)
         self.assertEqual(r_dep.returncode, 2, r_dep.stdout + r_dep.stderr)
@@ -368,7 +369,7 @@ export -f eb
         argv_nodel, env_nodel = binary.command(
             self.script,
             ["uninstall", "app/1.0"],
-            dict(self.env, SLURM_JOB_ID="", PATH="/usr/bin:/bin"),
+            dict(self.env, SLURM_JOB_ID="", PATH=support.host_tools(self.root)),
         )
         r_nodel = subprocess.run(argv_nodel, env=env_nodel, cwd=self.root, capture_output=True, text=True, timeout=5)
         self.assertEqual(r_nodel.returncode, 1, r_nodel.stdout + r_nodel.stderr)

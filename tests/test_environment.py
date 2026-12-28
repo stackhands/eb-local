@@ -15,11 +15,11 @@ import os
 import pwd
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
 import binary
+import support
 
 SCRIPT = Path(__file__).resolve().parents[1] / "eb-local"
 CLEAR = (
@@ -149,13 +149,17 @@ class EnvironmentControls(unittest.TestCase):
         (self.root / "capture.py").write_text(CAPTURE)
         self.prefix = self.root / "owned space 'quote' $(touch injected)"
         self.prefix.mkdir()
-        # EESSI_ARCH_GUARD=0 keeps a guard installed on the test host off the doubles.
+        # The launcher runs eessi-arch-guard when PATH names one.
+        # This directory has the tools the doubles call and no guard.
+        # EESSI_ARCH_GUARD=0 is the switch doctor reads.
+        self.tools = support.private_tools(self.root, optional=("mktemp", "sed", "head", "ln"))
         self.env = dict(os.environ, BASH_ENV=str(self.root / "doubles.sh"),
                         CONTROL_ROOT=str(self.root), CONTROL_CLEAR=" ".join(CLEAR),
                         CONTROL_PREFIX=str(self.prefix), CONTROL_MODE="EESSI_USER_INSTALL",
                         EB_LOCAL_PREFIX=str(self.prefix), USER="fixture",
                         SLURM_JOB_ID="123", TMPDIR=str(self.job), CONTROL_JOB_ROOT=str(self.job),
-                        EB_LOCAL_CONFIG=str(self.config), EESSI_ARCH_GUARD="0")
+                        EB_LOCAL_CONFIG=str(self.config), EESSI_ARCH_GUARD="0",
+                        PATH=self.tools)
         self.env.update({name: "inherited" for name in CLEAR})
 
     def run_wrapper(self, arguments, umask=-1, **extra):
@@ -284,12 +288,12 @@ class EnvironmentControls(unittest.TestCase):
                           ["EESSI-extend/2026.06-easybuild"]])
 
     def test_env_without_the_arch_guard_loads_the_stack_and_the_extension(self):
-        run = self.run_wrapper(["env"], PATH="/usr/bin:/bin")
+        run = self.run_wrapper(["env"], PATH=self.tools)
         self.assertEqual(run.returncode, 0, run.stderr)
         env_script = self.root / "selected-env.sh"
         env_script.write_text(run.stdout)
         replay = subprocess.run(["bash", "-c", 'source "$1"', "environment", str(env_script)],
-                                env=dict(self.env, PATH=f"/usr/bin:/bin:{os.path.dirname(sys.executable)}"),
+                                env=dict(self.env, PATH=self.tools),
                                 cwd=self.root, text=True, capture_output=True)
         self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
         self.check_loads("EESSI_USER_INSTALL")

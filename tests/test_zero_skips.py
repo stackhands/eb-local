@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import binary
+import support
 import hostile_fs
 import test_overlay_real_eb_stack
 
@@ -46,7 +47,7 @@ class ZeroPythonSkips(unittest.TestCase):
         self.require_tool(bool(eb_stack), reason or "eb-stack 0.8.0 or newer was not found on PATH")
         with tempfile.TemporaryDirectory(prefix="eb-local-zero-skips-") as tmp:
             env = {
-                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "PATH": support.host_tools(tmp),
                 "HOME": tmp,
                 "PYTHONPATH": str(TESTS_DIR),
                 "EB_LOCAL_BIN": binary.BIN,
@@ -84,7 +85,7 @@ class ZeroPythonSkips(unittest.TestCase):
             )
             fake_eb_stack.chmod(0o755)
             env = {
-                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "PATH": f"{fake_bin}:{support.host_tools(tmp)}",
                 "HOME": tmp,
                 "PYTHONPATH": str(TESTS_DIR),
                 "EB_LOCAL_BIN": binary.BIN,
@@ -143,7 +144,7 @@ class ZeroPythonSkips(unittest.TestCase):
         self.require_tool(zsh is not None, "zsh was not found on PATH")
         with tempfile.TemporaryDirectory(prefix="eb-local-shell-init-") as tmp:
             env = {
-                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "PATH": support.host_tools(tmp),
                 "HOME": tmp,
                 "PYTHONPATH": str(TESTS_DIR),
                 "EB_LOCAL_BIN": binary.BIN,
@@ -330,7 +331,7 @@ class LiveEessiOutsideZeroSkipDiscovery(unittest.TestCase):
     def test_running_the_module_without_the_mount_fails(self):
         missing = TESTS_DIR / "site" / "no-such-eessi-init"
         env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PATH": support.host_tools(tempfile.mkdtemp(prefix="eb-local-zero-skips-")),
             "HOME": os.environ.get("HOME", "/tmp"),
             "EB_LOCAL_LIVE_EESSI_INIT": str(missing),
         }

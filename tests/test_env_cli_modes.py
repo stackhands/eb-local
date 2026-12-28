@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 import binary
+import support
 
 
 @unittest.skipUnless(binary.ZIG, "env is a feature of the Zig build")
@@ -32,7 +33,7 @@ class EnvCliModes(unittest.TestCase):
 
     def run_env(self, args, **env_overrides):
         env = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": support.private_tools(self.root),
             "HOME": str(self.root),
             "EB_LOCAL_CONFIG": str(self.site),
             "EB_LOCAL_PREFIX": str(self.prefix),
@@ -120,7 +121,7 @@ class EnvCliModes(unittest.TestCase):
         proc = subprocess.run(
             ["/bin/bash", "--noprofile", "--norc", "-c", got.stdout],
             env={
-                "PATH": "/usr/bin:/bin",
+                "PATH": support.private_tools(self.root),
                 "HOME": str(self.root),
                 "EESSI_CVMFS_REPO": str(repo),
                 "LMOD_PKG": str(self.root / "no-lmod"),

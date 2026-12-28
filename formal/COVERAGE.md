@@ -1025,3 +1025,58 @@ Each `formal/DevLang-broken-*.lean` changes the model and keeps the theorems.
 `formal/ComparatorChallenges/` states each of these theorems again.
 `formal/comparator_check.zig` checks every `formal/ComparatorChallenges/*.json`.
 `zig build comparator` checks the solutions against those statements.
+
+`formal/LookupPath.lean` and `formal/LookupPath.tla` cover the PATH that `a failed command -v still replaces pigz-path` in `src/site_jobs.zig` gives to `command -v pigz`.
+`isolatedPath` holds the test bin and a private tools directory.
+`failed_lookup_stays_failed` says that a lookup of pigz fails when neither directory holds pigz.
+`bin_pigz_is_found` says that a pigz in the test bin is the one the lookup finds.
+`formal/LookupPath-broken-host.lean` keeps the theorems and appends a host directory that holds pigz to `isolatedPath`.
+`decide` rejects `failed_lookup_stays_failed`.
+`formal/LookupPath-broken-bin.lean` keeps the theorems and drops the test bin from `isolatedPath`.
+`decide` rejects `bin_pigz_is_found`.
+`formal/ComparatorChallenges/LookupPathModel.lean` defines `lookup` and `isolatedPath`.
+`formal/ComparatorChallenges/LookupPath.lean` imports that vocabulary and states the same theorems for Comparator.
+`formal/comparator_check.zig` checks every `formal/ComparatorChallenges/*.json`.
+The Temporal Logic of Actions model enumerates the test bin over the subsets of pigz and guard and the tools directory over the subsets of bash, env and chmod.
+`FailedLookupStaysFailed` says a finished lookup fails when neither directory holds pigz.
+`BinPigzIsFound` says a finished lookup finds a pigz in the test bin.
+`failed_guard_lookup_stays_failed` says a lookup of eessi-arch-guard fails when the test bin and the tools directory hold no eessi-arch-guard.
+`bin_guard_is_found` says an eessi-arch-guard in the test bin is the one the lookup finds.
+`FailedGuardLookupStaysFailed` says a finished lookup of eessi-arch-guard fails when neither directory holds it.
+`BinGuardIsFound` says a finished lookup returns the bin id when the bin holds eessi-arch-guard.
+`formal/LookupPath-broken-guard.lean` appends a host directory that holds eessi-arch-guard, and `decide` rejects `failed_guard_lookup_stays_failed`.
+`formal/LookupPath-broken-guard-bin.lean` skips every directory when the command is eessi-arch-guard, and `decide` rejects `bin_guard_is_found`.
+`formal/LookupPath.cfg` sets `AppendHost = FALSE`, `AppendGuard = FALSE`, `DropBin = FALSE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 96 states generated and 64 distinct states.
+`formal/LookupPath-broken-host.cfg` sets `AppendHost = TRUE`.
+The model checker reports a violation of `FailedLookupStaysFailed` after 33 states generated and 33 distinct states.
+`formal/LookupPath-broken-bin.cfg` sets `DropBin = TRUE`.
+The model checker reports a violation of `BinPigzIsFound` after 41 states generated and 41 distinct states.
+`formal/LookupPath-broken-guard.cfg` sets `AppendGuard = TRUE`.
+The model checker reports a violation of `FailedGuardLookupStaysFailed` after 33 states generated and 33 distinct states.
+`formal/LookupPath-broken-guard-bin.cfg` sets `DropBin = TRUE`.
+The model checker reports a violation of `BinGuardIsFound` after 49 states generated and 49 distinct states.
+`formal/LookupPath-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config after 33 states generated and 33 distinct states.
+
+`formal/SessionEnv.lean` and `formal/SessionEnv.tla` cover `__site_env` in `session_driver` of `src/site.zig`.
+`sessionEnv` returns the env path recorded when the session starts, whether or not the current PATH holds env.
+`session_env_survives_narrowed_path` says that a PATH without env still leaves the recorded env path.
+`session_env_keeps_recorded` says that the session dumps through that recorded path for either PATH.
+`formal/SessionEnv-broken-narrowed.lean` keeps the theorems and returns no path when PATH holds no env.
+`decide` rejects `session_env_survives_narrowed_path` because `sessionEnv 7 false = some 7` is false.
+`rfl` rejects `session_env_keeps_recorded` in that file: env still on PATH returns the recorded path, and the statement covers both values of PATH.
+`formal/SessionEnv-broken-recorded.lean` keeps the theorems and returns a path other than the recorded one.
+`decide` rejects `session_env_survives_narrowed_path` and `session_env_keeps_recorded`.
+`formal/ComparatorChallenges/SessionEnvModel.lean` defines `sessionEnv`.
+`formal/ComparatorChallenges/SessionEnv.lean` imports that vocabulary and states the same theorems for Comparator.
+`SessionEnv.cfg` sets `ForgetEnv = FALSE`, `ShiftEnv = FALSE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 21 states generated and 15 distinct states.
+`SessionEnvSurvivesNarrowedPath` says a finished dump uses the recorded env path when PATH holds no env.
+`SessionEnvKeepsRecorded` says a finished dump uses the recorded env path.
+`formal/SessionEnv-broken-narrowed.cfg` sets `ForgetEnv = TRUE`.
+The model checker reports a violation of `SessionEnvSurvivesNarrowedPath` after 10 states generated and 10 distinct states.
+`formal/SessionEnv-broken-recorded.cfg` sets `ShiftEnv = TRUE`.
+The model checker reports a violation of `SessionEnvKeepsRecorded` after 10 states generated and 10 distinct states.
+`formal/SessionEnv-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config after 10 states generated and 10 distinct states.

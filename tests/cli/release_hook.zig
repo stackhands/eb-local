@@ -112,12 +112,13 @@ fn check(case: Case) !void {
     _ = env.swapRemove("EB_LOCAL_SITE_BIN");
     _ = env.swapRemove("EB_LOCAL_BIN");
     _ = env.swapRemove("FAKE_ZIG_FAIL");
+    const host_tools = try harness.privateTools(a, try join(a, root, "host-tools"), &.{ "bash", "env", "chmod", "mkdir", "cat", "readlink" });
     const path = if (!case.with_zig)
         other
     else if (case.named)
-        try std.fmt.allocPrint(a, "{s}:/usr/bin:/bin", .{fake})
+        try std.fmt.allocPrint(a, "{s}:{s}", .{ fake, host_tools })
     else
-        try std.fmt.allocPrint(a, "{s}:{s}:/usr/bin:/bin", .{ fake, other });
+        try std.fmt.allocPrint(a, "{s}:{s}:{s}", .{ fake, other, host_tools });
     try env.put("PATH", path);
     if (case.fail) try env.put("FAKE_ZIG_FAIL", "1");
     if (case.named) {

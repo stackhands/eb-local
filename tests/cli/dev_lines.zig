@@ -84,6 +84,19 @@ const module_fn =
     \\
 ;
 
+fn shellTools(fx: *Fixture) ![]u8 {
+    const tools = try harness.privateTools(fx.a, try fx.path(&.{"shell-tools"}), &.{ "bash", "env", "chmod", "awk", "tr", "readlink", "mkdir", "uname" });
+    // `rpath-wrappers` exits 1 when PATH names no compiler or linker.
+    const compilers = [_][]const u8{
+        "gcc",    "g++",  "c++", "cc",  "gfortran", "clang",     "clang++", "flang",  "flang-new",
+        "icx",    "icpx", "ifx", "nvc", "nvc++",    "nvfortran", "ld",      "ld.bfd", "ld.gold",
+        "ld.lld",
+    };
+    for (compilers) |name| try harness.linkOptionalTool(fx.a, tools, name);
+    try harness.linkOptionalTool(fx.a, tools, "zsh");
+    return tools;
+}
+
 fn evaluate(fx: *Fixture, shell: []const u8, stdout: []const u8, presets: []const [2][]const u8, names: []const []const u8) !Run {
     var script: std.ArrayList(u8) = .empty;
     try script.appendSlice(fx.a, module_fn);
@@ -92,7 +105,7 @@ fn evaluate(fx: *Fixture, shell: []const u8, stdout: []const u8, presets: []cons
         try script.print(fx.a, "printf '{s}=%s\\n' \"${{{s}-}}\"\n", .{ name, name });
     }
     var env = std.process.Environ.Map.init(fx.a);
-    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("PATH", try shellTools(fx));
     try env.put("HOME", fx.root);
     for (presets) |pair| try env.put(pair[0], pair[1]);
     return evalShell(fx.a, shell, script.items, &env, fx.root);
@@ -220,7 +233,7 @@ test "go paths stay consistent and refresh for a new prefix" {
         for (shells()) |shell| {
             if (!haveShell(fx.a, shell)) continue;
             var env = std.process.Environ.Map.init(fx.a);
-            try env.put("PATH", "/usr/bin:/bin");
+            try env.put("PATH", try shellTools(&fx));
             try env.put("HOME", fx.root);
             try env.put("EB_LOCAL_DEV_PREFIX", prefix);
             for (c.presets) |pair| try env.put(pair[0], pair[1]);

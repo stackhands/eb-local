@@ -198,7 +198,7 @@ pub fn main(init: std.process.Init) !void {
         return error.ComparatorMissing;
     }
 
-    _ = try runChecked(ctx, &.{ "lake", "build", "EnvUndo", "DevLang", "ComparatorChallenges" });
+    _ = try runChecked(ctx, &.{ "lake", "build", "EnvUndo", "DevLang", "LookupPath", "SessionEnv", "ComparatorChallenges" });
     const configs = try discoverChallenges(ctx);
     for (configs, 0..) |path, i| {
         const cfg = try readConfig(ctx, path);
@@ -229,6 +229,10 @@ test "only propext, Quot.sound and Classical.choice are permitted" {
 test "a challenge file is a JSON name in ComparatorChallenges" {
     try std.testing.expect(challengeJson("EnvUndo.json"));
     try std.testing.expect(!challengeJson("EnvUndo.lean"));
+    try std.testing.expect(challengeJson("LookupPath.json"));
+    try std.testing.expect(!challengeJson("LookupPath.lean"));
+    try std.testing.expect(challengeJson("SessionEnv.json"));
+    try std.testing.expect(!challengeJson("SessionEnv.lean"));
     try std.testing.expect(!challengeJson(".hidden.json"));
     try std.testing.expect(!challengeJson("json"));
 }

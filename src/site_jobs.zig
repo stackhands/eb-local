@@ -422,8 +422,15 @@ test "a failed command -v still replaces pigz-path" {
     defer s.removeTree(dir);
     defer s.closeSession();
     const bin = launcher.fmt(a, "{s}/bin", .{dir});
+    const tools = launcher.fmt(a, "{s}/tools", .{dir});
+    const host = launcher.fmt(a, "{s}/host", .{dir});
     try std.testing.expectEqual(@as(u8, 0), s.mkdirp(bin));
-    s.set("PATH", launcher.fmt(a, "{s}:/usr/bin:/bin", .{bin}));
+    try std.testing.expectEqual(@as(u8, 0), s.mkdirp(tools));
+    try std.testing.expectEqual(@as(u8, 0), s.mkdirp(host));
+    const search = s.e.get("PATH") orelse "/usr/bin:/bin";
+    try testscratch.linkTools(a, tools, search, &.{ "bash", "env", "chmod" });
+    try fx.testScript(&s, launcher.fmt(a, "{s}/pigz", .{host}), "#!/bin/sh\nexit 0\n");
+    s.set("PATH", launcher.fmt(a, "{s}:{s}", .{ bin, tools }));
     const el = launcher.fmt(a, "{s}/eb-local", .{dir});
     try fx.testScript(&s, el, "#!/bin/sh\nprintf '%s\\n' 'module() { return 0; }'\n");
     const pigz = launcher.fmt(a, "{s}/pigz", .{bin});
@@ -440,9 +447,29 @@ test "a failed command -v still replaces pigz-path" {
     try std.testing.expectEqualStrings("/old/pigz\n", s.read(pigz_path) orelse return error.ReadFailed);
 
     try fx.testScript(&s, pigz, "#!/bin/sh\n/bin/rm -f \"$0\"\nexit 0\n");
-    try std.testing.expect(s.session != null);
-    s.set("PATH", bin);
     try std.testing.expectEqual(@as(u8, 0), s.write(pigz_path, "/old/pigz\n"));
     try std.testing.expectEqual(@as(u8, 1), pigzThroughModule(&s, el, pigz_path));
     try std.testing.expectEqualStrings("", s.read(pigz_path) orelse return error.ReadFailed);
+    try std.testing.expect(launcher.which(a, s.e, "pigz") == null);
+    try std.testing.expect(site.exists(launcher.fmt(a, "{s}/pigz", .{host})));
+}
+
+test "the session still answers after PATH drops env" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try testscratch.dir(a, "site-session-env");
+    var s = try fx.testSite(a, dir);
+    defer sys.close(s.out);
+    defer s.removeTree(dir);
+    defer s.closeSession();
+    const bin = launcher.fmt(a, "{s}/bin", .{dir});
+    try std.testing.expectEqual(@as(u8, 0), s.mkdirp(bin));
+    try std.testing.expectEqual(@as(u8, 0), s.shell("true"));
+    try std.testing.expect(s.session != null);
+    s.set("PATH", bin);
+    try std.testing.expect(launcher.which(a, s.e, "env") == null);
+    try std.testing.expectEqual(@as(u8, 0), s.shell("export SITE_SESSION_MARK=kept"));
+    try std.testing.expectEqualStrings(bin, s.e.get("PATH") orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("kept", s.e.get("SITE_SESSION_MARK") orelse return error.TestUnexpectedResult);
 }

@@ -19,6 +19,15 @@ fn addEnvUndoBroken(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, 
     step.dependOn(&run.step);
 }
 
+fn addLakeLean(b: *std.Build, step: *std.Build.Step, dep: *std.Build.Step, file: []const u8) void {
+    const run = b.addSystemCommand(&.{ "lake", "lean", file });
+    run.setCwd(b.path("formal"));
+    run.has_side_effects = true;
+    run.step.dependOn(dep);
+    run.expectExitCode(0);
+    step.dependOn(&run.step);
+}
+
 fn addDirBufferLean(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, broken: bool) void {
     const run = b.addSystemCommand(&.{ "lean", file });
     run.setCwd(b.path("formal"));
@@ -510,6 +519,34 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-cabal-section.cfg", ".zig-cache/tlc-devlang-cabal-section", 12, "Invariant CabalGhcOptionsInSection is violated");
     addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-scrub.cfg", ".zig-cache/tlc-devlang-scrub", 12, "Invariant ForeignScrubFollowsSetting is violated");
     addTlc(b, formal, tla_jar, "formal/DevLang.tla", "formal/DevLang-broken-type.cfg", ".zig-cache/tlc-devlang-type", 12, "Invariant TypeOK is violated");
+    const lookup_model = b.addSystemCommand(&.{ "lake", "build", "ComparatorChallenges.LookupPathModel" });
+    lookup_model.setCwd(b.path("formal"));
+    lookup_model.has_side_effects = true;
+    lookup_model.step.dependOn(&lean_pin.step);
+    addLakeLean(b, formal, &lookup_model.step, "LookupPath.lean");
+    addLakeLean(b, formal, &lookup_model.step, "ComparatorChallenges/LookupPath.lean");
+    addDirBufferLean(b, formal, &lean_pin.step, "LookupPath-broken-host.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LookupPath-broken-bin.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LookupPath-broken-guard.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "LookupPath-broken-guard-bin.lean", true);
+    addTlc(b, formal, tla_jar, "formal/LookupPath.tla", "formal/LookupPath.cfg", ".zig-cache/tlc-lookuppath", 0, "");
+    addTlc(b, formal, tla_jar, "formal/LookupPath.tla", "formal/LookupPath-broken-host.cfg", ".zig-cache/tlc-lookuppath-host", 12, "Invariant FailedLookupStaysFailed is violated");
+    addTlc(b, formal, tla_jar, "formal/LookupPath.tla", "formal/LookupPath-broken-bin.cfg", ".zig-cache/tlc-lookuppath-bin", 12, "Invariant BinPigzIsFound is violated");
+    addTlc(b, formal, tla_jar, "formal/LookupPath.tla", "formal/LookupPath-broken-guard.cfg", ".zig-cache/tlc-lookuppath-guard", 12, "Invariant FailedGuardLookupStaysFailed is violated");
+    addTlc(b, formal, tla_jar, "formal/LookupPath.tla", "formal/LookupPath-broken-guard-bin.cfg", ".zig-cache/tlc-lookuppath-guard-bin", 12, "Invariant BinGuardIsFound is violated");
+    addTlc(b, formal, tla_jar, "formal/LookupPath.tla", "formal/LookupPath-broken-type.cfg", ".zig-cache/tlc-lookuppath-type", 12, "Invariant TypeOK is violated");
+    const session_model = b.addSystemCommand(&.{ "lake", "build", "ComparatorChallenges.SessionEnvModel" });
+    session_model.setCwd(b.path("formal"));
+    session_model.has_side_effects = true;
+    session_model.step.dependOn(&lean_pin.step);
+    addLakeLean(b, formal, &session_model.step, "SessionEnv.lean");
+    addLakeLean(b, formal, &session_model.step, "ComparatorChallenges/SessionEnv.lean");
+    addDirBufferLean(b, formal, &lean_pin.step, "SessionEnv-broken-narrowed.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "SessionEnv-broken-recorded.lean", true);
+    addTlc(b, formal, tla_jar, "formal/SessionEnv.tla", "formal/SessionEnv.cfg", ".zig-cache/tlc-sessionenv", 0, "");
+    addTlc(b, formal, tla_jar, "formal/SessionEnv.tla", "formal/SessionEnv-broken-narrowed.cfg", ".zig-cache/tlc-sessionenv-narrowed", 12, "Invariant SessionEnvSurvivesNarrowedPath is violated");
+    addTlc(b, formal, tla_jar, "formal/SessionEnv.tla", "formal/SessionEnv-broken-recorded.cfg", ".zig-cache/tlc-sessionenv-recorded", 12, "Invariant SessionEnvKeepsRecorded is violated");
+    addTlc(b, formal, tla_jar, "formal/SessionEnv.tla", "formal/SessionEnv-broken-type.cfg", ".zig-cache/tlc-sessionenv-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     if (!std.mem.eql(u8, comparator_mode, "auto") and !std.mem.eql(u8, comparator_mode, "comparator") and !std.mem.eql(u8, comparator_mode, "fallback")) {
@@ -608,7 +645,8 @@ pub fn build(b: *std.Build) void {
     });
     addMaskFiles(b, unit_mod);
     unit_mod.addAnonymousImport("forward_hook_so", .{ .root_source_file = hook.getEmittedBin() });
-    const unit = b.addTest(.{ .root_module = unit_mod });
+    // Zig 0.17.1 fuzz coverage records no program counters unless the test binary uses LLVM.
+    const unit = b.addTest(.{ .root_module = unit_mod, .use_llvm = true });
     const run_unit = b.addRunArtifact(unit);
     // Tests that compile with `zig cc` use this Zig, not whichever is on PATH.
     run_unit.setEnvironmentVariable("EB_LOCAL_TEST_ZIG", b.graph.zig_exe);

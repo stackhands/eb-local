@@ -42,3 +42,22 @@ pub fn dir(a: Allocator, tag: []const u8) ![]u8 {
     try common.atomic.makedirs(path);
     return path;
 }
+
+/// The caller's PATH, or "/usr/bin:/bin" when it is unset.
+pub fn callerPath() []const u8 {
+    const process_env = common.env.Env.fromEnvp(std.testing.environ.block.slice.ptr);
+    return process_env.get("PATH") orelse "/usr/bin:/bin";
+}
+
+/// Create TOOLS and link each name in NAMES to the executable SEARCH finds for it.
+pub fn linkTools(a: Allocator, tools: []const u8, search: []const u8, names: []const []const u8) !void {
+    try common.atomic.makedirs(tools);
+    for (names) |name| {
+        const target = (try common.proc.which(a, name, search)) orelse return error.ToolMissing;
+        const link = try std.fmt.allocPrint(a, "{s}/{s}", .{ tools, name });
+        var zt: [sys.path_max:0]u8 = undefined;
+        var zl: [sys.path_max:0]u8 = undefined;
+        const rc = linux.symlinkat((try sys.z(&zt, target)).ptr, linux.AT.FDCWD, (try sys.z(&zl, link)).ptr);
+        if (linux.errno(rc) != .SUCCESS) return error.LinkFailed;
+    }
+}
