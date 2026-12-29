@@ -556,6 +556,19 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/SessionEnv.tla", "formal/SessionEnv-broken-narrowed.cfg", ".zig-cache/tlc-sessionenv-narrowed", 12, "Invariant SessionEnvSurvivesNarrowedPath is violated");
     addTlc(b, formal, tla_jar, "formal/SessionEnv.tla", "formal/SessionEnv-broken-recorded.cfg", ".zig-cache/tlc-sessionenv-recorded", 12, "Invariant SessionEnvKeepsRecorded is violated");
     addTlc(b, formal, tla_jar, "formal/SessionEnv.tla", "formal/SessionEnv-broken-type.cfg", ".zig-cache/tlc-sessionenv-type", 12, "Invariant TypeOK is violated");
+    const inner_stack_model = b.addSystemCommand(&.{ "lake", "build", "ComparatorChallenges.InnerEbStackModel" });
+    inner_stack_model.setCwd(b.path("formal"));
+    inner_stack_model.has_side_effects = true;
+    inner_stack_model.step.dependOn(&lean_pin.step);
+    addLakeLean(b, formal, &inner_stack_model.step, "InnerEbStack.lean");
+    addLakeLean(b, formal, &inner_stack_model.step, "ComparatorChallenges/InnerEbStack.lean");
+    addDirBufferLean(b, formal, &lean_pin.step, "InnerEbStack-broken-dropped.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "InnerEbStack-broken-other.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "InnerEbStack-broken-skip.lean", true);
+    addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack.cfg", ".zig-cache/tlc-innerebstack", 0, "");
+    addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
+    addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
+    addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     if (!std.mem.eql(u8, comparator_mode, "auto") and !std.mem.eql(u8, comparator_mode, "comparator") and !std.mem.eql(u8, comparator_mode, "fallback")) {

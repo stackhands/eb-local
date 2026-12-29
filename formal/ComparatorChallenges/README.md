@@ -8,6 +8,7 @@
 `formal/ComparatorChallenges/OptionDigitsModel.lean` is the vocabulary for the option digits.
 `formal/ComparatorChallenges/CwdNameModel.lean` is the vocabulary for the directory entry.
 `formal/ComparatorChallenges/ProbeTextModel.lean` is the vocabulary for the quoted path, standard error and usage width.
+`formal/ComparatorChallenges/InnerEbStackModel.lean` is the vocabulary for the eb-stack on the inner PATH of the zero-skip test.
 Each challenge module imports its vocabulary and states its theorems with `sorry`.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
@@ -17,6 +18,7 @@ Each challenge module imports its vocabulary and states its theorems with `sorry
 `formal/OptionDigits.lean` imports `formal/ComparatorChallenges/OptionDigitsModel.lean`.
 `formal/CwdName.lean` imports `formal/ComparatorChallenges/CwdNameModel.lean`.
 `formal/ProbeText.lean` imports `formal/ComparatorChallenges/ProbeTextModel.lean`.
+`formal/InnerEbStack.lean` imports `formal/ComparatorChallenges/InnerEbStackModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -31,6 +33,7 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `OptionDigits.lean` | `unicode_negative_number_is_value`, `single_underscore_separates_columns`, `columns_overflow_saturates`, `fuzz_artifact_keeps_coverage` |
 | `CwdName.lean` | `indexed_entry_wins_over_earlier_mount`, `mount_is_used_when_index_misses`, `other_device_takes_first_match` |
 | `ProbeText.lean` | `quoted_format_character_is_escaped`, `stderr_replaces_invalid_byte`, `usage_width_counts_code_points` |
+| `InnerEbStack.lean` | `inner_path_holds_resolved_eb_stack`, `inner_run_has_no_skip` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

@@ -1224,3 +1224,31 @@ The successor has `phase = "done"`, `text = <<"wide">>` and `width = 2`.
 `formal/ProbeText-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The Temporal Logic of Actions checker reports a violation of `TypeOK` after 86 states generated and 86 distinct states.
 The successor has `phase = "lost"`.
+
+`formal/InnerEbStack.lean` and `formal/InnerEbStack.tla` cover `path_with_eb_stack` and the inner run of `test_overlay_real_eb_stack_runs_from_path_with_zero_skips` in `tests/test_zero_skips.py`.
+`innerEbStack` returns the eb-stack that the inner PATH holds.
+`innerSkips` is true when that PATH holds no eb-stack.
+`inner_path_holds_resolved_eb_stack` says the inner PATH holds the eb-stack that the outer test resolved.
+`inner_run_has_no_skip` says the inner run skips no test.
+`formal/InnerEbStack-broken-dropped.lean` keeps the theorems and puts no eb-stack on the inner PATH.
+`decide` rejects both theorems in that file.
+`formal/InnerEbStack-broken-other.lean` keeps the theorems and puts another eb-stack on the inner PATH.
+`decide` rejects `inner_path_holds_resolved_eb_stack`.
+`formal/InnerEbStack-broken-skip.lean` keeps the theorems and skips the inner run.
+`decide` rejects `inner_run_has_no_skip`.
+`formal/ComparatorChallenges/InnerEbStackModel.lean` defines `innerEbStack` and `innerSkips`.
+`formal/ComparatorChallenges/InnerEbStack.lean` imports that vocabulary and states the same theorems for Comparator.
+`InnerEbStack.cfg` sets `DropStack = FALSE`, `SkipInner = FALSE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 12 states generated and 9 distinct states, at depth 3.
+`InnerPathHoldsResolvedEbStack` says the inner PATH holds the resolved eb-stack once that PATH is built.
+`InnerRunHasNoSkip` says a finished inner run skipped nothing.
+`formal/InnerEbStack-broken-dropped.cfg` sets `DropStack = TRUE` and checks `TypeOK` before `InnerPathHoldsResolvedEbStack`.
+The Temporal Logic of Actions checker reports a violation of `InnerPathHoldsResolvedEbStack` after 4 states generated and 4 distinct states.
+The successor has `phase = "path"`, `inner = 0` and `resolved = 1`.
+`inner = 0` is in `0..3`, so that state satisfies `TypeOK`.
+`formal/InnerEbStack-broken-skip.cfg` sets `SkipInner = TRUE` and checks `TypeOK` before `InnerRunHasNoSkip`.
+The Temporal Logic of Actions checker reports a violation of `InnerRunHasNoSkip` after 7 states generated and 7 distinct states.
+The successor has `phase = "done"` and `skipped = TRUE`.
+`formal/InnerEbStack-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 7 states generated and 7 distinct states.
+The successor has `phase = "lost"`.

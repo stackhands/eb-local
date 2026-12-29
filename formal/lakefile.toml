@@ -1,6 +1,6 @@
 name = "eb_local_formal"
 version = "0.1.0"
-defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "ComparatorChallenges"]
+defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "InnerEbStack", "ComparatorChallenges"]
 
 [[lean_lib]]
 name = "EnvUndo"
@@ -28,6 +28,9 @@ name = "CwdName"
 
 [[lean_lib]]
 name = "ProbeText"
+
+[[lean_lib]]
+name = "InnerEbStack"
 
 [[lean_lib]]
 name = "ComparatorChallenges"
