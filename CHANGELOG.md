@@ -2,6 +2,216 @@
 
 <!-- towncrier release notes start -->
 
+## 3.18.0 (2026-12-30)
+
+### Features
+
+- Doctor's Lmod init probe runs in Zig and starts no Bash.
+  `initDefinesModule` calls `launcher.probeInit`.
+  `probeInit` is true when `runsLmodFrom` finds the Lmod executable, or when the init or a file it sources defines `module` as a function or alias.
+  Doctor names the first readable init that `probeInit` and `runsLmodFrom` both accept.
+  An init that only `probeInit` accepts is one where builds find no Lmod executable and stop.
+  `mirror` loads modules through `zig_common.lmod`.
+  Lean 4 and Temporal Logic of Actions check the probe order, that the probe starts no shell, and that a mirror load applies the module changes and reports an Lmod failure.
+- The build and extend launchers of `eb-local` run in Zig.
+  `buildCommand` and `extend.commandLine` start this program's own launcher entry.
+  `env` and `dev` print Zig constants for their caller-shell lines, and the build launcher and the extend launcher apply those settings in Zig.
+  `doctor` names the first readable init whose shell defines `module` and from which the build launcher can run Lmod, in the order the build launcher tries the Lmod inits, and the note says the build applies it.
+  The build launcher applies the first readable init from which it can run Lmod, whatever that init's shell defines, and `doctor` considers only an init whose shell defines `module`.
+  The test-ops Lmod double for the build launcher and the extend launcher is Zig.
+  Fixture module effects and the Python named by an `eb` shim run with argv, and that double starts no shell.
+  An extend root of `/` holds every absolute install path that does not contain `/../`.
+  A failed extend load prints Lmod's stderr and returns the nonzero Lmod status.
+  The extend load does not see `eb_local_plan_check`.
+  The initial EESSI restore prints Lmod's stderr.
+  Lean 4 and Temporal Logic of Actions check that a control install path wins, that a fixture load starts no shell, that an extend root of `/` accepts an absolute install path, that a failed extend load keeps the Lmod status, that the extend load does not see `eb_local_plan_check`, and that the initial EESSI restore prints Lmod's stderr.
+  The `env` and `dev` lines and both replays classify `EESSI_VERSION` with a spelled ASCII class, and the build replay classifies `EB_LOCAL_VARIANT` with a spelled ASCII class, so a caller locale does not keep a byte that the Zig launcher refuses.
+- The guest setup of `__vm-run` runs in Zig.
+  Zig reads the job document, checks the CPU view, and execs COMMAND with its own arguments.
+  A COMMAND that is itself a shell command still runs that shell.
+  Lean 4 and Temporal Logic of Actions check that a refused guest skips COMMAND and that the guest setup starts no shell.
+  COMMAND receives the environment of the job document, so the PATH and EESSI variables that the CPU check writes stay in that check.
+  COMMAND also receives `PWD`, which names the working directory.
+  The verified guest tests run inside a root built under the fixture, so they need no host `/cvmfs`.
+  A refused user namespace or recursive private mount of `/` skips the guest tests unless `EB_LOCAL_REQUIRE_TOOLS=1`.
+  The CPU check reads `/proc/cpuinfo` through `cat` on the job PATH, so QEMU user mode supplies the target CPU view.
+  The CPU check reads that file directly when `cat` fails to start or prints nothing.
+- `eb-local env --record` prints the `env` lines and ends `eb_local_apply` with `export EB_LOCAL_UNDO`, the original and applied value of each name those lines change.
+  `eb-local env --undo` restores each recorded name whose current value still equals the applied value.
+  A name changed afterwards is left alone, named on stderr, and kept in `EB_LOCAL_UNDO`.
+  `env --undo` rewrites `EB_LOCAL_UNDO` with the names it left alone, or unsets `EB_LOCAL_UNDO` when every recorded name was restored.
+  `eb-local env` without `--record` or `--undo` prints what it printed before.
+  `env --record --json` adds `EB_LOCAL_UNDO` to the `env --json` document.
+  `env --undo --json` prints one document of kind `env-undo`.
+  `eb-local dev` sets `PYTHONNOUSERSITE=1`, `UV_PYTHON_PREFERENCE=only-system` and `UV_PYTHON_DOWNLOADS=never` when those variables are unset.
+  With a Node.js module loaded, `dev` sets `npm_package_config_node_gyp_nodedir` to `EBROOTNODEJS` unless that variable is set.
+  A dev prefix that contains a colon or a newline still sets those three variables and `npm_package_config_node_gyp_nodedir`.
+  With a Glasgow Haskell Compiler (GHC) module loaded and `CABAL_CONFIG` unset, `dev` writes a cabal config under `EB_LOCAL_DEV_PREFIX` and sets `CABAL_CONFIG` to it.
+  The cabal config writes `program-default-options`, then a line indented by two spaces, `ghc-options: -pgmc gcc -pgml gcc`.
+  When `build.clear_foreign_prefixes` is on, `dev` drops foreign prefixes from the dev shell before those language defaults.
+  Lean 4 and Temporal Logic of Actions check the undo rule and the dev shell's language defaults.
+  `formal/ComparatorChallenges/` restates those Lean 4 theorems for Comparator.
+- `eb-local list --size` prints the bytes each installed module occupies on each CPU target.
+  `--json` with `--size` prints that listing as one JSON document.
+  The listing reads the install trees and writes nothing.
+- `env --json`, `dev --json` and `dev --lock` apply their environment changes in Zig.
+  The caller-shell lines stay the text that `env` and `dev` emit.
+  `runSelf` stores a resolved program path only when lookup returns one.
+  The static compiler probe starts the absolute path of a gcc named by a relative PATH entry and reads `gcc -print-file-name=libc.a` before that capture is freed.
+  Lean 4 and Temporal Logic of Actions check that a pure dev clears the loader variables and that a failed arch-guard leaves the extension unloaded.
+  Lean 4 and Temporal Logic of Actions check the static cache, the compiler probe and the lock's module list.
+  DevLock picks `cacheOk`, `cpuMatches`, `versionMatches` and `probeOk` from `BOOLEAN` in `Init`, and every action keeps those inputs unchanged.
+  `tests/cli/env_apply.zig` checks that those commands start no Bash child.
+
+### Fixes
+
+- A lock file that has more than one hard link is refused with `cannot lock PATH: not a regular file owned by you with a single link`.
+  In a directory that a group writes, another member could make the lock name a second link to a file of yours, and taking the lock then set that file to mode 0600 and replaced its content with the lock holder record.
+- The group check collects a zombie only when this process is its parent.
+  A live parent of another zombie stays in the group until that parent exits.
+- The guest init changes nothing until the kernel command line is the
+  one eb-local starts its guest with; anywhere else it exits with status
+  125.
+  Before, any run as process 1, such as a container entry point, and any
+  run with `__vm-init` as its first argument mounted over `/tmp` and
+  `/run` and then tried to power the machine off.
+- The pigz-path test looks up pigz on a PATH of its test bin and a private tools directory.
+  After the test's pigz removes itself, that lookup finds no pigz.
+  The extend, env, shim, release-hook and launcher tests use the same private tools directory.
+  The dev-line tests evaluate their caller-shell lines on that private tools directory.
+  That directory also links awk, tr, readlink, mkdir and uname.
+  When zsh is installed, that directory links zsh too.
+  It also links the compilers and linkers that `rpath-wrappers` looks up, when this host has them.
+  The uninstall, clean, forward, doctor, extend, env and dev command-line tests use a private tools directory.
+  The dev lifecycle, the dev build environment, the environment selection and the env-scrub checks use that directory too.
+  The storage fixture, the dev static checks and the Zig command-line fixtures use that directory too, so a host eessi-arch-guard stays off their PATH.
+  A host rtrash, eb-keep-logs, eb-staged-rebuild, rustc, module or eessi-arch-guard stays off that PATH.
+  Lean 4, Temporal Logic of Actions and Comparator check that a failed lookup stays failed on that PATH.
+- The site Bash session keeps the path of `env` from its start.
+  A narrowed PATH no longer stops the session from reporting its environment.
+- The site build job forgets the pigz path that Bash remembered before it runs `command -v pigz`.
+  When pigz is gone, that lookup fails and replaces pigz-path.
+- The zero-skip test for the real eb-stack links the eb-stack it resolved into the private tools directory of its inner run.
+  That inner run finds eb-stack on PATH again and skips no test.
+- Two `eb-local` processes that write the RPATH wrappers of one build environment at the same moment both succeed.
+  The second process found a link that the first had just made and stopped with `cannot write RPATH wrappers ... (Unsafe)`, so `eb-local dev` calls that ran side by side for one prefix failed until the directory existed.
+  A link that appears during the write passes when it is the caller's own link to this `eb-local`; any other file at that name is still refused.
+- `closure import` and `closure promote` with `--force` keep the backup directory when the exchange has happened and a later flush fails.
+- `closure import` keeps the previous install when clearing the exchange record fails after the exchange.
+  `closure promote` with `--force` does the same.
+  Lean 4 and the Temporal Logic of Actions model cover that case.
+- `closure import` removes a backup that the swap did not exchange.
+  `closure promote` with `--force` does the same.
+  The previous install stays in place.
+  A later flush after the exchange leaves the backup.
+- `closure import` with `--force` keeps the backup after a swap error when the live directory is no longer the previous install.
+  `closure promote` with `--force` does the same.
+  A `Failed` return after the exchange keeps that backup.
+  Lean 4 and the Temporal Logic of Actions model cover that case.
+  `zig build formal` runs one `lean --version` in `formal/` before the other Lean checks.
+- `dev --lock` gives its temporary name a twelve-digit hexadecimal suffix.
+  The workspace-root registry uses the same length.
+  `lmod-cache` uses that length for a timestamp.
+  A restored cache file uses that length too.
+  A value with zero high bits stays as long as any other value.
+  `doctor --workspace` gives its probe a sixteen-digit hexadecimal suffix.
+- `dropUnlandedBackup` names each swap error and applies the same live-directory rule.
+- `eb-local audit-isa`, and the audit that follows a managed build, pass over a symbolic link in the audited tree without a report again.
+  From 3.17.3 each link was reported as `symbolic link is not followed` and failed the audit, so a build whose install has a `lib64` link or a versioned library link ended with a non-zero status after EasyBuild had succeeded.
+  A link is still not followed.
+- `eb-local closure import` and `closure exec` drop write permission for the group and for others from every file and directory mode in an archive.
+  An archive that records `0777` or `0666` was extracted with those modes, which left the tree open to every member of a group that can reach the destination.
+  An import into a shared project directory still grants the group the owner's permissions afterwards.
+- `eb-local closure import` and `eb-local closure promote` with `--force` exchange an installed software directory.
+  The exchange leaves the contents and the mode of each directory unchanged.
+  A mode of 0555 stays 0555.
+  A `.swap-generation` file stays out of both directories.
+  The build uses zig-common 0.22.7.
+- `eb-local` gives a reparented descendant the full 500 ms to exit after it starts waiting on `SIGCHLD`.
+  The check before that wait leaves the full deadline in place.
+  A descendant that exits during the check is reaped before eb-local reads the logs.
+
+### Documentation
+
+- The closure pages say a stop before any rename in `closure import` and `closure promote` removes the staged backup.
+  A failed flush after the exchange keeps the previous directory.
+- The contributing guide says how to run the formal checks with `zig build formal`.
+
+### Miscellaneous
+
+- Comments in `formal/` and the Zig sources no longer restate the next step.
+- Lean 4 checks `graceDeadline` and `reapBesideLeader`.
+  One Temporal Logic of Actions model checks that classification leaves the full grace in place.
+  Another model checks that an exit between the two scans is reaped.
+  A deadline taken before classification fails the grace check.
+  A model that skips the confirming scan fails the reap check.
+- Lean 4 checks the chunked module-file hash.
+  A Temporal Logic of Actions model checks the chunk overlap and the byte cap.
+  A dropped overlap fails the digest check.
+  A cap that accepts one extra byte fails it too.
+- Lean 4 rejects a broken variant of each grace, reap, module-hash and reparent theorem.
+  A Temporal Logic of Actions model rejects a reparent worker that finishes without its report.
+- Module walks reuse one directory buffer.
+  `list` and `uninstall` read module trees with that buffer.
+  `clean` and `check` read their trees with one buffer.
+  `rebind` plans a tree with one buffer.
+  A `--cpu-target` build records installs with one buffer.
+  Each dirent name is copied before the buffer lists the next directory.
+- The Temporal Logic of Actions model and the Lean 4 checks for `Collect.aged` follow its listing of the children of `clean`.
+  `Collect.aged` appends the owned children onto the three paths `Collect.files` recorded.
+  An immediate return leaves those three paths.
+- The cooperative reap test wakes its worker from the pipe the C signal handler writes.
+  A timeout on `worker.reparented` names the worker pid and the worker state.
+  Lean 4 and Temporal Logic of Actions check that a finished worker has written that report.
+- The module walks in `src/main.zig` have Lean 4 and Temporal Logic of Actions checks in `formal/`.
+  The formal build step runs Lean beside `formal/lean-toolchain` and requires each broken variant to fail.
+- The pigz-path site test searches its own bin directory and a private tools directory.
+  A pigz installed on the host can no longer satisfy that lookup.
+  A separate site test narrows PATH to a directory without env inside an open session.
+- The site acceptance scripts, the Arm mask check and `tools/release-prepare` run in Zig.
+  Each of those files is a POSIX shim that execs `eb-local __site`.
+  `tools/release-prepare` runs `zig build` in this tree and then `zig-out/bin/eb-local __site release-prepare`.
+  A missing `zig` stops the hook with status 127, and a failed `zig build` stops the hook with the build status.
+  The shims keep their paths, and the batch jobs keep their `#SBATCH` directives.
+  A step inside cvmfsexec re-enters the Zig program with argv.
+  Lean 4 and Temporal Logic of Actions check that a shim keeps its argv and has no Bash fallback.
+  The site fixtures keep the newline after the last line of each here-document.
+  The static-dev mountrepo task takes the status of grep.
+  A failed lookup of pigz replaces pigz-path.
+  A shim run by a bare name from its own directory finds itself in that directory.
+  A bare shim name that starts with a dash and is absent from the current directory is found on PATH.
+  The mask shim reads `EB_LOCAL_SITE_BIN` and `EB_LOCAL_BIN` before an executable first argument whose basename is `eb-local`.
+- The walk test requires `Collect.aged` to record the children of `clean`.
+  Lean 4 and Temporal Logic of Actions check that `aged` records those children.
+  `zig build formal` requires Lean 4.34.1.
+- `eb-local readiness` checks the EESSI client mount and local-module precedence in Zig.
+  `zig build` installs the same probe as the `eb-local-readiness` binary, and a release ships `eb-local-readiness-VERSION-ARCH-linux-musl`.
+  The Python `eb-local-readiness` program and its Python test are gone.
+  The output lines and exit status 0, 1 and 2 stay as they were.
+  Zig unit tests and a command-line test cover the probe, and a native Zig fuzz test feeds arbitrary bytes to its input parsing.
+  Lean 4 and Temporal Logic of Actions check the mount-table escapes, the covering mount, the CVMFS mount kinds, the module order and the empty-option refusal.
+  A negative number after an option takes Unicode decimal digits, as argparse does.
+  `COLUMNS` follows Python `int`, with one `_` between digits, Unicode decimal digits and a saturated overflow.
+  `zig build fuzz --fuzz=10K` fuzzes the readiness input parsing from an unstripped LLVM build.
+  A relative path climbs one parent for each `..`, as Python `os.path.realpath` does.
+  A working directory longer than one page is rebuilt from directory descriptors, and the process working directory stays unchanged.
+  On the same device, the rebuilt name is the directory entry whose index matches, as glibc getcwd does.
+  CPython 3.12 os.getcwd calls glibc getcwd, so a same-filesystem bind mount is not used while that entry is present.
+  A parent on another device is the first directory entry with that device and inode.
+  glibc getcwd stats every entry there and keeps the first device and inode match.
+  A path is under a root only when CPython `os.path.commonpath` of the two real paths equals that root.
+  At a symbolic link loop, the real path follows CPython 3.12 `os.path.realpath`, where CPython 3.13 and later resolve the rest of the path.
+  A quoted path escapes each code point that CPython 3.12 `repr` escapes.
+  Standard error writes an invalid UTF-8 byte as `\udcXX`, and standard output keeps that byte.
+  The usage line is measured in code points, as argparse measures it.
+- `hashModuleTreeNormalized` reads a module file in 64 KiB chunks.
+  The digest matches a hash of the whole module file.
+  A module file longer than 16 MiB is refused.
+- `zig build formal` checks the closure directory exchange.
+  Lean 4 states which backup `closure import` removes.
+  The Temporal Logic of Actions model orders those same steps.
+
+
 ## 3.17.5 (2026-12-26)
 
 ### Fixes
