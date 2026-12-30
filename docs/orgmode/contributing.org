@@ -38,6 +38,12 @@ zig build -Dtest-ops=true test
 =zig build unit= runs the unit tests in =src/=.
 =zig build test= runs them, and then the command-line suite in =tests/= against a debug binary that reads the mount table the tests give it.
 With =-Dtest-ops=true=, as the =zig= workflow runs it, that binary is the one the build installs; without, it is a build of its own.
+
+Check the release binary with =bash tools/check-launcher out/bin/eb-local=.
+The check fails if the file is empty, unreadable or contains a test control
+for the launcher. A release build never reads a fixture prelude or records
+its unset operations. The site acceptance jobs still take their scratch
+directory from =EB_LOCAL_TEST_ROOT=.
 =python3 -m unittest discover -s tests= runs the shared suite through the =eb-local= shim at the top of the repository and its build at =zig-out/bin/eb-local=.
 
 =tests/site/test_dev_locked_eessi.py= checks =eb-local dev --locked= on a live EESSI 2026.06 mount.

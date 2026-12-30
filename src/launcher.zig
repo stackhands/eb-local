@@ -148,12 +148,28 @@ fn canonicalMissing(a: Allocator, path: []const u8) ?[]u8 {
 
 const shell_startup = [_][]const u8{ "BASH_ENV", "ENV", "SHELLOPTS", "PS4", "BASHOPTS" };
 
+/// Test builds keep one input for the EasyBuild fixture. Production
+/// children inherit none of the test controls.
+fn prepareExec(a: Allocator, e: Env) ![]const u8 {
+    if (test_bridge) {
+        const input = nonempty(e.get("EB_LOCAL_TEST_PRELUDE")) orelse nonempty(e.get("EB_LOCAL_TEST_LMOD_BRIDGE")) orelse "";
+        const saved = try a.dupe(u8, input);
+        e.unset("EB_LOCAL_TEST_LMOD_BRIDGE");
+        e.unset("EB_LOCAL_TEST_PRELUDE");
+        return saved;
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(a);
+    for (e.b.names.items) |name| {
+        if (std.mem.startsWith(u8, name, "EB_LOCAL_TEST_")) try names.append(a, name);
+    }
+    for (names.items) |name| e.unset(name);
+    return "";
+}
+
 fn execProgram(a: Allocator, e: Env, argv: []const []const u8) u8 {
     if (argv.len == 0) return 127;
-    const prelude_keep = if (nonempty(e.get("EB_LOCAL_TEST_PRELUDE"))) |p| a.dupe(u8, p) catch return 1 else "";
-    const bridge_keep = if (nonempty(e.get("EB_LOCAL_TEST_LMOD_BRIDGE"))) |p| a.dupe(u8, p) catch return 1 else "";
-    e.unset("EB_LOCAL_TEST_LMOD_BRIDGE");
-    e.unset("EB_LOCAL_TEST_PRELUDE");
+    const fixture = prepareExec(a, e) catch return 1;
     for (shell_startup) |name| e.unset(name);
     var exe: []const u8 = which(a, e, argv[0]) orelse {
         say("{s}: command not found\n", .{argv[0]});
@@ -161,7 +177,7 @@ fn execProgram(a: Allocator, e: Env, argv: []const []const u8) u8 {
     };
     var argv_use = argv;
     if (test_bridge) {
-        if (fixtureEb(a, e, exe, argv, if (prelude_keep.len > 0) prelude_keep else bridge_keep)) |plan| {
+        if (fixtureEb(a, e, exe, argv, fixture)) |plan| {
             if (plan.code) |code| return code;
             exe = plan.exe;
             argv_use = plan.argv;
@@ -838,7 +854,7 @@ pub fn buildLaunch(a: Allocator, env: *const std.process.Environ.Map, args: []co
     if (lmodOp(a, e, lmod_cmd, "unload", &.{extend_module})) |res| res.deinit(a);
 
     const names = installNames(a, e);
-    recordFixtureUnset(a, e, names);
+    if (test_bridge) recordFixtureUnset(a, e, names);
     for (names) |name| e.unset(name);
     applyHostCa(e);
     saved.restore(e);
