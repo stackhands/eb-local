@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# The release launcher must omit the controls compiled into test builds.
+set -euo pipefail
+export LC_ALL=C
+binary=${1:?usage: bash tools/check-launcher BINARY}
+if [[ ! -f $binary || ! -s $binary || ! -r $binary ]]; then
+    printf 'Expected a readable, nonempty binary at %s\n' "$binary" >&2
+    exit 2
+fi
+controls=(
+    EB_LOCAL_TEST_MOUNTINFO
+    EB_LOCAL_TEST_UID_MAP
+    EB_LOCAL_TEST_INSTALL_VARS
+    EB_LOCAL_TEST_UID
+    EB_LOCAL_TEST_SELF_OWNER
+    EB_LOCAL_TEST_PRELUDE
+    EB_LOCAL_TEST_CVMFS_ERRNO
+    EB_LOCAL_TEST_CVMFS_CONFIG
+    EB_LOCAL_TEST_STDOUT_WRITES
+    EB_LOCAL_TEST_CLOSE_ERRNO
+    EB_LOCAL_TEST_CLOSE_AFTER
+    EB_LOCAL_TEST_CLOSE_COUNT
+    EB_LOCAL_TEST_FSYNC_ERRNO
+    EB_LOCAL_TEST_FSYNC_AFTER
+    EB_LOCAL_TEST_FSYNC_COUNT
+    EB_LOCAL_TEST_RECORD_OPEN_ERRNO
+    EB_LOCAL_TEST_MOUNT_SETATTR
+    EB_LOCAL_TEST_LMOD_BRIDGE
+)
+for control in "${controls[@]}"; do
+    if grep -aF -- "$control" "$binary" >/dev/null; then
+        printf '%s contains %s\n' "$binary" "$control" >&2
+        exit 1
+    elif [[ $? -ne 1 ]]; then
+        printf 'Cannot check %s for %s\n' "$binary" "$control" >&2
+        exit 2
+    fi
+done
