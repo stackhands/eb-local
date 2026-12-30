@@ -48,7 +48,7 @@ A build from the main branch prints the version of the last release, with its ow
    eb-local-3.17.4-x86_64-linux-musl: OK
    #+end_example
 
-2. With the GitHub CLI, you can also check the build provenance attestation of the binary, and that of its CycloneDX software bill of materials (SBOM), =$f.cdx.json= in the release:
+2. With the GitHub CLI, you can also check the build provenance attestation of the binary, and that of the CycloneDX software bill of materials (SBOM) of the release, =eb-local-$v.cdx.json=:
 
    #+begin_src bash
    gh attestation verify "$f" --repo stackhands/eb-local
