@@ -8,6 +8,7 @@ const sys = common.sys;
 const fsx = common.fsx;
 const launcher = @import("launcher.zig");
 const site = @import("site.zig");
+const cvmfsexec = @import("cvmfsexec.zig");
 const fx = @import("site_fixtures.zig");
 const testscratch = @import("testscratch.zig");
 const Site = site.Site;
@@ -581,7 +582,8 @@ var static_cv: []const u8 = "";
 
 /// The argv that runs one static-link step of the site tool `self` inside `cvmfsexec`.
 pub fn namespaceArgv(self: []const u8, step: []const u8, w: []const u8, el: []const u8) [9][]const u8 {
-    return .{ "./cvmfsexec", "software.eessi.io", "--", self, "__site", "static-ns", step, w, el };
+    const head = cvmfsexec.prefix("./cvmfsexec", "software.eessi.io", self);
+    return .{ head[0], head[1], head[2], head[3], "__site", "static-ns", step, w, el };
 }
 
 fn inNamespace(d: *Dev, step: []const u8) u8 {

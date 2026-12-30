@@ -15,6 +15,8 @@ def parsed_options():
     text = MAIN.read_text()
     body = text[text.index("pub fn main("):]
     names = re.findall(r'(?:std\.mem\.eql\(u8, (?:x|first), |joined\(x, )"(-[^"]*)"', body)
+    if "std.mem.eql(u8, argv_all[1], cvmfsexec.flag)" in body:
+        names.append("--cvmfsexec")
     return list(dict.fromkeys(names))
 
 
@@ -25,10 +27,12 @@ class Usage(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         options = parsed_options()
         self.assertIn("--logs-older-than", options)
+        self.assertIn("--cvmfsexec", options)
         # The usage is what -h and --help print.
         missing = [o for o in options if o not in ("-h", "--help")
                    and not re.search(rf"(?<![\w-]){re.escape(o)}(?![\w-])", run.stdout)]
         self.assertEqual(missing, [])
+        self.assertIn("eb-local --cvmfsexec COMMAND...", run.stdout)
 
     def test_the_usage_says_eb_takes_the_global_options(self):
         usage = subprocess.run([binary.ZIG, "--help"], capture_output=True, text=True).stdout

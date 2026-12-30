@@ -1,0 +1,17 @@
+{
+  "challenge_module": "ComparatorChallenges.LmodProbe",
+  "solution_module": "LmodProbe",
+  "theorem_names": [
+    "doctor_skips_init_without_module",
+    "doctor_skips_unreadable_init",
+    "doctor_names_first_defining_init",
+    "probe_starts_no_shell"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

@@ -1,6 +1,6 @@
 name = "eb_local_formal"
 version = "0.1.0"
-defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "InnerEbStack", "ComparatorChallenges"]
+defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "InnerEbStack", "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "ComparatorChallenges"]
 
 [[lean_lib]]
 name = "EnvUndo"
@@ -31,6 +31,21 @@ name = "ProbeText"
 
 [[lean_lib]]
 name = "InnerEbStack"
+
+[[lean_lib]]
+name = "CvmfsexecEntry"
+
+[[lean_lib]]
+name = "EnvApply"
+
+[[lean_lib]]
+name = "DevLock"
+
+[[lean_lib]]
+name = "StaticProbe"
+
+[[lean_lib]]
+name = "LmodProbe"
 
 [[lean_lib]]
 name = "ComparatorChallenges"

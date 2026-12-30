@@ -360,7 +360,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-device.cfg", ".zig-cache/tlc-list-size-broken-device", 12, "Invariant MountSkipped is violated");
     addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-bind.cfg", ".zig-cache/tlc-list-size-broken-bind", 12, "Invariant BindMountSkipped is violated");
     addTlc(b, formal, tla_jar, "formal/ListSize.tla", "formal/ListSize-broken-absent.cfg", ".zig-cache/tlc-list-size-broken-absent", 12, "Invariant AbsentExcluded is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "LmodProbe.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "LmodProbe-broken-skip.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "LmodProbe-broken-unreadable.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "LmodProbe-broken-order.lean", true);
@@ -384,7 +383,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/MirrorLoad.tla", "formal/MirrorLoad-broken-failure.cfg", ".zig-cache/tlc-mirrorload-failure", 12, "Invariant FailureReported is violated");
     addTlc(b, formal, tla_jar, "formal/MirrorLoad.tla", "formal/MirrorLoad-broken-success.cfg", ".zig-cache/tlc-mirrorload-success", 12, "Invariant SuccessReported is violated");
     addTlc(b, formal, tla_jar, "formal/MirrorLoad.tla", "formal/MirrorLoad-broken-type.cfg", ".zig-cache/tlc-mirrorload-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "EnvApply.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "EnvApply-broken-pure.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "EnvApply-broken-guard.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "EnvApply-broken-shell.lean", true);
@@ -397,7 +395,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/EnvApply.tla", "formal/EnvApply-broken-assign.cfg", ".zig-cache/tlc-envapply-assign", 12, "Invariant AssignmentStaysUnexported is violated");
     addTlc(b, formal, tla_jar, "formal/EnvApply.tla", "formal/EnvApply-broken-restore.cfg", ".zig-cache/tlc-envapply-restore", 12, "Invariant ProbeFailureRestores is violated");
     addTlc(b, formal, tla_jar, "formal/EnvApply.tla", "formal/EnvApply-broken-type.cfg", ".zig-cache/tlc-envapply-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "DevLock.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "DevLock-broken-cache.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "DevLock-broken-cpu.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "DevLock-broken-version.lean", true);
@@ -412,7 +409,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/DevLock.tla", "formal/DevLock-broken-load.cfg", ".zig-cache/tlc-devlock-load", 12, "Invariant MatchLoadsLock is violated");
     addTlc(b, formal, tla_jar, "formal/DevLock.tla", "formal/DevLock-broken-shell.cfg", ".zig-cache/tlc-devlock-shell", 12, "Invariant NoShell is violated");
     addTlc(b, formal, tla_jar, "formal/DevLock.tla", "formal/DevLock-broken-type.cfg", ".zig-cache/tlc-devlock-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "StaticProbe.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "StaticProbe-broken.lean", true);
     addTlc(b, formal, tla_jar, "formal/StaticProbe.tla", "formal/StaticProbe.cfg", ".zig-cache/tlc-staticprobe", 0, "");
     addTlc(b, formal, tla_jar, "formal/StaticProbe.tla", "formal/StaticProbe-broken.cfg", ".zig-cache/tlc-staticprobe-broken", 12, "Invariant RelativeCompilerRuns is violated");
@@ -569,6 +565,26 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
+    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe" }) |name| {
+        const model = b.addSystemCommand(&.{ "lake", "build", b.fmt("ComparatorChallenges.{s}Model", .{name}) });
+        model.setCwd(b.path("formal"));
+        model.has_side_effects = true;
+        model.step.dependOn(&lean_pin.step);
+        addLakeLean(b, formal, &model.step, b.fmt("{s}.lean", .{name}));
+        addLakeLean(b, formal, &model.step, b.fmt("ComparatorChallenges/{s}.lean", .{name}));
+    }
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecEntry-broken-kind.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecEntry-broken-optin.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecEntry-broken-argv.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecEntry-broken-reenter.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecEntry-broken-status.lean", true);
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry.cfg", ".zig-cache/tlc-cvmfsexecentry", 0, "");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry-broken-kind.cfg", ".zig-cache/tlc-cvmfsexecentry-kind", 12, "Invariant EntryFollowsMountKind is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry-broken-optin.cfg", ".zig-cache/tlc-cvmfsexecentry-optin", 12, "Invariant NoOptInRunsInPlace is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry-broken-argv.cfg", ".zig-cache/tlc-cvmfsexecentry-argv", 12, "Invariant EntryArgvWrapsCommand is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry-broken-reenter.cfg", ".zig-cache/tlc-cvmfsexecentry-reenter", 12, "Invariant NoReentry is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry-broken-status.cfg", ".zig-cache/tlc-cvmfsexecentry-status", 12, "Invariant ChildStatusPassesThrough is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry-broken-type.cfg", ".zig-cache/tlc-cvmfsexecentry-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     if (!std.mem.eql(u8, comparator_mode, "auto") and !std.mem.eql(u8, comparator_mode, "comparator") and !std.mem.eql(u8, comparator_mode, "fallback")) {
@@ -783,7 +799,16 @@ pub fn build(b: *std.Build) void {
     });
     const fuzz_test = b.addTest(.{ .name = "readiness-fuzz", .root_module = fuzz_mod, .use_llvm = true });
     const run_fuzz = b.addRunArtifact(fuzz_test);
-    b.step("fuzz", "Run the readiness tests from an unstripped LLVM build, fuzzing under --fuzz").dependOn(&run_fuzz.step);
+    const fuzz_step = b.step("fuzz", "Run the readiness and cvmfsexec entry tests from unstripped LLVM builds, fuzzing under --fuzz");
+    fuzz_step.dependOn(&run_fuzz.step);
+    const entry_fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("src/cvmfsexec.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .strip = false,
+    });
+    const entry_fuzz_test = b.addTest(.{ .name = "cvmfsexec-fuzz", .root_module = entry_fuzz_mod, .use_llvm = true });
+    fuzz_step.dependOn(&b.addRunArtifact(entry_fuzz_test).step);
 
     // The 1.x command-line suite needs the test artifact. With -Dtest-ops it
     // runs against this binary; without, against a debug build of its own
@@ -901,4 +926,12 @@ pub fn build(b: *std.Build) void {
     const guest_exe = b.addExecutable(.{ .name = "vm-guest-double", .root_module = guest_mod });
     cli_options.addOptionPath("vm_guest_double", guest_exe.getEmittedBin());
     cli_run.step.dependOn(&guest_exe.step);
+    const cvmfsexec_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli/cvmfsexec_double.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const cvmfsexec_exe = b.addExecutable(.{ .name = "cvmfsexec-double", .root_module = cvmfsexec_mod });
+    cli_options.addOptionPath("cvmfsexec_double", cvmfsexec_exe.getEmittedBin());
+    cli_run.step.dependOn(&cvmfsexec_exe.step);
 }

@@ -1,0 +1,14 @@
+{
+  "challenge_module": "ComparatorChallenges.StaticProbe",
+  "solution_module": "StaticProbe",
+  "theorem_names": [
+    "static_probe_runs_a_relative_compiler"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

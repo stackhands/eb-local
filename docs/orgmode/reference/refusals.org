@@ -124,4 +124,5 @@ That second case is a compatibility layer with no static libc.
 Programs in that mount need their interpreter under =/cvmfs=.
 The message names the mount and the interpreter, and it points at =cvmfsexec=.
 Binding the mount onto =/cvmfs/<repository>= is the other way through.
+=eb-local --cvmfsexec COMMAND= enters cvmfsexec from that mount and runs COMMAND there.
 =doctor --cvmfs= warns for the same mount and does not refuse.

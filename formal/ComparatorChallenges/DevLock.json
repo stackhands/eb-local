@@ -1,0 +1,19 @@
+{
+  "challenge_module": "ComparatorChallenges.DevLock",
+  "solution_module": "DevLock",
+  "theorem_names": [
+    "cache_refusal_skips_assign",
+    "cpu_mismatch_skips_lock",
+    "version_mismatch_skips_lock",
+    "probe_failure_restores",
+    "match_loads_lock",
+    "apply_starts_no_shell"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

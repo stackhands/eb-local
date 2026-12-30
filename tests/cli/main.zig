@@ -28,4 +28,5 @@ test {
     _ = @import("release_hook.zig");
     _ = @import("site_shim_cwd.zig");
     _ = @import("readiness.zig");
+    _ = @import("cvmfsexec.zig");
 }

@@ -9,6 +9,11 @@
 `formal/ComparatorChallenges/CwdNameModel.lean` is the vocabulary for the directory entry.
 `formal/ComparatorChallenges/ProbeTextModel.lean` is the vocabulary for the quoted path, standard error and usage width.
 `formal/ComparatorChallenges/InnerEbStackModel.lean` is the vocabulary for the eb-stack on the inner PATH of the zero-skip test.
+`formal/ComparatorChallenges/CvmfsexecEntryModel.lean` is the vocabulary for the opt-in cvmfsexec entry.
+`formal/ComparatorChallenges/EnvApplyModel.lean` is the vocabulary for the env apply steps.
+`formal/ComparatorChallenges/DevLockModel.lean` is the vocabulary for the dev lock and static steps.
+`formal/ComparatorChallenges/StaticProbeModel.lean` is the vocabulary for the static compiler probe.
+`formal/ComparatorChallenges/LmodProbeModel.lean` is the vocabulary for the Lmod init probe.
 Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
@@ -19,6 +24,11 @@ Each challenge module imports its vocabulary and proves the statements that the 
 `formal/CwdName.lean` imports `formal/ComparatorChallenges/CwdNameModel.lean`.
 `formal/ProbeText.lean` imports `formal/ComparatorChallenges/ProbeTextModel.lean`.
 `formal/InnerEbStack.lean` imports `formal/ComparatorChallenges/InnerEbStackModel.lean`.
+`formal/CvmfsexecEntry.lean` imports `formal/ComparatorChallenges/CvmfsexecEntryModel.lean`.
+`formal/EnvApply.lean` imports `formal/ComparatorChallenges/EnvApplyModel.lean`.
+`formal/DevLock.lean` imports `formal/ComparatorChallenges/DevLockModel.lean`.
+`formal/StaticProbe.lean` imports `formal/ComparatorChallenges/StaticProbeModel.lean`.
+`formal/LmodProbe.lean` imports `formal/ComparatorChallenges/LmodProbeModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -34,6 +44,11 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `CwdName.lean` | `indexed_entry_wins_over_earlier_mount`, `mount_is_used_when_index_misses`, `other_device_takes_first_match` |
 | `ProbeText.lean` | `quoted_format_character_is_escaped`, `stderr_replaces_invalid_byte`, `usage_width_counts_code_points` |
 | `InnerEbStack.lean` | `inner_path_holds_resolved_eb_stack`, `inner_run_has_no_skip` |
+| `CvmfsexecEntry.lean` | `entry_follows_mount_kind`, `no_opt_in_runs_in_place`, `entry_argv_wraps_command`, `entry_does_not_reenter`, `child_status_passes_through` |
+| `EnvApply.lean` | `pure_clears_loader`, `guard_failure_skips_extend`, `apply_starts_no_shell`, `assignment_stays_unexported`, `probe_failure_restores` |
+| `DevLock.lean` | `cache_refusal_skips_assign`, `cpu_mismatch_skips_lock`, `version_mismatch_skips_lock`, `probe_failure_restores`, `match_loads_lock`, `apply_starts_no_shell` |
+| `StaticProbe.lean` | `static_probe_runs_a_relative_compiler` |
+| `LmodProbe.lean` | `doctor_skips_init_without_module`, `doctor_skips_unreadable_init`, `doctor_names_first_defining_init`, `probe_starts_no_shell` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

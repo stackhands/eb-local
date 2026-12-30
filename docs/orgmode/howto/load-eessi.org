@@ -125,6 +125,15 @@ Programs in that tree name an interpreter under =/cvmfs/software.eessi.io=.
 =env=, =dev= and =eb= exit 2 there, and the message points back at =cvmfsexec=.
 =doctor --cvmfs= still reads the mount and names it =mountrepo=.
 
+=eb-local --cvmfsexec= starts cvmfsexec itself when the repository is absent or a =mountrepo= mount:
+
+#+begin_src bash
+CVMFSEXEC=$HOME/cvmfsexec eb-local --cvmfsexec eb pigz-2.8-GCCcore-15.2.0.eb
+#+end_src
+
+On a system mount the same command runs in place.
+Inside a cvmfsexec namespace =--cvmfsexec= refuses to enter again.
+
 Three rough edges of cvmfsexec matter here.
 Mount the configuration repository before =mountrepo= mounts a software repository.
 =umountrepo= calls =fusermount= from FUSE 2, not =fusermount3=.

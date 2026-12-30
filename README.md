@@ -109,6 +109,7 @@ Without `rtrash` on `PATH`, `clean` and `uninstall` refuse and remove nothing un
 - `eb-local closure` exports, signs (`SSHSIG`), verifies (including `eb-stack` RFC 9162 Merkle ledger proofs), relocates, promotes, or runs self-contained software closures across prefixes and clusters: [Transfer and promote software closures](docs/orgmode/howto/transfer-closures.org).
 - `eb-local site` lists, shows, installs and checks site-file templates: [Write the site file for a cluster](docs/orgmode/howto/write-a-site-file.org).
 - `eb-local doctor --cvmfs` also checks the CernVM-FS client, and `--mpi` reports libfabric and UCX and, inside an allocation, runs a small MPI test; [The eb-local command](docs/orgmode/reference/cli.org) has both.
+- `eb-local --cvmfsexec COMMAND...` runs that command inside `cvmfsexec` when the CernVM-FS repository is absent or a mountrepo mount: [The eb-local command](docs/orgmode/reference/cli.org).
 
 ## Configuration
 

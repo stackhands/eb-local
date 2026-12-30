@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.CvmfsexecEntry",
+  "solution_module": "CvmfsexecEntry",
+  "theorem_names": [
+    "entry_follows_mount_kind",
+    "no_opt_in_runs_in_place",
+    "entry_argv_wraps_command",
+    "entry_does_not_reenter",
+    "child_status_passes_through"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

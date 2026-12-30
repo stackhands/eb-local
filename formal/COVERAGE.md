@@ -668,6 +668,8 @@ The model checker violates `NamesFirstDefining` on that config.
 The model checker violates `NamesFirstDefining` on that config.
 `formal/LmodProbe-broken-type.cfg` sets `LoseType = TRUE`, so the index moves to 9.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/LmodProbeModel.lean` defines `Init`, `Candidate`, `firstDefining`, `Probe` and `probeInit`.
+`formal/ComparatorChallenges/LmodProbe.lean` imports that vocabulary and proves the same theorems for Comparator.
 `tests/cli/lmod_probe.zig` checks that order on `eb-local doctor`.
 An init file is read as data, so the probe starts no Bash.
 
@@ -727,6 +729,8 @@ The broken Temporal Logic of Actions configs violate one property each.
 `TypeOK` says each variable holds a value of its type.
 `formal/EnvApply-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/EnvApplyModel.lean` defines `Env`, `start`, `purge`, `prelude`, `assignLocal` and `probe`.
+`formal/ComparatorChallenges/EnvApply.lean` imports that vocabulary and proves the same theorems for Comparator.
 
 `formal/DevLock.lean` and `formal/DevLock.tla` cover `staticCache`, `staticProbe`, `staticExport` and `lockedBody` in `src/envapply.zig`.
 `cache_refusal_skips_assign` says a refused static cache leaves the dev assignments unset.
@@ -754,6 +758,8 @@ The broken Temporal Logic of Actions configs violate one property each.
 `TypeOK` says each variable holds a value of its type.
 `formal/DevLock-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/DevLockModel.lean` defines `Dev`, `start`, `cache`, `afterCache`, `lockStep` and `probe`.
+`formal/ComparatorChallenges/DevLock.lean` imports that vocabulary and proves the same theorems for Comparator.
 
 `formal/StaticProbe.lean` and `formal/StaticProbe.tla` cover `staticProbe` in `src/envapply.zig`.
 `static_probe_runs_a_relative_compiler` says a static dev apply starts the absolute path of a gcc named by a relative PATH entry.
@@ -765,6 +771,8 @@ The Temporal Logic of Actions checker accepts that config.
 `TypeOK` says each variable holds a value of its type.
 `formal/StaticProbe-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/StaticProbeModel.lean` defines `Entry` and `probeStatus`.
+`formal/ComparatorChallenges/StaticProbe.lean` imports that vocabulary and proves the same theorems for Comparator.
 
 `formal/VmGuest.lean` and `formal/VmGuest.tla` cover `verify`, `cpuView` and `run` in `src/vmguest.zig`.
 They also cover `enterGuestRoot`, `inNamespaceRoot` and `childEnter` in `tests/cli/vm_guest.zig` and `skipOrFail` in `tests/cli/harness.zig`.
@@ -1252,3 +1260,47 @@ The successor has `phase = "done"` and `skipped = TRUE`.
 `formal/InnerEbStack-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The Temporal Logic of Actions checker reports a violation of `TypeOK` after 7 states generated and 7 distinct states.
 The successor has `phase = "lost"`.
+
+`formal/CvmfsexecEntry.lean` and `formal/CvmfsexecEntry.tla` cover `decide`, `inside`, `prefix`, `entryArgv` and `launch` in `src/cvmfsexec.zig` and `enterCvmfsexec` in `src/main.zig`.
+`entryChoice` is the choice for an opt-in flag, a mount kind, whether the process is inside a cvmfsexec namespace and whether the flag repeats.
+`entryArgv` puts the program, the repository, the separator and eb-local before the command.
+`innerOptedIn` is true when the command inside cvmfsexec starts with the flag.
+`launchStatus` returns the exit status of the child.
+`entry_follows_mount_kind` says mountrepo and absent enter cvmfsexec, a namespace refuses, and system and other run in place.
+`no_opt_in_runs_in_place` says a command without the flag runs in place.
+`entry_argv_wraps_command` says the argv is `cvmfsexec REPO -- eb-local COMMAND`.
+`entry_does_not_reenter` says the entry refuses inside a namespace or with a repeated flag, and the command inside cvmfsexec runs in place.
+`child_status_passes_through` says the entry returns the child's exit status.
+`formal/CvmfsexecEntry-broken-kind.lean` keeps the theorems and runs in place on an absent mount.
+`decide` rejects `entry_follows_mount_kind`.
+`formal/CvmfsexecEntry-broken-optin.lean` keeps the theorems and enters without the flag.
+`decide` rejects `no_opt_in_runs_in_place` and `entry_does_not_reenter`.
+`formal/CvmfsexecEntry-broken-argv.lean` keeps the theorems and drops the separator.
+`decide` rejects `entry_argv_wraps_command`.
+`formal/CvmfsexecEntry-broken-reenter.lean` keeps the theorems and ignores the namespace.
+`decide` rejects `entry_does_not_reenter`.
+`formal/CvmfsexecEntry-broken-status.lean` keeps the theorems and returns 0 for every child.
+`decide` rejects `child_status_passes_through`.
+`formal/ComparatorChallenges/CvmfsexecEntryModel.lean` defines `MountKind`, `EntryChoice`, `entryChoice`, `entryArgv`, `innerOptedIn` and `launchStatus`.
+`formal/ComparatorChallenges/CvmfsexecEntry.lean` imports that vocabulary and proves the same theorems for Comparator.
+`formal/CvmfsexecEntry.cfg` sets `IgnoreKind`, `IgnoreOptIn`, `DropSeparator`, `KeepFlag`, `LoseStatus` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 198 states generated and 138 distinct states, at depth 5.
+`EntryFollowsMountKind` says the choice outside a namespace follows the mount kind.
+`NoOptInRunsInPlace` says a command without the flag runs in place.
+`EntryArgvWrapsCommand` says the started argv is `cvmfsexec REPO -- eb-local COMMAND`.
+`NoReentry` says cvmfsexec starts at most once and an entry inside a namespace is refused.
+`ChildStatusPassesThrough` says a finished entry has the child's exit status.
+`formal/CvmfsexecEntry-broken-kind.cfg` sets `IgnoreKind = TRUE` and checks `TypeOK` before `EntryFollowsMountKind`.
+The Temporal Logic of Actions checker reports a violation of `EntryFollowsMountKind` after 103 states generated and 103 distinct states.
+`formal/CvmfsexecEntry-broken-optin.cfg` sets `IgnoreOptIn = TRUE` and checks `TypeOK` before `NoOptInRunsInPlace`.
+The Temporal Logic of Actions checker reports a violation of `NoOptInRunsInPlace` after 64 states generated and 64 distinct states.
+`formal/CvmfsexecEntry-broken-argv.cfg` sets `DropSeparator = TRUE` and checks `TypeOK` before `EntryArgvWrapsCommand`.
+The Temporal Logic of Actions checker reports a violation of `EntryArgvWrapsCommand` after 163 states generated and 121 distinct states.
+`formal/CvmfsexecEntry-broken-reenter.cfg` sets `KeepFlag = TRUE` and checks `TypeOK` before `NoReentry`.
+The Temporal Logic of Actions checker reports a violation of `NoReentry` after 94 states generated and 94 distinct states.
+`formal/CvmfsexecEntry-broken-status.cfg` sets `LoseStatus = TRUE` and checks `TypeOK` before `ChildStatusPassesThrough`.
+The Temporal Logic of Actions checker reports a violation of `ChildStatusPassesThrough` after 188 states generated and 134 distinct states.
+`formal/CvmfsexecEntry-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 187 states generated and 133 distinct states.
+`tests/cli/cvmfsexec.zig` checks the entry on the command line.
+`zig build fuzz` runs the bounded fuzz test of `src/cvmfsexec.zig` from an unstripped LLVM build.

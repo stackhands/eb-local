@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.EnvApply",
+  "solution_module": "EnvApply",
+  "theorem_names": [
+    "pure_clears_loader",
+    "guard_failure_skips_extend",
+    "apply_starts_no_shell",
+    "assignment_stays_unexported",
+    "probe_failure_restores"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

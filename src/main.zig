@@ -41,6 +41,8 @@ pub const modulerc = @import("modulerc.zig");
 pub const foreign = @import("foreign.zig");
 /// CernVM-FS checks for `doctor --cvmfs`. A build does not call them.
 pub const cvmfs = @import("cvmfs.zig");
+/// `eb-local --cvmfsexec`: the requested command inside cvmfsexec when CVMFS is not mounted.
+pub const cvmfsexec = @import("cvmfsexec.zig");
 /// `dev --static`: real compilers, static flags and the link shim.
 pub const staticlink = @import("staticlink.zig");
 /// MPI transport checks for `doctor --mpi`. A build does not call them.
@@ -368,6 +370,21 @@ const usage_text =
     \\another eb-local.
     \\
 ;
+
+const cvmfsexec_help =
+    \\  eb-local --cvmfsexec COMMAND...      run COMMAND inside cvmfsexec when the
+    \\                                       CernVM-FS repository is absent or a
+    \\                                       mountrepo mount
+    \\
+;
+
+/// What `help`, `-h` and `--help` print: `usage_text` with the `--cvmfsexec` entry.
+/// A build without an easyconfig prints `usage_text` alone.
+const help_text = blk: {
+    @setEvalBranchQuota(200_000);
+    const at = std.mem.indexOf(u8, usage_text, "  eb-local help | --version\n") orelse @compileError("usage is missing the help line");
+    break :blk usage_text[0..at] ++ cvmfsexec_help ++ usage_text[at..];
+};
 
 fn die(comptime fmt: []const u8, args: anytype) noreturn {
     cli.die(tool, fmt, args);
@@ -2732,6 +2749,64 @@ fn mountrepoProblem(c: Ctx, s: config.Settings) ?Mountrepo {
     const compat = cvmfs.compatInterpreter(c.a, compatBash(c, s, at));
     if (!compat.missing) return null;
     return .{ .at = at, .interp = compat.interp, .name = repo.name };
+}
+
+fn cvmfsexecKind(kind: cvmfs.Kind) cvmfsexec.Kind {
+    return switch (kind) {
+        .system => .system,
+        .namespace => .namespace,
+        .mountrepo => .mountrepo,
+        .absent => .absent,
+        .other => .other,
+    };
+}
+
+/// The cvmfsexec program: the one in the `CVMFSEXEC` checkout, `CVMFSEXEC`
+/// itself when that names the program, or else `cvmfsexec` on PATH.
+fn cvmfsexecProgram(c: Ctx) []const u8 {
+    const a = c.a;
+    if (nonEmpty(c.env.get("CVMFSEXEC"))) |named| {
+        const within = std.fs.path.join(a, &.{ named, "cvmfsexec" }) catch oom();
+        if (proc.resolveExecutable(a, within, null) catch oom()) |exe| return exe;
+        const itself = if (std.mem.indexOfScalar(u8, named, '/') == null) str(a, "./{s}", .{named}) else named;
+        if (proc.resolveExecutable(a, itself, null) catch oom()) |exe| return exe;
+        die("CVMFSEXEC={s} names no cvmfsexec program", .{named});
+    }
+    return (proc.which(a, "cvmfsexec", c.env.get("PATH") orelse "") catch oom()) orelse
+        die("cvmfsexec is not on PATH; set CVMFSEXEC to a cvmfsexec checkout", .{});
+}
+
+const CvmfsexecRunner = struct {
+    a: Allocator,
+    envp: proc.Envp,
+
+    /// Run `argv` on this terminal and return its status.
+    pub fn run(r: CvmfsexecRunner, argv: []const []const u8) u8 {
+        return stop(runAttached(r.a, argv, r.envp));
+    }
+};
+
+/// `eb-local --cvmfsexec COMMAND...`: the status of COMMAND inside cvmfsexec,
+/// or null when COMMAND runs in this process.
+fn enterCvmfsexec(c: Ctx, args: []const []const u8) ?u8 {
+    const a = c.a;
+    const kind = cvmfsexecKind(mountView(c).kind);
+    const in_namespace = cvmfsexec.inside(c.env.get(cvmfsexec.entered_var), c.env.get("CVMFSEXEC_CMDFD"), cvmfs.identityUidMap(uidMapText(c)));
+    switch (cvmfsexec.decide(args, kind, in_namespace)) {
+        .direct => return null,
+        .refuse => {
+            if (cvmfsexec.requested(args[1..])) die("--cvmfsexec is repeated", .{});
+            die("--cvmfsexec does not enter cvmfsexec again from inside a cvmfsexec namespace", .{});
+        },
+        .enter => {},
+    }
+    const program = cvmfsexecProgram(c);
+    var exe_buf: [sys.path_max]u8 = undefined;
+    const self = selfExe(&exe_buf) orelse die("cannot find this program's own path", .{});
+    var env = c.env.clone(a) catch oom();
+    env.put(cvmfsexec.entered_var, "1") catch oom();
+    const runner: CvmfsexecRunner = .{ .a = a, .envp = envpOf(a, &env) };
+    return cvmfsexec.launch(a, program, cvmfs.repository(c.env).name, self, args[1..], runner) catch oom();
 }
 
 fn refuseOutsideCvmfs(c: Ctx, s: config.Settings) void {
@@ -12135,7 +12210,7 @@ pub fn main(init: std.process.Init) u8 {
 
 fn runMain(init: std.process.Init) u8 {
     const a = init.arena.allocator();
-    const argv_all = init.minimal.args.toSlice(a) catch die("cannot read the arguments", .{});
+    var argv_all = init.minimal.args.toSlice(a) catch die("cannot read the arguments", .{});
     var cwd_buf: [sys.path_max]u8 = undefined;
     const cwd = a.dupe(u8, fsx.realpath(fsx.cwd, ".", &cwd_buf) catch "/") catch oom();
     const c: Ctx = .{
@@ -12239,6 +12314,15 @@ fn runMain(init: std.process.Init) u8 {
         return cmdExtend(c, loadSettings(c, .{}), forwarded);
     }
 
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], cvmfsexec.flag)) {
+        const rest = a.alloc([]const u8, argv_all.len - 1) catch oom();
+        for (argv_all[1..], 0..) |arg, n| rest[n] = arg;
+        if (enterCvmfsexec(c, rest)) |status| return status;
+        const kept = a.alloc([:0]const u8, argv_all.len - 1) catch oom();
+        kept[0] = argv_all[0];
+        @memcpy(kept[1..], argv_all[2..]);
+        argv_all = kept;
+    }
     // The internal helper `__vm-run` is not a documented command: it has no
     // place in the help, and its options are its own.
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-run")) {
@@ -12309,7 +12393,7 @@ fn runMain(init: std.process.Init) u8 {
     if (args.len > 0 and hidden == .none) {
         const first: []const u8 = args[0];
         if (std.mem.eql(u8, first, "help") or std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help")) {
-            return if (emit(usage_text)) 0 else 1;
+            return if (emit(help_text)) 0 else 1;
         }
         if (std.mem.eql(u8, first, "--version")) {
             return if (emit(comptime cli.versionLine(tool, version, build_options.commit))) 0 else 1;
@@ -12438,7 +12522,7 @@ fn runMain(init: std.process.Init) u8 {
             continue;
         }
         if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "--help")) {
-            return if (emit(usage_text)) 0 else 1;
+            return if (emit(help_text)) 0 else 1;
         } else if (std.mem.eql(u8, x, "--project")) {
             g.project = value(args, &i, "--project");
         } else if (joined(x, "--project")) |v| {
@@ -13148,6 +13232,7 @@ test {
     _ = jsonout;
     _ = foreign;
     _ = cvmfs;
+    _ = cvmfsexec;
     _ = staticlink;
     _ = envapply;
     _ = envundo;
