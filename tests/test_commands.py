@@ -15,6 +15,7 @@ import time
 import unittest
 
 import binary
+import support
 from test_storage import StorageFixture
 
 RTRASH = r'''#!/bin/sh
@@ -43,13 +44,14 @@ class Commands(StorageFixture):
         super().setUp()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.env["PATH"] = os.environ["PATH"]
+        # A host eessi-arch-guard on PATH is run by a build and by the printed replay.
+        self.env["PATH"] = support.private_tools(self.root, optional=("mktemp", "sed", "head"))
 
     def with_rtrash(self):
         rtrash = self.bin / "rtrash"
         rtrash.write_text(RTRASH)
         rtrash.chmod(0o755)
-        self.env["PATH"] = f"{self.bin}:{os.environ['PATH']}"
+        self.env["PATH"] = f"{self.bin}:{support.private_tools(self.root, optional=('mktemp', 'sed', 'head'))}"
 
     def workspaces(self):
         return sorted(p.name for p in self.job.iterdir() if p.name.startswith("eb-local."))
@@ -58,7 +60,10 @@ class Commands(StorageFixture):
         """Run printed lines in bash with a module double that records each call."""
         script = self.root / "replay.sh"
         script.write_text('module() { printf "%s\\n" "$*" >> "$CONTROL_ROOT/module-calls"; }\n' + text)
-        return subprocess.run(["bash", str(script)], env=self.env, cwd=self.root, text=True, capture_output=True)
+        env = dict(self.env)
+        # The lines run eessi-arch-guard and rustc when those names are on PATH.
+        env["PATH"] = support.private_tools(self.root, optional=("od", "zsh"))
+        return subprocess.run(["bash", str(script)], env=env, cwd=self.root, text=True, capture_output=True)
 
     # -- the build workspace -------------------------------------------------
 
@@ -154,7 +159,7 @@ class Commands(StorageFixture):
             "active:Old/1"
         )
         clean = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": support.private_tools(self.root, optional=("zsh",)),
             "HOME": str(self.root),
             "LMOD_PKG": str(self.root / "lmod"),
             "EESSI_CVMFS_REPO": str(self.root / "repo"),
@@ -212,7 +217,7 @@ class Commands(StorageFixture):
                 init.parent.mkdir(parents=True)
                 init.write_text("module() { return 0; }\n")
                 init_env = {
-                    "PATH": "/usr/bin:/bin",
+                    "PATH": support.private_tools(self.root, optional=("zsh",)),
                     "HOME": str(self.root),
                     "LMOD_PKG": str(lmod),
                     "EESSI_CVMFS_REPO": str(repo),
@@ -249,7 +254,8 @@ class Commands(StorageFixture):
             encoding="utf-8",
         )
         env = dict(self.env, SLURM_JOB_ID="", EESSI_VERSION="2026.06",
-                   EESSI_SOFTWARE_SUBDIR="x86_64/amd/zen4")
+                   EESSI_SOFTWARE_SUBDIR="x86_64/amd/zen4",
+                   PATH=support.private_tools(self.root, optional=("od",)))
         run = subprocess.run(["bash", str(script)], env=env, cwd=self.root,
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -267,7 +273,7 @@ class Commands(StorageFixture):
         eessi = self.root / "repo" / "versions" / "2026.06" / "init" / "lmod" / "bash"
         eessi.mkdir(parents=True)
         clean = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": support.private_tools(self.root, optional=("zsh",)),
             "HOME": str(self.root),
             "LMOD_PKG": str(self.root / "lmod"),
             "EESSI_CVMFS_REPO": str(self.root / "repo"),
@@ -357,7 +363,7 @@ class Commands(StorageFixture):
         first = run.stdout.splitlines()[0]
         self.assertEqual(first, "eb-local: what this runs: eb-local --explain 'recipe with space.eb' --robot")
         explained = self.run_wrapper(shlex.split(first.split(": ", 2)[2])[1:])
-        self.assertTrue(explained.stdout.startswith("# eb-local --explain: the script a build runs"), explained.stdout)
+        self.assertTrue(explained.stdout.startswith("# eb-local --explain: a build runs the Zig launcher. The printed text is a shell replay of that launcher"), explained.stdout)
         self.prefix.chmod(0o2770)
         run = self.run_wrapper(["--project", str(self.prefix), "recipe.eb"])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -504,18 +510,6 @@ class Commands(StorageFixture):
         self.assertEqual(run.returncode, 2)
         self.assertEqual(run.stdout, "")
 
-    def test_dev_prints_the_shared_cargo_linker_lines(self):
-        run = self.run_wrapper(["dev"], SLURM_JOB_ID="")
-        self.assertEqual(run.returncode, 0, run.stderr)
-        needle = 'export "CARGO_TARGET_${_triple_env}_LINKER=${CC:-gcc}"'
-        self.assertIn(needle, run.stdout)
-        self.assertIn('export LINKER="${CC:-gcc}"', run.stdout)
-        self.assertNotIn('eval "export CARGO_TARGET_${_triple_env}_LINKER=', run.stdout)
-        root = Path(__file__).resolve().parents[1]
-        snippet = (root / "src" / "cargo-linker.sh").read_text(encoding="utf-8")
-        self.assertIn(snippet, run.stdout)
-        self.assertEqual(snippet.count(needle), 1)
-
     def test_dev_warns_about_ld_library_path(self):
         run = self.run_wrapper(["dev"], SLURM_JOB_ID="", LD_LIBRARY_PATH="/somewhere")
         self.assertEqual(run.returncode, 0)
@@ -629,7 +623,7 @@ class Commands(StorageFixture):
         self.assertTrue(new.exists())
 
     def test_clean_without_rtrash_deletes_nothing_unless_asked(self):
-        self.env["PATH"] = "/usr/bin:/bin"
+        self.env["PATH"] = support.private_tools(self.root)
         old, = self.logs(40)
         run = self.run_wrapper(["clean"], SLURM_JOB_ID="")
         self.assertEqual(run.returncode, 1)

@@ -65,6 +65,8 @@ if worker == 0:
     os.close(armed_r)
     sig_r, sig_w = os.pipe()
     os.set_blocking(sig_w, False)
+    # The C handler writes this pipe at delivery, before the Python handler runs.
+    signal.set_wakeup_fd(sig_w)
     def on_sig(_sig, _frame):
         try:
             os.write(sig_w, b"1")
@@ -75,6 +77,7 @@ if worker == 0:
     write_fifo("worker.ready", "%d\n" % os.getpid())
     block(sig_r, select.POLLIN)
     os.close(sig_r)
+    signal.set_wakeup_fd(-1)
     os.close(sig_w)
     leader = os.getppid()
     pfd = os.pidfd_open(leader)
@@ -93,6 +96,8 @@ if worker == 0:
 os.close(armed_w)
 sig_r, sig_w = os.pipe()
 os.set_blocking(sig_w, False)
+# The C handler writes this pipe at delivery, before the Python handler runs.
+signal.set_wakeup_fd(sig_w)
 def on_leader(_sig, _frame):
     try:
         os.write(sig_w, b"1")
@@ -103,6 +108,7 @@ for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
 write_fifo("leader.ready", "%d\n" % os.getpid())
 block(sig_r, select.POLLIN)
 os.close(sig_r)
+signal.set_wakeup_fd(-1)
 os.close(sig_w)
 while True:
     try:
@@ -233,7 +239,7 @@ class ChildPgroupReapCli(StorageFixture):
         self.addCleanup(os.close, fd)
         return fd
 
-    def read_line(self, fd: int, timeout: float = 10.0) -> str:
+    def read_line(self, fd: int, timeout: float = 10.0, worker_pid: int | None = None) -> str:
         """Read one line from a fifo. The wait is the writer's rendezvous."""
         poller = select.poll()
         poller.register(fd, select.POLLIN)
@@ -242,13 +248,13 @@ class ChildPgroupReapCli(StorageFixture):
         while b"\n" not in data:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise AssertionError(f"timed out reading a sync fifo: {data!r}")
+                raise AssertionError(self.fifo_timeout(data, worker_pid))
             try:
                 ready = poller.poll(max(1, int(rem * 1000)))
             except InterruptedError:
                 continue
             if not ready:
-                raise AssertionError(f"timed out reading a sync fifo: {data!r}")
+                raise AssertionError(self.fifo_timeout(data, worker_pid))
             try:
                 chunk = os.read(fd, 64)
             except BlockingIOError:
@@ -256,6 +262,17 @@ class ChildPgroupReapCli(StorageFixture):
             if chunk:
                 data += chunk
         return data.split(b"\n", 1)[0].decode()
+
+    @staticmethod
+    def fifo_timeout(data: bytes, worker_pid: int | None) -> str:
+        if worker_pid is None:
+            return f"timed out reading a sync fifo: {data!r}"
+        try:
+            with open(f"/proc/{worker_pid}/stat", encoding="utf-8") as fh:
+                state = fh.read().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            state = "gone"
+        return f"timed out reading a sync fifo: {data!r} worker {worker_pid} state {state}"
 
     def test_cooperative_descendant_wakes_on_sigchld_before_secret_redaction(self):
         self.hold_subreaper()
@@ -302,7 +319,7 @@ class ChildPgroupReapCli(StorageFixture):
         self.addCleanup(self.kill_if_alive, leader_pid)
 
         os.kill(proc.pid, signal.SIGTERM)
-        ppid = int(self.read_line(fds["worker.reparented"]))
+        ppid = int(self.read_line(fds["worker.reparented"], worker_pid=worker_pid))
         self.assertEqual(ppid, proc.pid)
         self.assertNotEqual(ppid, leader_pid)
         self.assertNotEqual(ppid, 1)

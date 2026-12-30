@@ -100,6 +100,10 @@ pub const Fixture = struct {
         try env.put("EB_LOCAL_CONFIG", config);
         try env.put("XDG_CONFIG_HOME", try join(a, &.{ root, "xdg" }));
         try env.put("EESSI_ARCH_GUARD", "0");
+        // The launcher runs eessi-arch-guard when PATH names one.
+        // This directory has the host executables the fixture calls and no guard.
+        const tools = try join(a, &.{ root, "private-tools" });
+        try env.put("PATH", try hostTools(a, tools));
         try env.put("EESSI_CVMFS_REPO", "/nonexistent/eb-local-eessi");
         try env.put("LMOD_CMD", "/usr/share/lmod/lmod/libexec/lmod");
         try env.put("MODULEPATH", eessi_modules);
@@ -145,7 +149,7 @@ pub const Fixture = struct {
     /// It sets no `CONTROL_*` variable, so `command` returns before it writes a mount table.
     pub fn runToolBare(self: *Fixture, args: []const []const u8, overrides: []const [2][]const u8) !Run {
         var env = std.process.Environ.Map.init(self.a);
-        try env.put("PATH", "/usr/bin:/bin");
+        try env.put("PATH", try hostTools(self.a, try self.path(&.{"bare-tools"})));
         try env.put("HOME", self.root);
         try env.put("EB_LOCAL_CONFIG", "");
         try env.put("EB_LOCAL_PREFIX", self.prefix);
@@ -474,7 +478,7 @@ const NsKind = enum { hide, inject_site };
 const control_clear = "EESSI_CVMFS_INSTALL EESSI_SITE_INSTALL EESSI_USER_INSTALL EESSI_PROJECT_INSTALL EESSI_SITE_SOFTWARE_PREFIX EESSI_SOFTWARE_SUBDIR_OVERRIDE EESSI_ACCELERATOR_TARGET_OVERRIDE EESSI_OVERRIDE_GPU_CHECK EASYBUILD_INSTALLPATH EASYBUILD_INSTALLPATH_SOFTWARE EASYBUILD_INSTALLPATH_MODULES EASYBUILD_PREFIX";
 
 /// Shell functions a build actually calls.
-/// `module load` must return 0 and set `EASYBUILD_INSTALLPATH` under the prefix the script just exported.
+/// `module load` must return 0 and set `EASYBUILD_INSTALLPATH` under the prefix the Zig launcher just exported.
 /// Every other subcommand returns 99.
 /// `module unload` is allowed to fail (`|| true`).
 /// `module is-avail` runs inside a conditional.
@@ -899,4 +903,71 @@ pub fn danglingSymlink(link_path: []const u8, target_path: []const u8) !void {
 /// Mode 0555 does not stop root from creating a file.
 pub fn requireNonRoot(fx: *Fixture) !void {
     if (linux.getuid() == 0) return skipOrFail(fx, "a read-only directory does not stop root");
+}
+
+/// The bash, env and chmod names a private tools directory links.
+pub const private_tool_names = [_][]const u8{ "bash", "env", "chmod" };
+
+const host_tool_names = [_][]const u8{
+    "sh",         "rm",      "mkdir",   "cat",      "stat",     "python3",  "touch",
+    "awk",        "tr",      "uname",   "readlink", "cp",       "mv",       "ln",
+    "ls",         "sleep",   "ps",      "kill",     "grep",     "sed",      "mktemp",
+    "head",       "od",      "zsh",     "true",     "false",    "id",       "date",
+    "sort",       "uniq",    "wc",      "tee",      "dirname",  "basename", "gzip",
+    "tar",        "install", "diff",    "realpath", "which",    "locale",   "getconf",
+    "perl",       "gcc",     "cc",      "c++",      "g++",      "gfortran", "ld",
+    "as",         "ar",      "ranlib",  "readelf",  "objdump",  "cmake",    "make",
+    "pkg-config", "git",     "find",    "xargs",    "cut",      "paste",    "file",
+    "dash",       "nice",    "timeout", "setsid",   "hostname", "whoami",   "getent",
+    "strip",      "nm",      "strings", "nproc",    "lscpu",    "clang",    "clang++",
+    "bzip2",      "xz",      "unzip",   "patch",    "ninja",    "cmp",      "unshare",
+    "mount",
+};
+
+fn hostTools(a: std.mem.Allocator, tools: []const u8) ![]u8 {
+    const path = try privateTools(a, tools, &private_tool_names);
+    for (host_tool_names) |name| try linkOptionalTool(a, tools, name);
+    return path;
+}
+
+fn callerExecutable(a: std.mem.Allocator, search: []const u8, name: []const u8) ![]u8 {
+    var it = std.mem.splitScalar(u8, search, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const full = try std.fs.path.join(a, &.{ dir, name });
+        const st = std.Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = true }) catch continue;
+        if (st.kind == .file and (st.permissions.toMode() & 0o111) != 0) return absolutePath(a, full);
+    }
+    return error.ToolMissing;
+}
+
+/// Create TOOLS and link each name in NAMES to the executable the caller's PATH finds for it.
+pub fn privateTools(a: std.mem.Allocator, tools: []const u8, names: []const []const u8) ![]u8 {
+    try std.Io.Dir.cwd().createDirPath(io, tools);
+    var env = try std.testing.environ.createMap(a);
+    defer env.deinit();
+    const search = env.get("PATH") orelse "/usr/bin:/bin";
+    for (names) |name| {
+        const target = try callerExecutable(a, search, name);
+        const link = try std.fs.path.join(a, &.{ tools, name });
+        var zt: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+        var zl: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+        if (target.len >= zt.len or link.len >= zl.len) return error.NameTooLong;
+        @memcpy(zt[0..target.len], target);
+        zt[target.len] = 0;
+        @memcpy(zl[0..link.len], link);
+        zl[link.len] = 0;
+        const rc = linux.symlinkat(zt[0..target.len :0].ptr, linux.AT.FDCWD, zl[0..link.len :0].ptr);
+        const err = linux.errno(rc);
+        if (err != .SUCCESS and err != .EXIST) return error.LinkFailed;
+    }
+    return a.dupe(u8, tools);
+}
+
+/// Link NAME into TOOLS when the caller's PATH finds it, and leave TOOLS as it is otherwise.
+pub fn linkOptionalTool(a: std.mem.Allocator, tools: []const u8, name: []const u8) !void {
+    _ = privateTools(a, tools, &.{name}) catch |err| switch (err) {
+        error.ToolMissing => return,
+        else => return err,
+    };
 }

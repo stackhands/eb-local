@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 import binary
+import support
 
 INIT = r'''
 export EESSI_SOFTWARE_PATH="$EESSI_CVMFS_REPO/versions/2026.06/software/linux/x86_64/amd/zen4"
@@ -49,7 +50,7 @@ class ExtendCleanShellEnv(unittest.TestCase):
 
             env = dict(
                 os.environ,
-                PATH=f"{bin_dir}:/usr/bin:/bin",
+                PATH=f"{bin_dir}:{support.private_tools(root)}",
                 HOME=str(home),
                 USER="alice",
                 EESSI_CVMFS_REPO=str(root / "repo"),

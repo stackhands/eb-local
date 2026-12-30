@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eb-local list --size --json",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "prefix",
+    "filters",
+    "empty",
+    "targets",
+    "modules",
+    "totals",
+    "total"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "list-size" },
+    "prefix": { "type": "string" },
+    "filters": { "type": "array", "items": { "type": "string" } },
+    "empty": { "type": "boolean" },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["label", "here"],
+        "additionalProperties": false,
+        "properties": {
+          "label": { "type": "string" },
+          "here": { "type": "boolean" }
+        }
+      }
+    },
+    "modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "bytes"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "bytes": {
+            "type": "array",
+            "items": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        }
+      }
+    },
+    "totals": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+    "total": { "type": "integer", "minimum": 0 },
+    "node_target": { "type": ["string", "null"] }
+  },
+  "additionalProperties": false
+}

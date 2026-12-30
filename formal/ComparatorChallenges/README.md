@@ -1,0 +1,73 @@
+# Comparator challenges
+
+`formal/ComparatorChallenges/EnvUndoModel.lean` is the vocabulary for the env undo and dev language theorems.
+`formal/ComparatorChallenges/LookupPathModel.lean` is the vocabulary for the lookup PATH.
+`formal/ComparatorChallenges/SessionEnvModel.lean` is the vocabulary for the env path the site session records.
+`formal/ComparatorChallenges/Model.lean` is the vocabulary for the readiness theorems.
+`formal/ComparatorChallenges/RealPathModel.lean` is the vocabulary for the real path.
+`formal/ComparatorChallenges/OptionDigitsModel.lean` is the vocabulary for the option digits.
+`formal/ComparatorChallenges/CwdNameModel.lean` is the vocabulary for the directory entry.
+`formal/ComparatorChallenges/ProbeTextModel.lean` is the vocabulary for the quoted path, standard error and usage width.
+`formal/ComparatorChallenges/InnerEbStackModel.lean` is the vocabulary for the eb-stack on the inner PATH of the zero-skip test.
+Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
+`formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
+`formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
+`formal/SessionEnv.lean` imports `formal/ComparatorChallenges/SessionEnvModel.lean`.
+`formal/Readiness.lean` imports `formal/ComparatorChallenges/Model.lean`.
+`formal/RealPath.lean` imports `formal/ComparatorChallenges/RealPathModel.lean`.
+`formal/OptionDigits.lean` imports `formal/ComparatorChallenges/OptionDigitsModel.lean`.
+`formal/CwdName.lean` imports `formal/ComparatorChallenges/CwdNameModel.lean`.
+`formal/ProbeText.lean` imports `formal/ComparatorChallenges/ProbeTextModel.lean`.
+`formal/InnerEbStack.lean` imports `formal/ComparatorChallenges/InnerEbStackModel.lean`.
+[Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
+It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
+
+| Challenge | Theorems |
+|---|---|
+| `EnvUndo.lean` | `undo_restores_unchanged`, `undo_keeps_later_change`, `undo_reports_later_change`, `undo_is_idempotent` |
+| `DevLang.lean` | `guard_fills_unset`, `guard_keeps_user`, `node_needs_module`, `node_fills_unset`, `cabal_needs_ghc`, `cabal_keeps_user`, `cabal_writes_when_loaded`, `cabal_ghc_options_in_section`, `scrub_off_unchanged`, `scrub_on_cleans` |
+| `LookupPath.lean` | `failed_lookup_stays_failed`, `bin_pigz_is_found`, `failed_guard_lookup_stays_failed`, `bin_guard_is_found` |
+| `SessionEnv.lean` | `session_env_survives_narrowed_path`, `session_env_keeps_recorded` |
+| `Readiness.lean` | `octal_escape_decodes`, `under_stops_at_component_boundary`, `two_slash_root_stays_open`, `later_equal_mount_wins`, `fuse_cvmfs_is_cvmfs`, `local_before_upstream_passes`, `empty_option_exits_two` |
+| `RealPath.lean` | `loop_remainder_stays_lexical`, `parent_steps_keep_their_count`, `long_directory_is_rebuilt` |
+| `OptionDigits.lean` | `unicode_negative_number_is_value`, `single_underscore_separates_columns`, `columns_overflow_saturates`, `fuzz_artifact_keeps_coverage` |
+| `CwdName.lean` | `indexed_entry_wins_over_earlier_mount`, `mount_is_used_when_index_misses`, `other_device_takes_first_match` |
+| `ProbeText.lean` | `quoted_format_character_is_escaped`, `stderr_replaces_invalid_byte`, `usage_width_counts_code_points` |
+| `InnerEbStack.lean` | `inner_path_holds_resolved_eb_stack`, `inner_run_has_no_skip` |
+
+Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
+`formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.
+
+## Run the check
+
+```sh
+zig build comparator
+```
+
+`zig build formal` runs the same check in the same step as the existing Lean 4 and Temporal Logic of Actions checks.
+
+Install `comparator`, `landrun` and `lean4export` on `PATH` to use Comparator.
+Lean 4.34.1 is the pinned toolchain, so use the standalone Comparator.
+`COMPARATOR` names another Comparator binary.
+
+The same check by hand, from `formal/`:
+
+```sh
+lake build
+lake env comparator ComparatorChallenges/EnvUndo.json
+```
+
+## Fallback
+
+`formal/comparator_check.zig` uses its fallback when `comparator` is absent from `PATH`.
+The fallback builds both modules with `lake build`.
+It then exports each challenged theorem from the challenge module and from the solution module with `formal/ExportStatement.lean`.
+The export lists the theorem's type, the declarations that type uses, and the axioms Lean 4 used for that theorem.
+The fallback compares the two statements line by line and refuses any axiom outside the permitted list.
+The exports are written to `.zig-cache/comparator-fallback/`.
+
+`zig build comparator -Dcomparator-mode=fallback` forces the fallback.
+`zig build comparator -Dcomparator-mode=comparator` requires `comparator` on `PATH`.
+
+The fallback trusts the Lean kernel that built the solution.
+Comparator is the stronger check and is used whenever it is installed.

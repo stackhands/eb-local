@@ -17,7 +17,7 @@ OPERAND = r'"(?:[^"\\\n]|\\.)*"|[A-Za-z_][\w.]*'
 # A string literal, or literals and names that ++ joins.
 JOINED = re.compile(rf'(?:{OPERAND})(?:\s*\+\+\s*(?:{OPERAND}))+|"(?:[^"\\\n]|\\.)*"')
 CONST = re.compile(r'^\s*(?:pub\s+)?const\s+(\w+)\s*=\s*"((?:[^"\\\n]|\\.)*)";', re.M)
-# What the build script, a multiline string, echoes as eb-local.
+# What the shell replay, a multiline string, echoes as eb-local.
 ECHO = re.compile(r'^\s*\\\\.*?\becho "eb-local: ([^"]*)"', re.M)
 EXAMPLE = re.compile(r"^ *#\+begin_example\n(.*?)^ *#\+end_example\n", re.M | re.S)
 
@@ -36,7 +36,7 @@ def pattern(line):
 
 def messages():
     """Each line of each string in src/, without the eb-local: prefix, and
-    each line the build script echoes, with anything for a variable."""
+    each line the shell replay echoes, with anything for a variable."""
     found, echoed = set(), []
     for path in sorted(SRC.rglob("*.zig")):
         text = path.read_text()

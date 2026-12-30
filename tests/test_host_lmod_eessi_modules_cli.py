@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 
+import support
 from test_storage import StorageFixture
 
 # Lmod as a distribution installs it: `module` finds a module only in a
@@ -71,7 +72,7 @@ class HostLmodEessiModules(StorageFixture):
     def evaluate(self, lines, modulepath):
         """Run the lines as the caller's bash does, with the host Lmod's `module`."""
         env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PATH": support.host_tools(self.root),
             "HOME": str(self.root),
             "EESSI_CVMFS_REPO": str(self.repo),
             "MODULEPATH": modulepath,

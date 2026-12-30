@@ -23,14 +23,14 @@ These steps run them and read what they say.
    ok   builds use the allocation's own xfs mount /local/%u.%j
    ok   installs go to /home/alice/eessi: a user install, prefix from default
    warn EESSI_PROJECT_INSTALL=/path/to/project/eessi is set in this shell; eb-local builds clear it, but EESSI-extend or eb run by hand would use it
-   ok   `eb-local eb` sources /cvmfs/software.eessi.io/versions/2026.06/init/lmod/bash
+   ok   `eb-local eb` applies /cvmfs/software.eessi.io/versions/2026.06/init/lmod/bash
    warn EESSI_PROJECT_INSTALL=/path/to/project/eessi is not a directory, so EESSI-extend refuses to load and `eb-local eb` stops; the project owner creates it with the project group and chmod 2770
    warn LD_LIBRARY_PATH is set; programs built with eb-local dev do not need it, and it can mix host libraries into EESSI's
    ok   Slurm job 21: build space /local/alice.21
    info EESSI is not loaded in this shell; eval "$(eb-local env)" loads it with your modules
    info eessi-arch-guard is not on PATH; builds, env and dev load EESSI for the target EESSI detects
    warn your modules are not on MODULEPATH in this shell; eval "$(eb-local env)"
-   info no module command in this shell; builds source /cvmfs/software.eessi.io/versions/2026.06/init/lmod/bash
+   info no module command in this shell; builds apply /cvmfs/software.eessi.io/versions/2026.06/init/lmod/bash
    ok   rtrash is on PATH: clean and uninstall move files to the trash
 
    Nothing above stops a build.
@@ -104,30 +104,29 @@ These steps run them and read what they say.
 
 4. For a build that stops before it starts, read its refusal: the first line says what was refused and why, and the next what to change, with the setting and where it was set.
    [[file:../reference/refusals.org][Refusals]] lists each one.
-   =eb-local --explain RECIPE= prints the checks a build makes, and the script it runs.
+   =eb-local --explain RECIPE= prints the checks a build makes, and a shell replay of the Zig launcher the build runs.
 
 When you ask the site for help, include the output of =eb-local doctor= and of =eb-local config=; neither shows the value of a secret.
 
 * Check the EESSI client and module order
 
-Before a site build, run the standalone, non-mutating readiness probe =eb-local-readiness=.
-A release ships the =eb-local= binary only; the script is in the repository on =main=, not in the release archive.
+Before a site build, run the non-mutating readiness probe =eb-local readiness=.
+The release =eb-local= binary carries this subcommand.
 
 From a checkout, run it from the repository root:
 
 #+begin_src bash
-./eb-local-readiness --prefix /opt/site/eessi
+./eb-local readiness --prefix /opt/site/eessi
 #+end_src
 
-Without a checkout, copy the script from =main= onto =PATH=.
-The commit pinned here matches published =main=:
+Without a checkout, run the installed =eb-local=:
 
 #+begin_src bash
-curl -fsSL -o ~/.local/bin/eb-local-readiness \
-  https://raw.githubusercontent.com/stackhands/eb-local/8cc1d02b38c163accd7973d1ac8e8ab12e013427/eb-local-readiness
-chmod 0755 ~/.local/bin/eb-local-readiness
-eb-local-readiness --prefix /opt/site/eessi
+eb-local readiness --prefix /opt/site/eessi
 #+end_src
+
+=zig build= also installs the same probe as the binary =zig-out/bin/eb-local-readiness=.
+A release ships that binary as =eb-local-readiness-VERSION-ARCH-linux-musl=.
 
 The repository defaults to =EESSI_CVMFS_REPO=, or =/cvmfs/software.eessi.io=.
 The prefix defaults to =EB_LOCAL_PREFIX=, =EESSI_SITE_SOFTWARE_PREFIX=, =EESSI_PROJECT_INSTALL= or =EESSI_USER_INSTALL=, in that order.

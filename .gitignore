@@ -22,5 +22,10 @@ out/
 /.pixi/
 /.lycheecache
 
+/states/
+formal/*_TTrace_*
+formal/.lake/
+
 # Static manual badges
 !docs/source/_static/badges/*-badge.svg
+formal/.lake/

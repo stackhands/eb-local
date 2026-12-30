@@ -117,7 +117,6 @@ build, confirm that =command -v gcc= or =command -v g++= is under
 
 #+begin_src bash
 eval "$(eb-local dev Python/3.14.2-GCCcore-15.2.0 GSL/2.8-GCC-15.2.0)"
-export PYTHONNOUSERSITE=1
 prefix="$HOME/eessi-python/$EESSI_SOFTWARE_SUBDIR"
 python3 -m venv "$prefix"
 source "$prefix/bin/activate"
@@ -125,11 +124,10 @@ python3 -m pip install --no-user pip
 python3 -m pip install --no-build-isolation PACKAGE
 #+end_src
 
-For uv, use the interpreter already on =PATH= and refuse a download:
+=dev= sets =PYTHONNOUSERSITE=1=, =UV_PYTHON_PREFERENCE=only-system= and =UV_PYTHON_DOWNLOADS=never= when those variables are unset, so Python skips the user site directory and uv uses the interpreter already on =PATH=.
+A value you set before =dev= stays.
 
 #+begin_src bash
-export UV_PYTHON_PREFERENCE=only-system
-export UV_PYTHON_DOWNLOADS=never
 uv venv --python "$(command -v python3)" \
   "$HOME/eessi-uv/$EESSI_SOFTWARE_SUBDIR"
 #+end_src
@@ -177,13 +175,29 @@ julia -e 'println(DEPOT_PATH[1])'
 #+begin_src bash
 eval "$(eb-local dev nodejs/24.16.0-GCCcore-15.2.0 GSL/2.8-GCC-15.2.0)"
 test -f "$EBROOTNODEJS/include/node/node_version.h"
-export npm_package_config_node_gyp_nodedir="$EBROOTNODEJS"
 npx node-gyp configure build --nodedir="$npm_package_config_node_gyp_nodedir"
 #+end_src
 
+When a Node.js module is loaded, =dev= sets =npm_package_config_node_gyp_nodedir= to =EBROOTNODEJS= unless that variable is already set.
 =--nodedir= makes node-gyp use the headers belonging to the loaded Node.js.
 If the header check fails, pass a matching header tree instead of allowing a
 download.
+
+** Haskell
+
+#+begin_src bash
+eval "$(eb-local dev GHC/VERSION GSL/2.8-GCC-15.2.0)"
+cabal build
+#+end_src
+
+When a GHC module is loaded and =CABAL_CONFIG= is unset, =dev= writes =EB_LOCAL_DEV_PREFIX/cabal/config= and points =CABAL_CONFIG= at it.
+That file sets =extra-lib-dirs= from =LIBRARY_PATH= and =extra-include-dirs= from =C_INCLUDE_PATH=.
+Cabal reads =ghc-options= only inside =program-default-options=.
+It splits that value on spaces.
+The file contains =program-default-options= with =ghc-options: -pgmc gcc -pgml gcc=.
+GHC then compiles and links C with the build environment's =gcc=.
+
+When =build.clear_foreign_prefixes= is on, =dev= drops the same foreign entries from the dev shell that a build drops, before it sets the language defaults above.
 
 For every native extension, package shared object, or executable, check the
 link result:

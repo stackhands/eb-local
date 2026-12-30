@@ -1,0 +1,16 @@
+{
+  "challenge_module": "ComparatorChallenges.CwdName",
+  "solution_module": "CwdName",
+  "theorem_names": [
+    "indexed_entry_wins_over_earlier_mount",
+    "mount_is_used_when_index_misses",
+    "other_device_takes_first_match"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

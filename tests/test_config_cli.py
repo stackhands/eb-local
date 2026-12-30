@@ -12,6 +12,7 @@ import subprocess
 import unittest
 
 import binary
+import support
 from test_storage import StorageFixture
 
 SITE = '''
@@ -88,7 +89,7 @@ class ConfigCli(StorageFixture):
         (self.bin / "nimvault").write_text(NIMVAULT)
         (self.bin / "nimvault").chmod(0o755)
         self.env.update(EB_LOCAL_CONFIG="", HOME=str(self.home), MY_OTHER="env-secret-value",
-                        PATH=f"{self.bin}:{os.environ['PATH']}")
+                        PATH=f"{self.bin}:{support.host_tools(self.root)}")
         self.env.pop("XDG_CONFIG_HOME", None)
         with open(self.root / "doubles.sh", "a") as handle:
             handle.write(EB)
@@ -251,7 +252,7 @@ class ConfigCli(StorageFixture):
         fake_cc_bin.mkdir()
         (fake_cc_bin / "gcc").write_text("#!/bin/sh\nexit 0\n")
         (fake_cc_bin / "gcc").chmod(0o755)
-        rw_env = dict(self.env, PATH=f"{fake_cc_bin}:/usr/bin:/bin", XDG_CACHE_HOME=str(self.root / "xdg-cache"))
+        rw_env = dict(self.env, PATH=f"{fake_cc_bin}:{support.host_tools(self.root)}", XDG_CACHE_HOME=str(self.root / "xdg-cache"))
         argv_sp, env_sp = binary.command(self.script, ["rpath-wrappers", "--for", "llvm"], rw_env)
         argv_eq, env_eq = binary.command(self.script, ["rpath-wrappers", "--for=llvm"], rw_env)
         rw_sp = subprocess.run(argv_sp, env=env_sp, cwd=self.root, capture_output=True, text=False)

@@ -28,6 +28,11 @@ pub const elfcheck = @import("elfcheck.zig");
 pub const isa_audit = @import("isa_audit.zig");
 /// `eb-local eb`: EasyBuild through EESSI-extend, without a site file.
 pub const extend = @import("extend.zig");
+/// `eb-local __build-launch` and `__extend-launch` run Lmod and eb with no shell.
+pub const launcher = @import("launcher.zig");
+const envapply = @import("envapply.zig");
+const envundo = @import("envundo.zig");
+const legacy_explain = @import("legacy_explain.zig");
 /// `eb-local lmod-cache`: the spider cache Lmod trusts.
 pub const lmodcache = @import("lmodcache.zig");
 /// `eb-local modulerc`: operator-selected Lmod defaults, aliases and hides.
@@ -46,10 +51,14 @@ pub const cpumask = @import("cpumask.zig");
 pub const recipe_overlay = @import("recipe_overlay.zig");
 /// `eb-local __vm-run`: a command under a virtual CPU that presents a target.
 pub const vm = @import("vm.zig");
-/// `eb-local __plan-check`: what a build script decides from `eb -D`.
+/// `eb-local __site`: the site acceptance, replacement and release tools behind the POSIX shims.
+pub const site_shim = @import("site.zig");
+/// `eb-local __plan-check`: what the Zig launcher decides from `eb -D`.
 pub const plan_check = @import("plan_check.zig");
 /// `eb-local mirror`: a partial EESSI copy for a host without CernVM-FS.
 pub const mirror = @import("mirror.zig");
+/// `eb-local readiness`: the EESSI client mount and local-module precedence.
+pub const readiness = @import("readiness.zig");
 /// The rewrite table of the loader hook, which `forward-map` writes.
 pub const forward_map = @import("forward_map.zig");
 /// Whether `env` and `dev` may name the loader hook of a prefix in `LD_AUDIT`.
@@ -77,6 +86,7 @@ const Allocator = std.mem.Allocator;
 const tool = "eb-local";
 /// The version `eb-local --version` prints, and the release it is.
 pub const version = "3.17.5";
+const dent_buf_len: usize = 64 * 1024;
 
 const usage_text =
     \\eb-local: install and build software on top of EESSI 2026.06, into a
@@ -86,7 +96,7 @@ const usage_text =
     \\
     \\  eb-local <easyconfig> [eb options]   build and install with EasyBuild
     \\  eb-local --explain <easyconfig> [eb options]
-    \\                                       the commands that build runs, as shell lines,
+    \\                                       a shell replay of the Zig launcher a build runs,
     \\                                       its checks as comments; creates and runs nothing
     \\  eb-local --variant perf|debug <easyconfig> [eb options]
     \\                                       build that easyconfig with debug symbols and frame
@@ -110,10 +120,13 @@ const usage_text =
     \\                                       eb runs only if the module's install path is in the
     \\                                       tree that variable selects
     \\  eb-local --explain eb [--] [eb options]
-    \\                                       the script eb runs, with its arguments; runs nothing
-    \\  eb-local env [--strict] [--json]       lines that make your installed modules visible;
+    \\                                       a shell replay of the Zig launcher eb-local eb runs; runs nothing
+    \\  eb-local env [--strict] [--json] [--record | --undo]
+    \\                                       lines that make your installed modules visible;
     \\                                       --strict exits when the EESSI init file is missing
-    \\                                       (also when EB_LOCAL_ENV_STRICT=1)
+    \\                                       (also when EB_LOCAL_ENV_STRICT=1);
+    \\                                       --record also exports EB_LOCAL_UNDO, the values before and after;
+    \\                                       --undo restores each recorded name that still has its applied value
     \\  eb-local dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
     \\                                       the same, plus MODULEs and a build environment,
     \\                                       so gcc, make, cmake and meson just work;
@@ -162,11 +175,15 @@ const usage_text =
     \\                                       its CPU target; --print shows the jobs instead.
     \\                                       Deprecated, and removed in 4.0.0: --explain
     \\                                       prints an sbatch line for each node type
-    \\  eb-local list [--json | --missing] [NAME[/VERSION]...]
+    \\  eb-local list [--json] [--size] [NAME[/VERSION]...]
+    \\  eb-local list --missing [NAME[/VERSION]...]
     \\                                       what you installed, for which CPU targets, and
     \\                                       what this node's target lacks; --json prints one
-    \\                                       line of JSON with schema_version 1; --missing
-    \\                                       lists only modules missing on this node's target
+    \\                                       line of JSON with schema_version 1; --size prints
+    \\                                       the bytes each module occupies on each target;
+    \\                                       --json with --size prints one JSON document;
+    \\                                       --missing lists only modules missing on this
+    \\                                       node's target
     \\  eb-local providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
     \\                                       every provider of each module across the layers on
     \\                                       MODULEPATH (user, project, site, base), the active one
@@ -306,6 +323,9 @@ const usage_text =
     \\                                       run COMMAND with the copy read-only at the EESSI path,
     \\                                       in a user namespace, on a host without CernVM-FS;
     \\                                       EB_LOCAL_MIRROR names the copy without --mirror
+    \\  eb-local readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
+    \\                                       check the EESSI client mount and that local
+    \\                                       modules precede EESSI on MODULEPATH
     \\  eb-local closure <plan|have|export|verify|import|promote|publish|list|sign|exec|view> [options]
     \\                                       package, sign, verify, relocate, promote, or execute
     \\                                       self-contained software closures across user prefixes,
@@ -614,6 +634,8 @@ fn environmentPrelude(c: Ctx, s: config.Settings, p: Place, pure: bool, setup: [
     const add = struct {
         fn f(al: Allocator, o: *std.ArrayList(u8), text: []const u8) void {
             o.appendSlice(al, text) catch oom();
+            // A Zig multiline string does not keep a newline after its last line.
+            if (text.len > 0 and text[text.len - 1] != '\n') o.append(al, '\n') catch oom();
         }
     }.f;
     add(a, &out, lmod_init);
@@ -869,7 +891,7 @@ const Global = struct {
     project: ?[]const u8 = null,
     config_file: ?[]const u8 = null,
     buildenv: ?[]const u8 = null,
-    /// Print what a build would run, as shell commands, and run nothing.
+    /// Print a shell replay of the Zig launcher a build or `eb-local eb` runs, and run nothing.
     explain: bool = false,
     /// Force a managed build to use this machine's private local storage.
     workstation: bool = false,
@@ -887,6 +909,10 @@ const Global = struct {
     mask_allow_archspec: bool = false,
     /// `env --strict`: refuse to print load lines when the EESSI init path is absent.
     env_strict: bool = false,
+    /// `env --record`: also export `EB_LOCAL_UNDO`.
+    env_record: bool = false,
+    /// `env --undo`: print the inverse of `EB_LOCAL_UNDO`.
+    env_undo: bool = false,
     /// One line of JSON on stdout instead of the human report.
     json_out: bool = false,
     /// `dev --envrc`: write the dev line to `.envrc` here, for direnv.
@@ -901,7 +927,7 @@ const Global = struct {
     locked: bool = false,
     /// `dev --static[=MODE]`. Null leaves dev.static. A bare flag is exec.
     static_mode: ?[]const u8 = null,
-    /// `takeover`: the program the build script runs in place of eb, with the
+    /// `takeover`: the program the Zig launcher runs in place of eb, with the
     /// build's arguments.
     run_tool: ?[]const u8 = null,
     /// `takeover`: the words after the options that rerun it, for a batch job.
@@ -1093,52 +1119,117 @@ fn envVarLess(_: void, x: EnvVar, y: EnvVar) bool {
     return std.mem.lessThan(u8, x.name, y.name);
 }
 
-/// Run `lines` in a bash child and return its environment afterwards, as
-/// `env -0` prints it. What the lines print goes to stderr. Null, with a
-/// message, when the child cannot run or the lines fail. `status` is the child
-/// status on failure and zero when the environment is captured.
-fn runLines(c: Ctx, kind: []const u8, lines: []const u8, status: *u8) ?[]const u8 {
-    status.* = 1;
+fn envPlan(c: Ctx, s: config.Settings, p: Place, g: Global, kind: envapply.Kind, pure: bool, load_extend: bool, lines: []const u8) envapply.Plan {
     const a = c.a;
-    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
-    const tmp = nonEmpty(c.env.get("TMPDIR")) orelse "/tmp";
-    const base = if (fsx.statAt(fsx.cwd, tmp, true)) |st| (if (st.isDir()) tmp else "/tmp") else |_| "/tmp";
-    const dir = storage.makeWorkspace(a, base) catch |e| {
-        warn("could not create a temporary directory in {s} for {s}: {s}", .{ base, kind, @errorName(e) });
-        return null;
+    const install = configuredInstall(p);
+    const eessi = a.alloc(envapply.Pair, s.eessi.items.len) catch oom();
+    for (s.eessi.items, 0..) |v, i| eessi[i] = .{ .name = v.name, .value = v.value };
+    var self_buf: [sys.path_max]u8 = undefined;
+    const exe = selfExe(&self_buf) orelse tool;
+    var plan: envapply.Plan = .{
+        .kind = kind,
+        .strict = envStrict(c, g),
+        .pure = pure,
+        .load_extend = load_extend,
+        .stack_module = s.stack_module.value,
+        .extend_module = s.extend_module.value,
+        .install_var = install.variable(),
+        .prefix = p.prefix,
+        .prefix_exists = if (fsx.statAt(fsx.cwd, p.prefix, true)) |st| st.isDir() else |_| false,
+        .install_names = installNames(a, c),
+        .eessi = eessi,
+        .self_exe = a.dupe(u8, exe) catch oom(),
+        .dev_buildenv = s.dev_buildenv.value,
+        .buildenv_chosen = !std.mem.eql(u8, s.dev_buildenv.from, "default"),
     };
-    defer storage.removeTree(a, dir) catch {};
-    const out_path = std.fs.path.join(a, &.{ dir, "env0" }) catch oom();
-    const nl = if (lines.len == 0 or lines[lines.len - 1] != '\n') "\n" else "";
-    const script = str(a, "_eb_local_env0=$1\nshift\nexec 1>&2\n{s}{s}_eb_local_lines_status=$?\n[ \"$_eb_local_lines_status\" -eq 0 ] || exit \"$_eb_local_lines_status\"\nenv -0 >\"$_eb_local_env0\"\n", .{ lines, nl });
-    const r = proc.run(a, bash, &.{ bash, "--noprofile", "--norc", "-c", script, "eb-local", out_path }, c.envp, .{
-        .stdout_limit = 4096,
-        .stderr_limit = 1 << 20,
-        .timeout_ms = 300_000,
-        .new_session = true,
-        .end_with_leader = true,
-    }) catch |e| {
-        warn("could not run the {s} lines in bash: {s}", .{ kind, @errorName(e) });
-        return null;
-    };
-    defer r.deinit(a);
-    if (r.stderr.len > 0) cli.put(2, r.stderr);
-    if (r.term.code() != 0) {
-        status.* = @intCast(r.term.code());
-        warn("the {s} lines failed in bash (status {d}); nothing is written", .{ kind, r.term.code() });
-        return null;
+    if (s.site_toolchains.value.len > 0) plan.site_toolchains = config.toolchainsJson(a, s.site_toolchains.value) catch oom();
+    plan.clear_foreign = s.clear_foreign_prefixes.value;
+    plan.approved_prefixes = s.approved_prefixes.value;
+    const hook = lines;
+    if (hook.len > 0) {
+        var emitted = std.mem.splitScalar(u8, hook, '\n');
+        const lines_iter = &emitted;
+        while (lines_iter.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "export ")) continue;
+            const body = line["export ".len..];
+            const eq = std.mem.indexOfScalar(u8, body, '=') orelse continue;
+            const name = body[0..eq];
+            const value = unquoteShell(a, body[eq + 1 ..]);
+            if (std.mem.eql(u8, name, "LD_AUDIT")) plan.hook_audit = value;
+            if (std.mem.eql(u8, name, forward_map.env_name)) plan.hook_map = value;
+        }
     }
-    const opened = fsx.openRegular(fsx.cwd, out_path, false) catch |e| {
-        warn("could not read captured {s} environment: {s}", .{ kind, @errorName(e) });
+    const names = a.alloc([]const u8, s.buildenv_for.len) catch oom();
+    const refused = a.alloc(bool, s.buildenv_for.len) catch oom();
+    for (s.buildenv_for, 0..) |b, i| {
+        names[i] = b.value;
+        refused[i] = b.value.len == 0 and !std.mem.eql(u8, b.from, "default");
+    }
+    plan.buildenv_for = names;
+    plan.buildenv_refused = refused;
+    return plan;
+}
+
+/// The bytes of one shell word after its quotes and backslashes are removed.
+fn unquoteShell(a: Allocator, word: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < word.len) {
+        const ch = word[i];
+        if (ch == '\'') {
+            i += 1;
+            while (i < word.len and word[i] != '\'') : (i += 1) out.append(a, word[i]) catch oom();
+            if (i < word.len) i += 1;
+            continue;
+        }
+        if (ch == '"') {
+            i += 1;
+            while (i < word.len and word[i] != '"') : (i += 1) {
+                if (word[i] == '\\' and i + 1 < word.len) i += 1;
+                out.append(a, word[i]) catch oom();
+            }
+            if (i < word.len) i += 1;
+            continue;
+        }
+        if (ch == '\\' and i + 1 < word.len) {
+            out.append(a, word[i + 1]) catch oom();
+            i += 2;
+            continue;
+        }
+        out.append(a, ch) catch oom();
+        i += 1;
+    }
+    return out.items;
+}
+
+/// Apply `plan` and return the environment as `env -0` bytes.
+/// Null when the changes fail. `status` is that failure status, or zero when the environment is captured.
+fn applyEnvPlan(c: Ctx, kind: []const u8, plan: envapply.Plan, status: *u8) ?[]const u8 {
+    const env0 = envapply.apply(c.a, c.env, plan, status) orelse {
+        warn("the {s} environment failed (status {d}); nothing is written", .{ kind, status.* });
         return null;
     };
-    defer sys.close(opened.fd);
-    const env0 = fsx.readAll(a, opened.fd, 8 << 20) catch |e| {
-        warn("could not read captured {s} environment: {s}", .{ kind, @errorName(e) });
-        return null;
-    };
-    status.* = 0;
     return env0;
+}
+
+fn replaceUnload(c: Ctx, saved: DevSaved) []const []const u8 {
+    const current = c.env.get("LOADEDMODULES") orelse "";
+    var out: std.ArrayList([]const u8) = .empty;
+    var active = std.mem.splitScalar(u8, saved.active, ':');
+    while (active.next()) |module| {
+        if (module.len == 0 or moduleInList(saved.prior, module) or !moduleInList(current, module)) continue;
+        out.append(c.a, module) catch oom();
+    }
+    return out.items;
+}
+
+fn lockedMods(a: Allocator, s: config.Settings, modules: []const []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (modules) |m| {
+        if (isModule(m, s.stack_module.value) or isModule(m, s.extend_module.value)) continue;
+        out.append(a, m) catch oom();
+    }
+    return out.items;
 }
 
 /// The value of `name` in the output of `env -0`, or "" when it is not set.
@@ -1171,25 +1262,48 @@ fn testSelfFdCount() !usize {
     return count - 1;
 }
 
-test "runLines cleans temporary directory and descriptors on failure and success" {
+test "applyEnvPlan keeps descriptors on failure and success" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const scratch = try testscratch.dir(a, "runlines");
+    const scratch = try testscratch.dir(a, "envapply");
     defer storage.removeTree(a, scratch) catch {};
     var cwd_buf: [sys.path_max]u8 = undefined;
     const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
 
+    const prelude = try std.fs.path.join(a, &.{ scratch, "module.sh" });
+    const fd = try sys.openat(fsx.cwd, prelude, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try sys.writeAll(fd, "module() { return 0; }\n");
+    sys.close(fd);
+
     var map: std.process.Environ.Map = .init(a);
-    try map.put("PATH", "/usr/bin:/bin");
+    const tools = try std.fs.path.join(a, &.{ scratch, "tools" });
+    try testscratch.linkTools(a, tools, testscratch.callerPath(), &.{ "bash", "env", "chmod" });
+    try map.put("PATH", tools);
     try map.put("TMPDIR", scratch);
+    try map.put("EB_LOCAL_TEST_PRELUDE", prelude);
+    try map.put("DEMO_KEY", "ok");
+    try map.put("EESSI_CVMFS_REPO", scratch);
     const ctx: Ctx = .{
         .a = a,
         .io = std.testing.io,
         .cwd = cwd,
         .env = &map,
         .envp = envpOf(a, &map),
+    };
+    var plan: envapply.Plan = .{
+        .kind = .env,
+        .strict = true,
+        .pure = false,
+        .load_extend = false,
+        .stack_module = "EESSI",
+        .extend_module = "EESSI-extend",
+        .install_var = "EESSI_USER_INSTALL",
+        .prefix = scratch,
+        .prefix_exists = true,
+        .install_names = &.{},
+        .eessi = &.{},
     };
 
     const before = try testSelfFdCount();
@@ -1203,24 +1317,26 @@ test "runLines cleans temporary directory and descriptors on failure and success
         _ = linux.dup2(null_fd, 2);
         defer _ = linux.dup2(saved_err, 2);
         var status: u8 = 0;
-        const result = runLines(ctx, "env", "exit 7", &status);
-        try std.testing.expectEqual(@as(u8, 7), status);
+        const result = applyEnvPlan(ctx, "env", plan, &status);
+        try std.testing.expectEqual(@as(u8, 2), status);
         break :blk result;
     };
     try std.testing.expect(failed_res == null);
     try std.testing.expectEqual(before, try testSelfFdCount());
 
+    plan.strict = false;
     var status: u8 = 1;
-    const ok = runLines(ctx, "env", "export DEMO_KEY=ok", &status) orelse return error.TestUnexpectedResult;
+    const ok = applyEnvPlan(ctx, "env", plan, &status) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 0), status);
     try std.testing.expectEqualStrings("ok", env0Value(ok, "DEMO_KEY"));
+    try std.testing.expectEqualStrings(scratch, env0Value(ok, "EESSI_USER_INSTALL"));
     try std.testing.expectEqual(before, try testSelfFdCount());
 }
 
-fn emitEnvChange(c: Ctx, kind: []const u8, lines: []const u8) u8 {
+fn emitEnvChange(c: Ctx, kind: []const u8, plan: envapply.Plan) u8 {
     const a = c.a;
     var status: u8 = 1;
-    const env0 = runLines(c, kind, lines, &status) orelse return status;
+    const env0 = applyEnvPlan(c, kind, plan, &status) orelse return status;
     var set: std.ArrayList(EnvVar) = .empty;
     var after: std.StringHashMapUnmanaged(void) = .empty;
     var it = std.mem.splitScalar(u8, env0, 0);
@@ -1249,13 +1365,146 @@ fn emitEnvChange(c: Ctx, kind: []const u8, lines: []const u8) u8 {
 }
 
 fn cmdEnv(c: Ctx, s: config.Settings, g: Global) u8 {
+    if (g.env_record and g.env_undo) die("env takes --record or --undo, not both", .{});
+    if (g.env_undo) {
+        if (g.env_strict) die("env --undo does not take --strict", .{});
+        return cmdEnvUndo(c, g);
+    }
     refuseOutsideCvmfs(c, s);
     const p = place(c, s);
     if (!shadowGate(c, s, g, p, "env")) return 1;
     const lines = emittedLines(c.a, envStrict(c, g), environmentLines(c, s, p, false, ""));
-    if (g.json_out) return emitEnvChange(c, "env", lines);
+    if (g.env_record) return cmdEnvRecord(c, s, g, p, lines);
+    if (g.json_out) return emitEnvChange(c, "env", envPlan(c, s, p, g, .env, false, true, lines));
     evalHint(replay(c.a, "env", s, g, p.prefix, &.{}));
     return if (emit(lines)) 0 else 1;
+}
+
+/// The `EB_LOCAL_UNDO` text for the env change `env0` describes.
+fn undoRecord(c: Ctx, env0: []const u8) []const u8 {
+    const a = c.a;
+    const after = envundo.mapOfEnv0(a, env0) catch oom();
+    const prior: []const envundo.Entry = if (c.env.get(envundo.undo_name)) |text|
+        (envundo.decode(a, text) catch oom()) orelse die("EB_LOCAL_UNDO is not a record eb-local can read; unset it and run env --record again", .{})
+    else
+        &.{};
+    const entries = envundo.record(a, c.env, &after, prior, shellOwn) catch oom();
+    return envundo.encode(a, entries) catch oom();
+}
+
+/// `lines` with `export EB_LOCAL_UNDO` as the last step of `eb_local_apply`,
+/// so a failed apply records nothing.
+fn withUndoRecord(a: Allocator, lines: []const u8, record: []const u8) []const u8 {
+    const marker = "}\neb_local_apply\n";
+    const at = std.mem.lastIndexOf(u8, lines, marker) orelse die("env --record cannot place EB_LOCAL_UNDO in the env lines", .{});
+    return str(a, "{s}    export EB_LOCAL_UNDO={s}\n{s}", .{ lines[0..at], q(a, record), lines[at..] });
+}
+
+fn cmdEnvRecord(c: Ctx, s: config.Settings, g: Global, p: Place, lines: []const u8) u8 {
+    const a = c.a;
+    var status: u8 = 1;
+    const env0 = applyEnvPlan(c, "env", envPlan(c, s, p, g, .env, false, true, lines), &status) orelse return status;
+    const record = undoRecord(c, env0);
+    if (g.json_out) return emitRecordedEnvChange(c, env0, record);
+    evalHint(str(a, "{s} --record", .{replay(a, "env", s, g, p.prefix, &.{})}));
+    return if (emit(withUndoRecord(a, lines, record))) 0 else 1;
+}
+
+/// `env --record --json`: the `env --json` document with `EB_LOCAL_UNDO` in `set`.
+fn emitRecordedEnvChange(c: Ctx, env0: []const u8, record: []const u8) u8 {
+    const a = c.a;
+    var set: std.ArrayList(EnvVar) = .empty;
+    var after: std.StringHashMapUnmanaged(void) = .empty;
+    var it = std.mem.splitScalar(u8, env0, 0);
+    while (it.next()) |entry| {
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+        const name = entry[0..eq];
+        const value = entry[eq + 1 ..];
+        if (name.len == 0 or shellOwn(name)) continue;
+        after.put(a, name, {}) catch oom();
+        if (std.mem.eql(u8, name, envundo.undo_name)) continue;
+        if (c.env.get(name)) |before| {
+            if (std.mem.eql(u8, before, value)) continue;
+        }
+        set.append(a, .{ .name = name, .value = value }) catch oom();
+    }
+    after.put(a, envundo.undo_name, {}) catch oom();
+    set.append(a, .{ .name = envundo.undo_name, .value = record }) catch oom();
+    var unset: std.ArrayList([]const u8) = .empty;
+    var before_it = c.env.iterator();
+    while (before_it.next()) |kv| {
+        const name = kv.key_ptr.*;
+        if (shellOwn(name) or after.contains(name)) continue;
+        unset.append(a, name) catch oom();
+    }
+    std.mem.sort(EnvVar, set.items, {}, envVarLess);
+    std.mem.sort([]const u8, unset.items, {}, lessThanStr);
+    jsonout.emit(a, EnvChange{ .kind = "env", .set = set.items, .unset = unset.items });
+    return 0;
+}
+
+/// `env --undo --json`: the inverse of `EB_LOCAL_UNDO` and the names it leaves alone.
+const UndoChange = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "env-undo",
+    /// Variables the inverse sets back, by name.
+    set: []const EnvVar,
+    /// Variables the inverse removes, by name.
+    unset: []const []const u8,
+    /// Recorded names whose current value is no longer the applied value.
+    skipped: []const []const u8,
+};
+
+/// `env --undo`: restore each recorded name whose current value still equals
+/// its applied value. A name changed afterwards is left alone, reported on
+/// stderr and kept in `EB_LOCAL_UNDO`.
+fn cmdEnvUndo(c: Ctx, g: Global) u8 {
+    const a = c.a;
+    const text = c.env.get(envundo.undo_name) orelse
+        die("there is no recorded env to undo; run eb-local env --record first", .{});
+    const entries = (envundo.decode(a, text) catch oom()) orelse
+        die("EB_LOCAL_UNDO is not a record eb-local can read", .{});
+    var out: std.ArrayList(u8) = .empty;
+    var set: std.ArrayList(EnvVar) = .empty;
+    var unset: std.ArrayList([]const u8) = .empty;
+    var kept: std.ArrayList(envundo.Entry) = .empty;
+    var skipped: std.ArrayList([]const u8) = .empty;
+    for (entries) |e| {
+        const current = envundo.Value.of(c.env.get(e.name));
+        switch (envundo.decide(e, current)) {
+            .keep => {
+                warn("{s} changed after env --record; left as it is", .{e.name});
+                kept.append(a, e) catch oom();
+                skipped.append(a, e.name) catch oom();
+            },
+            .restore => {
+                if (e.original.present) {
+                    out.appendSlice(a, str(a, "export {s}={s}\n", .{ e.name, q(a, e.original.text) })) catch oom();
+                    set.append(a, .{ .name = e.name, .value = e.original.text }) catch oom();
+                } else {
+                    out.appendSlice(a, str(a, "unset {s}\n", .{e.name})) catch oom();
+                    unset.append(a, e.name) catch oom();
+                }
+            },
+        }
+    }
+    if (kept.items.len > 0) {
+        const rest = envundo.encode(a, kept.items) catch oom();
+        out.appendSlice(a, str(a, "export EB_LOCAL_UNDO={s}\n", .{q(a, rest)})) catch oom();
+        set.append(a, .{ .name = envundo.undo_name, .value = rest }) catch oom();
+    } else {
+        out.appendSlice(a, "unset EB_LOCAL_UNDO\n") catch oom();
+        unset.append(a, envundo.undo_name) catch oom();
+    }
+    if (g.json_out) {
+        std.mem.sort(EnvVar, set.items, {}, envVarLess);
+        std.mem.sort([]const u8, unset.items, {}, lessThanStr);
+        std.mem.sort([]const u8, skipped.items, {}, lessThanStr);
+        jsonout.emit(a, UndoChange{ .set = set.items, .unset = unset.items, .skipped = skipped.items });
+        return 0;
+    }
+    evalHint("env --undo");
+    return if (emit(out.items)) 0 else 1;
 }
 
 const dev_saved_names_v3 = [_][]const u8{
@@ -1415,7 +1664,7 @@ fn savedName(line: []const u8) []const u8 {
     if (name.len == 0) die("EB_LOCAL_DEV_SAVED is not a state eb-local can restore", .{});
     for (name, 0..) |ch, i| {
         const ok = switch (ch) {
-            'A'...'Z', '_' => true,
+            'A'...'Z', 'a'...'z', '_' => true,
             '0'...'9' => i > 0,
             else => false,
         };
@@ -1569,6 +1818,60 @@ fn newDevSaved(c: Ctx) DevSaved {
         }
     }
     return .{ .prior = prior, .active = "", .values = values, .base = out.items };
+}
+
+const dev_saved_lang = [_][]const u8{
+    "PYTHONNOUSERSITE",
+    "UV_PYTHON_PREFERENCE",
+    "UV_PYTHON_DOWNLOADS",
+    "npm_package_config_node_gyp_nodedir",
+    "CABAL_CONFIG",
+};
+
+fn savedBaseHas(base: []const u8, name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, base, '\n');
+    while (it.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.mem.eql(u8, line[0..colon], name)) return true;
+    }
+    return false;
+}
+
+fn noteSaved(c: Ctx, out: *std.ArrayList(u8), base: []const u8, name: []const u8) void {
+    if (!envundo.validName(name) or savedBaseHas(base, name)) return;
+    out.append(c.a, '\n') catch oom();
+    out.appendSlice(c.a, name) catch oom();
+    out.append(c.a, ':') catch oom();
+    if (c.env.get(name)) |value| {
+        out.append(c.a, 's') catch oom();
+        out.appendSlice(c.a, hexEncode(c.a, value)) catch oom();
+    } else out.append(c.a, 'u') catch oom();
+}
+
+/// `saved` with the language guards, and with the names `build.clear_foreign_prefixes`
+/// may scrub, recorded as they are now, so `leave` restores them.
+fn withLangSaved(c: Ctx, s: config.Settings, saved: DevSaved) DevSaved {
+    const a = c.a;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, saved.base) catch oom();
+    var values: std.ArrayList(SavedEntry) = .empty;
+    values.appendSlice(a, saved.values) catch oom();
+    var names: std.ArrayList([]const u8) = .empty;
+    names.appendSlice(a, &dev_saved_lang) catch oom();
+    if (s.clear_foreign_prefixes.value) {
+        names.appendSlice(a, &foreign.path_lists) catch oom();
+        var extra: std.ArrayList([]const u8) = .empty;
+        for (c.env.keys()) |k| if (foreign.scrubbedName(k)) extra.append(a, k) catch oom();
+        std.mem.sort([]const u8, extra.items, {}, lessThanStr);
+        names.appendSlice(a, extra.items) catch oom();
+    }
+    for (names.items) |name| {
+        if (!envundo.validName(name) or savedBaseHas(out.items, name)) continue;
+        noteSaved(c, &out, out.items, name);
+        const v = c.env.get(name);
+        values.append(a, .{ .name = name, .value = if (v) |t| .{ .present = true, .value = t } else .{ .present = false } }) catch oom();
+    }
+    return .{ .prior = saved.prior, .active = saved.active, .values = values.items, .base = out.items };
 }
 
 fn currentDevSaved(c: Ctx) DevSaved {
@@ -1817,6 +2120,44 @@ fn dropUnpublished(fd: ?sys.fd_t, tmp: []const u8) void {
     sys.last_errno = kept;
 }
 
+fn cwdTempName(a: Allocator, name: []const u8, pid: linux.pid_t, token: u48) []u8 {
+    return std.fmt.allocPrint(a, ".{s}.{d}.{x:0>12}.tmp", .{ name, pid, token }) catch oom();
+}
+
+fn recordTempName(a: Allocator, name: []const u8, token: u48) []u8 {
+    return std.fmt.allocPrint(a, ".{s}.{x:0>12}.tmp", .{ name, token }) catch oom();
+}
+
+test "a working-directory temporary name keeps twelve hex digits" {
+    const a = std.testing.allocator;
+    const zero = cwdTempName(a, "eb-local.lock", 42, 0);
+    defer a.free(zero);
+    try std.testing.expectEqualStrings(".eb-local.lock.42.000000000000.tmp", zero);
+    const small = cwdTempName(a, "eb-local.lock", 42, 0xab);
+    defer a.free(small);
+    try std.testing.expectEqualStrings(".eb-local.lock.42.0000000000ab.tmp", small);
+    const full = cwdTempName(a, "eb-local.lock", 42, 0xffffffffffff);
+    defer a.free(full);
+    try std.testing.expectEqualStrings(".eb-local.lock.42.ffffffffffff.tmp", full);
+    try std.testing.expectEqual(zero.len, small.len);
+    try std.testing.expectEqual(zero.len, full.len);
+}
+
+test "a workspace-root temporary name keeps twelve hex digits" {
+    const a = std.testing.allocator;
+    const zero = recordTempName(a, "workspace-roots-1000", 0);
+    defer a.free(zero);
+    try std.testing.expectEqualStrings(".workspace-roots-1000.000000000000.tmp", zero);
+    const small = recordTempName(a, "workspace-roots-1000", 0xab);
+    defer a.free(small);
+    try std.testing.expectEqualStrings(".workspace-roots-1000.0000000000ab.tmp", small);
+    const full = recordTempName(a, "workspace-roots-1000", 0xffffffffffff);
+    defer a.free(full);
+    try std.testing.expectEqualStrings(".workspace-roots-1000.ffffffffffff.tmp", full);
+    try std.testing.expectEqual(zero.len, small.len);
+    try std.testing.expectEqual(zero.len, full.len);
+}
+
 /// Create `name` in the working directory, or replace it.
 /// The bytes are written beside the final name and that name changes only
 /// after the write, sync and close have succeeded. A failure removes the
@@ -1833,7 +2174,7 @@ fn writeCwdFile(a: Allocator, name: []const u8, text: []const u8) void {
     var rnd: [6]u8 = undefined;
     _ = sys.call(linux.getrandom, .{ &rnd, rnd.len, @as(u32, 0) }) catch |e|
         die("cannot write {s} ({s})", .{ name, storage.describeError(e) });
-    const tmp = std.fmt.allocPrint(a, ".{s}.{d}.{x}.tmp", .{ name, linux.getpid(), std.mem.readInt(u48, &rnd, .little) }) catch oom();
+    const tmp = cwdTempName(a, name, linux.getpid(), std.mem.readInt(u48, &rnd, .little));
     const mode: linux.mode_t = if (existing) |st| @intCast(st.perm()) else 0o644;
     const fd = sys.openat(fsx.cwd, tmp, .{
         .ACCMODE = .WRONLY,
@@ -1885,11 +2226,11 @@ fn writeCwdFile(a: Allocator, name: []const u8, text: []const u8) void {
     sys.close(dir);
 }
 
-/// `dev --lock`: run the dev lines in a bash child and record what loaded.
-fn writeLock(c: Ctx, s: config.Settings, lines: []const u8) u8 {
+/// `dev --lock`: apply the dev environment and record what loaded.
+fn writeLock(c: Ctx, s: config.Settings, plan: envapply.Plan) u8 {
     const a = c.a;
     var status: u8 = 1;
-    const env0 = runLines(c, "dev", lines, &status) orelse return status;
+    const env0 = applyEnvPlan(c, "dev", plan, &status) orelse return status;
     var modules: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, env0Value(env0, "LOADEDMODULES"), ':');
     while (it.next()) |m| {
@@ -2009,7 +2350,7 @@ fn lockedLines(c: Ctx, s: config.Settings, g: Global, installed: Place) u8 {
     // started in, without publishing it. The rpath settings and the prefix
     // export follow those probes, the same way `dev` does.
     const mode = s.dev_static.value;
-    const static_saved: ?DevSaved = if (mode == .off) null else newDevSaved(c);
+    const static_saved: ?DevSaved = if (mode == .off) null else withLangSaved(c, s, newDevSaved(c));
     const guard: ?StaticGuard = if (mode == .off) null else staticGuard(c);
     var out: std.ArrayList(u8) = .empty;
     if (guard) |held| out.appendSlice(a, held.open) catch oom();
@@ -2051,16 +2392,27 @@ fn lockedLines(c: Ctx, s: config.Settings, g: Global, installed: Place) u8 {
     if (mode == .off) out.appendSlice(a, lockedRpathWrapperLines(c, s, lock.modules)) catch oom();
     if (guard) |held| out.appendSlice(a, staticProbeLines(c, s, mode, held.on_fail)) catch oom();
     out.appendSlice(a, installed_rpath_settings) catch oom();
-    out.appendSlice(a, host_ca_bundle) catch oom();
+    appendShell(a, &out, host_ca_bundle);
     const dev_root = std.fs.path.join(a, &.{ installed.prefix, "dev" }) catch oom();
     out.appendSlice(a, str(a, "export EB_LOCAL_DEV_PREFIX={s}\"/${{EESSI_VERSION-}}/${{EESSI_SOFTWARE_SUBDIR-}}${{EESSI_ACCELERATOR_TARGET:+/$EESSI_ACCELERATOR_TARGET}}\"\n", .{q(a, dev_root)})) catch oom();
     if (mode != .off) out.appendSlice(a, staticExportLines(c, mode)) catch oom();
-    out.appendSlice(a, dev_cargo_note) catch oom();
-    out.appendSlice(a, extend.cargo_linker) catch oom();
-    out.appendSlice(a, dev_lang_dirs) catch oom();
+    appendShell(a, &out, dev_cargo_note);
+    appendShell(a, &out, extend.cargo_linker);
+    devLangLines(a, s, installed.prefix, &out);
     out.appendSlice(a, "fi\n") catch oom();
     const lines = emittedLines(a, envStrict(c, g), out.items);
-    if (g.json_out) return emitEnvChange(c, "dev", lines);
+    if (g.json_out) {
+        var plan = envPlan(c, s, installed, g, .locked, true, locked_extend == null, lines);
+        plan.mode = mode;
+        if (mode == .musl) plan.musl_zig = muslZig(c, s);
+        if (static_saved) |saved| plan.saved_base = saved.base;
+        plan.lock_cpu = lock.cpu_target;
+        plan.lock_version = lock.eessi_version;
+        plan.lock_extend = locked_extend;
+        plan.lock_mods = lockedMods(a, s, lock.modules);
+        plan.lock_buildenv = hasBuildenvModule(s, lock.modules);
+        return emitEnvChange(c, "dev", plan);
+    }
     evalHint("dev --locked");
     if (!emit(lines)) return 1;
     staticHint(mode);
@@ -2075,7 +2427,7 @@ fn replacePrelude(c: Ctx, saved: DevSaved) []const u8 {
     out.appendSlice(c.a, str(c.a, "local eb_local_dev_saved_base={s}\n", .{q(c.a, saved.base)})) catch oom();
     // Before the stack and the caller's modules load, so a name a module
     // sets is not recorded as the caller's.
-    out.appendSlice(c.a, dev_cargo_note) catch oom();
+    appendShell(c.a, &out, dev_cargo_note);
     var wrote_unload = false;
     var it = std.mem.splitScalar(u8, saved.active, ':');
     while (it.next()) |module| {
@@ -2387,7 +2739,65 @@ fn refuseOutsideCvmfs(c: Ctx, s: config.Settings) void {
         die("EESSI is mounted at {s} but its programs need {s}; run inside `cvmfsexec {s} -- ...` (or bind {s} to /cvmfs/{s})", .{ p.at, p.interp, p.name, p.at, p.name });
 }
 
-const dev_cargo_note = @embedFile("dev-cargo-note.sh");
+const dev_cargo_note =
+    \\# The Cargo linker lines that follow replace these variables.
+    \\# eb_local_dev_saved_base is set only for dev --replace.
+    \\if [ -n "${eb_local_dev_saved_base+x}" ]; then
+    \\    _eb_local_cargo_hex() {
+    \\        printf '%s' "$1" | od -v -An -tx1 | tr -d ' \n'
+    \\    }
+    \\    _eb_local_cargo_note() {
+    \\        _eb_local_cargo_name=$1
+    \\        # An explicit ASCII set. [A-Z] matches i under a Turkish locale.
+    \\        case ${_eb_local_cargo_name} in
+    \\            [ABCDEFGHIJKLMNOPQRSTUVWXYZ_][ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*) ;;
+    \\            *) return 0 ;;
+    \\        esac
+    \\        case "
+    \\${eb_local_dev_saved_base}
+    \\" in
+    \\            *"
+    \\${_eb_local_cargo_name}:"*)
+    \\                return 0
+    \\                ;;
+    \\        esac
+    \\        _eb_local_cargo_present=
+    \\        eval "_eb_local_cargo_present=\${${_eb_local_cargo_name}+x}"
+    \\        if [ -n "${_eb_local_cargo_present}" ]; then
+    \\            _eb_local_cargo_value=
+    \\            eval "_eb_local_cargo_value=\"\${${_eb_local_cargo_name}}\""
+    \\            _eb_local_cargo_encoded=$(_eb_local_cargo_hex "$_eb_local_cargo_value")
+    \\            eb_local_dev_saved_base="${eb_local_dev_saved_base}
+    \\${_eb_local_cargo_name}:s${_eb_local_cargo_encoded}"
+    \\        else
+    \\            eb_local_dev_saved_base="${eb_local_dev_saved_base}
+    \\${_eb_local_cargo_name}:u"
+    \\        fi
+    \\    }
+    \\    _eb_local_cargo_saved=$(env | LC_ALL=C awk -F= '/^CARGO_TARGET_[A-Z0-9_]*_(LINKER|RUSTFLAGS)=/{print $1}')
+    \\    if [ -n "${_eb_local_cargo_saved}" ]; then
+    \\        while IFS= read -r _eb_local_cargo_name; do
+    \\            [ -n "${_eb_local_cargo_name}" ] || continue
+    \\            _eb_local_cargo_note "${_eb_local_cargo_name}"
+    \\        done <<EOF
+    \\${_eb_local_cargo_saved}
+    \\EOF
+    \\    fi
+    \\    _eb_local_triple=""
+    \\    if _eb_local_host=$(rustc -vV 2>/dev/null); then
+    \\        _eb_local_triple=$(printf '%s\n' "$_eb_local_host" | awk '/^host:/{print $2}')
+    \\    fi
+    \\    # [:lower:] and [:upper:] follow the caller locale. Turkish leaves i as i.
+    \\    _eb_local_triple_env=$(printf '%s' "${_eb_local_triple}" | LC_ALL=C tr '[:lower:]-' '[:upper:]_')
+    \\    if [ -n "${_eb_local_triple_env}" ]; then
+    \\        _eb_local_cargo_note "CARGO_TARGET_${_eb_local_triple_env}_LINKER"
+    \\        _eb_local_cargo_note "CARGO_TARGET_${_eb_local_triple_env}_RUSTFLAGS"
+    \\    fi
+    \\    unset -f _eb_local_cargo_hex _eb_local_cargo_note
+    \\    unset _eb_local_cargo_name _eb_local_cargo_present _eb_local_cargo_value _eb_local_cargo_encoded \
+    \\        _eb_local_cargo_saved _eb_local_triple _eb_local_host _eb_local_triple_env
+    \\fi
+;
 
 const record_active_modules =
     \\EB_LOCAL_DEV_SAVED=$(printf '%s\nactive:%s' "$eb_local_dev_saved_base" "${LOADEDMODULES-}")
@@ -2438,11 +2848,11 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     // rpath settings. A dynamic dev emits none of the static lines, so its
     // script is unchanged.
     const guard: ?StaticGuard = if (mode == .off) null else staticGuard(c);
-    const static_saved: ?DevSaved = if (mode == .off) null else if (g.replace) currentDevSaved(c) else newDevSaved(c);
+    const static_saved: ?DevSaved = if (mode == .off) null else withLangSaved(c, s, if (g.replace) currentDevSaved(c) else newDevSaved(c));
     if (guard) |held| out.appendSlice(a, held.open) catch oom();
     if (mode != .off) out.appendSlice(a, staticCacheLines(c, mode)) catch oom();
     const setup = if (g.replace) blk: {
-        const saved = if (static_saved) |saved| saved else currentDevSaved(c);
+        const saved = if (static_saved) |saved| saved else withLangSaved(c, s, currentDevSaved(c));
         break :blk replacePrelude(c, saved);
     } else if (static_saved) |saved|
         str(a, "local eb_local_dev_saved_base={s}\n", .{q(a, saved.base)})
@@ -2465,21 +2875,33 @@ fn cmdDev(c: Ctx, s: config.Settings, g: Global, extra: []const []const u8) u8 {
     out.appendSlice(a, buildenvLines(c, s, mode == .off)) catch oom();
     if (guard) |held| out.appendSlice(a, staticProbeLines(c, s, mode, held.on_fail)) catch oom();
     out.appendSlice(a, installed_rpath_settings) catch oom();
-    out.appendSlice(a, host_ca_bundle) catch oom();
+    appendShell(a, &out, host_ca_bundle);
     // A program linked here belongs to this shell's CPU (and GPU) target, so
     // its install directory names them; the shell fills them in once EESSI
     // has picked them.
     const dev_root = std.fs.path.join(a, &.{ installed.prefix, "dev" }) catch oom();
     out.appendSlice(a, str(a, "export EB_LOCAL_DEV_PREFIX={s}\"/${{EESSI_VERSION-}}/${{EESSI_SOFTWARE_SUBDIR-}}${{EESSI_ACCELERATOR_TARGET:+/$EESSI_ACCELERATOR_TARGET}}\"\n", .{q(a, dev_root)})) catch oom();
     if (mode != .off) out.appendSlice(a, staticExportLines(c, mode)) catch oom();
-    // Same bytes as eb: src/cargo-linker.sh, embedded as extend.cargo_linker.
+    // Same bytes as eb: extend.cargo_linker.
     // Host Cargo names were recorded in the replace prelude, before modules.
-    out.appendSlice(a, extend.cargo_linker) catch oom();
-    out.appendSlice(a, dev_lang_dirs) catch oom();
+    appendShell(a, &out, extend.cargo_linker);
+    devLangLines(a, s, installed.prefix, &out);
     if (g.replace) out.appendSlice(a, record_active_modules) catch oom();
     const lines = emittedLines(a, envStrict(c, g), out.items);
-    if (g.lock) return writeLock(c, s, lines);
-    if (g.json_out) return emitEnvChange(c, "dev", lines);
+    if (g.lock or g.json_out) {
+        var plan = envPlan(c, s, installed, g, .dev, g.pure, true, lines);
+        plan.mode = mode;
+        if (mode == .musl) plan.musl_zig = muslZig(c, s);
+        plan.mods = mods.items;
+        plan.replace = g.replace;
+        if (g.replace) {
+            const saved = if (static_saved) |saved| saved else withLangSaved(c, s, currentDevSaved(c));
+            plan.saved_base = saved.base;
+            plan.replace_unload = replaceUnload(c, saved);
+        } else if (static_saved) |saved| plan.saved_base = saved.base;
+        if (g.lock) return writeLock(c, s, plan);
+        return emitEnvChange(c, "dev", plan);
+    }
     if (!emit(lines)) return 1;
     staticHint(mode);
     if (!g.pure and nonEmpty(c.env.get("LD_LIBRARY_PATH")) != null) {
@@ -2587,6 +3009,13 @@ const drop_rpath_wrappers =
     \\
 ;
 
+/// A Zig multiline string does not keep a newline after its last line.
+fn appendShell(a: Allocator, out: *std.ArrayList(u8), text: []const u8) void {
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') out.append(a, '\n') catch oom();
+    out.appendSlice(a, text) catch oom();
+    if (text.len == 0 or text[text.len - 1] != '\n') out.append(a, '\n') catch oom();
+}
+
 /// Name the host's CA bundle for the tools that take it from a variable:
 /// `extend.host_ca_bundle`, the lines `eb` and every build also run.
 const host_ca_bundle = extend.host_ca_bundle;
@@ -2678,6 +3107,8 @@ fn buildenvLines(c: Ctx, s: config.Settings, wrappers: bool) []const u8 {
     const add = struct {
         fn f(al: Allocator, o: *std.ArrayList(u8), text: []const u8) void {
             o.appendSlice(al, text) catch oom();
+            // A Zig multiline string does not keep a newline after its last line.
+            if (text.len > 0 and text[text.len - 1] != '\n') o.append(al, '\n') catch oom();
         }
     }.f;
     add(a, &out, familyDetectLines(a));
@@ -3072,6 +3503,7 @@ fn loaderDirs(a: Allocator, root: []const u8) []const []const u8 {
     var includes: std.ArrayList([]const u8) = .empty;
     const conf = std.fs.path.join(a, &.{ root, "etc/ld.so.conf" }) catch oom();
     if (readSmall(a, conf)) |text| elfcheck.parseLdSoConf(a, text, &dirs, &includes) catch oom();
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     for (includes.items) |pat| {
         // Only the DIR/*.SUFFIX (or *.SUFFIX under etc/) form; anything else is skipped.
         const slash = std.mem.lastIndexOfScalar(u8, pat, '/');
@@ -3087,8 +3519,7 @@ fn loaderDirs(a: Allocator, root: []const u8) []const []const u8 {
         const fd = fsx.openDir(fsx.cwd, dir, true) catch continue;
         defer sys.close(fd);
         var names: std.ArrayList([]const u8) = .empty;
-        var it = fsx.DirIter.init(a, fd) catch oom();
-        defer it.deinit(a);
+        var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
         while (it.next() catch null) |e| if (std.mem.endsWith(u8, e.name, base[1..]))
             names.append(a, a.dupe(u8, e.name) catch oom()) catch oom();
         std.mem.sort([]const u8, names.items, {}, lessThanStr);
@@ -3464,6 +3895,11 @@ const check_walk_max = 64;
 /// Every regular file under `root`, not through a symbolic link. A file
 /// that is not ELF is skipped. `elfs` counts the files that were audited.
 fn walkElfs(c: Ctx, root: []const u8, quiet: bool, k: *Check, unreadable: *bool, elfs: *usize, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    walkElfsOn(c, root, quiet, k, unreadable, elfs, depth, &dent_buf);
+}
+
+fn walkElfsOn(c: Ctx, root: []const u8, quiet: bool, k: *Check, unreadable: *bool, elfs: *usize, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > check_walk_max) {
         warn("{s} is too deep to check", .{root});
         unreadable.* = true;
@@ -3476,16 +3912,17 @@ fn walkElfs(c: Ctx, root: []const u8, quiet: bool, k: *Check, unreadable: *bool,
     };
     defer sys.close(fd);
     var names: std.ArrayList([]const u8) = .empty;
-    var it = fsx.DirIter.init(c.a, fd) catch oom();
-    defer it.deinit(c.a);
-    while (true) {
-        const entry = it.next() catch |e| {
-            warn("cannot read {s} ({s})", .{ root, storage.describeError(e) });
-            unreadable.* = true;
-            break;
-        } orelse break;
-        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-        names.append(c.a, c.a.dupe(u8, entry.name) catch oom()) catch oom();
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (true) {
+            const entry = it.next() catch |e| {
+                warn("cannot read {s} ({s})", .{ root, storage.describeError(e) });
+                unreadable.* = true;
+                break;
+            } orelse break;
+            if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+            names.append(c.a, c.a.dupe(u8, entry.name) catch oom()) catch oom();
+        }
     }
     std.mem.sort([]const u8, names.items, {}, lessThanStr);
     for (names.items) |name| {
@@ -3498,7 +3935,7 @@ fn walkElfs(c: Ctx, root: []const u8, quiet: bool, k: *Check, unreadable: *bool,
         if (st.isLink()) continue;
         const path = std.fs.path.join(c.a, &.{ root, name }) catch oom();
         if (st.isDir()) {
-            walkElfs(c, path, quiet, k, unreadable, elfs, depth + 1);
+            walkElfsOn(c, path, quiet, k, unreadable, elfs, depth + 1, dent_buf);
         } else if (st.isReg()) {
             if (auditFile(c, k, path, quiet, true, unreadable, null, &.{})) elfs.* += 1;
         }
@@ -4188,6 +4625,7 @@ const SettleProbe = struct {
     kill_ms: i64 = 0,
     /// Monotonic milliseconds. Null uses the real clock.
     clock: ?*std.atomic.Value(i64) = null,
+    open_cost_ms: i64 = 0,
     /// `wait4` reads observed through the probe.
     wait_calls: std.atomic.Value(u32) = .init(0),
     /// Most `wait4` reads inside one `reapPending` call.
@@ -4253,6 +4691,9 @@ fn probeUsesScript(probe: *SettleProbe) bool {
 
 fn probeRead(probe: *SettleProbe) WaitRead {
     const seen = probe.wait_calls.fetchAdd(1, .monotonic);
+    if (seen == 0) if (probe.clock) |clock| {
+        if (probe.open_cost_ms > 0) clock.store(clock.load(.acquire) + probe.open_cost_ms, .release);
+    };
     // A retry script that ignored the cap would spin. Stop so the test
     // fails instead of hanging.
     if (seen >= 1_000_000) return .{ .reap = .empty };
@@ -4303,14 +4744,24 @@ fn waitExceptLeader(pgid: linux.pid_t, raw: *i32) WaitRead {
     if (zpid == 0 or zpid == held_leader) {
         // waitid keeps returning the unreaped leader. Another zombie in the
         // group is reaped by pid; a live member stays until it exits.
-        if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, 0, null));
-        return if (proc.groupAlive(pgid)) .{ .reap = .live } else .{ .reap = .empty };
+        return reapBesideLeader(pgid, raw);
     }
     return readWait(linux.wait4(zpid, raw, 0, null));
 }
 
+/// `waitid` keeps returning that leader, so the other member is read from `/proc`.
+/// `wait4` does not block.
+fn reapBesideLeader(pgid: linux.pid_t, raw: *i32) WaitRead {
+    if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, linux.W.NOHANG, null));
+    if (proc.groupAlive(pgid)) return .{ .reap = .live };
+    if (otherGroupZombie(pgid, held_leader)) |pid| return readWait(linux.wait4(pid, raw, linux.W.NOHANG, null));
+    return .{ .reap = .empty };
+}
+
 /// A zombie in `pgid` other than `leader`, or null when the scan finds none.
+/// `wait4` on another process's child returns `ECHILD`, which is an empty group.
 fn otherGroupZombie(pgid: linux.pid_t, leader: linux.pid_t) ?linux.pid_t {
+    const self_pid: linux.pid_t = @intCast(linux.getpid());
     const dir = sys.openat(linux.AT.FDCWD, "/proc", .{ .DIRECTORY = true, .CLOEXEC = true }, 0) catch return null;
     defer sys.close(dir);
     var dents: [16 * 1024]u8 align(8) = undefined;
@@ -4336,9 +4787,9 @@ fn otherGroupZombie(pgid: linux.pid_t, leader: linux.pid_t) ?linux.pid_t {
             const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
             var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
             const state = fields.next() orelse continue;
-            _ = fields.next();
+            const ppid = std.fmt.parseInt(linux.pid_t, fields.next() orelse continue, 10) catch continue;
             const pgrp = std.fmt.parseInt(linux.pid_t, fields.next() orelse continue, 10) catch continue;
-            if (pgrp == pgid and (state[0] == 'Z' or state[0] == 'X')) return pid;
+            if (pgrp == pgid and ppid == self_pid and (state[0] == 'Z' or state[0] == 'X')) return pid;
         }
     }
 }
@@ -4574,23 +5025,27 @@ fn graceBudgetMs() i64 {
     return group_settle_grace_ms;
 }
 
-/// Wait on `SIGCHLD` via `signalfd` and `poll` up to `group_settle_grace_ms`
-/// for reparented descendants in `pgid` to exit, then `SIGKILL` and reap
-/// until none remain or `group_kill_reap_ms` passes. Only `ECHILD` ends the
-/// wait. Any other `wait4` error stays in that bounded retry. Each reap
-/// pass stops at `reap_pass_cap` or at its deadline and returns `.busy`
-/// rather than spinning. The grace loop pauses between those passes.
-/// Grace expiry is not an empty group: it goes on to `SIGKILL`. The kill
-/// deadline without `ECHILD` is `.timed_out`.
+fn graceDeadline(armed_ms: i64, budget_ms: i64) i64 {
+    return armed_ms + budget_ms;
+}
+
+/// Wait on `SIGCHLD` via `signalfd` and `poll` for `group_settle_grace_ms`
+/// after the wait is armed, so reparented descendants in `pgid` can exit,
+/// then `SIGKILL` and reap until none remain or `group_kill_reap_ms` passes.
+/// Classification before the wait is armed does not spend that grace.
+/// Only `ECHILD` ends the wait. Any other `wait4` error stays in that
+/// bounded retry. Each reap pass stops at `reap_pass_cap` or at its
+/// deadline and returns `.busy` rather than spinning. The grace loop
+/// pauses between those passes. Grace expiry is not an empty group: it
+/// goes on to `SIGKILL`. The kill deadline without `ECHILD` is `.timed_out`.
 fn settleGroup(pgid: linux.pid_t) GroupEnd {
     if (pgid <= 0) return .drained;
     var noted = false;
     const skip_grace = probeForceKill();
-    const grace_deadline = monotonicMs() + graceBudgetMs();
     // wait4 is authoritative for children of this process. The /proc scan
     // can miss a live member, and returning then orphans it when stop()
     // re-raises the signal. Only ECHILD means no child remains.
-    const opened = reapPending(pgid, grace_deadline);
+    const opened = reapPending(pgid, std.math.maxInt(i64));
     noteUnknown(&noted, pgid, opened);
     if (opened == .empty and !settleScan(pgid)) return .drained;
 
@@ -4604,6 +5059,7 @@ fn settleGroup(pgid: linux.pid_t) GroupEnd {
     const sfd: ?sys.fd_t = if (linux.errno(sfd_rc) == .SUCCESS) @intCast(sfd_rc) else null;
     defer if (sfd) |fd| sys.close(fd);
     noteSettleEntered();
+    const grace_deadline = graceDeadline(monotonicMs(), graceBudgetMs());
 
     while (true) {
         if (sfd) |fd| drainSignalFd(fd);
@@ -5256,23 +5712,31 @@ const Collect = struct {
     /// symbolic link.
     fn files(self: *Collect, path: []const u8) void {
         const st = top(path) orelse return;
-        self.walk(path, st.dev, 0);
+        var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+        self.walk(path, st.dev, 0, &dent_buf);
     }
 
-    fn walk(self: *Collect, path: []const u8, dev: u64, depth: usize) void {
+    fn walk(self: *Collect, path: []const u8, dev: u64, depth: usize, dent_buf: []align(8) u8) void {
         if (depth > 16) return;
         const fd = fsx.openDir(fsx.cwd, path, false) catch return;
         defer sys.close(fd);
-        var it = fsx.DirIter.init(self.c.a, fd) catch return;
-        defer it.deinit(self.c.a);
-        while (it.next() catch null) |e| {
-            const st = fsx.statAt(fd, e.name, false) catch continue;
-            if (st.dev != dev) continue;
-            const child = std.fs.path.join(self.c.a, &.{ path, e.name }) catch oom();
-            if (st.isDir()) {
-                self.walk(child, dev, depth + 1);
-            } else if (st.isReg()) {
-                self.out.append(self.c.a, .{ .path = child }) catch oom();
+        const Child = struct { path: []const u8, dir: bool, reg: bool };
+        var kids: std.ArrayList(Child) = .empty;
+        defer kids.deinit(self.c.a);
+        {
+            var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+            while (it.next() catch null) |e| {
+                const st = fsx.statAt(fd, e.name, false) catch continue;
+                if (st.dev != dev) continue;
+                const child = std.fs.path.join(self.c.a, &.{ path, e.name }) catch oom();
+                kids.append(self.c.a, .{ .path = child, .dir = st.isDir(), .reg = st.isReg() }) catch oom();
+            }
+        }
+        for (kids.items) |child| {
+            if (child.dir) {
+                self.walk(child.path, dev, depth + 1, dent_buf);
+            } else if (child.reg) {
+                self.out.append(self.c.a, .{ .path = child.path }) catch oom();
             }
         }
     }
@@ -5286,16 +5750,23 @@ const Collect = struct {
         const st = top(path) orelse return;
         const fd = fsx.openDir(fsx.cwd, path, false) catch return;
         defer sys.close(fd);
-        var it = fsx.DirIter.init(self.c.a, fd) catch return;
-        defer it.deinit(self.c.a);
-        while (it.next() catch null) |e| {
-            const est = fsx.statAt(fd, e.name, false) catch continue;
-            if (est.dev != st.dev or !(est.isDir() or est.isReg())) continue;
-            const child = std.fs.path.join(self.c.a, &.{ path, e.name }) catch oom();
-            var newest = est.mtime.sec;
-            if (est.isDir() and !newestBelow(self.c, child, st.dev, &newest, 0)) continue;
-            if (newest >= cutoff) continue;
-            self.out.append(self.c.a, .{ .path = child, .dir = est.isDir() }) catch oom();
+        var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+        const Item = struct { child: []const u8, dir: bool, newest: i64 };
+        var items: std.ArrayList(Item) = .empty;
+        defer items.deinit(self.c.a);
+        {
+            var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
+            while (it.next() catch null) |e| {
+                const est = fsx.statAt(fd, e.name, false) catch continue;
+                if (est.dev != st.dev or !(est.isDir() or est.isReg())) continue;
+                const child = std.fs.path.join(self.c.a, &.{ path, e.name }) catch oom();
+                items.append(self.c.a, .{ .child = child, .dir = est.isDir(), .newest = est.mtime.sec }) catch oom();
+            }
+        }
+        for (items.items) |*item| {
+            if (item.dir and !newestBelowOn(self.c, item.child, st.dev, &item.newest, 0, &dent_buf)) continue;
+            if (item.newest >= cutoff) continue;
+            self.out.append(self.c.a, .{ .path = item.child, .dir = item.dir }) catch oom();
         }
     }
 };
@@ -5303,33 +5774,57 @@ const Collect = struct {
 /// Raises `newest` to the latest modification below `path`; false when
 /// something there is on another file system or cannot be read.
 fn newestBelow(c: Ctx, path: []const u8, dev: u64, newest: *i64, depth: usize) bool {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    return newestBelowOn(c, path, dev, newest, depth, &dent_buf);
+}
+
+fn newestBelowOn(c: Ctx, path: []const u8, dev: u64, newest: *i64, depth: usize, dent_buf: []align(8) u8) bool {
     if (depth > 16) return false;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return false;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return false;
-    defer it.deinit(c.a);
-    while (it.next() catch return false) |e| {
-        const st = fsx.statAt(fd, e.name, false) catch return false;
-        if (st.dev != dev) return false;
-        newest.* = @max(newest.*, st.mtime.sec);
-        if (st.isDir() and !newestBelow(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), dev, newest, depth + 1)) return false;
+    const Child = struct { path: []const u8, dir: bool, mtime: i64 };
+    var kids: std.ArrayList(Child) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch return false) |e| {
+            const st = fsx.statAt(fd, e.name, false) catch return false;
+            if (st.dev != dev) return false;
+            const child = std.fs.path.join(c.a, &.{ path, e.name }) catch oom();
+            kids.append(c.a, .{ .path = child, .dir = st.isDir(), .mtime = st.mtime.sec }) catch oom();
+        }
+    }
+    for (kids.items) |child| {
+        newest.* = @max(newest.*, child.mtime);
+        if (child.dir and !newestBelowOn(c, child.path, dev, newest, depth + 1, dent_buf)) return false;
     }
     return true;
 }
 
 fn removeEmptyDirs(c: Ctx, path: []const u8, dev: u64, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    removeEmptyDirsOn(c, path, dev, depth, &dent_buf);
+}
+
+fn removeEmptyDirsOn(c: Ctx, path: []const u8, dev: u64, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 16) return;
     const here = fsx.statAt(fsx.cwd, path, false) catch return;
     if (here.dev != dev or !here.isDir()) return;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| {
-        const st = fsx.statAt(fd, e.name, false) catch continue;
-        if (st.dev != dev or !st.isDir()) continue;
-        removeEmptyDirs(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), dev, depth + 1);
-        sys.unlinkat(fd, e.name, linux.AT.REMOVEDIR) catch {};
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| {
+            const st = fsx.statAt(fd, e.name, false) catch continue;
+            if (st.dev != dev or !st.isDir()) continue;
+            names.append(c.a, c.a.dupe(u8, e.name) catch oom()) catch oom();
+        }
+    }
+    for (names.items) |name| {
+        removeEmptyDirsOn(c, std.fs.path.join(c.a, &.{ path, name }) catch oom(), dev, depth + 1, dent_buf);
+        sys.unlinkat(fd, name, linux.AT.REMOVEDIR) catch {};
     }
 }
 
@@ -5413,7 +5908,7 @@ fn recordWorkspaceRoot(c: Ctx, prefix: []const u8, root: []const u8) ?[]const u8
 fn writeWorkspaceRecord(a: Allocator, dir: sys.fd_t, name: []const u8, root: []const u8) sys.Error!void {
     var rnd: [6]u8 = undefined;
     _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, @as(u32, 0) });
-    const tmp = std.fmt.allocPrint(a, ".{s}.{x}.tmp", .{ name, std.mem.readInt(u48, &rnd, .little) }) catch oom();
+    const tmp = recordTempName(a, name, std.mem.readInt(u48, &rnd, .little));
     if (comptime build_options.test_ops) if (test_record_open_errno) |e| {
         _ = try sys.result(@bitCast(-@as(isize, @backingInt(e))));
     };
@@ -5442,11 +5937,8 @@ fn writeWorkspaceRecord(a: Allocator, dir: sys.fd_t, name: []const u8, root: []c
 fn recordedWorkspaceRoots(c: Ctx, prefix: []const u8) []const WorkspaceRootRecord {
     const dir = workspaceRegistryDir(c, prefix, false) orelse return &.{};
     var out: std.ArrayList(WorkspaceRootRecord) = .empty;
-    var it = fsx.DirIter.init(c.a, dir) catch {
-        sys.close(dir);
-        return &.{};
-    };
-    defer it.deinit(c.a);
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(dir, &dent_buf);
     while (it.next() catch null) |entry| {
         // `recordWorkspaceRoot` names its temporary files with a leading dot.
         if (std.mem.startsWith(u8, entry.name, ".")) continue;
@@ -5474,8 +5966,8 @@ fn recordedWorkspaceRoots(c: Ctx, prefix: []const u8) []const WorkspaceRootRecor
 fn rootHasOwnWorkspace(c: Ctx, root: []const u8) bool {
     const fd = fsx.openDir(fsx.cwd, root, false) catch return false;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return false;
-    defer it.deinit(c.a);
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
     while (it.next() catch null) |entry| {
         const full = std.fs.path.join(c.a, &.{ root, entry.name }) catch oom();
         if (storage.ownWorkspace(root, full, callerUid(c))) return true;
@@ -5544,6 +6036,7 @@ fn cleanPlan(c: Ctx, o: CleanOpts, d: Durable, roots: []const WorkspaceRootRecor
     if (o.sources) collect.files(d.sources);
     var spaces: std.ArrayList([]const u8) = .empty;
     var gone: std.ArrayList(WorkspaceRootRecord) = .empty;
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     for (roots) |record| {
         const jr = record.path;
         const fd = fsx.openDir(fsx.cwd, jr, false) catch |e| switch (e) {
@@ -5554,8 +6047,7 @@ fn cleanPlan(c: Ctx, o: CleanOpts, d: Durable, roots: []const WorkspaceRootRecor
             else => die("cannot read {s} ({s})", .{ jr, storage.describeError(e) }),
         };
         defer sys.close(fd);
-        var it = fsx.DirIter.init(a, fd) catch die("cannot read {s}", .{jr});
-        defer it.deinit(a);
+        var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
         while (it.next() catch null) |e| {
             const full = std.fs.path.join(a, &.{ jr, e.name }) catch oom();
             if (storage.ownWorkspace(jr, full, callerUid(c))) {
@@ -5723,27 +6215,154 @@ fn cmdClean(c: Ctx, s: config.Settings, g: Global, o: CleanOpts, json: bool) u8 
 
 // ---- build ----------------------------------------------------------------
 
-/// The part of a build that needs Lmod runs in bash. The stack, extension,
-/// install variable, prefix and mode come as arguments and the easyconfig
-/// arguments after them, so nothing a user typed is part of the script.
-const test_prelude =
-    \\if [ -n "${EB_LOCAL_TEST_PRELUDE:-}" ]; then
-    \\    # The test artifact's stand-in for BASH_ENV. A release build has no
-    \\    # such seam: bash would run BASH_ENV before this script.
-    \\    source "$EB_LOCAL_TEST_PRELUDE"
-    \\    unset EB_LOCAL_TEST_PRELUDE
+const lmod_init =
+    \\if ! type module >/dev/null 2>&1; then
+    \\    if [ -n "${ZSH_VERSION-}" ]; then
+    \\        eb_local_shell=zsh
+    \\    elif [ -n "${BASH_VERSION-}" ]; then
+    \\        eb_local_shell=bash
+    \\    else
+    \\        eb_local_shell=sh
+    \\    fi
+    \\    eb_local_profile_init=
+    \\    if [ "$eb_local_shell" = bash ]; then
+    \\        eb_local_profile_init=/etc/profile.d/lmod.sh
+    \\    fi
+    \\    # One path segment. A slash or `..` would source a file outside the repository.
+    \\    # The letters are spelled out. A range follows the caller locale and would keep a version Zig refuses.
+    \\    eb_local_eessi_ver=${EESSI_VERSION:-2026.06}
+    \\    case "$eb_local_eessi_ver" in
+    \\        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*|*..*|.*) eb_local_eessi_ver= ;;
+    \\    esac
+    \\    case "${EESSI_CVMFS_REPO-}" in
+    \\        *..*) eb_local_eessi_ver= ;;
+    \\    esac
+    \\    eb_local_eessi_init=
+    \\    if [ -n "$eb_local_eessi_ver" ]; then
+    \\        eb_local_eessi_init="${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}/versions/${eb_local_eessi_ver}/init/lmod/$eb_local_shell"
+    \\    fi
+    \\    # An explicit LMOD_PKG is the init the caller named. When it is unset, the
+    \\    # repository init comes before the host default, which does not know that
+    \\    # repository and would hide it. A package path with `..` is not sourced.
+    \\    eb_local_pkg=${LMOD_PKG-}
+    \\    case $eb_local_pkg in
+    \\        *'
+    \\'*|*..*) eb_local_pkg= ;;
+    \\    esac
+    \\    eb_local_host_init="${eb_local_pkg:-/usr/share/lmod/lmod}/init/$eb_local_shell"
+    \\    if [ -n "$eb_local_pkg" ]; then
+    \\        eb_local_first="$eb_local_host_init"
+    \\        eb_local_second="$eb_local_eessi_init"
+    \\    else
+    \\        eb_local_first="$eb_local_eessi_init"
+    \\        eb_local_second="$eb_local_host_init"
+    \\    fi
+    \\    for eb_local_init in "$eb_local_first" "$eb_local_second" "$eb_local_profile_init"; do
+    \\        # shellcheck source=/dev/null
+    \\        if [ -n "$eb_local_init" ] && [ -f "$eb_local_init" ] && [ -r "$eb_local_init" ]; then
+    \\            . "$eb_local_init" >/dev/null || :
+    \\            type module >/dev/null 2>&1 && break
+    \\        fi
+    \\    done
+    \\    unset eb_local_init eb_local_profile_init eb_local_shell eb_local_eessi_ver eb_local_eessi_init \
+    \\        eb_local_pkg eb_local_host_init eb_local_first eb_local_second
     \\fi
     \\
 ;
 
-/// What a shell without a module command sources for one.
-const lmod_init = @embedFile("lmod-init.sh");
-const dev_lang_dirs = @embedFile("dev-lang-dirs.sh");
+/// The dev shell's calls to `__dev-lang`: the foreign-prefix scrub before the
+/// language defaults when `build.clear_foreign_prefixes` is on, and the cabal
+/// config after them when a GHC module is loaded.
+fn devLangLines(a: Allocator, s: config.Settings, install_prefix: []const u8, out: *std.ArrayList(u8)) void {
+    var exe_buf: [sys.path_max]u8 = undefined;
+    const exe = q(a, selfExe(&exe_buf) orelse tool);
+    if (s.clear_foreign_prefixes.value) {
+        var args: std.ArrayList(u8) = .empty;
+        args.appendSlice(a, q(a, install_prefix)) catch oom();
+        for (s.approved_prefixes.value) |one| args.appendSlice(a, str(a, " {s}", .{q(a, one)})) catch oom();
+        appendShell(a, out, str(a, "local _eb_local_scrub\n_eb_local_scrub=$({s} __dev-lang scrub {s}) || return $?\neval \"${{_eb_local_scrub}}\"\nunset _eb_local_scrub\n", .{ exe, args.items }));
+    }
+    appendShell(a, out, dev_lang_dirs);
+    appendShell(a, out, str(a, "if [ -n \"${{EBROOTGHC-}}\" ] && [ -z \"${{CABAL_CONFIG+x}}\" ]; then\n    local _eb_local_cabal\n    _eb_local_cabal=$({s} __dev-lang cabal) || return $?\n    eval \"${{_eb_local_cabal}}\"\n    unset _eb_local_cabal\nfi\n", .{exe}));
+}
 
-/// A shell whose `module` is a host Lmod, such as a distribution's package
-/// sets up in every login shell, sourced no init that puts EESSI's modules
-/// on MODULEPATH. Where `$eb_local_stack` is not on MODULEPATH, EESSI's own
-/// module directory goes first; a site's directory that holds it stays as is.
+const dev_lang_dirs =
+    \\# A prefix that is a path list, or that contains a newline, would add a
+    \\# directory the caller did not name. Skip the exports. Do not return: these
+    \\# lines run inside eb_local_apply, and a return would leave the rest of that
+    \\# function unrun.
+    \\eb_local_dev_prefix_ok=1
+    \\case ${EB_LOCAL_DEV_PREFIX-} in
+    \\  *:*) eb_local_dev_prefix_ok= ;;
+    \\esac
+    \\case ${EB_LOCAL_DEV_PREFIX-} in
+    \\  *'
+    \\'*) eb_local_dev_prefix_ok= ;;
+    \\esac
+    \\if [ -n "${eb_local_dev_prefix_ok}" ]; then
+    \\# A caller who set either variable, even to empty, keeps that value.
+    \\# ${name+x} and ${name-} do not trip nounset when the variable is unset.
+    \\if [ -z "${JULIA_DEPOT_PATH+x}" ] && [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
+    \\  # A trailing colon keeps Julia's bundled depots after this one.
+    \\  export JULIA_DEPOT_PATH="${EB_LOCAL_DEV_PREFIX}/julia:"
+    \\fi
+    \\if [ -z "${R_LIBS_USER+x}" ] && [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
+    \\  # R expands %p to its platform and %v to major.minor, its own library layout.
+    \\  export R_LIBS_USER="${EB_LOCAL_DEV_PREFIX}/R/%p-library/%v"
+    \\fi
+    \\if [ -z "${PYTHONUSERBASE+x}" ] && [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
+    \\  # pip's user install writes under this directory, per Python version.
+    \\  export PYTHONUSERBASE="${EB_LOCAL_DEV_PREFIX}/python"
+    \\fi
+    \\if [ -n "${EB_LOCAL_DEV_GO_PREFIX-}" ]; then
+    \\  case ${GOPATH-} in "${EB_LOCAL_DEV_GO_PREFIX}/go") unset GOPATH ;; esac
+    \\  case ${GOMODCACHE-} in "${EB_LOCAL_DEV_GO_PREFIX}/go/pkg/mod") unset GOMODCACHE ;; esac
+    \\fi
+    \\if [ -n "${EB_LOCAL_DEV_PREFIX-}" ]; then
+    \\  if [ -z "${GOPATH+x}" ] && [ -z "${GOMODCACHE+x}" ]; then
+    \\    GOPATH="${EB_LOCAL_DEV_PREFIX}/go"
+    \\    GOMODCACHE="${GOPATH}/pkg/mod"
+    \\  elif [ -z "${GOPATH+x}" ]; then
+    \\    case ${GOMODCACHE} in
+    \\      ?*/pkg/mod) GOPATH=${GOMODCACHE%/pkg/mod} ;;
+    \\      *) GOPATH="${EB_LOCAL_DEV_PREFIX}/go" ;;
+    \\    esac
+    \\  elif [ -z "${GOMODCACHE+x}" ] && [ -n "${GOPATH%%:*}" ]; then
+    \\    GOMODCACHE="${GOPATH%%:*}/pkg/mod"
+    \\  fi
+    \\  export GOPATH
+    \\  if [ -n "${GOMODCACHE+x}" ]; then export GOMODCACHE; fi
+    \\  export EB_LOCAL_DEV_GO_PREFIX="${EB_LOCAL_DEV_PREFIX}"
+    \\fi
+    \\fi
+    \\unset eb_local_dev_prefix_ok
+    \\# These do not name a directory under the dev prefix, so a path-list prefix still sets them.
+    \\if [ -z "${PYTHONNOUSERSITE+x}" ]; then
+    \\  export PYTHONNOUSERSITE=1
+    \\fi
+    \\if [ -z "${UV_PYTHON_PREFERENCE+x}" ]; then
+    \\  export UV_PYTHON_PREFERENCE=only-system
+    \\fi
+    \\if [ -z "${UV_PYTHON_DOWNLOADS+x}" ]; then
+    \\  export UV_PYTHON_DOWNLOADS=never
+    \\fi
+    \\if [ -z "${npm_package_config_node_gyp_nodedir+x}" ] && [ -n "${EBROOTNODEJS-}" ]; then
+    \\  export npm_package_config_node_gyp_nodedir="${EBROOTNODEJS}"
+    \\fi
+;
+
+test "language guards stay outside the dev prefix check" {
+    const at = std.mem.indexOf(u8, dev_lang_dirs, "unset eb_local_dev_prefix_ok") orelse return error.TestUnexpectedResult;
+    const head = dev_lang_dirs[0..at];
+    const tail = dev_lang_dirs[at..];
+    try std.testing.expect(std.mem.indexOf(u8, head, "export PYTHONNOUSERSITE=1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "JULIA_DEPOT_PATH") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "export PYTHONNOUSERSITE=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "export UV_PYTHON_PREFERENCE=only-system") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "export UV_PYTHON_DOWNLOADS=never") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "npm_package_config_node_gyp_nodedir=\"${EBROOTNODEJS}\"") != null);
+}
+
 const eessi_modules =
     \\if ! module is-avail "$eb_local_stack" >/dev/null 2>&1 &&
     \\    [ -d "${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}/init/modules" ]; then
@@ -5752,15 +6371,18 @@ const eessi_modules =
     \\
 ;
 
-/// The files an internal Bash build tries, in order. Doctor reports this list
-/// for builds; env and dev select the evaluating shell through `lmod_init`.
+/// The order `locateLmod` tries.
+/// The EESSI entry follows the rules of `launcher.eessiInitOf`, so a refused repository or version is an empty string.
+/// Doctor names the first readable file in this order whose shell defines `module` and from which the build launcher can run Lmod.
+/// A usable `LMOD_PKG` puts the package init ahead of EESSI's init, and
+/// an unset, empty or `..` `LMOD_PKG`, or one with a newline, puts EESSI's init first.
 fn lmodInits(a: Allocator, env: *const std.process.Environ.Map) [3][]const u8 {
-    const pkg = nonEmpty(env.get("LMOD_PKG")) orelse "/usr/share/lmod/lmod";
-    return .{
-        std.fs.path.join(a, &.{ pkg, "init", "bash" }) catch oom(),
-        "/etc/profile.d/lmod.sh",
-        extend.initPath(a, env) catch oom(),
-    };
+    const raw = env.get("LMOD_PKG") orelse "";
+    const named = raw.len > 0 and std.mem.indexOf(u8, raw, "..") == null and std.mem.indexOfScalar(u8, raw, '\n') == null;
+    const host = std.fs.path.join(a, &.{ if (named) raw else "/usr/share/lmod/lmod", "init", "bash" }) catch oom();
+    const eessi = launcher.eessiInitOf(a, env.get("EESSI_CVMFS_REPO"), env.get("EESSI_VERSION"));
+    if (named) return .{ host, eessi, "/etc/profile.d/lmod.sh" };
+    return .{ eessi, host, "/etc/profile.d/lmod.sh" };
 }
 
 /// Whether a directory on `modulepath` holds the module `name`: a Lua file,
@@ -5784,242 +6406,11 @@ fn readable(path: []const u8) bool {
     return linux.errno(linux.faccessat(linux.AT.FDCWD, zp.ptr, linux.R_OK, 0)) == .SUCCESS;
 }
 
-/// Whether sourcing `file` in the shell a build starts leaves a `module`
-/// command. Startup files are already out of `envp`, as they are out of
-/// that shell.
-fn initDefinesModule(c: Ctx, envp: proc.Envp, file: []const u8) bool {
-    const a = c.a;
-    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
-    const script = ". \"$1\" >/dev/null || :\ntype module >/dev/null 2>&1\n";
-    const r = proc.run(a, bash, &.{ bash, "--noprofile", "--norc", "-c", script, "eb-local", file }, envp, .{
-        .stdout_limit = 4096,
-        .stderr_limit = 4096,
-        .timeout_ms = 30_000,
-    }) catch return false;
-    return r.term.code() == 0;
+/// Whether `file` defines Lmod's module command.
+fn initDefinesModule(c: Ctx, env: *const std.process.Environ.Map, file: []const u8) bool {
+    return launcher.probeInit(c.a, env, file);
 }
 
-const build_script_head = "set -eo pipefail\n" ++ (if (build_options.test_ops) test_prelude else "") ++
-    \\trap 'trap - INT; kill -s INT "$$"' INT
-    \\stack=$1 extend=$2 install_var=$3 prefix=$4 mode=$5
-    \\shift 5
-    \\keep=(WORKING_DIR TMPDIR TMP TEMP EASYBUILD_BUILDPATH EASYBUILD_TMPDIR XDG_CACHE_HOME CARGO_HOME EASYBUILD_SOURCEPATH EASYBUILD_TMP_LOGDIR)
-    \\declare -A saved
-    \\for v in "${keep[@]}"; do saved[$v]=${!v}; done
-    \\restore() { for v in "${keep[@]}"; do export "$v=${saved[$v]}"; done; }
-    \\# A load that works fills stderr with the modules' own messages; one that
-    \\# fails leaves Lmod's reason there, so only a failed load shows it.
-    \\load() {
-    \\    local err line
-    \\    err=$(mktemp "${saved[EASYBUILD_TMPDIR]}/module-load.err.XXXXXX") || exit 1
-    \\    chmod 600 "$err" || exit 1
-    \\    if module load "$1" >/dev/null 2>"$err"; then rm -f "$err"; return; fi
-    \\    echo "eb-local: could not load $1:" >&2
-    \\    while IFS= read -r line; do echo "${line:+  $line}" >&2; done < "$err"
-    \\    rm -f "$err"
-    \\    exit 1
-    \\}
-    \\
-++ lmod_init ++
-    \\type module >/dev/null 2>&1 || {
-    \\    echo "eb-local: no module command found; none of ${LMOD_PKG:-/usr/share/lmod/lmod}/init/bash, /etc/profile.d/lmod.sh or ${EESSI_CVMFS_REPO:-/cvmfs/software.eessi.io}/versions/${EESSI_VERSION:-2026.06}/init/lmod/bash defined one" >&2
-    \\    exit 1
-    \\}
-    \\eb_local_stack=$stack
-    \\
-++ eessi_modules ++
-    \\# EESSI-extend reads the variables when it loads, so it is loaded fresh.
-    \\module unload "$extend" >/dev/null 2>&1 || true
-    \\
-;
-
-const build_script_tail_a =
-    \\restore
-    \\export "$install_var=$prefix"
-    \\# Lmod finds every module of a load before it loads any; the extension
-    \\# is on MODULEPATH only once the stack is loaded. The extension reads
-    \\# WORKING_DIR and EASYBUILD_SOURCEPATH as it loads, so whatever the
-    \\# stack module set, the paths go back first.
-    \\load "$stack"
-    \\restore
-    \\# Tasks run with the CPU target eessi-arch-guard selects, which can be
-    \\# below the one EESSI detects: on a CPU without a flag GCC enables for the
-    \\# detected target, the guard takes the next one. Where the guard is
-    \\# installed, the build installs for its target, and a guard that cannot
-    \\# select one stops the build. --strict restores in a private directory,
-    \\# which the workspace is.
-    \\if command -v eessi-arch-guard >/dev/null 2>&1; then
-    \\    delta=$(EESSI_ARCH_GUARD_WORKDIR="${saved[EASYBUILD_BUILDPATH]%/build}" eessi-arch-guard --strict --shell) || {
-    \\        echo "eb-local: eessi-arch-guard could not select this node's target; nothing was built" >&2
-    \\        exit 1
-    \\    }
-    \\    eval "$delta"
-    \\    restore
-    \\fi
-    \\load "$extend"
-    \\restore
-    \\# EESSI-extend chose the install path as it loaded. eb-local checked the
-    \\# prefix's versions tree, lists it and cleans its logs of secrets, so an
-    \\# install path anything else chose stops the build. An install variable
-    \\# a load hook sets acts only on the next load.
-    \\see='See "Where EESSI-extend installs": https://stackhands.github.io/eb-local/explanation/install-variables.html'
-    \\for v in EESSI_USER_INSTALL EESSI_PROJECT_INSTALL EESSI_SITE_INSTALL EESSI_CVMFS_INSTALL; do
-    \\    if [ "$v" = "$install_var" ]; then want=set:$prefix; else want=; fi
-    \\    [ "${!v+set:${!v}}" = "$want" ] && continue
-    \\    if [ -n "${!v+set}" ]; then what="set $v=${!v}"; else what="unset $v"; fi
-    \\    echo "eb-local: loading $extend $what; this build still installs into $prefix, but a shell that loads EESSI-extend by hand keeps the change, and its next load installs elsewhere." >&2
-    \\    echo "  A site Lmod hook that sets an install variable acts only on the next load. $see" >&2
-    \\done
-    \\for v in EASYBUILD_INSTALLPATH_SOFTWARE EASYBUILD_INSTALLPATH_MODULES; do
-    \\    if [ -n "${!v+set}" ]; then
-    \\        echo "eb-local: loading $extend set $v=${!v}, which would put part of the install outside $prefix/versions, the tree eb-local checked; nothing was built." >&2
-    \\        echo "  A site Lmod hook or a changed EESSI-extend set it. $see" >&2
-    \\        exit 2
-    \\    fi
-    \\done
-    \\installpath=${EASYBUILD_INSTALLPATH-}
-    \\if [[ /$installpath/ == */../* || $installpath != "$prefix"/versions/?* ]]; then
-    \\    echo "eb-local: loading $extend set the install path to ${installpath:-nothing}, outside $prefix/versions, the tree eb-local checked; nothing was built." >&2
-    \\    echo "  $install_var did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. $see" >&2
-    \\    exit 2
-    \\fi
-    \\eb_local_link=$prefix
-    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
-    \\    if [[ -L $eb_local_link ]]; then
-    \\        echo "eb-local: the install path ${installpath} or ${prefix} is a symbolic link; nothing was built." >&2
-    \\        exit 2
-    \\    fi
-    \\    eb_local_link=${eb_local_link%/*}
-    \\done
-    \\eb_local_link=$installpath
-    \\while [[ -n $eb_local_link && $eb_local_link != / ]]; do
-    \\    if [[ -L $eb_local_link ]]; then
-    \\        echo "eb-local: the install path ${installpath} or ${prefix} is a symbolic link; nothing was built." >&2
-    \\        exit 2
-    \\    fi
-    \\    eb_local_link=${eb_local_link%/*}
-    \\done
-    \\unset eb_local_link
-    \\prefix_real=$(readlink -m -- "$prefix" 2>/dev/null || true)
-    \\install_real=$(readlink -m -- "$installpath" 2>/dev/null || true)
-    \\if [[ -z $prefix_real || -z $install_real || $install_real != "$prefix_real"/versions/?* ]]; then
-    \\    echo "eb-local: loading $extend set the install path to ${installpath:-nothing}, outside $prefix/versions, the tree eb-local checked; nothing was built." >&2
-    \\    echo "  $install_var did not choose it: a site Lmod hook, a changed EESSI-extend, or a character such as - in EESSI_CVMFS_REPO, which EESSI-extend matches as a Lua pattern, did. $see" >&2
-    \\    exit 2
-    \\fi
-    \\# The hooks of EESSI $EESSI_VERSION accept these toolchains besides foss and lfoss.
-    \\if [ -n "${EB_LOCAL_SITE_TOOLCHAINS:-}" ]; then
-    \\    [ -n "${EESSI_VERSION:-}" ] || { echo "eb-local: $stack set no EESSI_VERSION; cannot apply build.site_toolchains" >&2; exit 1; }
-    \\    export "EESSI_SITE_TOP_LEVEL_TOOLCHAINS_${EESSI_VERSION//./_}=$EB_LOCAL_SITE_TOOLCHAINS"
-    \\fi
-    \\unset EB_LOCAL_SITE_TOOLCHAINS
-    \\echo "eb-local: installing into $prefix ($mode)"
-    \\echo "eb-local: target $EESSI_SOFTWARE_SUBDIR${EESSI_ACCELERATOR_TARGET:+ + $EESSI_ACCELERATOR_TARGET}, build space ${saved[EASYBUILD_BUILDPATH]%/build}"
-    \\# EasyBuild keeps the umask EESSI-extend sets for the install, 077 and the
-    \\# sticky bit for a user one, 002 and the setgid bit for a project.
-    \\# eb replaces this shell, so the program eb-local waits for, and passes
-    \\# a signal on to, is EasyBuild, which writes the logs it then cleans.
-    \\# --variant: a copy of the named easyconfig with the variant's block
-    \\# appended, so only that easyconfig is built with the variant's flags and
-    \\# its module version ends in the variant's name.
-    \\if [ -n "${EB_LOCAL_VARIANT:-}" ]; then
-    \\    case $EB_LOCAL_VARIANT in
-    \\        *[!A-Za-z0-9._+-]*|""|-*|.*) echo "eb-local: variant name must be one path component" >&2; exit 2 ;;
-    \\    esac
-    \\    [ "${#EB_LOCAL_VARIANT}" -le 32 ] || { echo "eb-local: variant name must be one path component" >&2; exit 2; }
-    \\    vdir="${saved[EASYBUILD_BUILDPATH]%/build}/variant"
-    \\    mkdir -p "$vdir"
-    \\    ec=$1
-    \\    shift
-    \\    if [[ $ec == */* ]]; then
-    \\        base=$ec
-    \\    else
-    \\        base="$vdir/base.eb"
-    \\        eb --copy-ec "$ec" "$base" >/dev/null || {
-    \\            echo "eb-local: eb found no easyconfig $ec to make the $EB_LOCAL_VARIANT variant of; nothing was built" >&2
-    \\            exit 1
-    \\        }
-    \\    fi
-    \\    out="$vdir/${ec##*/}"
-    \\    out="${out%.eb}-$EB_LOCAL_VARIANT.eb"
-    \\    { cat "$base"; printf '\n%s\n' "$EB_LOCAL_VARIANT_BLOCK"; } > "$out"
-    \\    echo "eb-local: building the $EB_LOCAL_VARIANT variant from $out; its module version ends in -$EB_LOCAL_VARIANT"
-    \\    set -- "$out" "$@"
-    \\fi
-    \\unset EB_LOCAL_VARIANT EB_LOCAL_VARIANT_BLOCK
-    \\# --cpu-target: EasyBuild runs the site's hooks and one more rule (the
-    \\# GROMACS SIMD level follows the target). When the build presents another
-    \\# CPU, every detector the build uses must name the target before eb starts.
-    \\if [ -n "${EB_LOCAL_CPU_TARGET:-}" ]; then
-    \\    export EB_LOCAL_BASE_HOOKS=${EASYBUILD_HOOKS-}
-    \\    export EASYBUILD_HOOKS=$EB_LOCAL_HOOKS_FILE
-    \\    case ${EB_LOCAL_MASK_ROUTE:-} in
-    \\        cpuid | kvm | tcg)
-    \\            pf_fd=no
-    \\            [ -d /dev/fd ] && pf_fd=yes
-    \\            pf_ad=$(env -u EESSI_SOFTWARE_SUBDIR_OVERRIDE bash "${EESSI_INIT_DIR_PATH:-${EESSI_PREFIX:-/nonexistent}/init}/eessi_archdetect.sh" cpupath 2>/dev/null) || pf_ad=
-    \\            pf_sp=$(python3 -c 'import archspec.cpu as c; print(c.host())' 2>/dev/null) || pf_sp=
-    \\            case $EB_LOCAL_CPU_TARGET in
-    \\                aarch64/*) pf_flag=-mcpu pf_key=-mcpu= ;;
-    \\                *) pf_flag=-march pf_key=-march= ;;
-    \\            esac
-    \\            pf_gcc=$(gcc "$pf_flag=native" -Q --help=target 2>/dev/null | awk -v k="$pf_key" '$1 == k { v = $2 } END { print v }') || pf_gcc=
-    \\            # The cpuid route compiles a probe; a virtual machine's CPUID is the
-    \\            # guest's own, so its vendor is what /proc/cpuinfo reports there.
-    \\            if [ "$EB_LOCAL_MASK_ROUTE" = cpuid ]; then
-    \\                pf_probe=$("${EB_LOCAL_PROBE:-/nonexistent}" 2>/dev/null) || pf_probe=
-    \\            else
-    \\                pf_probe=vendor=$(sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1)
-    \\            fi
-    \\            pf_allow=
-    \\            [ "${EB_LOCAL_ALLOW_ARCHSPEC:-}" = 1 ] && pf_allow=allow-archspec
-    \\            "$EB_LOCAL_SELF" __mask-preflight "$EB_LOCAL_CPU_TARGET" "$EB_LOCAL_MASK_ROUTE" "$pf_fd" "$pf_ad" "$pf_sp" "$pf_gcc" "$pf_probe" ${pf_allow:+"$pf_allow"} || exit 1
-    \\            ;;
-    \\    esac
-    \\fi
-    \\eb_local_plan_check=${EB_LOCAL_PLAN_CHECK:-}
-    \\if [[ -n $eb_local_plan_check ]]; then
-    \\    case "$eb_local_plan_check" in
-    \\        /*) ;;
-    \\        *) echo "eb-local: EB_LOCAL_PLAN_CHECK must be an absolute path; nothing was built." >&2; exit 2 ;;
-    \\    esac
-    \\    case "$eb_local_plan_check" in
-    \\        *..*) echo "eb-local: EB_LOCAL_PLAN_CHECK must not contain ..; nothing was built." >&2; exit 2 ;;
-    \\    esac
-    \\fi
-    \\readonly eb_local_plan_check
-    \\
-;
-
-const build_script_tail_b =
-    \\# An eb from an isolated install (uv tool, pipx) stands beside the only
-    \\# python that imports easybuild, and its launcher searches PATH instead.
-    \\if [ -z "${EB_PYTHON:-}" ]; then
-    \\    eb_launcher=$(command -v eb 2>/dev/null) || eb_launcher=
-    \\    if [ -n "$eb_launcher" ]; then
-    \\        eb_launcher=$(readlink -f "$eb_launcher" 2>/dev/null) || eb_launcher=
-    \\        eb_beside=${eb_launcher%/*}/python
-    \\        if [ -n "$eb_launcher" ] && [ -x "$eb_beside" ] && "$eb_beside" -c 'import easybuild.main' 2>/dev/null; then
-    \\            export EB_PYTHON=$eb_beside
-    \\        fi
-    \\    fi
-    \\fi
-    \\trap - INT
-    \\# A take over runs the program EB_LOCAL_RUN_TOOL names, with the arguments given.
-    \\if [ -n "${EB_LOCAL_RUN_TOOL:-}" ]; then
-    \\    eb_local_run_tool=$EB_LOCAL_RUN_TOOL
-    \\    unset EB_LOCAL_RUN_TOOL
-    \\    exec "$eb_local_run_tool" "$@"
-    \\fi
-    \\exec eb "$@"
-;
-
-const build_script_tail = build_script_tail_a ++ extend.forwarder_guard ++ build_script_tail_b;
-
-/// The easyconfig lines `--variant NAME` appends, or null for an unknown NAME.
-/// Both keep a SYSTEM-toolchain easyconfig's options, which has none, and add
-/// the variant's name to `versionsuffix`, so the module does not replace the
-/// optimised one.
 fn variantBlock(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "perf")) return variant_perf;
     if (std.mem.eql(u8, name, "debug")) return variant_debug;
@@ -6046,16 +6437,8 @@ const variant_debug =
     \\versionsuffix = (locals().get('versionsuffix') or '') + '-debug'
 ;
 
-/// `build_script_head`, the `unset` lines for `names`, the host CA bundle
-/// lines, then `build_script_tail`. Cargo and curl from EESSI run inside eb
-/// (a Meson subproject that fetches crates, a source download), so a build
-/// names the host's bundle as `dev` does.
-fn buildScript(a: Allocator, names: []const []const u8) []const u8 {
-    return std.mem.concat(a, u8, &.{ build_script_head, installUnsetLines(a, names), host_ca_bundle, build_script_tail }) catch oom();
-}
-
-/// What bash would run before the script could unset it: bash runs BASH_ENV
-/// first, and SHELLOPTS=xtrace prints the commands into the job log.
+/// What a bash that a build starts would act on first: bash runs BASH_ENV,
+/// and SHELLOPTS=xtrace prints the commands into the job log.
 const shell_startup = [_][]const u8{ "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS" };
 
 /// Host loader settings, which select libraries ahead of the toolchain's
@@ -6075,7 +6458,7 @@ fn onlyXalt(value: []const u8) bool {
     return seen;
 }
 
-/// The variables a build sets for its script: build and temporary space in
+/// The variables a build sets for the Zig launcher: build and temporary space in
 /// the workspace `work`, sources and logs beside the install.
 fn buildVariables(a: Allocator, work: []const u8, d: Durable) [11][2][]const u8 {
     const tmp = std.fs.path.join(a, &.{ work, "tmp" }) catch oom();
@@ -6098,17 +6481,19 @@ fn buildUmask(p: Place) u32 {
     return if (configuredInstall(p).mode == .project) 0o002 else 0o077;
 }
 
-/// The command a build runs: `buildScript` in a clean bash, with the stack,
+/// The command a build runs: this program's Zig launcher, with the stack,
 /// the extension, the install variable, the prefix and the mode as its first
 /// five arguments, and eb's after them.
 fn buildCommand(a: Allocator, c: Ctx, s: config.Settings, p: Place, args: []const []const u8) []const []const u8 {
-    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
+    _ = c;
+    const self = planCheckPath(a) orelse "eb-local";
     const install = configuredInstall(p);
-    const build_script = buildScript(a, installNames(a, c));
     var argv: std.ArrayList([]const u8) = .empty;
     argv.appendSlice(a, &.{
-        bash,                 "--noprofile",         "--norc",           "-c",           build_script,           "eb-local",
-        s.stack_module.value, s.extend_module.value, install.variable(), install.prefix, @tagName(install.mode),
+        self,                   "__build-launch",
+        s.stack_module.value,   s.extend_module.value,
+        install.variable(),     install.prefix,
+        @tagName(install.mode),
     }) catch oom();
     argv.appendSlice(a, args) catch oom();
     return argv.items;
@@ -6310,7 +6695,7 @@ test "a virtual machine preflight has a profile for a target that has no cpuid p
 }
 
 /// `__mask-preflight TARGET ROUTE DEVFD ARCHDETECT ARCHSPEC GCC PROBE`: what the
-/// build script saw inside the mask, checked against the target. Prints one
+/// build saw inside the mask, checked against the target. Prints one
 /// line per check and exits 1 when any fails.
 fn cmdMaskPreflight(c: Ctx, args: []const []const u8) u8 {
     if (args.len != 7 and args.len != 8) die("__mask-preflight takes TARGET ROUTE DEVFD ARCHDETECT ARCHSPEC GCC PROBE [allow-archspec]", .{});
@@ -6443,23 +6828,29 @@ fn reportCpuTarget(c: Ctx, text: []const u8, out: *std.ArrayList(u8), json_lines
 /// this build made, by the time their directories were created.
 fn installedSince(c: Ctx, prefix: []const u8, subdir: ?[]const u8, started: i64) []const []const u8 {
     const a = c.a;
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     var trees: std.ArrayList([]const u8) = .empty;
-    findTrees(c, std.fs.path.join(a, &.{ prefix, "versions" }) catch oom(), &trees, 0, false);
+    findTreesOn(c, std.fs.path.join(a, &.{ prefix, "versions" }) catch oom(), &trees, 0, false, &dent_buf);
     var out: std.ArrayList([]const u8) = .empty;
     for (trees.items) |tree| {
         if (subdir) |want| if (!std.mem.eql(u8, treeTarget(tree), want)) continue;
         const software = std.fs.path.join(a, &.{ tree, "software" }) catch oom();
         const sfd = fsx.openDir(fsx.cwd, software, false) catch continue;
         defer sys.close(sfd);
-        var names = fsx.DirIter.init(a, sfd) catch continue;
-        defer names.deinit(a);
-        while (names.next() catch null) |n| {
-            if (n.name.len == 0 or n.name[0] == '.' or !isDirAt(sfd, n.name)) continue;
-            const name_path = std.fs.path.join(a, &.{ software, a.dupe(u8, n.name) catch oom() }) catch oom();
+        var name_paths: std.ArrayList([]const u8) = .empty;
+        defer name_paths.deinit(a);
+        {
+            var names = fsx.DirIter.initBorrowed(sfd, &dent_buf);
+            while (names.next() catch null) |n| {
+                if (n.name.len == 0 or n.name[0] == '.' or !isDirAt(sfd, n.name)) continue;
+                const name_path = std.fs.path.join(a, &.{ software, a.dupe(u8, n.name) catch oom() }) catch oom();
+                name_paths.append(a, name_path) catch oom();
+            }
+        }
+        for (name_paths.items) |name_path| {
             const nfd = fsx.openDir(fsx.cwd, name_path, false) catch continue;
             defer sys.close(nfd);
-            var vers = fsx.DirIter.init(a, nfd) catch continue;
-            defer vers.deinit(a);
+            var vers = fsx.DirIter.initBorrowed(nfd, &dent_buf);
             while (vers.next() catch null) |v| {
                 if (v.name.len == 0 or v.name[0] == '.' or !isDirAt(nfd, v.name)) continue;
                 const vp = std.fs.path.join(a, &.{ name_path, a.dupe(u8, v.name) catch oom() }) catch oom();
@@ -6530,19 +6921,19 @@ fn maskAfterBuild(c: Ctx, g: Global, plan: MaskPlan, prefix: []const u8, started
     return !failed;
 }
 
-/// What a build runs: its script, after the variables eb-local sets for it
-/// and a `set --` line with its arguments, and the checks eb-local makes
-/// first as comments. Nothing is created and nothing runs, so it also works
-/// outside an allocation. $W stands for the workspace a build makes in the
-/// selected local workspace root.
+/// A build runs the Zig launcher. The printed text is a shell replay of
+/// that launcher, after the variables eb-local sets for it and a `set --`
+/// line with its arguments, and the checks eb-local makes first as comments.
+/// Nothing is created and nothing runs, so it also works outside an
+/// allocation. $W stands for the workspace a build makes in the selected
+/// local workspace root.
 fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8, mask_plan: ?MaskPlan) u8 {
     const a = c.a;
     const p = place(c, s);
     const install = configuredInstall(p);
-    const build_script = buildScript(a, installNames(a, c));
     const d = durableDirs(c, p.prefix, "a build would stop here");
     var out: std.ArrayList(u8) = .empty;
-    out.appendSlice(a, "# eb-local --explain: the script a build runs, with its environment and arguments. Nothing was created or run.\n") catch oom();
+    out.appendSlice(a, "# eb-local --explain: a build runs the Zig launcher. The printed text is a shell replay of that launcher, with its environment and arguments. Nothing was created or run.\n") catch oom();
     out.print(a, "# Installs as a {s} install into {s} (prefix from {s}).\n", .{
         @tagName(install.mode), install.prefix, if (install.mode == .project) s.project.from else s.prefix.from,
     }) catch oom();
@@ -6572,7 +6963,7 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
             out.append(a, '\n') catch oom();
         }
     }
-    out.appendSlice(a, "# The script gets this environment without the install variables and") catch oom();
+    out.appendSlice(a, "# The Zig launcher gets this environment without the install variables and") catch oom();
     for (shell_startup ++ host_loader) |name| out.print(a, " {s}", .{name}) catch oom();
     if (s.clear_foreign_prefixes.value)
         out.appendSlice(a, ",\n# and, because build.clear_foreign_prefixes is set, without entries of PERL5LIB, PYTHONPATH, R_LIBS*, JULIA_LOAD_PATH, JULIA_DEPOT_PATH, NODE_PATH, CMAKE_PREFIX_PATH and PKG_CONFIG_PATH outside the approved prefixes, and without a compiler-wrapper, Cargo linker or Makevars variable that resolves outside them") catch oom();
@@ -6593,14 +6984,14 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
     }
     const fwd_filter = forwarderFilter(c, p, if (mask_plan) |m| m.subdir else nonEmpty(c.env.get("EESSI_SOFTWARE_SUBDIR")));
     if (fwd_filter.add.len > 0) {
-        out.print(a, "# {d} forwarded module(s) in the selected prefix: the script sets EASYBUILD_RPATH_FILTER={s}\n", .{ fwd_filter.count, q(a, filterValue(c, fwd_filter)) }) catch oom();
+        out.print(a, "# {d} forwarded module(s) in the selected prefix: the Zig launcher sets EASYBUILD_RPATH_FILTER={s}\n", .{ fwd_filter.count, q(a, filterValue(c, fwd_filter)) }) catch oom();
         out.appendSlice(a, "# A value EESSI-extend or the caller sets is kept and extended, never replaced.\n") catch oom();
         out.print(a, "export EB_LOCAL_RPATH_FILTER_ADD={s}\n", .{q(a, fwd_filter.add)}) catch oom();
     }
-    if (g.run_tool) |tool_path| out.print(a, "# A take over: in place of eb, the script runs {s} with the arguments below, and makes no plan with eb -D.\nexport EB_LOCAL_RUN_TOOL={s}\n", .{ q(a, tool_path), q(a, tool_path) }) catch oom();
+    if (g.run_tool) |tool_path| out.print(a, "# A take over: in place of eb, the Zig launcher runs {s} with the arguments below, and makes no plan with eb -D.\nexport EB_LOCAL_RUN_TOOL={s}\n", .{ q(a, tool_path), q(a, tool_path) }) catch oom();
     if (planCheckPath(a)) |exe| out.print(a, "# The forwarder checks run `{s} __plan-check` on the plan of one eb -D run.\nexport EB_LOCAL_PLAN_CHECK={s}\n", .{ exe, q(a, exe) }) catch oom();
     if (forwardPolicy(c, s, p)) |fp| {
-        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is {s} [{s}]: before eb runs, the script plans the build with eb -D\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, fp.missing, s.forwarders_missing.from }) catch oom();
+        out.print(a, "# forwarders.names [{s}] lists {d} entries and forwarders.missing is {s} [{s}]: before eb runs, the Zig launcher plans the build with eb -D\n", .{ s.forwarders_names.from, s.forwarders_names.value.len, fp.missing, s.forwarders_missing.from }) catch oom();
         out.appendSlice(a, "# and takes each module the plan marks x that the base provides for this CPU target, that a listed entry covers and that has no forwarder\n") catch oom();
         out.appendSlice(a, "# in this prefix or below it. With fail the build stops with status 2; with warn it prints the list on stderr and goes on.\n") catch oom();
         for (fp.pairs()) |kv| out.print(a, "export {s}={s}\n", .{ kv[0], q(a, kv[1]) }) catch oom();
@@ -6625,13 +7016,20 @@ fn explainBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8,
     }
     out.print(a, "umask {o:0>3}\n", .{buildUmask(p)}) catch oom();
     const argv = buildCommand(a, c, s, p, args);
-    out.appendSlice(a, "# It runs in a clean bash (no profile, no rc file):\n#  ") catch oom();
-    for (argv[0..4]) |x| out.print(a, " {s}", .{x}) catch oom();
-    out.appendSlice(a, " \"$SCRIPT\"") catch oom();
-    for (argv[5..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
-    out.appendSlice(a, "\n# where SCRIPT is everything after the next line.\nset --") catch oom();
-    for (argv[6..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
-    out.print(a, "\n{s}\n", .{build_script}) catch oom();
+    out.appendSlice(a, "# The build itself runs this program's Zig launcher. The shell replay below takes the same steps.\n#  ") catch oom();
+    for (argv) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
+    out.print(a, "\n# The shell replay runs in a clean bash (no profile, no rc file):\n#   {s} --noprofile --norc -c \"$REPLAY\"", .{bash}) catch oom();
+    out.print(a, " {s}", .{qSingleLine(a, "eb-local")}) catch oom();
+    for (argv[2..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    out.appendSlice(a, "\n# where REPLAY is the shell replay after the next line.\nset --") catch oom();
+    for (argv[2..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    out.append(a, '\n') catch oom();
+    out.appendSlice(a, legacy_explain.build_head) catch oom();
+    out.append(a, '\n') catch oom();
+    out.appendSlice(a, installUnsetLines(a, installNames(a, c))) catch oom();
+    out.appendSlice(a, legacy_explain.build_tail) catch oom();
+    out.append(a, '\n') catch oom();
     return if (emit(out.items)) 0 else 1;
 }
 
@@ -6676,8 +7074,8 @@ fn buildTrees(c: Ctx, refused: []const RefusedTree, prefix: []const u8) Durable 
     return d;
 }
 
-/// The program the build scripts call for the forwarder checks: this one.
-/// Null when its own path cannot be read; the script then refuses to go on.
+/// The program the Zig launcher calls for the forwarder checks: this one.
+/// Null when its own path cannot be read; the launcher then refuses to go on.
 fn planCheckPath(a: Allocator) ?[]const u8 {
     var buf: [sys.path_max]u8 = undefined;
     return a.dupe(u8, selfExe(&buf) orelse return null) catch oom();
@@ -6703,17 +7101,17 @@ fn forwarderFilter(c: Ctx, p: Place, cpu_target: ?[]const u8) ForwardFilter {
     return .{ .add = add, .count = if (add.len == 0) 0 else std.mem.count(u8, add, ",") + 1 };
 }
 
-/// The value the build script gives EASYBUILD_RPATH_FILTER, from what the
-/// caller's environment holds now. The script extends whatever is set once
+/// The value the Zig launcher gives EASYBUILD_RPATH_FILTER, from what the
+/// caller's environment holds now. The launcher extends whatever is set once
 /// EESSI-extend has loaded.
 fn filterValue(c: Ctx, f: ForwardFilter) []const u8 {
     return providers.rpathFilterValue(c.a, c.env.get("EASYBUILD_RPATH_FILTER"), f.add);
 }
 
-/// What the build script's forwarded-names check reads: the policy of
+/// What the Zig launcher's forwarded-names check reads: the policy of
 /// `[forwarders]`, the base repository, and the target trees of the selected
 /// layer and the layers under it, colon separated. Null when the policy has
-/// no names or `missing` is `ignore`: the script then runs no plan for it.
+/// no names or `missing` is `ignore`: the launcher then runs no plan for it.
 const ForwardPolicy = struct {
     names: []const u8,
     missing: []const u8,
@@ -7170,6 +7568,11 @@ fn cmdBuild(c: Ctx, s: config.Settings, g: Global, args: []const []const u8) u8 
 /// followed. With `accel`, a tree's `accel/` overlay is another tree, the
 /// same way EESSI lays out a GPU target under the CPU directory.
 fn findTrees(c: Ctx, path: []const u8, out: *std.ArrayList([]const u8), depth: usize, accel: bool) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    findTreesOn(c, path, out, depth, accel, &dent_buf);
+}
+
+fn findTreesOn(c: Ctx, path: []const u8, out: *std.ArrayList([]const u8), depth: usize, accel: bool, dent_buf: []align(8) u8) void {
     if (depth > 12) return;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
@@ -7177,15 +7580,19 @@ fn findTrees(c: Ctx, path: []const u8, out: *std.ArrayList([]const u8), depth: u
         out.append(c.a, path) catch oom();
         // software/ and modules/ hold the installation. Only accel/ is another tree.
         if (accel and isDirAt(fd, "accel"))
-            findTrees(c, std.fs.path.join(c.a, &.{ path, "accel" }) catch oom(), out, depth + 1, true);
+            findTreesOn(c, std.fs.path.join(c.a, &.{ path, "accel" }) catch oom(), out, depth + 1, true, dent_buf);
         return;
     }
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| {
-        if (!isDirAt(fd, e.name)) continue;
-        findTrees(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), out, depth + 1, accel);
+    var kids: std.ArrayList([]const u8) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| {
+            if (!isDirAt(fd, e.name)) continue;
+            kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+        }
     }
+    for (kids.items) |child| findTreesOn(c, child, out, depth + 1, accel, dent_buf);
 }
 
 /// The target a tree is for: what follows software/linux/ in its path.
@@ -7207,15 +7614,20 @@ fn treeModules(c: Ctx, tree: []const u8, out: *std.ArrayList([]const u8)) void {
     const all = std.fs.path.join(c.a, &.{ tree, "modules", "all" }) catch oom();
     const fd = fsx.openDir(fsx.cwd, all, false) catch return;
     defer sys.close(fd);
-    var names = fsx.DirIter.init(c.a, fd) catch return;
-    defer names.deinit(c.a);
-    while (names.next() catch null) |n| {
-        if (n.name.len == 0 or n.name[0] == '.' or !isDirAt(fd, n.name)) continue;
-        const name = c.a.dupe(u8, n.name) catch oom();
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    var mod_names: std.ArrayList([]const u8) = .empty;
+    defer mod_names.deinit(c.a);
+    {
+        var names = fsx.DirIter.initBorrowed(fd, &dent_buf);
+        while (names.next() catch null) |n| {
+            if (n.name.len == 0 or n.name[0] == '.' or !isDirAt(fd, n.name)) continue;
+            mod_names.append(c.a, c.a.dupe(u8, n.name) catch oom()) catch oom();
+        }
+    }
+    for (mod_names.items) |name| {
         const nfd = fsx.openDir(fd, name, false) catch continue;
         defer sys.close(nfd);
-        var files = fsx.DirIter.init(c.a, nfd) catch continue;
-        defer files.deinit(c.a);
+        var files = fsx.DirIter.initBorrowed(nfd, &dent_buf);
         while (files.next() catch null) |f| {
             if (f.name.len == 0 or f.name[0] == '.' or !std.mem.endsWith(u8, f.name, ".lua")) continue;
             const st = fsx.statAt(nfd, f.name, false) catch continue;
@@ -7228,6 +7640,8 @@ fn treeModules(c: Ctx, tree: []const u8, out: *std.ArrayList([]const u8)) void {
 const Listed = struct {
     module: []const u8,
     at: std.ArrayList(usize) = .empty,
+    // Null is a target where the module is not built.
+    bytes: []?u64 = &.{},
 };
 
 fn listedLess(_: void, x: Listed, y: Listed) bool {
@@ -7263,6 +7677,19 @@ test "matchesFilter matches NAME, NAME/, and NAME/VERSION" {
 
 const ListTargetJson = struct { label: []const u8, here: bool };
 const ListModuleJson = struct { name: []const u8, built: []const bool };
+const ListSizeModuleJson = struct { name: []const u8, bytes: []const ?u64 };
+const ListSizeReport = struct {
+    schema_version: u32 = jsonout.schema_version,
+    kind: []const u8 = "list-size",
+    prefix: []const u8,
+    filters: []const []const u8,
+    empty: bool,
+    targets: []const ListTargetJson,
+    modules: []const ListSizeModuleJson,
+    totals: []const u64,
+    total: u64,
+    node_target: ?[]const u8 = null,
+};
 const ListReport = struct {
     schema_version: u32 = jsonout.schema_version,
     kind: []const u8 = "list",
@@ -7276,9 +7703,145 @@ const ListReport = struct {
     hint: ?[]const u8 = null,
 };
 
+/// `listedSizeTotal` is the sum of the sizes `list --size` prints for one row or one target.
+fn listedSizeTotal(parts: []const u64) u64 {
+    var n: u64 = 0;
+    for (parts) |part| n = std.math.add(u64, n, part) catch die("list --size: the byte total does not fit", .{});
+    return n;
+}
+
+fn decimalWidth(n: u64) usize {
+    var width: usize = 1;
+    var rest = n;
+    while (rest >= 10) : (rest /= 10) width += 1;
+    return width;
+}
+
+fn listedBytes(row: Listed, target: usize) ?u64 {
+    if (target >= row.bytes.len) return null;
+    return row.bytes[target];
+}
+
+const FileId = struct { dev: u64, ino: u64 };
+
+fn countNewFile(seen: *std.AutoHashMap(FileId, void), total: *u64, st: fsx.Stat) void {
+    const slot = seen.getOrPut(.{ .dev = st.dev, .ino = st.ino }) catch oom();
+    if (slot.found_existing) return;
+    total.* = listedSizeTotal(&.{ total.*, st.size });
+}
+
+/// `moduleBytes` is the bytes of the regular files in `software/NAME/VERSION`
+/// plus the module file. Symbolic links are not followed. A second name of
+/// one inode counts once. A child on another mount is not counted, including
+/// a same-device bind mount. Files in the module directory are counted when
+/// that directory is itself a mount root.
+fn moduleBytes(c: Ctx, tree: []const u8, module: []const u8) u64 {
+    const slash = std.mem.indexOfScalar(u8, module, '/') orelse return 0;
+    const name = module[0..slash];
+    const ver = module[slash + 1 ..];
+    var total: u64 = 0;
+    var seen = std.AutoHashMap(FileId, void).init(c.a);
+    defer seen.deinit();
+    const lua = std.fs.path.join(c.a, &.{ tree, "modules", "all", name, str(c.a, "{s}.lua", .{ver}) }) catch oom();
+    if (fsx.statAt(fsx.cwd, lua, false)) |st| {
+        if (st.isReg()) countNewFile(&seen, &total, st);
+    } else |_| {}
+    const root = std.fs.path.join(c.a, &.{ tree, "software", name, ver }) catch oom();
+    if (fsx.statAt(fsx.cwd, root, false)) |st| {
+        if (st.isDir()) {
+            seen.put(.{ .dev = st.dev, .ino = st.ino }, {}) catch oom();
+            measureModuleTree(c, root, st, &seen, &total);
+        }
+    } else |_| {}
+    return total;
+}
+
+const PendingDir = struct { path: []const u8, depth: usize };
+
+/// True when `child` is on the module directory's mount.
+/// Another device, another mount id, or a child mount root is not.
+fn onModuleMount(root: fsx.Stat, child: fsx.Stat) bool {
+    return child.sameMount(root) and !child.mount_root;
+}
+
+fn measureModuleTree(c: Ctx, root: []const u8, root_st: fsx.Stat, seen: *std.AutoHashMap(FileId, void), total: *u64) void {
+    var pending: std.ArrayList(PendingDir) = .empty;
+    defer pending.deinit(c.a);
+    pending.append(c.a, .{ .path = root, .depth = 0 }) catch oom();
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    while (pending.pop()) |frame| {
+        const fd = fsx.openDir(fsx.cwd, frame.path, false) catch |e| {
+            warn("cannot open {s} ({s})", .{ frame.path, storage.describeError(e) });
+            continue;
+        };
+        defer sys.close(fd);
+        var it = fsx.DirIter.initBorrowed(fd, &dent_buf);
+        while (true) {
+            const entry = it.next() catch |e| {
+                warn("cannot read {s} ({s})", .{ frame.path, storage.describeError(e) });
+                break;
+            } orelse break;
+            if (entry.name.len == 0 or std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+            const st = fsx.statAt(fd, entry.name, false) catch |e| {
+                const child = std.fs.path.join(c.a, &.{ frame.path, entry.name }) catch oom();
+                warn("cannot stat {s} ({s})", .{ child, storage.describeError(e) });
+                continue;
+            };
+            if (st.isLink()) continue;
+            // A child on another mount, including a same-device bind mount, is not this module's files.
+            if (!onModuleMount(root_st, st)) continue;
+            if (st.isDir()) {
+                const child = std.fs.path.join(c.a, &.{ frame.path, entry.name }) catch oom();
+                if (frame.depth >= check_walk_max) {
+                    warn("{s} is too deep to measure", .{child});
+                    continue;
+                }
+                const slot = seen.getOrPut(.{ .dev = st.dev, .ino = st.ino }) catch oom();
+                if (slot.found_existing) continue;
+                pending.append(c.a, .{ .path = child, .depth = frame.depth + 1 }) catch oom();
+            } else if (st.isReg()) {
+                countNewFile(seen, total, st);
+            }
+        }
+    }
+}
+
+test "onModuleMount skips another device and a same-device bind mount" {
+    const sample = struct {
+        fn s(dev: u64, mnt: u64, mount_root: bool) fsx.Stat {
+            return .{
+                .mode = 0,
+                .uid = 0,
+                .gid = 0,
+                .nlink = 1,
+                .size = 0,
+                .atime = .{ .sec = 0, .nsec = 0 },
+                .mtime = .{ .sec = 0, .nsec = 0 },
+                .dev = dev,
+                .mnt_id = mnt,
+                .mnt_id_valid = true,
+                .mount_root = mount_root,
+                .mount_root_known = true,
+            };
+        }
+    }.s;
+    const root = sample(1, 7, true);
+    try std.testing.expect(onModuleMount(root, sample(1, 7, false)));
+    try std.testing.expect(!onModuleMount(root, sample(2, 8, false)));
+    try std.testing.expect(!onModuleMount(root, sample(1, 9, true)));
+    try std.testing.expect(!onModuleMount(root, sample(1, 9, false)));
+}
+
+test "listedSizeTotal is the sum of the listed sizes" {
+    try std.testing.expectEqual(@as(u64, 20), listedSizeTotal(&.{ 12, 0, 8 }));
+    try std.testing.expectEqual(@as(u64, 0), listedSizeTotal(&.{}));
+    try std.testing.expectEqual(@as(u64, 31), listedSizeTotal(&.{ 4, 14, 6, 7 }));
+}
+
 /// What is installed in the prefix, for which CPU targets, and what the
-/// target of this node lacks.
-fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, missing_only: bool) u8 {
+/// target of this node lacks. With `with_size`, each cell is the bytes that
+/// module occupies on that target.
+fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, missing_only: bool, with_size: bool) u8 {
     const a = c.a;
     const p = place(c, s);
     const versions = std.fs.path.join(a, &.{ p.prefix, "versions" }) catch oom();
@@ -7317,6 +7880,14 @@ fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, 
                 break :blk &rows.items[rows.items.len - 1];
             };
             row.at.append(a, ti) catch oom();
+            if (with_size) {
+                if (row.bytes.len != trees.items.len) {
+                    const cells = a.alloc(?u64, trees.items.len) catch oom();
+                    @memset(cells, null);
+                    row.bytes = cells;
+                }
+                if (row.bytes[ti] == null) row.bytes[ti] = moduleBytes(c, t, m);
+            }
         }
     }
     std.mem.sort(Listed, rows.items, {}, listedLess);
@@ -7357,6 +7928,8 @@ fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, 
         }
         return if (emit(out.items)) 0 else 1;
     }
+
+    if (with_size) return emitListSize(c, p.prefix, filters, trees.items, labels.items, rows.items, here, node_target, json);
 
     if (json) {
         var missing_on_node: std.ArrayList([]const u8) = .empty;
@@ -7429,6 +8002,127 @@ fn cmdList(c: Ctx, s: config.Settings, filters: []const []const u8, json: bool, 
     if (here) |hi| {
         var missing: std.ArrayList([]const u8) = .empty;
         for (rows.items) |r| if (std.mem.indexOfScalar(usize, r.at.items, hi) == null) missing.append(a, r.module) catch oom();
+        if (missing.items.len == 0) {
+            add(a, &out, str(a, "Every module listed is built for this node's target, {s} (*).\n", .{node_target.?}));
+        } else {
+            add(a, &out, str(a, "Not built for this node's target, {s} (*): {s}.\n", .{ node_target.?, std.mem.join(a, ", ", missing.items) catch oom() }));
+            add(a, &out, "Build them in an allocation on this node type; each target needs its own build.\n");
+        }
+    } else if (node_target) |nt| {
+        add(a, &out, str(a, "Nothing is built for this node's target, {s}, yet; build in an allocation on this node type.\n", .{nt}));
+    } else {
+        add(a, &out, "Load EESSI (eval \"$(eb-local env)\") to see what this node's CPU target lacks.\n");
+    }
+    return if (emit(out.items)) 0 else 1;
+}
+
+fn appendPadded(a: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) void {
+    out.appendSlice(a, text) catch oom();
+    const pad = if (text.len < width) width - text.len else 0;
+    for (0..pad + 2) |_| out.append(a, ' ') catch oom();
+}
+
+fn trimTrailingSpaces(out: *std.ArrayList(u8)) void {
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') out.items.len -= 1;
+}
+
+/// The size listing. Each cell is the bytes of that module on that target,
+/// or `-` where it is not built. The total is the sum of the listed sizes.
+fn emitListSize(
+    c: Ctx,
+    prefix: []const u8,
+    filters: []const []const u8,
+    trees: []const []const u8,
+    labels: []const []const u8,
+    rows: []const Listed,
+    here: ?usize,
+    node_target: ?[]const u8,
+    json: bool,
+) u8 {
+    const a = c.a;
+    const empty = trees.len == 0 or rows.len == 0;
+    var totals = a.alloc(u64, labels.len) catch oom();
+    @memset(totals, 0);
+    var col_w = a.alloc(usize, labels.len) catch oom();
+    for (labels, 0..) |label, li| {
+        col_w[li] = label.len + @as(usize, if (here != null and here.? == li) 1 else 0);
+    }
+    var name_w: usize = @max("MODULE".len, "total".len);
+    for (rows) |row| {
+        name_w = @max(name_w, row.module.len);
+        for (labels, 0..) |_, li| {
+            if (listedBytes(row, li)) |n| {
+                totals[li] = listedSizeTotal(&.{ totals[li], n });
+                col_w[li] = @max(col_w[li], decimalWidth(n));
+            } else col_w[li] = @max(col_w[li], 1);
+        }
+    }
+    for (totals, 0..) |n, li| col_w[li] = @max(col_w[li], decimalWidth(n));
+    const grand = listedSizeTotal(totals);
+
+    if (json) {
+        var targets: std.ArrayList(ListTargetJson) = .empty;
+        for (labels, 0..) |label, li|
+            targets.append(a, .{ .label = label, .here = here != null and here.? == li }) catch oom();
+        var modules: std.ArrayList(ListSizeModuleJson) = .empty;
+        for (rows) |row| {
+            var bytes: std.ArrayList(?u64) = .empty;
+            for (0..labels.len) |li| bytes.append(a, listedBytes(row, li)) catch oom();
+            modules.append(a, .{ .name = row.module, .bytes = bytes.items }) catch oom();
+        }
+        jsonout.emit(a, ListSizeReport{
+            .prefix = prefix,
+            .filters = filters,
+            .empty = empty,
+            .targets = targets.items,
+            .modules = modules.items,
+            .totals = totals,
+            .total = grand,
+            .node_target = node_target,
+        });
+        return 0;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    const add = struct {
+        fn f(al: Allocator, o: *std.ArrayList(u8), text: []const u8) void {
+            o.appendSlice(al, text) catch oom();
+        }
+    }.f;
+    if (empty) {
+        add(a, &out, str(a, "Nothing{s} is installed in {s}.\n", .{ if (filters.len > 0) " that matches" else "", prefix }));
+        return if (emit(out.items)) 0 else 1;
+    }
+
+    add(a, &out, str(a, "{s}: {d} module(s) for {d} CPU target(s), sizes in bytes\n", .{ prefix, rows.len, trees.len }));
+    appendPadded(a, &out, "MODULE", name_w);
+    for (labels, 0..) |label, li| {
+        const marked = if (here != null and here.? == li) str(a, "{s}*", .{label}) else label;
+        appendPadded(a, &out, marked, col_w[li]);
+    }
+    trimTrailingSpaces(&out);
+    add(a, &out, "\n");
+    for (rows) |row| {
+        appendPadded(a, &out, row.module, name_w);
+        for (labels, 0..) |_, li| {
+            var buf: [20]u8 = undefined;
+            const cell = if (listedBytes(row, li)) |n| std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable else "-";
+            appendPadded(a, &out, cell, col_w[li]);
+        }
+        trimTrailingSpaces(&out);
+        add(a, &out, "\n");
+    }
+    appendPadded(a, &out, "total", name_w);
+    for (totals, 0..) |n, li| {
+        const cell = str(a, "{d}", .{n});
+        appendPadded(a, &out, cell, col_w[li]);
+    }
+    trimTrailingSpaces(&out);
+    add(a, &out, "\n");
+    add(a, &out, str(a, "{d} bytes in total.\n", .{grand}));
+    if (here) |hi| {
+        var missing: std.ArrayList([]const u8) = .empty;
+        for (rows) |row| if (listedBytes(row, hi) == null) missing.append(a, row.module) catch oom();
         if (missing.items.len == 0) {
             add(a, &out, str(a, "Every module listed is built for this node's target, {s} (*).\n", .{node_target.?}));
         } else {
@@ -8784,15 +9478,16 @@ fn originPlan(a: Allocator, root: []const u8, base: []const u8, link: []const u8
     return originPlanOn(a, std.heap.page_allocator, root, base, link, why);
 }
 
-/// Same walk as `originPlan`. `pages` backs the directory buffers and the
-/// scratch arena. The caller keeps one copy of each planned path and its bytes.
+/// Same walk as `originPlan`. `pages` backs the scratch arena and each file
+/// read. The caller keeps one copy of each planned path and its bytes.
 fn originPlanOn(a: Allocator, pages: Allocator, root: []const u8, base: []const u8, link: []const u8, why: *[]const u8) ?[]const OriginFile {
     var out: std.ArrayList(OriginFile) = .empty;
-    // A path or directory buffer on the caller stays until that arena dies.
-    // The iterator is freed for real. Paths that are not kept die with scratch.
+    // A path on the caller stays until that arena dies.
+    // Paths that are not kept die with scratch.
     var scratch = std.heap.ArenaAllocator.init(pages);
     defer scratch.deinit();
     const sa = scratch.allocator();
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
     var stack: std.ArrayList([]const u8) = .empty;
     stack.append(sa, root) catch oom();
     while (stack.pop()) |dir| {
@@ -8805,8 +9500,7 @@ fn originPlanOn(a: Allocator, pages: Allocator, root: []const u8, base: []const 
             why.* = str(a, "cannot read {s} ({s})", .{ dir, sys.describe(e) });
             return null;
         };
-        var it = fsx.DirIter.init(pages, dfd) catch oom();
-        defer it.deinit(pages);
+        var it = fsx.DirIter.initBorrowed(dfd, &dent_buf);
         while (it.next() catch null) |e| {
             const abs = std.fs.path.join(sa, &.{ dir, e.name }) catch oom();
             const st = fsx.statAt(dfd, e.name, false) catch continue;
@@ -9662,7 +10356,7 @@ test "variant blocks are known by name only" {
     try std.testing.expect(std.mem.indexOf(u8, variantBlock("debug").?, "toolchainopts['noopt'] = True") != null);
     try std.testing.expect(std.mem.endsWith(u8, variantBlock("debug").?, "+ '-debug'"));
     try std.testing.expect(variantBlock("asan") == null);
-    try std.testing.expect(std.mem.indexOf(u8, build_script_tail, "EB_LOCAL_VARIANT_BLOCK") != null);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("launcher.zig"), "EB_LOCAL_VARIANT_BLOCK") != null);
 }
 
 fn reportMpi(c: Ctx, s: config.Settings, out: *std.ArrayList(u8), json_lines: ?*std.ArrayList(DoctorLine)) void {
@@ -9929,7 +10623,7 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
             note(a, &out, lines_ptr, eb_stop, "{s} cannot be read, so `eb-local eb` stops; set EESSI_CVMFS_REPO or EESSI_VERSION if EESSI is elsewhere", .{init});
             if (!site) failed = true;
         } else {
-            note(a, &out, lines_ptr, "ok  ", "`eb-local eb` sources {s}", .{init});
+            note(a, &out, lines_ptr, "ok  ", "`eb-local eb` applies {s}", .{init});
         }
     } else |_| {
         note(a, &out, lines_ptr, eb_stop, "{s} is missing, so `eb-local eb` stops; set EESSI_CVMFS_REPO or EESSI_VERSION if EESSI is elsewhere", .{init});
@@ -10037,33 +10731,38 @@ fn cmdDoctor(c: Ctx, s: config.Settings, g: Global, opts: DoctorOpts) u8 {
     } else |_| {}
     if (nonEmpty(c.env.get("LMOD_CMD")) == null and nonEmpty(c.env.get("MODULESHOME")) == null) {
         const inits = lmodInits(a, c.env);
-        // A build sources each readable initializer and keeps going until
-        // one defines the module command. Reading the file is not enough.
+        // The init must define the module command, and the build launcher must find an Lmod executable for that init.
         var env = c.env.clone(a) catch oom();
         for (shell_startup) |name| _ = env.swapRemove(name);
-        const envp = envpOf(a, &env);
         var defined: ?[]const u8 = null;
+        var shell_only: ?[]const u8 = null;
         var any_readable = false;
         for (inits) |file| {
             if (!readable(file)) continue;
             any_readable = true;
-            if (initDefinesModule(c, envp, file)) {
-                defined = file;
-                break;
+            if (initDefinesModule(c, &env, file)) {
+                if (launcher.runsLmodFrom(a, c.env, file)) {
+                    defined = file;
+                    break;
+                }
+                if (shell_only == null) shell_only = file;
             }
         }
         if (defined) |file| {
-            note(a, &out, lines_ptr, "info", "no module command in this shell; builds source {s}", .{file});
+            note(a, &out, lines_ptr, "info", "no module command in this shell; builds apply {s}", .{file});
+        } else if (shell_only) |file| {
+            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell; {s} defines one, but builds find no Lmod executable for it and stop there", .{file});
+            if (site) failed = true;
         } else if (!any_readable) {
-            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell, and none of {s}, {s} or {s} can be read; builds stop there, and the module commands env and dev print do not run", .{ inits[0], inits[1], inits[2] });
+            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell, and none of {s}, {s} or {s} can be read; builds stop there, and the module commands env and dev print do not run", .{ launcher.listedInit(inits[0]), launcher.listedInit(inits[1]), launcher.listedInit(inits[2]) });
             if (site) failed = true;
         } else {
-            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell, and none of {s}, {s} or {s} defined one; builds stop there, and the module commands env and dev print do not run", .{ inits[0], inits[1], inits[2] });
+            note(a, &out, lines_ptr, if (site) "FAIL" else "warn", "no module command in this shell, and none of {s}, {s} or {s} defined one; builds stop there, and the module commands env and dev print do not run", .{ launcher.listedInit(inits[0]), launcher.listedInit(inits[1]), launcher.listedInit(inits[2]) });
             if (site) failed = true;
         }
     } else if (!onModulePath(a, c.env.get("MODULEPATH") orelse "", s.stack_module.value)) {
         // A build keeps the shell's module command, and with it MODULEPATH,
-        // and sources no init that would put EESSI's modules there; it adds
+        // and applies no init that would put EESSI's modules there; it adds
         // EESSI's module directory when that holds the stack.
         const repo = nonEmpty(c.env.get("EESSI_CVMFS_REPO")) orelse "/cvmfs/software.eessi.io";
         const eessi_dir = std.fs.path.join(a, &.{ repo, "init", "modules" }) catch oom();
@@ -10892,6 +11591,11 @@ fn literalPath(c: Ctx, path: []const u8) bool {
 /// modules/all/NAME/VERSION.lua and the links to it from the other
 /// modules/ directories. Installed software is never searched.
 fn findInstalls(c: Ctx, path: []const u8, name: []const u8, ver: []const u8, target: ?[]const u8, found: *Found, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    findInstallsOn(c, path, name, ver, target, found, depth, &dent_buf);
+}
+
+fn findInstallsOn(c: Ctx, path: []const u8, name: []const u8, ver: []const u8, target: ?[]const u8, found: *Found, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 12) return;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
@@ -10905,28 +11609,31 @@ fn findInstalls(c: Ctx, path: []const u8, name: []const u8, ver: []const u8, tar
         if (fsx.statAt(fsx.cwd, file, false)) |st| {
             if (st.isReg() and literalPath(c, file)) found.modules.append(c.a, file) catch oom();
         } else |_| {}
-        findClassLinks(c, path, name, ver, file, found);
+        findClassLinks(c, path, name, ver, file, found, dent_buf);
         return;
     }
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| {
-        const st = fsx.statAt(fd, e.name, false) catch continue;
-        if (!st.isDir()) continue;
-        findInstalls(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), name, ver, target, found, depth + 1);
+    var kids: std.ArrayList([]const u8) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| {
+            const st = fsx.statAt(fd, e.name, false) catch continue;
+            if (!st.isDir()) continue;
+            kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+        }
     }
+    for (kids.items) |child| findInstallsOn(c, child, name, ver, target, found, depth + 1, dent_buf);
 }
 
 /// EasyBuild links modules/<class>/NAME/VERSION.lua to `file`, the module
 /// file in modules/all, by its absolute path. A link whose target names
 /// `file`, or that leads to it, goes with it, and so does one an earlier
 /// uninstall left dangling; a link to anything else stays.
-fn findClassLinks(c: Ctx, root: []const u8, name: []const u8, ver: []const u8, file: []const u8, found: *Found) void {
+fn findClassLinks(c: Ctx, root: []const u8, name: []const u8, ver: []const u8, file: []const u8, found: *Found, dent_buf: []align(8) u8) void {
     const modules = std.fs.path.join(c.a, &.{ root, "modules" }) catch oom();
     const fd = fsx.openDir(fsx.cwd, modules, false) catch return;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
+    var it = fsx.DirIter.initBorrowed(fd, dent_buf);
     while (it.next() catch null) |e| {
         if (std.mem.eql(u8, e.name, "all") or !isDirAt(fd, e.name)) continue;
         const parent = std.fs.path.join(c.a, &.{ modules, e.name, name }) catch oom();
@@ -10948,6 +11655,11 @@ fn findClassLinks(c: Ctx, root: []const u8, name: []const u8, ver: []const u8, f
 /// load one of `wanted` (NAME/VERSION), other than those in `skip`. A file
 /// reached through a symbolic link is not read.
 fn findDependents(c: Ctx, path: []const u8, wanted: []const []const u8, skip: []const []const u8, target: ?[]const u8, out: *std.ArrayList([]const u8), depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    findDependentsOn(c, path, wanted, skip, target, out, depth, &dent_buf);
+}
+
+fn findDependentsOn(c: Ctx, path: []const u8, wanted: []const []const u8, skip: []const []const u8, target: ?[]const u8, out: *std.ArrayList([]const u8), depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 12) return;
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
@@ -10956,14 +11668,18 @@ fn findDependents(c: Ctx, path: []const u8, wanted: []const []const u8, skip: []
         const all = std.fs.path.join(c.a, &.{ path, "modules", "all" }) catch oom();
         const afd = fsx.openDir(fsx.cwd, all, false) catch return;
         defer sys.close(afd);
-        var names = fsx.DirIter.init(c.a, afd) catch return;
-        defer names.deinit(c.a);
-        while (names.next() catch null) |n| {
-            const name = c.a.dupe(u8, n.name) catch oom();
+        var mod_names: std.ArrayList([]const u8) = .empty;
+        defer mod_names.deinit(c.a);
+        {
+            var names = fsx.DirIter.initBorrowed(afd, dent_buf);
+            while (names.next() catch null) |n| {
+                mod_names.append(c.a, c.a.dupe(u8, n.name) catch oom()) catch oom();
+            }
+        }
+        for (mod_names.items) |name| {
             const nfd = fsx.openDir(afd, name, false) catch continue;
             defer sys.close(nfd);
-            var files = fsx.DirIter.init(c.a, nfd) catch continue;
-            defer files.deinit(c.a);
+            var files = fsx.DirIter.initBorrowed(nfd, dent_buf);
             while (files.next() catch null) |f| {
                 if (!std.mem.endsWith(u8, f.name, ".lua")) continue;
                 const file = std.fs.path.join(c.a, &.{ all, name, f.name }) catch oom();
@@ -10976,13 +11692,17 @@ fn findDependents(c: Ctx, path: []const u8, wanted: []const []const u8, skip: []
         }
         return;
     }
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| {
-        const st = fsx.statAt(fd, e.name, false) catch continue;
-        if (!st.isDir()) continue;
-        findDependents(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), wanted, skip, target, out, depth + 1);
+    var kids: std.ArrayList([]const u8) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| {
+            const st = fsx.statAt(fd, e.name, false) catch continue;
+            if (!st.isDir()) continue;
+            kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+        }
     }
+    for (kids.items) |child| findDependentsOn(c, child, wanted, skip, target, out, depth + 1, dent_buf);
 }
 
 fn listed(xs: []const []const u8, x: []const u8) bool {
@@ -11029,6 +11749,11 @@ test "loadsAny reads the dependency lines EasyBuild writes" {
 /// and to empty the trash; the files keep their read-only modes, in the
 /// trash too.
 fn makeWritable(c: Ctx, path: []const u8, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    makeWritableOn(c, path, depth, &dent_buf);
+}
+
+fn makeWritableOn(c: Ctx, path: []const u8, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 64) return;
     const st = fsx.statAt(fsx.cwd, path, false) catch return;
     if (!st.isDir() or st.uid != linux.getuid()) return;
@@ -11037,9 +11762,13 @@ fn makeWritable(c: Ctx, path: []const u8, depth: usize) void {
     _ = linux.fchmodat(linux.AT.FDCWD, zp.ptr, @intCast((st.mode & 0o7777) | 0o200));
     const fd = fsx.openDir(fsx.cwd, path, false) catch return;
     defer sys.close(fd);
-    var it = fsx.DirIter.init(c.a, fd) catch return;
-    defer it.deinit(c.a);
-    while (it.next() catch null) |e| makeWritable(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), depth + 1);
+    var kids: std.ArrayList([]const u8) = .empty;
+    defer kids.deinit(c.a);
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+        while (it.next() catch null) |e| kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+    }
+    for (kids.items) |child| makeWritableOn(c, child, depth + 1, dent_buf);
 }
 
 /// Takes write permission from everyone, as EasyBuild does to an
@@ -11054,15 +11783,24 @@ fn notTrashed(s: config.Settings) void {
 }
 
 fn makeReadOnly(c: Ctx, path: []const u8, depth: usize) void {
+    var dent_buf: [dent_buf_len]u8 align(8) = undefined;
+    makeReadOnlyOn(c, path, depth, &dent_buf);
+}
+
+fn makeReadOnlyOn(c: Ctx, path: []const u8, depth: usize, dent_buf: []align(8) u8) void {
     if (depth > 64) return;
     const st = fsx.statAt(fsx.cwd, path, false) catch return;
     if (st.isLink() or st.uid != linux.getuid()) return;
     if (st.isDir()) {
         const fd = fsx.openDir(fsx.cwd, path, false) catch return;
         defer sys.close(fd);
-        var it = fsx.DirIter.init(c.a, fd) catch return;
-        defer it.deinit(c.a);
-        while (it.next() catch null) |e| makeReadOnly(c, std.fs.path.join(c.a, &.{ path, e.name }) catch oom(), depth + 1);
+        var kids: std.ArrayList([]const u8) = .empty;
+        defer kids.deinit(c.a);
+        {
+            var it = fsx.DirIter.initBorrowed(fd, dent_buf);
+            while (it.next() catch null) |e| kids.append(c.a, std.fs.path.join(c.a, &.{ path, e.name }) catch oom()) catch oom();
+        }
+        for (kids.items) |child| makeReadOnlyOn(c, child, depth + 1, dent_buf);
     }
     var zb: [sys.path_max:0]u8 = undefined;
     const zp = sys.z(&zb, path) catch return;
@@ -11437,13 +12175,45 @@ fn runMain(init: std.process.Init) u8 {
         if (nonEmpty(c.env.get("EB_LOCAL_TEST_WRITE_ERRNO"))) |v| storage.test_write_errno = storage.testErrno(v);
         if (nonEmpty(c.env.get("EB_LOCAL_TEST_GROUP_GRACE_MS"))) |v| test_group_grace_ms = std.fmt.parseInt(i64, v, 10) catch 0;
     }
+    if (comptime build_options.test_ops) {
+        if (argv_all.len > 1 and std.mem.eql(u8, std.fs.path.basename(argv_all[0]), "lmod")) {
+            const rest = a.alloc([]const u8, argv_all.len - 1) catch die("out of memory", .{});
+            for (argv_all[1..], 0..) |arg, n| rest[n] = arg;
+            return launcher.lmodDouble(a, c.env, rest);
+        }
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__build-launch")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch die("out of memory", .{});
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return launcher.buildLaunch(a, c.env, rest);
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__extend-launch")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch die("out of memory", .{});
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return launcher.extendLaunch(a, c.env, rest);
+    }
     // PID 1 inside a KVM guest (`init=<rundir>/init` symlinked to eb-local) or
-    // explicit `__vm-init` / `__vm-tcg-ns` internal VM helpers.
+    // explicit `__vm-init` / `__vm-tcg-ns` / `__vm-guest` internal VM helpers.
     if (linux.getpid() == 1 or (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-init"))) {
         return vm.runGuestInit(a);
     }
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-tcg-ns")) {
         return vm.runTcgNs(a, c.env);
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__site")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch die("out of memory", .{});
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return site_shim.main(a, c.env, rest);
+    }
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__vm-guest")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch die("out of memory", .{});
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return vm.runGuest(a, c.env, rest);
+    }
+    if (argv_all.len > 0 and std.mem.eql(u8, std.fs.path.basename(argv_all[0]), "eb-local-readiness")) {
+        const rest = a.alloc([]const u8, argv_all.len - 1) catch oom();
+        for (argv_all[1..], 0..) |arg, idx| rest[idx] = arg;
+        return readiness.run(a, c.env, "eb-local-readiness", rest);
     }
     if (argv_all.len > 0) {
         const invoked = std.fs.path.basename(argv_all[0]);
@@ -11481,12 +12251,18 @@ fn runMain(init: std.process.Init) u8 {
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return cpumask.runMaskNs(a, c.env, c.envp, rest);
     }
-    // The internal helper `__plan-check` is what the build scripts call with
+    // The internal helper `__plan-check` is what the Zig launcher calls with
     // the plan `eb -D` printed; it is not a documented command either.
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__plan-check")) {
         const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return plan_check.run(a, c.env, rest);
+    }
+    // `readiness` takes options of its own, and none of the configuration.
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "readiness")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return readiness.run(a, c.env, "eb-local readiness", rest);
     }
     // `mirror` takes options of its own, and none of the configuration.
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "mirror")) {
@@ -11495,6 +12271,11 @@ fn runMain(init: std.process.Init) u8 {
         return mirror.run(a, c.env, c.envp, cwd, rest);
     }
     // The static shims call back into this program. They are not commands.
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__dev-lang")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return envapply.devLangHelper(a, c.env, rest);
+    }
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "__static-shims")) {
         staticlink.install(a, c.env) catch |e| switch (e) {
             error.Symlink => die("refusing to write a static shim: found a symlink", .{}),
@@ -11582,6 +12363,7 @@ fn runMain(init: std.process.Init) u8 {
     var doctor_cpu_target: ?[]const u8 = null;
     var doctor_workspace: ?[]const u8 = null;
     var list_missing = false;
+    var list_size = false;
     var prov: ProvOpts = .{};
     var fwd: ForwardOpts = .{};
     var rebind_only: std.ArrayList([]const u8) = .empty;
@@ -11780,6 +12562,10 @@ fn runMain(init: std.process.Init) u8 {
                     g.env_strict = true;
                 } else if (std.mem.eql(u8, x, "--json")) {
                     g.json_out = true;
+                } else if (std.mem.eql(u8, x, "--record")) {
+                    g.env_record = true;
+                } else if (std.mem.eql(u8, x, "--undo")) {
+                    g.env_undo = true;
                 } else die("env takes only --project, --profile, --config and --strict; got '{s}'", .{x});
             },
             .leave => die("leave takes no arguments; got '{s}'", .{x}),
@@ -11929,6 +12715,8 @@ fn runMain(init: std.process.Init) u8 {
             .list => {
                 if (std.mem.eql(u8, x, "--missing")) {
                     list_missing = true;
+                } else if (std.mem.eql(u8, x, "--size")) {
+                    list_size = true;
                 } else if (std.mem.eql(u8, x, "--json")) {
                     g.json_out = true;
                 } else if (x.len > 0 and x[0] == '-') {
@@ -12306,7 +13094,8 @@ fn runMain(init: std.process.Init) u8 {
         .restore => cmdRestore(c, s, rest.items, uninstall.dry_run),
         .list => blk: {
             if (list_missing and g.json_out) die("list takes --missing or --json, not both", .{});
-            break :blk cmdList(c, s, rest.items, g.json_out, list_missing);
+            if (list_missing and list_size) die("list takes --missing or --size, not both", .{});
+            break :blk cmdList(c, s, rest.items, g.json_out, list_missing, list_size);
         },
         .doctor => cmdDoctor(c, s, g, .{ .strict = doctor_strict, .cvmfs = doctor_cvmfs, .parallel = doctor_parallel, .mpi = doctor_mpi, .profiling = doctor_profiling, .cpu_target = doctor_cpu_target, .workspace = doctor_workspace }),
         .submit => cmdSubmit(c, s, g, rest.items, submit),
@@ -12331,6 +13120,13 @@ fn cmdOverlayEbStack(c: Ctx, sub: []const u8, eb_stack: []const u8, forward: []c
     return stop(runAttached(c.a, argv.items, c.envp));
 }
 
+test "env and dev spell the same ASCII version class as the build replay" {
+    const spelled = "[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]";
+    try std.testing.expect(std.mem.indexOf(u8, lmod_init, "[!A-Za-z0-9._-]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lmod_init, spelled) != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_explain.build_head, spelled) != null);
+}
+
 test {
     _ = toml;
     _ = config;
@@ -12340,6 +13136,8 @@ test {
     _ = rpath;
     _ = elfcheck;
     _ = extend;
+    _ = launcher;
+    _ = legacy_explain;
     _ = plan_check;
     _ = forward_map;
     _ = hook_trust;
@@ -12351,34 +13149,25 @@ test {
     _ = foreign;
     _ = cvmfs;
     _ = staticlink;
+    _ = envapply;
+    _ = envundo;
     _ = mpi;
     _ = recipe_overlay;
     _ = vm;
+    _ = site_shim;
+    _ = @import("site_jobs.zig");
+    _ = @import("site_dev.zig");
+    _ = @import("site_replace.zig");
+    _ = @import("site_tools.zig");
+    _ = @import("site_fixtures.zig");
     _ = mirror;
+    _ = readiness;
     _ = closure_tar;
     _ = closure_sig;
     _ = closure_ledger;
     _ = closure_plan;
     _ = closure;
     _ = isa_audit;
-}
-
-test "a build script names the host CA bundle once, before eb runs" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const script = buildScript(arena.allocator(), &install_vars);
-    const at = std.mem.indexOf(u8, script, host_ca_bundle) orelse return error.Missing;
-    try std.testing.expect(std.mem.indexOfPos(u8, script, at + host_ca_bundle.len, host_ca_bundle) == null);
-    try std.testing.expect(at < std.mem.indexOf(u8, script, "eb --copy-ec").?);
-    try std.testing.expect(at < std.mem.indexOf(u8, script, "exec eb \"$@\"").?);
-}
-
-test "a build script selects no MPI transport" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const script = buildScript(arena.allocator(), &install_vars);
-    try std.testing.expect(std.mem.indexOf(u8, script, "OMPI_MCA") == null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "FI_PROVIDER") == null);
 }
 
 const extend_source_var = "EBLOCAL_EB_SOURCEPATH";
@@ -12674,10 +13463,10 @@ fn cmdExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
     return stop(runAttached(c.a, argv, envpOf(c.a, &ext.env)));
 }
 
-/// What eb-local eb would run: the configured environment exports and the
-/// launcher's own script after a `set --` line with the arguments it would
-/// get, so the text runs as the launcher does. Nothing runs and nothing is
-/// created.
+/// eb-local eb runs the Zig launcher. The printed text is a shell replay of
+/// that launcher: the configured environment exports and the launcher's
+/// steps after a `set --` line with the arguments it would get.
+/// Nothing runs and nothing is created.
 fn explainExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
     refuseOutsideCvmfs(c, s);
     const a = c.a;
@@ -12692,22 +13481,26 @@ fn explainExtend(c: Ctx, s: config.Settings, args: []const []const u8) u8 {
     };
     const argv = extend.commandLine(a, sel, s.extend_module.value, eb_args) catch oom();
     var out: std.ArrayList(u8) = .empty;
-    out.appendSlice(a, "# eb-local --explain eb: the script eb-local eb runs, with its arguments. Nothing was run.\n") catch oom();
+    out.appendSlice(a, "# eb-local --explain eb: eb-local eb runs the Zig launcher. The printed text is a shell replay of that launcher, with its arguments. Nothing was run.\n") catch oom();
     const name = extend.variable(sel.mode);
     const val = ext.env.get(name).?;
     out.print(a, "# {s}={s} selects a {s} install; the process umask is {s}.\n", .{ name, qSingleLine(a, val), @tagName(sel.mode), sel.umask }) catch oom();
     if (ext.exports.len > 0 or ext.env.get("EB_LOCAL_PLAN_CHECK") != null) {
-        out.appendSlice(a, "# The script gets these environment variables:\n") catch oom();
+        out.appendSlice(a, "# The Zig launcher gets these environment variables:\n") catch oom();
         for (ext.exports) |kv| out.print(a, "export {s}={s}\n", .{ kv[0], q(a, kv[1]) }) catch oom();
         if (ext.env.get("EB_LOCAL_PLAN_CHECK")) |exe| out.print(a, "export EB_LOCAL_PLAN_CHECK={s}\n", .{q(a, exe)}) catch oom();
     }
-    out.appendSlice(a, "# It runs in a clean bash (no profile, no rc file):\n#  ") catch oom();
-    for (argv[0..4]) |x| out.print(a, " {s}", .{x}) catch oom();
-    out.appendSlice(a, " \"$SCRIPT\"") catch oom();
-    for (argv[5..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
-    out.appendSlice(a, "\n# where SCRIPT is everything after the next line.\nset --") catch oom();
-    for (argv[6..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
-    out.print(a, "\n{s}\n", .{extend.script}) catch oom();
+    out.appendSlice(a, "# eb-local eb itself runs this program's Zig launcher. The shell replay below takes the same steps.\n#  ") catch oom();
+    for (argv) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    const bash = (proc.which(a, "bash", c.env.get("PATH") orelse "/usr/bin:/bin") catch null) orelse "/bin/bash";
+    out.print(a, "\n# The shell replay runs in a clean bash (no profile, no rc file):\n#   {s} --noprofile --norc -c \"$REPLAY\"", .{bash}) catch oom();
+    out.print(a, " {s}", .{qSingleLine(a, "eb-local")}) catch oom();
+    for (argv[2..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    out.appendSlice(a, "\n# where REPLAY is the shell replay after the next line.\nset --") catch oom();
+    for (argv[2..]) |x| out.print(a, " {s}", .{qSingleLine(a, x)}) catch oom();
+    out.append(a, '\n') catch oom();
+    out.appendSlice(a, legacy_explain.extend_script) catch oom();
+    out.append(a, '\n') catch oom();
     return if (emit(out.items)) 0 else 1;
 }
 
@@ -13288,6 +14081,189 @@ test "settleGroup bounds an EINTR storm and a reaped-pid storm" {
     }
 }
 
+test "graceDeadline keeps the full budget when the wait is armed" {
+    const budget = group_settle_grace_ms;
+    const armed: i64 = 400;
+    try std.testing.expectEqual(armed + budget, graceDeadline(armed, budget));
+    try std.testing.expect(armed < graceDeadline(armed, budget));
+    try std.testing.expect(armed + budget - 1 < graceDeadline(armed, budget));
+    try std.testing.expectEqual(false, armed + budget < graceDeadline(armed, budget));
+}
+
+test "classification time is outside the cooperative grace" {
+    if (comptime !build_options.test_ops) return;
+
+    var clock = std.atomic.Value(i64).init(0);
+    const script = [_]ProbeStep{.eintr};
+    var phase = std.atomic.Value(u8).init(0);
+    var probe = SettleProbe{
+        .phase = &phase,
+        .entered = -1,
+        .wake = -1,
+        .hold = false,
+        .grace_ms = 500,
+        .kill_ms = 20,
+        .script = &script,
+        .script_from_start = true,
+        .open_cost_ms = 400,
+        .clock = &clock,
+    };
+    settle_probe = &probe;
+    defer settle_probe = null;
+
+    const end = settleGroup(2147483646);
+    try std.testing.expectEqual(GroupEnd.timed_out, end);
+    try std.testing.expectEqual(@as(i64, 920), clock.load(.acquire));
+}
+
+fn testZombieParent(pid: linux.pid_t) ?linux.pid_t {
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
+    const fd = sys.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0) catch return null;
+    defer sys.close(fd);
+    var buf: [512]u8 = undefined;
+    const got = sys.read(fd, &buf) catch return null;
+    const stat = buf[0..got];
+    const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+    var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
+    const state = fields.next() orelse return null;
+    if (state[0] != 'Z' and state[0] != 'X') return null;
+    return std.fmt.parseInt(linux.pid_t, fields.next() orelse return null, 10) catch null;
+}
+
+/// `wait4` on that grandchild returns `ECHILD`.
+fn reapForeignZombieScenario() u8 {
+    var prev_subreaper: c_int = 0;
+    if (linux.errno(linux.prctl(@backingInt(linux.PR.GET_CHILD_SUBREAPER), @intFromPtr(&prev_subreaper), 0, 0, 0)) != .SUCCESS) return 11;
+    if (prev_subreaper == 0) {
+        if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0)) != .SUCCESS) return 12;
+    }
+    defer if (prev_subreaper == 0) {
+        _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 0, 0, 0, 0);
+    };
+
+    var ready: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&ready, .{ .CLOEXEC = true })) != .SUCCESS) return 13;
+    var hold: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&hold, .{ .CLOEXEC = true })) != .SUCCESS) return 14;
+
+    const leader: isize = @bitCast(linux.fork());
+    if (leader < 0) return 15;
+    if (leader == 0) {
+        _ = linux.setpgid(0, 0);
+        const worker: isize = @bitCast(linux.fork());
+        if (worker < 0) linux.exit_group(16);
+        if (worker == 0) {
+            sys.close(ready[0]);
+            sys.close(hold[1]);
+            const grand: isize = @bitCast(linux.fork());
+            if (grand < 0) linux.exit_group(17);
+            if (grand == 0) {
+                sys.close(ready[1]);
+                sys.close(hold[0]);
+                linux.exit_group(0);
+            }
+            var info: linux.siginfo_t = undefined;
+            var saw_grand = false;
+            var spins: u32 = 0;
+            while (spins < 2000) : (spins += 1) {
+                const rc = linux.waitid(.PID, @intCast(grand), &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
+                if (linux.errno(rc) == .INTR) continue;
+                if (linux.errno(rc) == .SUCCESS and info.fields.common.first.piduid.pid != 0) {
+                    saw_grand = true;
+                    break;
+                }
+                var ts: linux.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = linux.nanosleep(&ts, &ts);
+            }
+            if (!saw_grand) linux.exit_group(25);
+            var pid_buf: [64]u8 = undefined;
+            const text = std.fmt.bufPrint(&pid_buf, "{d} {d}\n", .{ linux.getpid(), grand }) catch linux.exit_group(18);
+            _ = linux.write(ready[1], text.ptr, text.len);
+            sys.close(ready[1]);
+            var pfd = [1]linux.pollfd{.{ .fd = hold[0], .events = linux.POLL.IN, .revents = 0 }};
+            _ = linux.poll(&pfd, 1, 20000);
+            sys.close(hold[0]);
+            linux.exit_group(0);
+        }
+        sys.close(ready[0]);
+        sys.close(ready[1]);
+        sys.close(hold[0]);
+        sys.close(hold[1]);
+        linux.exit_group(0);
+    }
+
+    const pgid: linux.pid_t = @intCast(leader);
+    defer {
+        _ = linux.kill(pgid, .KILL);
+        _ = linux.kill(-pgid, .KILL);
+        var status: i32 = 0;
+        var quiet: u32 = 0;
+        while (quiet < 50) {
+            const rc = linux.wait4(-1, &status, linux.W.NOHANG, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) quiet += 1 else quiet = 0;
+                },
+                .INTR => {},
+                else => quiet += 1,
+            }
+            if (quiet != 0) {
+                var ts: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+                _ = linux.nanosleep(&ts, &ts);
+            }
+        }
+    }
+    _ = linux.setpgid(pgid, pgid);
+    sys.close(ready[1]);
+    sys.close(hold[0]);
+    defer sys.close(ready[0]);
+    defer sys.close(hold[1]);
+
+    var pfd = [1]linux.pollfd{.{ .fd = ready[0], .events = linux.POLL.IN, .revents = 0 }};
+    const got = linux.poll(&pfd, 1, 2000);
+    if (linux.errno(got) != .SUCCESS or got == 0) return 19;
+    var msg: [64]u8 = undefined;
+    const n = linux.read(ready[0], &msg, msg.len);
+    if (linux.errno(n) != .SUCCESS or n == 0) return 20;
+    const line = std.mem.sliceTo(msg[0..n], '\n');
+    var ids = std.mem.tokenizeScalar(u8, line, ' ');
+    const worker = std.fmt.parseInt(linux.pid_t, ids.next() orelse return 21, 10) catch return 21;
+    const grand = std.fmt.parseInt(linux.pid_t, ids.next() orelse return 21, 10) catch return 21;
+    if ((testZombieParent(grand) orelse return 26) != worker) return 26;
+
+    var info: linux.siginfo_t = undefined;
+    const wrc = linux.waitid(.PID, pgid, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
+    if (linux.errno(wrc) != .SUCCESS) return 23;
+
+    held_leader = pgid;
+    defer held_leader = 0;
+    var raw: i32 = 0;
+    const read = reapBesideLeader(pgid, &raw);
+    return switch (read) {
+        .reap => |r| if (r == .live) 0 else 24,
+        .retry => 24,
+    };
+}
+
+test "reapBesideLeader stays live while a grandchild is a zombie" {
+    const pid: isize = @bitCast(linux.fork());
+    if (pid < 0) return error.TestUnexpectedResult;
+    if (pid == 0) linux.exit_group(reapForeignZombieScenario());
+    var raw: i32 = 0;
+    while (true) {
+        const rc = linux.wait4(@intCast(pid), &raw, 0, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    const status: u32 = @bitCast(raw);
+    try std.testing.expect(linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(status));
+}
+
 test "shell quoting reads back as the same word" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -13354,7 +14330,7 @@ test "installedSince leaves an accelerator overlay unseen" {
     try std.testing.expectEqual(@as(usize, 0), accel_got.len);
 }
 
-test "command directory walks free their iterator buffers" {
+test "command directory walks borrow one buffer" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const setup = arena.allocator();
@@ -13372,17 +14348,27 @@ test "command directory walks free their iterator buffers" {
     const target = "x86_64/amd/zen4";
     const zen = try std.fmt.allocPrint(setup, "{s}/versions/2026.06/software/linux/{s}", .{ root, target });
     try writeFile(try std.fmt.allocPrint(setup, "{s}/software/Foo/1.0/keep", .{zen}), "k");
+    try writeFile(try std.fmt.allocPrint(setup, "{s}/software/Foo/2.0/keep", .{zen}), "k2");
+    try writeFile(try std.fmt.allocPrint(setup, "{s}/software/Baz/3.0/keep", .{zen}), "b");
+    try common.atomic.makedirs(try std.fmt.allocPrint(setup, "{s}/software/.hidden/1.0", .{zen}));
     try writeFile(try std.fmt.allocPrint(setup, "{s}/modules/all/Foo/1.0.lua", .{zen}), "-- foo\n");
+    try writeFile(try std.fmt.allocPrint(setup, "{s}/modules/all/Foo/2.0.lua", .{zen}), "-- foo2\n");
     try writeFile(try std.fmt.allocPrint(setup, "{s}/modules/all/Bar/1.0.lua", .{zen}), "depends_on(\"Foo/1.0\")\n");
     try common.atomic.makedirs(try std.fmt.allocPrint(setup, "{s}/modules/compiler", .{zen}));
+    const also = try std.fmt.allocPrint(setup, "{s}/versions/2026.06/also", .{root});
+    try common.atomic.makedirs(try std.fmt.allocPrint(setup, "{s}/software", .{also}));
+    try common.atomic.makedirs(try std.fmt.allocPrint(setup, "{s}/modules", .{also}));
     try writeFile(try std.fs.path.join(setup, &.{ root, "ld", "etc", "ld.so.conf" }), "include ld.so.conf.d/*.conf\n");
     try writeFile(try std.fs.path.join(setup, &.{ root, "ld", "etc", "ld.so.conf.d", "extra.conf" }), "/opt/custom-walk-lib\n");
     try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "elfs", "sub" }));
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "elfs", "other" }));
     try writeFile(try std.fs.path.join(setup, &.{ root, "clean", "file.txt" }), "c");
+    try writeFile(try std.fs.path.join(setup, &.{ root, "clean", "other.txt" }), "o");
     try writeFile(try std.fs.path.join(setup, &.{ root, "clean", "sub", "file.txt" }), "s");
     try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "empties", "sub" }));
     try writeFile(try std.fs.path.join(setup, &.{ root, "origin", "note.txt" }), "hello");
-    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "modes", "child" }));
+    try writeFile(try std.fs.path.join(setup, &.{ root, "origin", "nest", "more.txt" }), "m");
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, "modes", "child", "leaf" }));
     const ws = try std.fs.path.join(setup, &.{ root, "workspace" });
     try common.atomic.makedirs(ws);
     const uid = linux.getuid();
@@ -13416,10 +14402,23 @@ test "command directory walks free their iterator buffers" {
     const clean = try std.fs.path.join(setup, &.{ root, "clean" });
     var col: Collect = .{ .c = c };
     col.files(clean);
-    try std.testing.expect(col.out.items.len >= 2);
+    var saw_file = false;
+    var saw_sub = false;
+    var saw_other = false;
+    for (col.out.items) |t| {
+        if (std.mem.endsWith(u8, t.path, "/sub/file.txt")) saw_sub = true else if (std.mem.endsWith(u8, t.path, "/file.txt")) saw_file = true;
+        if (std.mem.endsWith(u8, t.path, "/other.txt")) saw_other = true;
+    }
+    try std.testing.expect(saw_file and saw_sub and saw_other);
+    try std.testing.expectEqual(@as(usize, 3), col.out.items.len);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
     col.aged(clean, std.math.maxInt(i64));
-    try std.testing.expect(col.out.items.len >= 3);
+    try std.testing.expectEqual(@as(usize, 6), col.out.items.len);
+    var saw_aged_sub = false;
+    for (col.out.items[3..]) |t| {
+        if (t.dir and std.mem.endsWith(u8, t.path, "/sub")) saw_aged_sub = true;
+    }
+    try std.testing.expect(saw_aged_sub);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
     const sub = try std.fs.path.join(setup, &.{ clean, "sub" });
     const sub_st = try fsx.statAt(fsx.cwd, sub, false);
@@ -13442,16 +14441,61 @@ test "command directory walks free their iterator buffers" {
     const versions = try std.fs.path.join(setup, &.{ root, "versions" });
     var trees: std.ArrayList([]const u8) = .empty;
     findTrees(c, versions, &trees, 0, false);
-    try std.testing.expectEqual(@as(usize, 1), trees.items.len);
+    var saw_zen = false;
+    var saw_also = false;
+    for (trees.items) |tree| {
+        if (std.mem.endsWith(u8, tree, "/software/linux/x86_64/amd/zen4")) saw_zen = true;
+        if (std.mem.endsWith(u8, tree, "/versions/2026.06/also")) saw_also = true;
+    }
+    try std.testing.expect(saw_zen and saw_also);
+    try std.testing.expectEqual(@as(usize, 2), trees.items.len);
+    var saw_zen_tree = false;
+    var saw_also_tree = false;
+    const also_tree = try std.fmt.allocPrint(setup, "{s}/versions/2026.06/also", .{root});
+    for (trees.items) |tree| {
+        if (std.mem.eql(u8, tree, zen)) saw_zen_tree = true;
+        if (std.mem.eql(u8, tree, also_tree)) saw_also_tree = true;
+    }
+    try std.testing.expect(saw_zen_tree and saw_also_tree);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     const since = installedSince(c, root, target, 0);
-    try std.testing.expectEqual(@as(usize, 1), since.len);
+    var saw_foo = false;
+    var saw_foo2 = false;
+    var saw_baz = false;
+    var saw_hidden = false;
+    for (since) |dir| {
+        if (std.mem.endsWith(u8, dir, "/Foo/1.0")) saw_foo = true;
+        if (std.mem.endsWith(u8, dir, "/Foo/2.0")) saw_foo2 = true;
+        if (std.mem.endsWith(u8, dir, "/Baz/3.0")) saw_baz = true;
+        if (std.mem.indexOf(u8, dir, "/.hidden/") != null) saw_hidden = true;
+    }
+    try std.testing.expect(saw_foo and saw_foo2 and saw_baz);
+    try std.testing.expect(!saw_hidden);
+    try std.testing.expectEqual(@as(usize, 3), since.len);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     var mods: std.ArrayList([]const u8) = .empty;
     treeModules(c, zen, &mods);
-    try std.testing.expectEqual(@as(usize, 2), mods.items.len);
+    var saw_foo_mod = false;
+    var saw_foo2_mod = false;
+    var saw_bar_mod = false;
+    for (mods.items) |mod| {
+        if (std.mem.eql(u8, mod, "Foo/1.0")) saw_foo_mod = true;
+        if (std.mem.eql(u8, mod, "Foo/2.0")) saw_foo2_mod = true;
+        if (std.mem.eql(u8, mod, "Bar/1.0")) saw_bar_mod = true;
+    }
+    try std.testing.expect(saw_foo_mod and saw_foo2_mod and saw_bar_mod);
+    try std.testing.expectEqual(@as(usize, 3), mods.items.len);
+    var saw_mod_foo = false;
+    var saw_mod_foo2 = false;
+    var saw_mod_bar = false;
+    for (mods.items) |m| {
+        if (std.mem.eql(u8, m, "Foo/1.0")) saw_mod_foo = true;
+        if (std.mem.eql(u8, m, "Foo/2.0")) saw_mod_foo2 = true;
+        if (std.mem.eql(u8, m, "Bar/1.0")) saw_mod_bar = true;
+    }
+    try std.testing.expect(saw_mod_foo and saw_mod_foo2 and saw_mod_bar);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     var why: []const u8 = "";
@@ -13465,23 +14509,66 @@ test "command directory walks free their iterator buffers" {
     var found: Found = .{};
     findInstalls(c, versions, "Foo", "1.0", null, &found, 0);
     try std.testing.expectEqual(@as(usize, 1), found.installs.items.len);
-    try std.testing.expect(found.modules.items.len >= 1);
+    try std.testing.expect(std.mem.endsWith(u8, found.installs.items[0], "/software/Foo/1.0"));
+    try std.testing.expectEqual(@as(usize, 1), found.modules.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, found.modules.items[0], "/modules/all/Foo/1.0.lua"));
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     var deps: std.ArrayList([]const u8) = .empty;
     findDependents(c, versions, &.{"Foo/1.0"}, &.{}, null, &deps, 0);
     try std.testing.expectEqual(@as(usize, 1), deps.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, deps.items[0], "/modules/all/Bar/1.0.lua"));
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
 
     const modes = try std.fs.path.join(setup, &.{ root, "modes" });
     makeWritable(c, modes, 0);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
     makeReadOnly(c, modes, 0);
+    const leaf = try std.fs.path.join(setup, &.{ modes, "child", "leaf" });
+    const leaf_st = try fsx.statAt(fsx.cwd, leaf, false);
+    try std.testing.expect(leaf_st.mode & 0o222 == 0);
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
     makeWritable(c, modes, 0);
 
+    const empty_sub = try std.fs.path.join(setup, &.{ root, "empties", "sub" });
     removeEmptyDirs(c, try std.fs.path.join(setup, &.{ root, "empties" }), (try fsx.statAt(fsx.cwd, try std.fs.path.join(setup, &.{ root, "empties" }), false)).dev, 0);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, empty_sub, false));
     try std.testing.expectEqual(@as(usize, 0), bufs.live);
+    try std.testing.expectEqual(@as(usize, 0), bufs.peak);
+}
+
+test "a previously recorded directory name stays the name that was listed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const root = try fsx.mkdtemp(setup, "/tmp", "eb-local-name-stay-");
+    defer fsx.deleteTree(setup, fsx.cwd, root) catch {};
+
+    var name_a: [80]u8 = undefined;
+    var name_b: [80]u8 = undefined;
+    @memset(&name_a, 'a');
+    @memset(&name_b, 'b');
+    var dent_buf: [160]u8 align(8) = undefined;
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, name_a[0..], "software" }));
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, name_a[0..], "modules" }));
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, name_b[0..], "software" }));
+    try common.atomic.makedirs(try std.fs.path.join(setup, &.{ root, name_b[0..], "modules" }));
+
+    var bufs = try closure_plan.IterBufs.init(setup);
+    const a = bufs.allocator();
+    var map: std.process.Environ.Map = .init(setup);
+    const c: Ctx = .{ .a = a, .io = std.testing.io, .env = &map, .envp = envpOf(setup, &map), .cwd = root };
+    var trees: std.ArrayList([]const u8) = .empty;
+    findTreesOn(c, root, &trees, 0, false, &dent_buf);
+    var saw_a = false;
+    var saw_b = false;
+    for (trees.items) |tree| {
+        if (std.mem.endsWith(u8, tree, name_a[0..])) saw_a = true;
+        if (std.mem.endsWith(u8, tree, name_b[0..])) saw_b = true;
+    }
+    try std.testing.expect(saw_a and saw_b);
+    try std.testing.expectEqual(@as(usize, 2), trees.items.len);
+    try std.testing.expectEqual(@as(usize, 0), bufs.peak);
 }
 
 test "originPlan drops file bytes that do not name the base" {

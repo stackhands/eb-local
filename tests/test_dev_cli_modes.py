@@ -30,7 +30,7 @@ class DevCliModes(unittest.TestCase):
     def run_dev(self, args, **env_overrides):
         env = support.isolated_env(
             {
-                "PATH": "/usr/bin:/bin",
+                "PATH": support.private_tools(self.root),
                 "HOME": str(self.root),
                 "EB_LOCAL_CONFIG": str(self.site),
                 "EB_LOCAL_PREFIX": str(self.prefix),
@@ -80,7 +80,7 @@ class DevCliModes(unittest.TestCase):
                 "-uc",
                 "module() { :; }\n" + got.stdout + 'test -n "$EB_LOCAL_DEV_PREFIX"\n',
             ],
-            env={"PATH": "/usr/bin:/bin", "HOME": str(self.root)},
+            env={"PATH": support.private_tools(self.root), "HOME": str(self.root)},
             cwd=self.root,
             capture_output=True,
             text=True,
@@ -138,7 +138,7 @@ class DevCliModes(unittest.TestCase):
             ["bash", "-c", 'module() { return 0; }\nsource ./.envrc >/dev/null 2>&1; printf %s "${EB_LOCAL_DEV_PREFIX-}"'],
             cwd=self.root,
             env=support.isolated_env({
-                "PATH": "/usr/bin:/bin",
+                "PATH": support.private_tools(self.root),
                 "HOME": str(self.root),
                 "EB_LOCAL_CONFIG": str(self.site),
                 "EB_LOCAL_PREFIX": str(self.prefix),
@@ -264,7 +264,7 @@ class DevCliModes(unittest.TestCase):
             return subprocess.run(
                 ["bash", "-c", 'module() { return 0; }\n' + got.stdout + 'printf "%s" "${EB_LOCAL_DEV_PREFIX-unset}"'],
                 env=support.isolated_env({
-                    "PATH": "/usr/bin:/bin",
+                    "PATH": support.private_tools(self.root),
                     "HOME": str(self.root),
                     "EESSI_SOFTWARE_SUBDIR": subdir,
                     "EESSI_VERSION": "2026.06",
@@ -319,7 +319,7 @@ class DevCliModes(unittest.TestCase):
         self.assertEqual(got.returncode, 0, got.stderr)
         run = subprocess.run(
             ["bash", "-c", 'module() { return 0; }\n' + got.stdout + 'printf "%s" "${EB_LOCAL_DEV_PREFIX-unset}"'],
-            env={"PATH": "/usr/bin:/bin", "HOME": str(self.root),
+            env={"PATH": support.private_tools(self.root), "HOME": str(self.root),
                  "EESSI_SOFTWARE_SUBDIR": "x86_64/amd/zen4", "EESSI_VERSION": "2026.06"},
             capture_output=True, text=True,
         )
@@ -336,7 +336,7 @@ class DevCliModes(unittest.TestCase):
         self.assertNotIn('elif [ "${EESSI_VERSION-}"', empty.stdout)
         loaded = subprocess.run(
             ["bash", "-c", 'module() { return 0; }\n' + empty.stdout + 'printf "%s" "${EB_LOCAL_DEV_PREFIX-unset}"'],
-            env={"PATH": "/usr/bin:/bin", "HOME": str(self.root),
+            env={"PATH": support.private_tools(self.root), "HOME": str(self.root),
                  "EESSI_SOFTWARE_SUBDIR": "x86_64/amd/zen4", "EESSI_VERSION": "2026.06"},
             capture_output=True, text=True,
         )
@@ -609,7 +609,7 @@ class DevCliModes(unittest.TestCase):
         proc = subprocess.run(
             ["/bin/bash", "--noprofile", "--norc", "-c", got.stdout],
             env={
-                "PATH": "/usr/bin:/bin",
+                "PATH": support.private_tools(self.root),
                 "HOME": str(self.root),
                 "EESSI_CVMFS_REPO": str(repo),
                 "LMOD_PKG": str(self.root / "no-lmod"),

@@ -1,0 +1,16 @@
+{
+  "challenge_module": "ComparatorChallenges.RealPath",
+  "solution_module": "RealPath",
+  "theorem_names": [
+    "loop_remainder_stays_lexical",
+    "parent_steps_keep_their_count",
+    "long_directory_is_rebuilt"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

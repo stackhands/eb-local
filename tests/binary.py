@@ -1,15 +1,10 @@
 """Run command-line tests through the shim or the Zig test build.
 
-The fixtures replace findmnt and stat with shell functions. The binary
-reads /proc/self/mountinfo and stats the job mount itself, so for it the
-same controls become a mount table file (EB_LOCAL_TEST_MOUNTINFO) and a uid
-(EB_LOCAL_TEST_UID), which only its -Dtest-ops test artifact reads. module
-and eb stay shell functions: the binary runs them in a bash child. A build
-execs eb, and exec runs only a
-program, so a program named eb, first on PATH, runs the eb function. It
-goes in the test's CONTROL_ROOT, beside the doubles: a BASH_ENV a test
-passes on from its caller, such as Lmod's init, is in a directory the
-test cannot write, and has no eb function for the program to run.
+The fixtures replace findmnt and stat with shell functions.
+The binary reads /proc/self/mountinfo and stats the job mount itself, so for it the same controls become a mount table file (EB_LOCAL_TEST_MOUNTINFO) and a uid (EB_LOCAL_TEST_UID), which only its -Dtest-ops test artifact reads.
+The test-ops binary applies fixture module effects and the Python named by an eb shim with argv, and does not start a shell.
+A build execs eb, and exec runs only a program, so a program named eb, first on PATH, runs the eb function.
+It goes in the test's CONTROL_ROOT, beside the doubles: a BASH_ENV a test passes on from its caller, such as Lmod's init, is in a directory the test cannot write, and has no eb function for the program to run.
 """
 import os
 import shutil
@@ -34,8 +29,8 @@ def command(script, arguments, env):
     env = dict(env)
     if not BIN:
         env["PATH"] = f"{BUILT.parent}:{env.get('PATH', '/usr/bin:/bin')}"
-    # The release binary drops BASH_ENV (it is code bash runs before the
-    # script). The test artifact sources this instead, and only then.
+    # The release binary drops BASH_ENV, which bash runs before a command.
+    # The test artifact sources this instead, and only then.
     prelude = env.pop("BASH_ENV", None)
     if prelude:
         env["EB_LOCAL_TEST_PRELUDE"] = prelude

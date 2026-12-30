@@ -25,7 +25,7 @@ Release 3.8.1 and older let =doctor --cpu-target= report a route as usable where
 Release 3.8.0 and older set =SSL_CERT_FILE= and =CARGO_HTTP_CAINFO= to the host's CA bundle only in =eb-local dev=, so a build that downloads Rust crates fails on hosts that keep the bundle outside =/etc/ssl/certs=, such as Red Hat-family systems; export both in the job script there.
 Release 3.6.0 also has no =closure= subcommand for signed relocatable software closures, no =mirror= subcommand for running EESSI without CernVM-FS, and no =dev --static= or =check --static= static-linking support. The [[https://github.com/stackhands/eb-local/blob/main/CHANGELOG.md][changelog]] lists what each earlier release lacks.
 A build from the main branch prints the version of the last release, with its own commit.
-[[file:find-what-is-wrong.org][Find what is wrong before a build]] copies =eb-local-readiness= from a pinned =main= commit when you use the release binary.
+[[file:find-what-is-wrong.org][Find what is wrong before a build]] runs =eb-local readiness=, which the release binary carries.
 
 * Before you start
 
@@ -49,7 +49,7 @@ A build from the main branch prints the version of the last release, with its ow
    eb-local-3.17.5-x86_64-linux-musl: OK
    #+end_example
 
-2. With the GitHub CLI, you can also check the build provenance attestation of the binary, and that of its CycloneDX software bill of materials (SBOM), =$f.cdx.json= in the release:
+2. With the GitHub CLI, you can also check the build provenance attestation of the binary, and that of the CycloneDX software bill of materials (SBOM) of the release, =eb-local-$v.cdx.json=:
 
    #+begin_src bash
    gh attestation verify "$f" --repo stackhands/eb-local

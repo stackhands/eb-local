@@ -822,6 +822,25 @@ pub const WorkspaceProbe = struct {
     removed: bool = false,
 };
 
+fn doctorProbeName(a: Allocator, token: u64) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(a, ".eb-local-doctor-{x:0>16}.probe", .{token});
+}
+
+test "a doctor workspace probe name keeps sixteen hex digits" {
+    const a = std.testing.allocator;
+    const zero = try doctorProbeName(a, 0);
+    defer a.free(zero);
+    try std.testing.expectEqualStrings(".eb-local-doctor-0000000000000000.probe", zero);
+    const small = try doctorProbeName(a, 0xab);
+    defer a.free(small);
+    try std.testing.expectEqualStrings(".eb-local-doctor-00000000000000ab.probe", small);
+    const full = try doctorProbeName(a, 0xffffffffffffffff);
+    defer a.free(full);
+    try std.testing.expectEqualStrings(".eb-local-doctor-ffffffffffffffff.probe", full);
+    try std.testing.expectEqual(zero.len, small.len);
+    try std.testing.expectEqual(zero.len, full.len);
+}
+
 /// Exercise the file operations a build workspace needs. `execute_result` is
 /// a test seam; null executes the renamed probe.
 pub fn probeWorkspace(
@@ -835,7 +854,7 @@ pub fn probeWorkspace(
     defer sys.close(dir);
     var random: [8]u8 = undefined;
     if (linux.getrandom(&random, random.len, 0) != random.len) return error.Unexpected;
-    const first = try std.fmt.allocPrint(a, ".eb-local-doctor-{x}.probe", .{std.mem.readInt(u64, &random, .little)});
+    const first = try doctorProbeName(a, std.mem.readInt(u64, &random, .little));
     const renamed = try std.fmt.allocPrint(a, "{s}.run", .{first});
     var real_buf: [sys.path_max]u8 = undefined;
     const real_dir = if (std.fs.path.isAbsolute(path)) path else try fsx.realpath(fsx.cwd, path, &real_buf);
@@ -1210,9 +1229,12 @@ pub fn acquireBoundedLockModeCancel(
         err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: {s}", .{ lock_path, sys.describe(err) }) catch "cannot lock file";
         return .failed;
     };
-    if (!st.isReg() or st.uid != linux.geteuid()) {
+    // A second name for the inode means the descriptor may be another file
+    // of the caller, linked here by someone who can write the directory. The
+    // chmod and the holder record below would then land on that file.
+    if (!st.isReg() or st.uid != linux.geteuid() or st.nlink != 1) {
         sys.close(fd);
-        err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: not a regular file owned by you", .{lock_path}) catch "cannot lock file";
+        err_msg.* = std.fmt.allocPrint(a, "cannot lock {s}: not a regular file owned by you with a single link", .{lock_path}) catch "cannot lock file";
         return .failed;
     }
     sys.fchmod(fd, 0o600) catch |err| {
@@ -1329,7 +1351,7 @@ pub fn acquireOptionalLock(path: []const u8) ?sys.fd_t {
         sys.close(fd);
         return null;
     };
-    if (!st.isReg() or st.uid != linux.geteuid()) {
+    if (!st.isReg() or st.uid != linux.geteuid() or st.nlink != 1) {
         sys.close(fd);
         return null;
     }
@@ -1633,6 +1655,59 @@ test "acquireBoundedLock uses state.lockExclusive with bounded timeout" {
     defer releaseLock(&held_for_cancel) catch unreachable;
     var cancel = std.atomic.Value(bool).init(true);
     try testing.expectEqual(CancelLockResult.canceled, acquireBoundedLockCancel(a, lock_path, 5000, false, &cancel, &msg2));
+}
+
+test "a lock path that is a second link to another file is refused and the file is left alone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try testscratch.dir(a, "linked-lock");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+
+    // A file of the caller, readable by the group, with content to lose.
+    const victim = try std.fs.path.join(a, &.{ root, "results.dat" });
+    const content = "keep these bytes\n";
+    const vfd = try sys.openat(fsx.cwd, victim, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0o640);
+    try sys.writeAll(vfd, content);
+    try sys.fchmod(vfd, 0o640);
+    sys.close(vfd);
+
+    // The lock name is made a second link to it, as a member of a group that
+    // writes the directory can do.
+    const lock_path = try std.fs.path.join(a, &.{ root, ".linked.lock" });
+    var zv: [sys.path_max:0]u8 = undefined;
+    var zl: [sys.path_max:0]u8 = undefined;
+    const zvictim = try sys.z(&zv, victim);
+    const zlock = try sys.z(&zl, lock_path);
+    try testing.expectEqual(
+        linux.E.SUCCESS,
+        linux.errno(linux.linkat(linux.AT.FDCWD, zvictim.ptr, linux.AT.FDCWD, zlock.ptr, 0)),
+    );
+
+    var msg: []const u8 = "";
+    try testing.expectEqual(LockResult.failed, acquireBoundedLock(a, lock_path, 40, false, &msg));
+    try testing.expect(std.mem.indexOf(u8, msg, "not a regular file owned by you with a single link") != null);
+    try testing.expect(acquireOptionalLock(lock_path) == null);
+
+    // Neither the mode nor the content of the file moved.
+    const after = try fsx.statAt(fsx.cwd, victim, false);
+    try testing.expectEqual(@as(u32, 0o640), after.perm());
+    try testing.expectEqual(@as(u64, content.len), @as(u64, @intCast(after.size)));
+    try testing.expectEqual(@as(u64, 2), @as(u64, @intCast(after.nlink)));
+
+    // With the second name gone the same path locks as any other.
+    try sys.unlinkat(fsx.cwd, lock_path, 0);
+    var held: ?sys.fd_t = switch (acquireBoundedLock(a, lock_path, 40, false, &msg)) {
+        .held => |fd| fd,
+        else => return error.TestUnexpectedResult,
+    };
+    try releaseLock(&held);
 }
 
 test "shared and exclusive bounded locks coordinate and targetLockKey encodes targets safely" {

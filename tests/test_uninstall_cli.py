@@ -16,6 +16,7 @@ import sys
 import unittest
 
 import binary
+import support
 from test_storage import StorageFixture
 
 # Behaves as rtrash put does: rm(1) flags, and a directory without -r is
@@ -107,7 +108,7 @@ class Uninstall(StorageFixture):
         super().setUp()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.env["PATH"] = "/usr/bin:/bin"
+        self.env["PATH"] = support.private_tools(self.root)
         self.installs, self.modules = [], []
         for target in ("x86_64/amd/zen2", "x86_64/amd/zen4"):
             base = self.prefix / "versions" / "2026.06" / "software" / "linux" / target
@@ -150,7 +151,7 @@ class Uninstall(StorageFixture):
     def test_clean_trash_none_is_what_keeps_them_with_rtrash_there(self):
         (self.bin / "rtrash").write_text(RTRASH)
         (self.bin / "rtrash").chmod(0o755)
-        run = self.run_tool(["uninstall", "pigz/2.8-GCCcore-15.2.0"], PATH=f"{self.bin}:/usr/bin:/bin",
+        run = self.run_tool(["uninstall", "pigz/2.8-GCCcore-15.2.0"], PATH=f"{self.bin}:{support.private_tools(self.root)}",
                             EB_LOCAL_CLEAN_TRASH="none")
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertIn("clean.trash is none [environment EB_LOCAL_CLEAN_TRASH]; nothing removed. "
@@ -162,7 +163,7 @@ class Uninstall(StorageFixture):
     def test_with_rtrash_both_targets_go_to_the_trash(self):
         (self.bin / "rtrash").write_text(RTRASH)
         (self.bin / "rtrash").chmod(0o755)
-        run = self.run_tool(["uninstall", "pigz/2.8-GCCcore-15.2.0"], PATH=f"{self.bin}:/usr/bin:/bin")
+        run = self.run_tool(["uninstall", "pigz/2.8-GCCcore-15.2.0"], PATH=f"{self.bin}:{support.private_tools(self.root)}")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         trashed = (self.root / "trashed").read_text().splitlines()
         self.assertEqual(sorted(trashed), sorted(str(p) for p in self.installs + self.modules))
@@ -188,7 +189,7 @@ class Uninstall(StorageFixture):
         self.assertNotIn(str(other), run.stdout)
         (self.bin / "rtrash").write_text(RTRASH)
         (self.bin / "rtrash").chmod(0o755)
-        run = self.run_tool(["uninstall", "pigz/2.8-GCCcore-15.2.0"], PATH=f"{self.bin}:/usr/bin:/bin")
+        run = self.run_tool(["uninstall", "pigz/2.8-GCCcore-15.2.0"], PATH=f"{self.bin}:{support.private_tools(self.root)}")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         trashed = (self.root / "trashed").read_text().splitlines()
         self.assertEqual(sorted(trashed), sorted(str(p) for p in self.installs + self.modules + links))
@@ -212,7 +213,7 @@ class Uninstall(StorageFixture):
     def trash(self):
         (self.bin / "rtrash").write_text(TRASH)
         (self.bin / "rtrash").chmod(0o755)
-        return {"PATH": f"{self.bin}:/usr/bin:/bin", "XDG_DATA_HOME": str(self.root / "xdg")}
+        return {"PATH": f"{self.bin}:{support.private_tools(self.root)}", "XDG_DATA_HOME": str(self.root / "xdg")}
 
     def tree(self, top):
         return [top, *(p for p in top.rglob("*") if not p.is_symlink())]
@@ -275,7 +276,7 @@ class Uninstall(StorageFixture):
         self.assertIn(str(self.installs[1]), run.stderr)
         self.assertFalse(self.installs[0].exists())
         self.installs[1].rmdir()
-        run = self.run_tool(["restore", "pigz/2.8-GCCcore-15.2.0"], PATH="/usr/bin:/bin", XDG_DATA_HOME=env["XDG_DATA_HOME"])
+        run = self.run_tool(["restore", "pigz/2.8-GCCcore-15.2.0"], PATH=support.private_tools(self.root), XDG_DATA_HOME=env["XDG_DATA_HOME"])
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         for args in (["restore"], ["restore", "pigz"], ["restore", "../x/1"], ["restore", "pigz/2.8-GCCcore-15.2.0", "--delete"]):
             self.assertEqual(self.run_tool(args, **env).returncode, 2, args)
@@ -313,7 +314,7 @@ class Uninstall(StorageFixture):
         # An rtrash that refuses the installations: the module files stay.
         (self.bin / "rtrash").write_text('#!/bin/sh\necho refused >&2\nexit 1\n')
         (self.bin / "rtrash").chmod(0o755)
-        run = self.run_tool(["uninstall", "pigz/2.8-GCCcore-15.2.0"], PATH=f"{self.bin}:/usr/bin:/bin")
+        run = self.run_tool(["uninstall", "pigz/2.8-GCCcore-15.2.0"], PATH=f"{self.bin}:{support.private_tools(self.root)}")
         self.assertNotEqual(run.returncode, 0)
         self.assertTrue(all(p.exists() for p in self.installs + self.modules))
 
@@ -385,7 +386,7 @@ sys.exit(int(os.environ["CONTROL_USED_STATUS"]))
 
     def on_path(self, **extra):
         extra.setdefault("CONTROL_USED_STATUS", "0")
-        return dict(PATH=f"{self.bin}:/usr/bin:/bin", **extra)
+        return dict(PATH=f"{self.bin}:{support.private_tools(self.root)}", **extra)
 
     def used_argv(self):
         return json.loads((self.root / "used.json").read_text())

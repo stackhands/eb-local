@@ -13,6 +13,7 @@ import time
 import unittest
 
 import binary
+import support
 
 SCRIPT = Path(__file__).resolve().parents[1] / "eb-local"
 INIT = r'''
@@ -64,7 +65,7 @@ class ExtendCli(unittest.TestCase):
         (bin_dir / "eb").write_text(EB)
         (bin_dir / "eb").chmod(0o755)
         (self.root / "home").mkdir()
-        self.env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(self.root / "home"), "USER": "alice",
+        self.env = {"PATH": f"{bin_dir}:{support.private_tools(self.root)}", "HOME": str(self.root / "home"), "USER": "alice",
                     "EESSI_CVMFS_REPO": str(self.root / "repo"), "CONTROL_ROOT": str(self.root)}
 
     def run_tool(self, args, **extra):

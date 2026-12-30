@@ -16,6 +16,8 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 
 const dent_buf_len: usize = 64 * 1024;
+const hash_chunk_len: usize = 64 * 1024;
+const module_byte_limit: u64 = 16 * 1024 * 1024;
 
 fn statType(dir: sys.fd_t, path: []const u8) !fsx.Stat {
     const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
@@ -485,10 +487,63 @@ fn updateHashNormalized(h: *Sha256, data: []const u8, source_prefix: ?[]const u8
     h.update(data[pos..]);
 }
 
+fn hashFdRaw(h: *Sha256, fd: sys.fd_t, chunk: []u8, limit: u64) !u64 {
+    var total: u64 = 0;
+    while (true) {
+        const n = try sys.read(fd, chunk);
+        if (n == 0) return total;
+        total += n;
+        if (total > limit) return error.StreamTooLong;
+        h.update(chunk[0..n]);
+    }
+}
+
+fn hashFdCarry(h: *Sha256, fd: sys.fd_t, pfx: []const u8, window: []u8, limit: u64) !u64 {
+    var carry: usize = 0;
+    var total: u64 = 0;
+    while (true) {
+        const room = @min(hash_chunk_len, window.len - carry);
+        std.debug.assert(room > 0);
+        const n = try sys.read(fd, window[carry..][0..room]);
+        if (n == 0) {
+            if (carry > 0) h.update(window[0..carry]);
+            return total;
+        }
+        total += n;
+        if (total > limit) return error.StreamTooLong;
+        const span = carry + n;
+        const data = window[0..span];
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, data, pos, pfx)) |idx| {
+            h.update(data[pos..idx]);
+            h.update("<PREFIX>");
+            pos = idx + pfx.len;
+        }
+        const rem = span - pos;
+        const keep = @min(rem, pfx.len - 1);
+        const flush_end = span - keep;
+        if (flush_end > pos) h.update(data[pos..flush_end]);
+        if (keep > 0) std.mem.copyForwards(u8, window[0..keep], data[flush_end..span]);
+        carry = keep;
+    }
+}
+
+fn hashFdNormalized(a: Allocator, h: *Sha256, fd: sys.fd_t, prefix: ?[]const u8, limit: u64) !u64 {
+    var chunk: [hash_chunk_len]u8 = undefined;
+    const pfx = prefix orelse "";
+    if (pfx.len == 0 or pfx.len > limit) return hashFdRaw(h, fd, &chunk, limit);
+    if (pfx.len < chunk.len) return hashFdCarry(h, fd, pfx, &chunk, limit);
+    const window = try a.alloc(u8, (pfx.len - 1) + hash_chunk_len);
+    defer a.free(window);
+    return hashFdCarry(h, fd, pfx, window, limit);
+}
+
 /// Compute a deterministic SHA-256 over a module's software tree and modulefile.
 /// When `source_prefix` is non-null, occurrences of `source_prefix` in modulefiles,
 /// symlink targets, and text files are normalized to `<PREFIX>` so identical
 /// modules installed at two different prefixes yield the same structural hash.
+/// The module file is read in 64 KiB chunks, and the digest is unchanged.
+/// A module file longer than 16 MiB is refused.
 pub fn hashModuleTreeNormalized(
     a: Allocator,
     software_abs: []const u8,
@@ -504,11 +559,10 @@ pub fn hashModuleTreeNormalized(
     // Hash modulefile first.
     if (fsx.openRegular(fsx.cwd, modulefile_abs, false)) |mf| {
         defer sys.close(mf.fd);
-        const bytes = try fsx.readAll(a, mf.fd, 16 * 1024 * 1024);
         h.update("MOD:");
-        updateHashNormalized(&h, bytes, source_prefix);
+        const n = try hashFdNormalized(a, &h, mf.fd, source_prefix, module_byte_limit);
         h.update("\x00");
-        total_bytes.* += bytes.len;
+        total_bytes.* += n;
         total_files.* += 1;
     } else |e| switch (e) {
         error.NotFound => {},
@@ -3007,4 +3061,230 @@ test "resolveEbDepModule frees every base-tree id it does not return" {
     const bare = try resolveEbDepModule(gpa, tree, root, foo, &.{}, &none, null) orelse return error.TestUnexpectedResult;
     defer gpa.free(bare);
     try std.testing.expectEqualStrings("Foo/1.0", bare);
+}
+
+fn wholeModuleDigest(body: []const u8, prefix: ?[]const u8) [64]u8 {
+    var h = Sha256.init(.{});
+    h.update("MOD:");
+    updateHashNormalized(&h, body, prefix);
+    h.update("\x00");
+    var raw: [32]u8 = undefined;
+    h.final(&raw);
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
+fn digestOfModule(a: Allocator, body: []const u8, prefix: ?[]const u8) ![64]u8 {
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-modhash-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const mf = try std.fs.path.join(a, &.{ root, "mod.lua" });
+    try writeBytes(mf, body);
+    const sw = try std.fs.path.join(a, &.{ root, "missing-software" });
+    var tb: u64 = 0;
+    var tf: usize = 0;
+    const dig = try hashModuleTreeNormalized(a, sw, mf, prefix, &tb, &tf);
+    try std.testing.expectEqual(@as(u64, body.len), tb);
+    try std.testing.expectEqual(@as(usize, 1), tf);
+    return dig;
+}
+
+fn writeExact(path: []const u8, size: u64) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(fd);
+    if (linux.errno(linux.ftruncate(fd, @intCast(size))) != .SUCCESS) return error.Unexpected;
+}
+
+fn digestZeros(len: usize) [64]u8 {
+    var h = Sha256.init(.{});
+    h.update("MOD:");
+    var buf: [hash_chunk_len]u8 = undefined;
+    @memset(&buf, 0);
+    var left = len;
+    while (left > 0) {
+        const n = @min(left, buf.len);
+        h.update(buf[0..n]);
+        left -= n;
+    }
+    h.update("\x00");
+    var raw: [32]u8 = undefined;
+    h.final(&raw);
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
+const HashCap = struct {
+    child: Allocator,
+    cap: usize,
+    peak: usize = 0,
+
+    fn allocator(self: *HashCap) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *HashCap = @ptrCast(@alignCast(ctx));
+        if (len > self.cap) return null;
+        const p = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        if (len > self.peak) self.peak = len;
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *HashCap = @ptrCast(@alignCast(ctx));
+        if (new_len > self.cap) return false;
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        if (new_len > self.peak) self.peak = new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *HashCap = @ptrCast(@alignCast(ctx));
+        if (new_len > self.cap) return null;
+        const p = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        if (new_len > self.peak) self.peak = new_len;
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *HashCap = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "a chunked module file keeps the whole-file digest" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fixed = [_]struct { body: []const u8, prefix: ?[]const u8 }{
+        .{ .body = "", .prefix = null },
+        .{ .body = "module load Foo", .prefix = null },
+        .{ .body = "PRE/bin", .prefix = "PRE" },
+        .{ .body = "no prefix here", .prefix = "PRE" },
+        .{ .body = "aaa", .prefix = "aa" },
+        .{ .body = "aaaa", .prefix = "aa" },
+        .{ .body = "PRE", .prefix = "" },
+        .{ .body = "xPREyPREz", .prefix = "PRE" },
+    };
+    for (fixed) |case| {
+        const dig = try digestOfModule(a, case.body, case.prefix);
+        try std.testing.expectEqual(wholeModuleDigest(case.body, case.prefix), dig);
+    }
+
+    const pfx = "PRE";
+    const straddling = try a.alloc(u8, hash_chunk_len + pfx.len);
+    @memset(straddling, 'x');
+    std.mem.copyForwards(u8, straddling[hash_chunk_len - 1 ..][0..pfx.len], pfx);
+    const dig_s = try digestOfModule(a, straddling, pfx);
+    try std.testing.expectEqual(wholeModuleDigest(straddling, pfx), dig_s);
+
+    const many_a = try a.alloc(u8, hash_chunk_len + 3);
+    @memset(many_a, 'a');
+    const dig_a = try digestOfModule(a, many_a, "aa");
+    try std.testing.expectEqual(wholeModuleDigest(many_a, "aa"), dig_a);
+
+    const long_pfx = try a.alloc(u8, hash_chunk_len);
+    @memset(long_pfx, 'p');
+    const long_body = try a.alloc(u8, long_pfx.len + 2);
+    @memcpy(long_body[0..long_pfx.len], long_pfx);
+    long_body[long_pfx.len] = 'Z';
+    long_body[long_pfx.len + 1] = 'Q';
+    const dig_l = try digestOfModule(a, long_body, long_pfx);
+    try std.testing.expectEqual(wholeModuleDigest(long_body, long_pfx), dig_l);
+
+    const same_a = try digestOfModule(a, "AAA/bin", "AAA");
+    const same_b = try digestOfModule(a, "BBB/bin", "BBB");
+    try std.testing.expectEqual(same_a, same_b);
+    try std.testing.expectEqual(wholeModuleDigest("AAA/bin", "AAA"), same_a);
+}
+
+test "a chunked module hash still folds the software tree" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-modtree-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const sw = try std.fs.path.join(a, &.{ root, "sw" });
+    try common.atomic.makedirs(sw);
+    const tool = try std.fs.path.join(a, &.{ sw, "tool" });
+    const tool_body = "PRE/bin";
+    try writeBytes(tool, tool_body);
+    const mf = try std.fs.path.join(a, &.{ root, "mod.lua" });
+    const mod_body = "prepend-path PATH PRE/bin";
+    try writeBytes(mf, mod_body);
+    const prefix: []const u8 = "PRE";
+    var tb: u64 = 0;
+    var tf: usize = 0;
+    const dig = try hashModuleTreeNormalized(a, sw, mf, prefix, &tb, &tf);
+    try std.testing.expectEqual(@as(usize, 2), tf);
+    try std.testing.expectEqual(@as(u64, mod_body.len + tool_body.len), tb);
+
+    const st = try fsx.statAt(fsx.cwd, tool, false);
+    var mb: [16]u8 = undefined;
+    const mstr = std.fmt.bufPrint(&mb, "{c}:{o}:", .{ @as(u8, 'F'), st.perm() & 0o777 }) catch unreachable;
+    var h = Sha256.init(.{});
+    h.update("MOD:");
+    updateHashNormalized(&h, mod_body, prefix);
+    h.update("\x00");
+    h.update(mstr);
+    h.update("tool");
+    h.update("\x00");
+    updateHashNormalized(&h, tool_body, prefix);
+    h.update("\x00");
+    var raw: [32]u8 = undefined;
+    h.final(&raw);
+    try std.testing.expectEqual(std.fmt.bytesToHex(raw, .lower), dig);
+}
+
+test "a module file of 16 MiB is hashed and one extra byte is refused" {
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), module_byte_limit);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), hash_chunk_len);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-modcap-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const mf = try std.fs.path.join(a, &.{ root, "mod.lua" });
+    const sw = try std.fs.path.join(a, &.{ root, "missing-software" });
+    const limit: u64 = 16 * 1024 * 1024;
+    try writeExact(mf, limit);
+    var tb: u64 = 0;
+    var tf: usize = 0;
+    const dig = try hashModuleTreeNormalized(a, sw, mf, null, &tb, &tf);
+    try std.testing.expectEqual(limit, tb);
+    try std.testing.expectEqual(@as(usize, 1), tf);
+    try std.testing.expectEqual(digestZeros(@intCast(limit)), dig);
+    try writeExact(mf, limit + 1);
+    try std.testing.expectError(error.StreamTooLong, hashModuleTreeNormalized(a, sw, mf, null, &tb, &tf));
+
+    const body = try a.alloc(u8, @intCast(limit));
+    @memset(body, 'Q');
+    const dig_q = try digestOfModule(a, body, body);
+    try std.testing.expectEqual(wholeModuleDigest(body, body), dig_q);
+
+    const huge = try a.alloc(u8, @intCast(limit + 1));
+    @memset(huge, 'Q');
+    const dig_h = try digestOfModule(a, "abc", huge);
+    try std.testing.expectEqual(wholeModuleDigest("abc", huge), dig_h);
+}
+
+test "hashing a module file does not allocate the whole file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pfx = "PRE";
+    const body = try a.alloc(u8, hash_chunk_len + pfx.len);
+    @memset(body, 'x');
+    std.mem.copyForwards(u8, body[hash_chunk_len - 1 ..][0..pfx.len], pfx);
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-modcapalloc-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const mf = try std.fs.path.join(a, &.{ root, "mod.lua" });
+    try writeBytes(mf, body);
+    const sw = try std.fs.path.join(a, &.{ root, "missing-software" });
+    var cap = HashCap{ .child = a, .cap = hash_chunk_len };
+    var tb: u64 = 0;
+    var tf: usize = 0;
+    const dig = try hashModuleTreeNormalized(cap.allocator(), sw, mf, pfx, &tb, &tf);
+    try std.testing.expect(cap.peak <= hash_chunk_len);
+    try std.testing.expect(cap.peak < body.len);
+    try std.testing.expectEqual(@as(u64, body.len), tb);
+    try std.testing.expectEqual(wholeModuleDigest(body, pfx), dig);
 }

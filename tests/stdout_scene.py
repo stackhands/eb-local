@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 import binary
+import support
 
 REPO = Path(__file__).resolve().parents[1]
 BROKEN_SINKS = {
@@ -113,7 +114,7 @@ class Scene:
         site_file.write_text(site, encoding="utf-8")
         site_file.chmod(0o600)
         self.env = {
-            "PATH": f"{self.bins}:/usr/bin:/bin",
+            "PATH": f"{self.bins}:{support.host_tools(self.root)}",
             "HOME": str(root),
             "XDG_CACHE_HOME": str(root / "cache"),
             "EB_LOCAL_CONFIG": str(site_file),
@@ -154,7 +155,7 @@ class Scene:
     def building(self, *, secret=None):
         """A job that can run `build recipe.eb` through to the end.
 
-        The test build sources a prelude into the build script, which gives it
+        The test build gives the Zig launcher a prelude, which gives it
         `module`; the `eb` double writes a log. With a SECRET the site file
         names it, and the double writes it to the log for `build` to redact.
         """

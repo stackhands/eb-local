@@ -10,6 +10,7 @@ import time
 import unittest
 
 import binary
+import support
 
 SCRIPT = Path(__file__).resolve().parents[1] / "eb-local"
 MUTABLE = (
@@ -108,13 +109,15 @@ class StorageFixture(unittest.TestCase):
         write_config(self.config, self.nodes)
         (self.root / "doubles.sh").write_text(DOUBLE)
         (self.root / "capture.py").write_text(CAPTURE)
-        # EESSI_ARCH_GUARD=0 keeps a guard installed on the test host off the doubles.
+        # The launcher runs eessi-arch-guard when PATH names one.
+        # This directory has the tools the doubles call and no guard.
+        # EESSI_ARCH_GUARD=0 is the switch doctor reads.
         self.env = dict(os.environ, BASH_ENV=str(self.root / "doubles.sh"),
                         CONTROL_ROOT=str(self.root), CONTROL_JOB_ROOT=str(self.job),
                         CONTROL_PATH_NAMES=" ".join(MUTABLE + DURABLE),
                         EB_LOCAL_PREFIX=str(self.prefix), SLURM_JOB_ID="123",
                         TMPDIR=str(self.job), EB_LOCAL_CONFIG=str(self.config),
-                        EESSI_ARCH_GUARD="0")
+                        EESSI_ARCH_GUARD="0", PATH=support.host_tools(self.root))
         for name in ("EESSI_USER_INSTALL", "EESSI_PROJECT_INSTALL",
                      "EESSI_SITE_INSTALL", "EESSI_CVMFS_INSTALL"):
             self.env.pop(name, None)

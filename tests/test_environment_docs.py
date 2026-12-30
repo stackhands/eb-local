@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The environment reference, docs/orgmode/reference/environment.org,
 against the source: it names every EB_LOCAL_* variable a user may set and
-none the program does not read, every variable a build sets for its script
+none the program does not read, every variable a build sets for the Zig launcher
 or leaves out of it, and every variable env unsets.
 """
 from pathlib import Path
@@ -38,12 +38,14 @@ class EnvironmentReference(unittest.TestCase):
 
     def test_the_page_names_each_variable_a_user_may_set(self):
         # The test artifact's own variables, and the one eb-local passes to
-        # its build script, which a build removes from what it inherits.
+        # the Zig launcher, which a build removes from what it inherits.
         internal = {name for name in mentioned(self.source) if name.startswith("EB_LOCAL_TEST_")}
         internal.add("EB_LOCAL_SITE_TOOLCHAINS")
         # closure publish sets it for its own launcher; eb-local removes it
         # from what a caller passes.
         internal.add("EB_LOCAL_STAGED_REBUILD")
+        # The positional usage placeholder of check_arm_mask.sh, not a variable.
+        internal.add("EB_LOCAL_BINARY")
         self.assertIn("EB_LOCAL_EESSI_EXTEND", mentioned(self.source))
         self.assertEqual(sorted(mentioned(self.source) - internal - mentioned(self.page)), [])
 

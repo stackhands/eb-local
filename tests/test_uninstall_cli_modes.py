@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 import binary
+import support
 
 
 @unittest.skipUnless(binary.ZIG, "uninstall is a feature of the Zig build")
@@ -30,7 +31,7 @@ class UninstallCliModes(unittest.TestCase):
 
     def run_uninstall(self, args, **env_overrides):
         env = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": support.private_tools(self.root),
             "HOME": str(self.root),
             "EB_LOCAL_CONFIG": "",
             "EB_LOCAL_PREFIX": str(self.prefix),
@@ -96,7 +97,7 @@ class UninstallCliModes(unittest.TestCase):
 
         got = self.run_uninstall(
             ["uninstall", f"--usage-log={log_file}", "--delete", "pigz/2.8"],
-            PATH=f"{self.bin}:/usr/bin:/bin",
+            PATH=f"{self.bin}:{support.private_tools(self.root)}",
         )
         self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
         self.assertIn("busy log", got.stderr)

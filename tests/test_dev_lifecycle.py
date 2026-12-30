@@ -8,6 +8,7 @@ import textwrap
 import unittest
 
 import binary
+import support
 
 GUARD_FAILURE = """#!/bin/sh
 printf '%s\n' 'export EESSI_SOFTWARE_SUBDIR=wrong/from-failed-guard'
@@ -205,9 +206,12 @@ class DevLifecycle(unittest.TestCase):
             tool = v2bin / name
             tool.write_text(f"#!/bin/sh\nexec /usr/bin/{name} \"$@\"\n", encoding="utf-8")
             tool.chmod(0o755)
+        # The dev lines run eessi-arch-guard when PATH names one.
+        # prior stays first so leave restores this PATH, and the tools directory has no guard.
+        self.tools = support.private_tools(self.root, optional=("od", "zsh", "ln"))
         self.env = {
             "HOME": str(self.root),
-            "PATH": f"{prior}:/usr/bin:/bin",
+            "PATH": f"{prior}:{self.tools}",
             "EB_LOCAL_PREFIX": str(self.root / "prefix"),
             "LOADEDMODULES": "Base/1",
             "LD_LIBRARY_PATH": str(self.root / "prior" / "lib"),
@@ -342,7 +346,7 @@ class DevLifecycle(unittest.TestCase):
         guard = bin_dir / "eessi-arch-guard"
         guard.write_text(GUARD_FAILURE)
         guard.chmod(0o755)
-        env = dict(self.env, PATH=f"{bin_dir}:/usr/bin:/bin")
+        env = dict(self.env, PATH=f"{bin_dir}:{self.tools}")
         emitted = self.dev_output(env)
 
         for shell in filter(None, [shutil.which("bash"), shutil.which("zsh")]):
@@ -367,7 +371,7 @@ class DevLifecycle(unittest.TestCase):
         guard = bin_dir / "eessi-arch-guard"
         guard.write_text(GUARD_FAILURE)
         guard.chmod(0o755)
-        env = dict(self.env, PATH=f"{bin_dir}:/usr/bin:/bin")
+        env = dict(self.env, PATH=f"{bin_dir}:{self.tools}")
         emitted = self.dev_output(env)
         emitted_path = self.root / "dev-output.sh"
         emitted_path.write_text(emitted)
@@ -421,7 +425,7 @@ class DevLifecycle(unittest.TestCase):
         guard = bin_dir / "eessi-arch-guard"
         guard.write_text(GUARD_SUCCESS)
         guard.chmod(0o755)
-        env = dict(self.env, PATH=f"{bin_dir}:/usr/bin:/bin")
+        env = dict(self.env, PATH=f"{bin_dir}:{self.tools}")
         emitted = self.dev_output(env)
 
         for shell in filter(None, [shutil.which("bash"), shutil.which("zsh")]):
@@ -462,7 +466,7 @@ class DevLifecycle(unittest.TestCase):
         guard.chmod(0o755)
         env = dict(
             self.env,
-            PATH=f"{bin_dir}:/usr/bin:/bin",
+            PATH=f"{bin_dir}:{self.tools}",
             GUARD_MODE=str(mode),
             EB_LOCAL_DEV_SAVED=self.env["LEGACY_STATE"],
         )
@@ -529,7 +533,7 @@ class DevLifecycle(unittest.TestCase):
         guard.chmod(0o755)
         env = dict(
             self.env,
-            PATH=f"{bin_dir}:/usr/bin:/bin",
+            PATH=f"{bin_dir}:{self.tools}",
             GUARD_MODE=str(mode),
         )
         modes = {

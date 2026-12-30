@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 import binary
+import support
 
 
 @unittest.skipUnless(binary.ZIG, "doctor is a feature of the Zig build")
@@ -24,7 +25,7 @@ class DoctorCliModes(unittest.TestCase):
         cache = Path(__file__).resolve().parent.parent / ".zig-cache" / "doctor-modes-cache"
         cache.mkdir(parents=True, exist_ok=True)
         env = {
-            "PATH": "/usr/bin:/bin",
+            "PATH": support.private_tools(self.root),
             "HOME": str(self.root),
             "XDG_CACHE_HOME": str(cache),
             "EB_LOCAL_CONFIG": "",

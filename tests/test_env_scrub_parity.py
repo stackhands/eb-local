@@ -18,6 +18,7 @@ import tempfile
 import unittest
 
 import binary
+import support
 import test_environment as controls
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,12 +66,14 @@ class EnvScrubParity(unittest.TestCase):
         (self.root / "capture.py").write_text(controls.CAPTURE)
         prefix = self.root / "prefix"
         prefix.mkdir()
+        # The launcher runs eessi-arch-guard when PATH names one.
+        self.tools = support.private_tools(self.root, optional=("mktemp", "sed", "head", "ln"))
         self.env = dict(os.environ, BASH_ENV=str(self.root / "doubles.sh"),
                         CONTROL_ROOT=str(self.root), CONTROL_CLEAR=" ".join(controls.CLEAR),
                         CONTROL_PREFIX=str(prefix), CONTROL_MODE="EESSI_USER_INSTALL",
                         EB_LOCAL_PREFIX=str(prefix), USER="fixture", SLURM_JOB_ID="123",
                         TMPDIR=str(job), CONTROL_JOB_ROOT=str(job), EB_LOCAL_CONFIG=str(config),
-                        EESSI_ARCH_GUARD="0")
+                        EESSI_ARCH_GUARD="0", PATH=self.tools)
         self.env.update({name: "inherited" for name in controls.CLEAR})
 
     def run_wrapper(self, arguments, **extra):

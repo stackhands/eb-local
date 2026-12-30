@@ -13,7 +13,7 @@ eb-local [OPTION]... --variant perf|debug <easyconfig> [eb options]
 eb-local [OPTION]... --cpu-target TARGET [--mask auto|cpuid|kvm|tcg] [--mask-allow-archspec-mismatch] [--no-audit | --audit-allow FILE] <easyconfig> [eb options]
 eb-local eb [--] [eb options]
 eb-local --explain eb [--] [eb options]
-eb-local [OPTION]... env [--strict] [--json]
+eb-local [OPTION]... env [--strict] [--json] [--record | --undo]
 eb-local [OPTION]... dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
 eb-local [OPTION]... leave
 eb-local rpath-wrappers [--for FAMILY | --unwrapped]
@@ -21,7 +21,8 @@ eb-local check [--static | --strict] [--recursive] [--quiet] [--json] FILE...
 eb-local check (--module NAME/VERSION... | --dev | --prefix DIR) [--static | --strict] [--recursive] [--quiet] [--json]
 eb-local audit-isa PATH --target TARGET [--json] [--allow FILE] [--also-allow FILE] [--objdump PATH]
 eb-local [OPTION]... submit [--on NAME,...] [--print] <easyconfig> [eb options]
-eb-local [OPTION]... list [--json | --missing] [NAME[/VERSION]...]
+eb-local [OPTION]... list [--json] [--size] [NAME[/VERSION]...]
+eb-local [OPTION]... list --missing [NAME[/VERSION]...]
 eb-local [OPTION]... providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
 eb-local [OPTION]... consumers NAME/VERSION [--json] [--target TARGET] [--provider DIR] [--kind KIND] [--prefix DIR]...
 eb-local [OPTION]... adopt NAME/VERSION [--reason TEXT] [--end-condition TEXT] [--target TARGET] [--dry-run] [--explain] [--json]
@@ -50,6 +51,7 @@ eb-local mirror plan --target CPU... [--module NAME...] [--output FILE]
 eb-local mirror sync --plan FILE DEST
 eb-local mirror missing --plan FILE [--mirror DIR] [--output FILE]
 eb-local mirror exec [--mirror DIR] [--] COMMAND...
+eb-local readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
 eb-local [OPTION]... closure <plan|have|export|verify|import|promote|publish|list|sign|exec|view> [options]
 eb-local help | -h | --help | --version
 #+end_example
@@ -66,7 +68,7 @@ directory you own.
 
   eb-local <easyconfig> [eb options]   build and install with EasyBuild
   eb-local --explain <easyconfig> [eb options]
-                                       the commands that build runs, as shell lines,
+                                       a shell replay of the Zig launcher a build runs,
                                        its checks as comments; creates and runs nothing
   eb-local --variant perf|debug <easyconfig> [eb options]
                                        build that easyconfig with debug symbols and frame
@@ -90,10 +92,13 @@ directory you own.
                                        eb runs only if the module's install path is in the
                                        tree that variable selects
   eb-local --explain eb [--] [eb options]
-                                       the script eb runs, with its arguments; runs nothing
-  eb-local env [--strict] [--json]       lines that make your installed modules visible;
+                                       a shell replay of the Zig launcher eb-local eb runs; runs nothing
+  eb-local env [--strict] [--json] [--record | --undo]
+                                       lines that make your installed modules visible;
                                        --strict exits when the EESSI init file is missing
-                                       (also when EB_LOCAL_ENV_STRICT=1)
+                                       (also when EB_LOCAL_ENV_STRICT=1);
+                                       --record also exports EB_LOCAL_UNDO, the values before and after;
+                                       --undo restores each recorded name that still has its applied value
   eb-local dev [--strict] [--pure] [--replace] [--json] [--buildenv MODULE] [--static[=MODE]] [--envrc] [--lock | --locked] [MODULE...]
                                        the same, plus MODULEs and a build environment,
                                        so gcc, make, cmake and meson just work;
@@ -142,11 +147,15 @@ directory you own.
                                        its CPU target; --print shows the jobs instead.
                                        Deprecated, and removed in 4.0.0: --explain
                                        prints an sbatch line for each node type
-  eb-local list [--json | --missing] [NAME[/VERSION]...]
+  eb-local list [--json] [--size] [NAME[/VERSION]...]
+  eb-local list --missing [NAME[/VERSION]...]
                                        what you installed, for which CPU targets, and
                                        what this node's target lacks; --json prints one
-                                       line of JSON with schema_version 1; --missing
-                                       lists only modules missing on this node's target
+                                       line of JSON with schema_version 1; --size prints
+                                       the bytes each module occupies on each target;
+                                       --json with --size prints one JSON document;
+                                       --missing lists only modules missing on this
+                                       node's target
   eb-local providers [--json] [--target TARGET] [--prefix DIR]... [NAME[/VERSION]...]
                                        every provider of each module across the layers on
                                        MODULEPATH (user, project, site, base), the active one
@@ -286,6 +295,9 @@ directory you own.
                                        run COMMAND with the copy read-only at the EESSI path,
                                        in a user namespace, on a host without CernVM-FS;
                                        EB_LOCAL_MIRROR names the copy without --mirror
+  eb-local readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
+                                       check the EESSI client mount and that local
+                                       modules precede EESSI on MODULEPATH
   eb-local closure <plan|have|export|verify|import|promote|publish|list|sign|exec|view> [options]
                                        package, sign, verify, relocate, promote, or execute
                                        self-contained software closures across user prefixes,
@@ -344,7 +356,7 @@ After =eb=, every word goes to =eb= except =-h= and =--help=; after =eb --=, eve
 | =--project DIR=        | Install into, and load from, the project directory DIR instead of the prefix, as the =project= setting does.                                                                    |
 | =--workstation=        | Force managed recipe builds to use private local workspace storage on this machine, even when Slurm is present.                                                                |
 | =--config FILE=        | Read FILE in place of the site file when root or the owner of this program owns it; otherwise in place of =~/.config/eb-local/config.toml=, when you own it. The other file is still read. |
-| =--explain=            | Before an easyconfig, or before =eb=: print what would run, and create and run nothing.                                                                                        |
+| =--explain=            | Before an easyconfig, or before =eb=: print a shell replay of the Zig launcher, and create and run nothing.                                                                    |
 | =--variant NAME=       | Before an easyconfig: build it as the =perf= or =debug= variant, described in the =--variant= section below. Before =submit=: =submit= keeps the option and puts it on the batch command. Another command refuses it. |
 | =--cpu-target TARGET= | Before an easyconfig: build for the CPU target TARGET on this machine, described in the =--cpu-target= section below. Before =submit=: =submit= keeps it. Another command refuses it with status 2; =doctor= takes its own =--cpu-target= after the word =doctor=. |
 | =--mask ROUTE=         | With =--cpu-target=: =auto=, =cpuid=, =kvm= or =tcg=. Without =--cpu-target=, this option, =--mask-allow-archspec-mismatch=, =--no-audit= and =--audit-allow= are refused with status 2. |
@@ -395,22 +407,34 @@ A build in a prefix that holds a [[file:../explanation/providers-consumers-shado
 - It adds the base directory of each forwarded module to EasyBuild's run-path filter, =EASYBUILD_RPATH_FILTER=, and prints a line that names the value. A value the caller or EESSI-extend set stays, and the new entries follow it; with none set, the value starts with EasyBuild's defaults, =/lib.*,/usr.*=. A build that passes =--rpath-filter= on the command line replaces this value, and says so.
 - It stops with status 2, building nothing, when the install directory of an easyconfig it would build is a symbolic link, because EasyBuild would clean the tree behind the link, or when =software/NAME= above it is one, because the install would land in another tree. When the install path holds a link at either level, the build first runs =eb -D= with the same arguments to learn what would be installed. With =--rebuild= or =--force= every name in that plan counts, as =-D= lists a rebuilt name as installed. When that =eb -D= run fails or its plan names no module, the build stops with status 2 too, since no plan says the run stays out of the link. A forwarded name is rebuilt with the staged-rebuild tool. No option lifts this.
 
-When =forwarders.names= lists entries and =forwarders.missing= is =warn= or =fail=, a build and =eb-local eb= also check the names the site forwards, with the plan of the same =eb -D= run (one run serves both checks; with =ignore= or an empty list, no run is added). A module that the plan marks =x= (present), that the base provides for the build's CPU target, that an entry covers and that has no forwarder, and no install of its own, in the selected prefix or a layer below it for that target, would bind a consumer to the base path for good. With =fail= the build stops with status 2 before =eb= builds, and lists each such module with its base copy, the entry that covers it and the reason; with =warn= it prints the same list on stderr and builds. A plan-only run (=-D=, =-x=, =--dry-run=) passes. =--explain= shows the policy and the variables the script reads.
+When =forwarders.names= lists entries and =forwarders.missing= is =warn= or =fail=, a build and =eb-local eb= also check the names the site forwards, with the plan of the same =eb -D= run (one run serves both checks; with =ignore= or an empty list, no run is added). A module that the plan marks =x= (present), that the base provides for the build's CPU target, that an entry covers and that has no forwarder, and no install of its own, in the selected prefix or a layer below it for that target, would bind a consumer to the base path for good. With =fail= the build stops with status 2 before =eb= builds, and lists each such module with its base copy, the entry that covers it and the reason; with =warn= it prints the same list on stderr and builds. A plan-only run (=-D=, =-x=, =--dry-run=) passes. =--explain= shows the policy and the variables the Zig launcher reads.
 
 A failed build keeps its workspace until the job ends.
 A build exits with =eb='s status.
-In a shell without a module command, a build, =env= and =dev= source the first Lmod init they can read: =$LMOD_PKG/init/bash=, or =/usr/share/lmod/lmod/init/bash= with =LMOD_PKG= unset, then =/etc/profile.d/lmod.sh=, then EESSI's own, the one =eb-local eb= sources; =eb-local doctor= names the one a build would source.
-In a shell whose module command finds no =stack.module= on =MODULEPATH=, such as one a distribution's Lmod package sets up, they first add EESSI's module directory, =init/modules= under =EESSI_CVMFS_REPO=, =/cvmfs/software.eessi.io= unless set.
+In a shell without a module command, the Zig launcher of a build applies the first init in this order from which it can run Lmod.
+With =LMOD_PKG= unset, empty, or containing =..= or a newline, that order is EESSI's own init, then =/usr/share/lmod/lmod/init/bash=, then =/etc/profile.d/lmod.sh=.
+With =LMOD_PKG= set to a path with neither =..= nor a newline, that order is =$LMOD_PKG/init/bash=, then EESSI's own init, then =/etc/profile.d/lmod.sh=.
+The Zig launcher of =eb-local eb= applies only the EESSI init.
+=env= and =dev= print lines that source that order, using the caller's shell and skipping =/etc/profile.d/lmod.sh= unless the shell is bash.
+=eb-local doctor= names the first readable init in that order whose shell defines =module= and from which the build launcher can run Lmod, and the note says the build applies it.
+When no readable init whose shell defines =module= gives the build launcher an Lmod executable, =eb-local doctor= names the first init whose shell defines =module= and says builds find no Lmod executable for it and stop there.
+The Zig launcher of a build applies a readable init from which it can run Lmod, whatever that init's shell defines.
+=doctor= considers only an init whose shell defines =module=.
+Take a first init that defines =module= and has no Lmod executable, and a later init with an Lmod executable beside a shell that holds only =true=.
+=doctor= then prints that failure note for the first init.
+The build launcher applies the later init.
+In a shell whose module command finds no =stack.module= on =MODULEPATH=, such as one a distribution's Lmod package sets up, a build, =eb-local eb=, =env= and =dev= first add EESSI's module directory, =init/modules= under =EESSI_CVMFS_REPO=, =/cvmfs/software.eessi.io= unless set.
 Stopped by a signal, it removes the secret values from the logs and then stops with the same signal.
 
 ** =--explain=
 
-Print the script a build runs, and create and run nothing, inside a Slurm job or outside one.
-The output is, in order: comments that say where the build installs, the checks it makes first, and whether each secret reaches =eb=; the variables it sets for the script, with =W= standing for its workspace, and, when the prefix forwards a module, =EB_LOCAL_RPATH_FILTER_ADD= with a comment that shows the =EASYBUILD_RPATH_FILTER= the script then sets; when =forwarders.names= has entries, a comment that states the policy and the =EB_LOCAL_FWDCHECK_*= variables the script reads; a =set --= line with the script's arguments; and the script itself.
+A build runs the Zig launcher.
+=eb-local --explain= prints a shell replay of that launcher, and creates and runs nothing, inside a Slurm job or outside one.
+The output is, in order: comments that say where the build installs, the checks it makes first, and whether each secret reaches =eb=; the variables it sets for the replay, with =W= standing for its workspace, and, when the prefix forwards a module, =EB_LOCAL_RPATH_FILTER_ADD= with a comment that shows the =EASYBUILD_RPATH_FILTER= the replay then sets; when =forwarders.names= has entries, a comment that states the policy and the =EB_LOCAL_FWDCHECK_*= variables the replay reads; a =set --= line with its arguments; and the replay itself.
 With =build.node_types= in the site file, the comments also hold an =sbatch= line for each node type, which runs the same build as a batch job there.
 
-The script does what you would type to use EESSI-extend by hand: clear the install variables a login shell may carry, set one of =EESSI_USER_INSTALL= or =EESSI_PROJECT_INSTALL=, load =EESSI/2026.06=, then =EESSI-extend=, which reads that variable as it loads, check that the install path EESSI-extend set is in =<prefix>/versions=, and run =eb=.
-With =W= set to a workspace a build made, which holds =build=, =cache=, =cargo=, =source-index= and =tmp=, such as one a failed build kept or one kept with =EB_LOCAL_KEEP_WORK=1=, =bash= runs the printed text as a build runs its script; the checks before it and the cleaning of logs after it are eb-local's own.
+The replay does what you would type to use EESSI-extend by hand: clear the install variables a login shell may carry, set one of =EESSI_USER_INSTALL= or =EESSI_PROJECT_INSTALL=, load =EESSI/2026.06=, then =EESSI-extend=, which reads that variable as it loads, check that the install path EESSI-extend set is in =<prefix>/versions=, and run =eb=.
+With =W= set to a workspace a build made, which holds =build=, =cache=, =cargo=, =source-index= and =tmp=, such as one a failed build kept or one kept with =EB_LOCAL_KEEP_WORK=1=, =bash= runs the printed text as a shell replay of the Zig launcher a build runs; the checks before it and the cleaning of logs after it are eb-local's own.
 
 ** =--variant=
 
@@ -480,7 +504,7 @@ When =auto= would take the =kvm= route and =qemu-system-x86_64= (=qemu-system-aa
 
 ** eb
 
-Load EESSI and EESSI-extend in a bash with no profile and no rc file, and run =eb= with the arguments, with no Slurm job.
+=eb-local eb= runs the Zig launcher, which loads EESSI and EESSI-extend and runs =eb= with the arguments, with no Slurm job.
 With no install variable set, it exports =EESSI_USER_INSTALL= for the configured =prefix=, or =EESSI_PROJECT_INSTALL= for the configured =project=, exactly as =env= does.
 An install variable already in the environment remains authoritative.
 =doctor= warns when that explicit variable selects a different mode or path from the configured destination; it does not warn when no install variable is exported because =eb= supplies the configuration itself.
@@ -499,20 +523,20 @@ The module sets =EASYBUILD_UMASK= to the same end, with the sticky bit for a use
 User installs therefore change from umask 022 in the 1.x script to 077 in the Zig program, and other users can no longer read them.
 An argument of =eb='s still overrides it: =--umask=022= is what a user-namespace build needs when Lmod, running as uid 0, skips a directory that others cannot search.
 The module's help text says =$HOME/EESSI=; on EESSI 2026.06 it uses =$HOME/eessi=.
-Before EESSI-extend loads, the script unsets host Rust and CMake wrappers, such as =RUSTC_WRAPPER= and =CMAKE_C_COMPILER_LAUNCHER=, and puts the compatibility layer's =usr/bin=, with its =ld=, first on =PATH=, even when =rustc= is not installed.
+Before EESSI-extend loads, the Zig launcher unsets host Rust and CMake wrappers, such as =RUSTC_WRAPPER= and =CMAKE_C_COMPILER_LAUNCHER=, and puts the compatibility layer's =usr/bin=, with its =ld=, first on =PATH=, even when =rustc= is not installed.
 EasyBuild builds under =$WORKING_DIR/easybuild=; the module sets =WORKING_DIR= to =/tmp/$USER= when it is not set, and =eb= leaves it as you set it.
 Downloaded source archives stay in =<install-prefix>/.eb-local/sources=, rather than below that temporary working directory, unless the shell already exports =EASYBUILD_SOURCEPATH=.
 Configured =[eessi]= variables and =build.site_toolchains= reach the EESSI hooks; an exported variable of the same name takes precedence.
 =--profile=, =--project= and =--config= select the same settings for =eb= as for =env=.
 
-Once EESSI-extend has loaded, the script exits 2 before =eb= runs when the install path the module set is outside the tree the install variable selects, or when =EASYBUILD_INSTALLPATH_SOFTWARE= or =EASYBUILD_INSTALLPATH_MODULES= is set.
+Once EESSI-extend has loaded, the Zig launcher exits 2 before =eb= runs when the install path the module set is outside the tree the install variable selects, or when =EASYBUILD_INSTALLPATH_SOFTWARE= or =EASYBUILD_INSTALLPATH_MODULES= is set.
 Otherwise the command exits with =eb='s status.
 
 With =EB_LOCAL_EESSI_EXTEND= set, not empty and not =0=, every argument of =eb-local= goes to =eb=, as after =eb-local eb --=.
 
 ** =--explain eb=
 
-Print the configured environment exports and the script =eb= runs, after a =set --= line with its arguments, and run nothing.
+Print a shell replay of the Zig launcher =eb-local eb= runs, after a =set --= line with its arguments, and run nothing.
 With more than one install variable set, it prints nothing on stdout and exits 3.
 
 ** env
@@ -526,12 +550,16 @@ When the shell that runs the lines has no =module= command, they return 1 before
 |------------+----------------------------------------------------------------------------------------------------------------------|
 | =--strict= | Check that the EESSI init file exists in the emitted lines and exit 2 if absent (also when =EB_LOCAL_ENV_STRICT=1=). The =exit= is in the lines, so it ends the shell that evaluates them: meant for a job script, not an interactive shell. |
 | =--json=   | Print, in place of the lines, the change they make to the environment, as one line of JSON. |
+| =--record= | Print the same lines and end =eb_local_apply= with =export EB_LOCAL_UNDO=, the original and applied value of each name those lines change. With =--json=, that name is added to the =env= document. |
+| =--undo=   | Print the inverse of =EB_LOCAL_UNDO=. A name is restored only when its current value still equals the applied value. A name changed afterwards is left alone, named on stderr, and kept in =EB_LOCAL_UNDO=. The command exits 0. =--json= prints one document of kind =env-undo=. Pairing =--undo= with =--strict= is a usage error, because =--undo= restores recorded values and =--strict= checks the EESSI init file. |
 
 When the prefix, or the project directory, holds a module that hides the same =NAME/VERSION= in a lower layer, =env= and =dev= print one line on stderr with the count, how many have a newer lower copy, and the command that lists them: =eb-local providers=.
 The check reads directory listings and makes one =stat= for each module in a layer below; it reads no ELF file.
 =env.shadows= in the configuration chooses =ignore=, =warn= (the default) or =fail=; with =fail=, =env= and =dev= print nothing and exit 1.
 
-With =--json=, eb-local runs the lines in a bash child and prints how that shell's environment then differs from the caller's: ={"schema_version":1,"kind":"env","set":[{"name":...,"value":...}],"unset":[...]}=, both lists sorted by name. A shell that cannot evaluate POSIX lines applies it; in nushell:
+With =--json=, eb-local applies the environment changes in Zig and prints how that environment then differs from the caller's: ={"schema_version":1,"kind":"env","set":[{"name":...,"value":...}],"unset":[...]}=, both lists sorted by name.
+A shell that cannot evaluate POSIX lines applies that JSON.
+Nushell does it this way:
 
 #+begin_src text
 def --env --wrapped eb [...args] {
@@ -543,7 +571,11 @@ eb env
 eb dev FFTW/3.3.10-GCC-15.2.0
 #+end_src
 
-Only variables are in the change. Shell functions and aliases, such as Lmod's =module=, stay in the bash child, so a later =module load= in the other shell is not possible this way; name the modules on the =dev= line. What the lines print goes to stderr. If the lines fail in bash, nothing is printed and the status is 1.
+Only variables are in the change.
+Shell functions and aliases, such as Lmod's =module=, are not part of the change, so a later =module load= in the other shell is not possible this way.
+Name the modules on the =dev= line.
+What the changes print goes to stderr.
+If the changes fail, stdout stays empty and the status is the failure status.
 
 ** dev
 
@@ -579,12 +611,16 @@ eval "$(/path/to/eb-local dev MODULE...)"
 
 The program is named by its own path, and =--config=, =--profile=, =--project= and =--buildenv= are repeated on the line. A block already in the file is replaced and every other line is kept; a file without one gets it appended. A begin line without its end line is refused. Run =direnv allow= once per change. direnv evaluates the file in bash and gives the calling shell the change, so the environment follows the directory in bash, zsh, fish, nushell and the other shells direnv has a hook for, and is taken back on leaving it. As with =--json=, only variables reach the calling shell.
 | =--pure=            | Before anything loads, run =module purge= and unset =LD_LIBRARY_PATH=, =LD_PRELOAD= and =LD_AUDIT=. |
-| =--lock=            | Run the lines in a bash child and write what loaded to =eb-local.lock= in the working directory; print nothing on stdout. |
+| =--lock=            | Apply the dev environment in Zig, write what loaded to =eb-local.lock= in the working directory, and print nothing on stdout. |
 | =--locked=          | Print the lines that load exactly the modules of =eb-local.lock=, from a purged shell. Takes no MODULE. |
 
 =dev --lock MODULE...= records what a dev environment resolved to: =stack.module=, the EESSI version, the CPU target (=EESSI_SOFTWARE_SUBDIR=), the accelerator target, and every loaded module with its version, in load order, the build environment among them. The file is one line of JSON with =kind= =dev-lock=. It is not written when the lines load no module.
 
 =dev --locked= loads that list and nothing else: it purges first, as =--pure= does, and names every module in full, so Lmod resolves nothing. A lock written with another =stack.module= is refused. When the shell's CPU target is not the lock's, the lines say so and load none of its modules; node types with the same CPU target share their binaries, so a lock from one loads on the other. When the lock records an EESSI version and the shell's =EESSI_VERSION= is different, the lines say so and load none of its modules. A lock with no recorded version still loads. =--json= and =--envrc= work with =--locked=: =dev --envrc --locked= writes the locked line to =.envrc=.
+=dev --static= with =--json= or =--lock=, and =dev --locked --json=, apply the static cache, the compiler probe and the static exports in Zig.
+A cache that is not absolute returns 2 before a name changes.
+A failed compiler probe puts the environment back and returns 2.
+A lock whose CPU target or recorded EESSI version differs from the shell's loads none of the lock's modules.
 
 Without =--pure=, the modules the shell already has stay loaded beside the ones =dev= names, and the loader variables stay as they are, with a warning for =LD_LIBRARY_PATH=. With it, the build environment is the stack, the named modules and the build environment only. Sticky modules survive =module purge=. A site that preloads a library for every process (XALT through =LD_PRELOAD=) loses that in this shell.
 
@@ -634,6 +670,14 @@ eb-local __vm-run --mode kvm|tcg --cpu-target TARGET [--memory MiB] [--cpus N]
 
 Run COMMAND, in the working directory, as the caller's user and group, with the environment variables EasyBuild and EESSI read, inside a virtual CPU that presents TARGET, an EESSI software subdirectory such as =x86_64/amd/zen4=, =x86_64/intel/icelake= or =aarch64/neoverse_n1=.
 Before COMMAND starts, the guest checks that the CPU vendor, EESSI archdetect, archspec and =gcc -march=native= (=gcc -mcpu=native= on aarch64) all name TARGET, and that =/dev/fd= exists, and COMMAND does not run when one does not.
+The guest setup runs in Zig.
+Zig reads the job document, checks the CPU view, and execs COMMAND with its own arguments.
+A COMMAND that is itself a shell command still runs that shell.
+The archdetect script stays an external Bash file.
+COMMAND receives the environment of the job document, so the PATH and EESSI variables that the CPU check writes stay in that check.
+COMMAND also receives =PWD=, which names the working directory.
+The CPU check reads =/proc/cpuinfo= through =cat= on the job PATH, so QEMU user mode supplies the target CPU view.
+The CPU check reads that file directly when =cat= fails to start or prints nothing.
 =--mode kvm= is for a target of the host's architecture and boots the host kernel under QEMU with KVM, a named CPU model and =enforce=; it never uses the host CPU.
 =--mode tcg= is for a target of the other architecture and runs COMMAND in qemu user mode with =QEMU_CPU= set, on the EESSI compatibility layer of that architecture.
 [[file:../howto/build-under-qemu.org][Build under a virtual CPU with the Quick Emulator (QEMU)]] describes both and what each needs.
@@ -659,7 +703,8 @@ Exit status:
 | 125    | The VM or the emulation failed and COMMAND reported no status; the console log of a failed =kvm= run is kept and its path printed.                |
 | 126    | The guest refused: its CPU view does not name TARGET. COMMAND did not run, and stderr says which check failed.                                      |
 
-The job directory, which holds the guest's init, the job script and the virtiofsd sockets, is created with mode 0700 in =EB_LOCAL_VM_DIR=, =TMPDIR=, =/var/tmp= or =/tmp=.
+eb-local creates the job directory with mode 0700 in =EB_LOCAL_VM_DIR=, =TMPDIR=, =/var/tmp= or =/tmp=.
+That directory contains the guest's init, the job document and the virtiofsd sockets.
 A candidate is skipped, with a line on stderr, when it or a directory above it belongs to a user other than the caller or root, or is writable by group or others without the sticky bit: QEMU and the guest reach the job directory by its path, and whoever can rename it chooses what the guest runs.
 The helper writes and reads the files in it through one descriptor, never follows a symbolic link there, and removes the directory afterwards only when its path still names the directory it created.
 
@@ -878,8 +923,23 @@ A =NAME= keeps the modules of that name, and a =NAME/VERSION= that module.
 
 =--missing= prints only the sorted =NAME/VERSION= lines missing on the loaded target, or nothing when every matching module is built there, and exits 2 when EESSI is not loaded.
 =--missing= and =--json= cannot be used together.
-=--json= prints one line of JSON with =schema_version= 1, =kind= =list=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =built= boolean per target, =missing_on_node=, and nullable =node_target= and =hint=.
+=--missing= and =--size= cannot be used together.
+=--json= without =--size= prints one line of JSON with =schema_version= 1, =kind= =list=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =built= boolean per target, =missing_on_node=, and nullable =node_target= and =hint=.
 The shape is in [[file:json/list.schema.json][list.schema.json]].
+
+=--size= prints the bytes each installed module occupies on each CPU target.
+A cell is the sum of the sizes of the regular files under =software/NAME/VERSION= and of the module file =modules/all/NAME/VERSION.lua=.
+Symbolic links are not followed, and a second name of one file in that module is counted once.
+A file on another device is not counted.
+A directory on another device is not entered.
+A same-device bind mount is not counted, and a directory that is a same-device bind mount is not entered.
+Files in the module directory are counted when that directory is itself a mount root.
+A module that is not built for a target prints =-=.
+The =total= row is the sum of those sizes on each target.
+The next line is the sum of every listed size.
+=--size= reads the trees and writes nothing.
+=--json= with =--size= prints one line of JSON with =schema_version= 1, =kind= =list-size=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =bytes= number or null per target, =totals=, =total=, and nullable =node_target=.
+The shape is in [[file:json/list-size.schema.json][list-size.schema.json]].
 
 ** providers
 
@@ -965,7 +1025,7 @@ The arguments are =run --software TREE/software --modules TREE/modules=, then =-
 | =--end-condition TEXT=  | Passed to =run=.                                                                                 |
 | =--run-id ID=           | Passed to =run=; it names the generation.                                                        |
 | =--dry-run=             | Passed to =run=.                                                                                 |
-| =--explain=             | Print the launcher script, with the take-over program as its last command. Run nothing.          |
+| =--explain=             | Print a shell replay of the Zig launcher, with the take-over program as its last command. Run nothing. |
 
 ** giveback
 
@@ -1031,7 +1091,7 @@ Processes in separate user namespaces cannot open each other's =/proc= files, an
 ** doctor
 
 Print one line for each check of what would stop a build, =eb-local eb= or a module load, each starting =ok=, =info=, =warn= or =FAIL=, then a line that says whether anything stops a build.
-It checks the site file, the secrets a build reads (never their values), the prefix and its permissions, install variables and =LD_LIBRARY_PATH= left in the shell, the EESSI init =eb-local eb= sources, whether an explicitly exported install variable disagrees with the configured destination, the allocation's node-local mount, whether EESSI is loaded and your modules are on =MODULEPATH=, the Lmod init a build sources where the shell has no module command, eessi-arch-guard, and rtrash.
+It checks the site file, the secrets a build reads (never their values), the prefix and its permissions, install variables and =LD_LIBRARY_PATH= left in the shell, the EESSI init =eb-local eb= applies, whether an explicitly exported install variable disagrees with the configured destination, the allocation's node-local mount, whether EESSI is loaded and your modules are on =MODULEPATH=, the Lmod init a build applies where the shell has no module command, eessi-arch-guard, and rtrash.
 With =--workspace PATH=, it also creates, writes, renames, executes and removes a small probe in that existing directory.
 With =--cpu-target TARGET=, it also reports whether this machine can present that CPU target: whether CPUID faulting works, whether =/dev/kvm= and the QEMU binaries exist, whether a mask profile exists for TARGET, and which route =--mask auto= takes.
 It reports the file-system type, whether the storage is node-local or shared, free bytes and inodes, a =noexec= mount, and whether the effective =XDG_CACHE_HOME= (or =$HOME/.cache= when unset) is inside the workspace.
@@ -1177,6 +1237,13 @@ If the working directory cannot be entered, the message is =exec: cannot enter D
 The staging directory is a writable tmpfs, and the command is not run from there.
 
 See [[file:../howto/use-eessi-without-cvmfs.org][Use EESSI on a host without CernVM-FS]].
+
+** readiness
+
+Checks the EESSI client mount and local-module precedence on =MODULEPATH= without changing files or the environment.
+=--repo PATH= names the EESSI repository, =--prefix PATH= names the local installation prefix, and =--mountinfo FILE= names the mount table.
+The =eb-local-readiness= binary runs the same probe.
+[[file:readiness.org][Readiness probe]] lists the output lines and exit status.
 
 ** closure
 

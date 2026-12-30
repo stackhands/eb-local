@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
 """Verify `tests/site/build-job.sh`'s `setting` parser handles quoted TOML and legacy lines."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
+
+import binary
 
 REPO = Path(__file__).resolve().parents[1]
 BUILD_JOB = REPO / "tests" / "site" / "build-job.sh"
 
 
+def site_env(probe, extra=None):
+    """The environment that runs a site shim's Zig probe."""
+    env = dict(os.environ)
+    env["EB_LOCAL_TEST_SITE_PROBE"] = probe
+    if binary.ZIG:
+        env["EB_LOCAL_SITE_BIN"] = binary.ZIG
+    if extra:
+        env.update(extra)
+    return env
+
+
 class BuildJobSettingTests(unittest.TestCase):
     def test_setting_strips_optional_toml_quotes(self):
-        fn_line = next(
-            line for line in BUILD_JOB.read_text(encoding="utf-8").splitlines()
-            if line.startswith("setting()")
-        )
         with tempfile.TemporaryDirectory(prefix="eb-local-build-job-") as td:
             root = Path(td)
             toml_cfg = root / "config.toml"
@@ -26,12 +36,8 @@ class BuildJobSettingTests(unittest.TestCase):
                 (toml_cfg, "/local", "%u.%j"),
                 (legacy_cfg, "/local/scratch", "%j"),
             ):
-                script = (
-                    f"{fn_line}\n"
-                    f"EB_LOCAL_CONFIG='{cfg}'\n"
-                    "printf '%s|%s\\n' \"$(setting node_local_root)\" \"$(setting node_local_mount)\"\n"
-                )
-                run = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=True)
+                env = site_env("setting", {"EB_LOCAL_CONFIG": str(cfg)})
+                run = subprocess.run([str(BUILD_JOB)], env=env, capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout.strip(), f"{want_root}|{want_mount}")
 
 

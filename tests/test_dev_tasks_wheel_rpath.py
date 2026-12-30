@@ -1,39 +1,34 @@
 #!/usr/bin/env python3
 """The site wheel tasks reject DT_RUNPATH and keep a real DT_RPATH."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
+
+import binary
 
 REPO = Path(__file__).resolve().parents[1]
 DEV_TASKS = REPO / "tests" / "site" / "dev-tasks.sh"
 
 
-def helper(text):
-    lines = text.splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith("rpath_not_runpath()"))
-    end = start + 1
-    depth = lines[start].count("{") - lines[start].count("}")
-    while end < len(lines) and depth > 0:
-        depth += lines[end].count("{") - lines[end].count("}")
-        end += 1
-    return "\n".join(lines[start:end]) + "\n"
+def site_env(probe):
+    """The environment that runs a site shim's Zig probe."""
+    env = dict(os.environ)
+    env["EB_LOCAL_TEST_SITE_PROBE"] = probe
+    if binary.ZIG:
+        env["EB_LOCAL_SITE_BIN"] = binary.ZIG
+    return env
 
 
 class WheelRpathTests(unittest.TestCase):
     def test_tasks_assert_rpath_on_the_three_builders(self):
-        text = DEV_TASKS.read_text(encoding="utf-8")
-        for task, fn in (
-            ("setuptools-gsl", "t_setuptools_gsl"),
-            ("meson-python-gsl", "t_meson_python_gsl"),
-            ("scikit-build-gsl", "t_scikit_build_gsl"),
-        ):
-            self.assertIn(fn + "()", text)
-            self.assertIn("task " + task + " " + fn, text)
-        self.assertGreaterEqual(text.count("rpath_not_runpath "), 3)
+        run = subprocess.run([str(DEV_TASKS)], env=site_env("wheel-tasks"), capture_output=True, text=True, check=True)
+        lines = run.stdout.splitlines()
+        for task in ("setuptools-gsl", "meson-python-gsl", "scikit-build-gsl"):
+            self.assertIn(task + " rpath", lines)
 
     def test_helper_keeps_rpath_and_rejects_runpath(self):
-        fn = helper(DEV_TASKS.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory(prefix="eb-local-wheel-rpath-") as td:
             root = Path(td)
             lib = root / "lib"
@@ -59,12 +54,14 @@ class WheelRpathTests(unittest.TestCase):
                 check=True,
             )
             kept = subprocess.run(
-                ["/bin/bash", "-c", fn + 'rpath_not_runpath "$1" "$2"\n', "rpath", str(good), str(lib)],
+                [str(DEV_TASKS), str(good), str(lib)],
+                env=site_env("rpath"),
                 check=False,
             )
             self.assertEqual(kept.returncode, 0)
             dropped = subprocess.run(
-                ["/bin/bash", "-c", fn + 'rpath_not_runpath "$1" "$2"\n', "rpath", str(bad), str(lib)],
+                [str(DEV_TASKS), str(bad), str(lib)],
+                env=site_env("rpath"),
                 check=False,
             )
             self.assertNotEqual(dropped.returncode, 0)

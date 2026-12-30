@@ -6,7 +6,11 @@ entries: the modules set LIBRARY_PATH, and the wrappers read it when the
 program links, so the load order is not why a program gets its run paths.
 """
 from pathlib import Path
+import os
+import subprocess
 import unittest
+
+import binary
 
 PAGE = Path(__file__).resolve().parents[1] / "docs" / "orgmode" / "explanation" / "run-paths.org"
 
@@ -55,22 +59,27 @@ class RunPaths(unittest.TestCase):
 
     def test_the_site_script_runs_each_language_with_no_modules(self):
         script = Path(__file__).resolve().parents[1] / "tests" / "site" / "lang-dev-tasks.sh"
-        text = script.read_text(encoding="utf-8")
+        env = dict(os.environ)
+        env["EB_LOCAL_TEST_SITE_PROBE"] = "plan"
+        if binary.ZIG:
+            env["EB_LOCAL_SITE_BIN"] = binary.ZIG
+        run = subprocess.run([str(script)], env=env, capture_output=True, text=True, check=True)
+        lines = run.stdout.splitlines()
         for needle in (
-            "Rust/1.94.1-GCCcore-15.2.0",
-            "CARGO_TARGET_${_triple_env}_LINKER",
-            "Julia/1.13.2",
-            "JULIA_DEPOT_PATH",
-            "nodejs/24.16.0-GCCcore-15.2.0",
+            "cargo Rust/1.94.1-GCCcore-15.2.0",
+            "cargo-linker CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "julia Julia/1.13.2",
+            "julia JULIA_DEPOT_PATH",
+            "node nodejs/24.16.0-GCCcore-15.2.0",
             "unset NODE_PATH",
-            "R/4.6.1-gfbf-2026.1",
-            "unset R_MAKEVARS_USER R_MAKEVARS_SITE",
-            "Python/3.14.2-GCCcore-15.2.0",
+            "r-makevars R/4.6.1-gfbf-2026.1",
+            "unset R_MAKEVARS_USER",
+            "unset R_MAKEVARS_SITE",
+            "python-venv Python/3.14.2-GCCcore-15.2.0",
             "unset PYTHONPATH",
-            "bare ",
+            "bare env -i",
         ):
-            self.assertIn(needle, text)
-
+            self.assertIn(needle, lines)
 
 if __name__ == "__main__":
     unittest.main()

@@ -231,6 +231,12 @@ fn lessThan(_: void, x: []const u8, y: []const u8) bool {
     return std.mem.lessThan(u8, x, y);
 }
 
+/// Whether `scrub` may change `name`.
+pub fn scrubbedName(name: []const u8) bool {
+    for (path_lists) |one| if (std.mem.eql(u8, name, one)) return true;
+    return isRlibs(name) or isWrapperName(name);
+}
+
 fn rlibsName(name: []const u8) bool {
     return isRlibs(name);
 }
