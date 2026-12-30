@@ -2,8 +2,8 @@ import ComparatorChallenges.InnerEbStackModel
 
 theorem inner_path_holds_resolved_eb_stack :
     innerEbStack 7 = some 7 := by
-  sorry
+  decide
 
 theorem inner_run_has_no_skip :
     innerSkips 7 = false := by
-  sorry
+  decide

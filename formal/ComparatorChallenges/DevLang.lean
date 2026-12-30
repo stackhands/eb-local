@@ -4,40 +4,40 @@ open EbLocal
 
 theorem guard_fills_unset :
     guard .unset = .guard := by
-  sorry
+  decide
 
 theorem guard_keeps_user :
     guard .user = .user := by
-  sorry
+  decide
 
 theorem node_needs_module (s : Slot) :
     nodeDir false s = s := by
-  sorry
+  cases s <;> rfl
 
 theorem node_fills_unset :
     nodeDir true .unset = .guard := by
-  sorry
+  decide
 
 theorem cabal_needs_ghc (s : Slot) :
     (cabal false s).written = false ∧ (cabal false s).config = s := by
-  sorry
+  cases s <;> exact ⟨rfl, rfl⟩
 
 theorem cabal_keeps_user :
     (cabal true .user).written = false ∧ (cabal true .user).config = .user := by
-  sorry
+  decide
 
 theorem cabal_writes_when_loaded :
     (cabal true .unset).written = true ∧ (cabal true .unset).config = .guard := by
-  sorry
+  decide
 
 theorem cabal_ghc_options_in_section :
     ghcOptionsPlaces (cabalPlaces .top cabalLayout) = [.programDefaultOptions] := by
-  sorry
+  decide
 
 theorem scrub_off_unchanged (p : Paths) :
     scrub false p = p := by
-  sorry
+  cases p <;> rfl
 
 theorem scrub_on_cleans (p : Paths) :
     scrub true p = .clean := by
-  sorry
+  cases p <;> rfl
