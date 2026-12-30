@@ -1095,7 +1095,7 @@ The same theorem says the root `/a` covers `//a/b` and `/a/b`.
 `empty_option_exits_two` says an empty `--repo` or `--prefix` exits 2.
 Each of the six broken Readiness Lean 4 files keeps those theorems and changes one definition.
 `formal/Cover-broken-slash.lean` keeps `two_slash_root_stays_open` and replaces `commonUnder` with a byte prefix.
-`formal/ComparatorChallenges/Readiness.lean` states the seven theorems with `sorry`, and `formal/ComparatorChallenges/Readiness.json` pairs that challenge with `Readiness`.
+`formal/ComparatorChallenges/Readiness.lean` proves the seven theorems, and `formal/ComparatorChallenges/Readiness.json` pairs that challenge with `Readiness`.
 The Temporal Logic of Actions checker accepts `formal/Readiness.cfg` with 2211840 states generated and 1474560 distinct states.
 `formal/Readiness-broken-octal.cfg` violates `OctalEscapeDecodes` after 1179649 states generated and 1179649 distinct states.
 `formal/Readiness-broken-under.cfg` violates `UnderStopsAtBoundary` after 746497 states generated and 746497 distinct states.
@@ -1126,7 +1126,7 @@ The model checker violates `TypeOK` on that config after 8 states generated and 
 
 `formal/ComparatorChallenges/RealPathModel.lean` defines `Step`, `push`, `norm`, `loopRemainder`, `Climb`, `climbStep`, `climb`, `CwdReply`, `CwdSource` and `cwdSource`.
 `formal/RealPath.lean` and `formal/ComparatorChallenges/RealPath.lean` import that model.
-`formal/ComparatorChallenges/RealPath.lean` states `loop_remainder_stays_lexical`, `parent_steps_keep_their_count` and `long_directory_is_rebuilt` with `sorry`.
+`formal/ComparatorChallenges/RealPath.lean` proves `loop_remainder_stays_lexical`, `parent_steps_keep_their_count` and `long_directory_is_rebuilt`.
 `formal/ComparatorChallenges/RealPath.json` names challenge_module ComparatorChallenges.RealPath and solution_module RealPath.
 `parent_steps_keep_their_count` says two and three parent steps from an empty relative path stay two and three parent steps, and that one directory followed by three parent steps leaves two.
 `formal/RealPath-broken-climb.lean` keeps that theorem and adds a second parent step when the relative path already ends in one.
@@ -1150,7 +1150,7 @@ A doubled, leading or trailing `_` is refused.
 `formal/OptionDigits-broken-underscore.lean` refuses every `_`.
 `formal/OptionDigits-broken-overflow.lean` turns an overflow into 0.
 `formal/OptionDigits-broken-fuzz.lean` strips the fuzz artifact.
-`formal/ComparatorChallenges/OptionDigits.lean` states the four theorems with `sorry`.
+`formal/ComparatorChallenges/OptionDigits.lean` proves the four theorems.
 The Temporal Logic of Actions checker accepts `formal/OptionDigits.cfg` with 93720 states generated and 62480 distinct states.
 `formal/OptionDigits-broken-unicode.cfg` violates `UnicodeNegativeIsValue` after 32803 states generated and 32803 distinct states.
 `formal/OptionDigits-broken-underscore.cfg` violates `SingleUnderscoreSeparates` after 31343 states generated and 31343 distinct states.
@@ -1173,7 +1173,7 @@ The Temporal Logic of Actions checker accepts `formal/OptionDigits.cfg` with 937
 `formal/CwdName-broken-device.lean` keeps the theorems and uses the directory index when the parent is on another device.
 `decide` rejects `other_device_takes_first_match`.
 `formal/ComparatorChallenges/CwdNameModel.lean` defines `nameInParent` and `nameAcrossDevice`.
-`formal/ComparatorChallenges/CwdName.lean` states the three theorems with `sorry`.
+`formal/ComparatorChallenges/CwdName.lean` proves the three theorems.
 `CwdName.cfg` sets `StatFirst = FALSE`, `NoFallback = FALSE`, `IndexAcrossDevice = FALSE` and `LoseType = FALSE`.
 The Temporal Logic of Actions checker accepts that config with 36 states generated and 24 distinct states.
 `IndexedEntryWinsOverEarlierMount` says a finished same-device choice returns the indexed entry when it is present.
@@ -1206,7 +1206,7 @@ The successor has `phase = "lost"`.
 `formal/ProbeText-broken-width.lean` keeps the theorems and counts bytes.
 `decide` rejects `usage_width_counts_code_points`.
 `formal/ComparatorChallenges/ProbeTextModel.lean` defines `quote`, `stderr`, `stdout` and `usageWidth`.
-`formal/ComparatorChallenges/ProbeText.lean` states the three theorems with `sorry`.
+`formal/ComparatorChallenges/ProbeText.lean` proves the three theorems.
 `ProbeText.cfg` sets `KeepFormat = FALSE`, `RawStderr = FALSE`, `ByteWidth = FALSE` and `LoseType = FALSE`.
 The Temporal Logic of Actions checker accepts that config with 255 states generated and 170 distinct states.
 `QuotedFormatIsEscaped` says a finished quote escapes each format character.

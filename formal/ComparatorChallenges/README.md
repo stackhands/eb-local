@@ -9,7 +9,7 @@
 `formal/ComparatorChallenges/CwdNameModel.lean` is the vocabulary for the directory entry.
 `formal/ComparatorChallenges/ProbeTextModel.lean` is the vocabulary for the quoted path, standard error and usage width.
 `formal/ComparatorChallenges/InnerEbStackModel.lean` is the vocabulary for the eb-stack on the inner PATH of the zero-skip test.
-Each challenge module imports its vocabulary and states its theorems with `sorry`.
+Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
 `formal/SessionEnv.lean` imports `formal/ComparatorChallenges/SessionEnvModel.lean`.

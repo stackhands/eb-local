@@ -734,7 +734,7 @@ pub fn extractEntriesAt(a: Allocator, root_fd: sys.fd_t, entries: []const Entry)
             .file => {
                 const parent = try ensureSubdir(root_fd, parent_rel);
                 defer if (parent.own) sys.close(parent.fd);
-                const mode: linux.mode_t = @intCast(if (e.mode == 0) @as(u32, 0o644) else (e.mode & 0o777));
+                const mode: linux.mode_t = @intCast(if (e.mode == 0) @as(u32, 0o644) else importedMode(e.mode));
                 const fd = sys.openat(parent.fd, base, .{
                     .ACCMODE = .WRONLY,
                     .CREAT = true,
@@ -791,7 +791,57 @@ pub fn extractEntriesAt(a: Allocator, root_fd: sys.fd_t, entries: []const Entry)
     for (deferred_dir_modes.items) |dm| {
         const opened = ensureSubdir(root_fd, dm.path) catch continue;
         defer if (opened.own) sys.close(opened.fd);
-        sys.fchmod(opened.fd, @intCast(dm.mode & 0o777)) catch {};
+        sys.fchmod(opened.fd, @intCast(importedMode(dm.mode))) catch {};
+    }
+}
+
+/// The permission bits an extracted file or directory gets for the archive
+/// mode `mode`: write for the group and for others is dropped, whatever the
+/// archive records. An archive comes from another site or user, and a tree
+/// extracted with its write bits is open to every member of a group that
+/// can reach the destination. A caller that shares the tree with a group
+/// grants that access itself after the import.
+fn importedMode(mode: u32) u32 {
+    return mode & 0o777 & ~@as(u32, 0o022);
+}
+
+test "an extracted tree is not writable by the group or by others" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectEqual(@as(u32, 0o755), importedMode(0o777));
+    try std.testing.expectEqual(@as(u32, 0o644), importedMode(0o666));
+    try std.testing.expectEqual(@as(u32, 0o750), importedMode(0o770));
+    try std.testing.expectEqual(@as(u32, 0o444), importedMode(0o444));
+    try std.testing.expectEqual(@as(u32, 0o500), importedMode(0o500));
+
+    const root = try fsx.mkdtemp(a, "/tmp", "eb-local-closure-modes-");
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+
+    const entries = [_]Entry{
+        .{ .path = "open", .kind = .dir, .mode = 0o777 },
+        .{ .path = "open/inner", .kind = .dir, .mode = 0o775 },
+        .{ .path = "open/inner/tool", .kind = .file, .mode = 0o777, .data = "#!/bin/sh\n" },
+        .{ .path = "open/data", .kind = .file, .mode = 0o666, .data = "x\n" },
+        .{ .path = "open/shared", .kind = .file, .mode = 0o664, .data = "y\n" },
+        .{ .path = "open/sealed", .kind = .file, .mode = 0o444, .data = "z\n" },
+    };
+    try extractEntries(a, root, &entries);
+
+    const root_fd = try fsx.openDir(fsx.cwd, root, false);
+    defer sys.close(root_fd);
+    const want = [_]struct { path: []const u8, perm: u32 }{
+        .{ .path = "open", .perm = 0o755 },
+        .{ .path = "open/inner", .perm = 0o755 },
+        .{ .path = "open/inner/tool", .perm = 0o755 },
+        .{ .path = "open/data", .perm = 0o644 },
+        .{ .path = "open/shared", .perm = 0o644 },
+        .{ .path = "open/sealed", .perm = 0o444 },
+    };
+    for (want) |w| {
+        const st = try fsx.statAt(root_fd, w.path, false);
+        try std.testing.expectEqual(w.perm, st.perm());
     }
 }
 

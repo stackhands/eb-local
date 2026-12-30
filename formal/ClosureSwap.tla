@@ -147,6 +147,10 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* A continuously enabled step eventually runs. Safety also holds during stalls.
+Completion == <>(phase \in {"cleaned", "done"})
+FairCompletion == WF_vars(Next) => Completion
+
 PreviousInstallRemains ==
     phase \in {"failed", "cleaned"} => (live = "old" \/ backup = "old" \/ hold = "old")
 

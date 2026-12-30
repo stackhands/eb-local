@@ -85,7 +85,7 @@ const Allocator = std.mem.Allocator;
 
 const tool = "eb-local";
 /// The version `eb-local --version` prints, and the release it is.
-pub const version = "3.17.4";
+pub const version = "3.17.5";
 const dent_buf_len: usize = 64 * 1024;
 
 const usage_text =
