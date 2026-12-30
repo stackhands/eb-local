@@ -41,7 +41,7 @@ pub const modulerc = @import("modulerc.zig");
 pub const foreign = @import("foreign.zig");
 /// CernVM-FS checks for `doctor --cvmfs`. A build does not call them.
 pub const cvmfs = @import("cvmfs.zig");
-/// `eb-local --cvmfsexec`: the requested command inside cvmfsexec when CVMFS is not mounted.
+/// `eb-local --cvmfsexec`: the requested command inside cvmfsexec when the repository is absent or a mountrepo mount.
 pub const cvmfsexec = @import("cvmfsexec.zig");
 /// `dev --static`: real compilers, static flags and the link shim.
 pub const staticlink = @import("staticlink.zig");
@@ -2761,19 +2761,41 @@ fn cvmfsexecKind(kind: cvmfs.Kind) cvmfsexec.Kind {
     };
 }
 
-/// The cvmfsexec program: the one in the `CVMFSEXEC` checkout, `CVMFSEXEC`
-/// itself when that names the program, or else `cvmfsexec` on PATH.
-fn cvmfsexecProgram(c: Ctx) []const u8 {
-    const a = c.a;
-    if (nonEmpty(c.env.get("CVMFSEXEC"))) |named| {
-        const within = std.fs.path.join(a, &.{ named, "cvmfsexec" }) catch oom();
-        if (proc.resolveExecutable(a, within, null) catch oom()) |exe| return exe;
-        const itself = if (std.mem.indexOfScalar(u8, named, '/') == null) str(a, "./{s}", .{named}) else named;
-        if (proc.resolveExecutable(a, itself, null) catch oom()) |exe| return exe;
-        die("CVMFSEXEC={s} names no cvmfsexec program", .{named});
+const CvmfsexecProbe = struct {
+    a: Allocator,
+    path: []const u8,
+
+    /// The program in the checkout `named`.
+    pub fn checkout(p: CvmfsexecProbe, named: []const u8) ?[]const u8 {
+        const within = std.fs.path.join(p.a, &.{ named, "cvmfsexec" }) catch oom();
+        return proc.resolveExecutable(p.a, within, null) catch oom();
     }
-    return (proc.which(a, "cvmfsexec", c.env.get("PATH") orelse "") catch oom()) orelse
-        die("cvmfsexec is not on PATH; set CVMFSEXEC to a cvmfsexec checkout", .{});
+
+    /// `named` as the program, in the working directory when it has no slash.
+    pub fn itself(p: CvmfsexecProbe, named: []const u8) ?[]const u8 {
+        const at = if (std.mem.indexOfScalar(u8, named, '/') == null) str(p.a, "./{s}", .{named}) else named;
+        return proc.resolveExecutable(p.a, at, null) catch oom();
+    }
+
+    /// False only when the working directory has no entry `named`.
+    pub fn present(_: CvmfsexecProbe, named: []const u8) bool {
+        _ = fsx.statAt(fsx.cwd, named, false) catch |err| return err != error.NotFound;
+        return true;
+    }
+
+    /// `name` on PATH.
+    pub fn onPath(p: CvmfsexecProbe, name: []const u8) ?[]const u8 {
+        return proc.which(p.a, name, p.path) catch oom();
+    }
+};
+
+/// The cvmfsexec program in the order of `cvmfsexec.lookup`.
+fn cvmfsexecProgram(c: Ctx) []const u8 {
+    const named = nonEmpty(c.env.get("CVMFSEXEC"));
+    const probe: CvmfsexecProbe = .{ .a = c.a, .path = c.env.get("PATH") orelse "" };
+    if (cvmfsexec.lookup(named, probe)) |exe| return exe;
+    if (named) |name| die("CVMFSEXEC={s} names no cvmfsexec program", .{name});
+    die("cvmfsexec is not on PATH; set CVMFSEXEC to a cvmfsexec checkout", .{});
 }
 
 const CvmfsexecRunner = struct {
@@ -2791,7 +2813,9 @@ const CvmfsexecRunner = struct {
 fn enterCvmfsexec(c: Ctx, args: []const []const u8) ?u8 {
     const a = c.a;
     const kind = cvmfsexecKind(mountView(c).kind);
-    const in_namespace = cvmfsexec.inside(c.env.get(cvmfsexec.entered_var), c.env.get("CVMFSEXEC_CMDFD"), cvmfs.identityUidMap(uidMapText(c)));
+    const self_probe: cvmfsexec.Self = .{};
+    const mark = cvmfsexec.readMark(c.env.get(cvmfsexec.entered_var), self_probe);
+    const in_namespace = cvmfsexec.inside(mark, c.env.get("CVMFSEXEC_CMDFD"), cvmfs.identityUidMap(uidMapText(c)));
     switch (cvmfsexec.decide(args, kind, in_namespace)) {
         .direct => return null,
         .refuse => {
@@ -2804,7 +2828,7 @@ fn enterCvmfsexec(c: Ctx, args: []const []const u8) ?u8 {
     var exe_buf: [sys.path_max]u8 = undefined;
     const self = selfExe(&exe_buf) orelse die("cannot find this program's own path", .{});
     var env = c.env.clone(a) catch oom();
-    env.put(cvmfsexec.entered_var, "1") catch oom();
+    env.put(cvmfsexec.entered_var, cvmfsexec.formatMark(a, self_probe.here()) catch oom()) catch oom();
     const runner: CvmfsexecRunner = .{ .a = a, .envp = envpOf(a, &env) };
     return cvmfsexec.launch(a, program, cvmfs.repository(c.env).name, self, args[1..], runner) catch oom();
 }

@@ -50,6 +50,24 @@ fn entered(fx: *Fixture) !bool {
     return harness.exists(try fx.path(&.{"cvmfsexec.txt"}));
 }
 
+/// The value of `EB_LOCAL_CVMFSEXEC_ENTERED` that the stand-in recorded.
+fn recordedMark(fx: *Fixture) ![]const u8 {
+    const text = try record(fx);
+    const key = "\nentered=";
+    const at = (std.mem.indexOf(u8, text, key) orelse return error.TestUnexpectedResult) + key.len;
+    const end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse return error.TestUnexpectedResult;
+    return text[at..end];
+}
+
+/// The boot id, user namespace, pid and start time of a recorded mark.
+fn markFields(mark: []const u8) ![4][]const u8 {
+    var fields: [4][]const u8 = undefined;
+    var it = std.mem.splitScalar(u8, mark, ':');
+    for (&fields) |*field| field.* = it.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(it.next() == null);
+    return fields;
+}
+
 fn expectInPlace(fx: *Fixture, overrides: []const Pair) !void {
     const plain = try fx.runTool(&.{"--version"}, overrides);
     const asked = try fx.runTool(&.{ "--cvmfsexec", "--version" }, overrides);
@@ -71,7 +89,10 @@ test "--cvmfsexec runs the command inside cvmfsexec when CVMFS is absent" {
     const self = try harness.absolutePath(fx.a, build_options.suite_exe);
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const n = try std.Io.Dir.realPathFileAbsolute(io, self, &buf);
-    const want = try std.fmt.allocPrint(fx.a, "argv=software.eessi.io\nargv=--\nargv={s}\nargv=dev\nargv=--json\nargv=GSL/2.8\nentered=1\n", .{buf[0..n]});
+    const mark = try recordedMark(&fx);
+    const fields = try markFields(mark);
+    try std.testing.expectEqual(@as(usize, 36), fields[0].len);
+    const want = try std.fmt.allocPrint(fx.a, "argv=software.eessi.io\nargv=--\nargv={s}\nargv=dev\nargv=--json\nargv=GSL/2.8\nentered={s}\n", .{ buf[0..n], mark });
     try harness.expectEqualBytes(run, try record(&fx), want);
 }
 
@@ -90,7 +111,7 @@ test "--cvmfsexec enters from a mountrepo mount and stays in place on a system m
         .{ "CVMFSEXEC_DOUBLE_STATUS", "5" },
     });
     try harness.expectExit(run, 5);
-    try harness.expectIn(run, try record(&fx), "argv=env\nentered=1\n");
+    try harness.expectIn(run, try record(&fx), "argv=env\nentered=");
 }
 
 test "--cvmfsexec refuses to re-enter a namespace" {
@@ -152,7 +173,7 @@ test "CVMFSEXEC_CMDFD on the host uid map still enters" {
         .{ "CVMFSEXEC_DOUBLE_STATUS", "5" },
     });
     try harness.expectExit(run, 5);
-    try harness.expectIn(run, try record(&fx), "argv=env\nentered=1\n");
+    try harness.expectIn(run, try record(&fx), "argv=env\nentered=");
 }
 
 test "--cvmfsexec finds cvmfsexec through CVMFSEXEC and refuses without one" {
@@ -200,4 +221,84 @@ test "without --cvmfsexec an absent CVMFS starts no cvmfsexec" {
     const help = try fx.runTool(&.{"--help"}, &.{});
     try harness.expectExit(help, 0);
     try harness.expectIn(help, help.stdout, "eb-local --cvmfsexec COMMAND...");
+}
+
+test "an inherited cvmfsexec mark counts only under its entry" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    _ = try prepare(&fx);
+    const absent: Pair = .{ "EB_LOCAL_TEST_CVMFS_ERRNO", "ABSENT" };
+    const first = try fx.runTool(&.{ "--cvmfsexec", "env" }, &.{absent});
+    try harness.expectExit(first, 0);
+    const mark = try recordedMark(&fx);
+    const f = try markFields(mark);
+    try forget(&fx);
+
+    const ns = try std.fmt.parseInt(u64, f[1], 10);
+    const moved = try std.fmt.allocPrint(fx.a, "{s}:{d}:{s}:{s}", .{ f[0], ns + 1, f[2], f[3] });
+    const held_marks = [_][]const u8{ moved, "garbled", try std.fmt.allocPrint(fx.a, "{s}:x", .{mark}) };
+    for (held_marks) |held| {
+        try expectStderr(try fx.runTool(&.{ "--cvmfsexec", "env" }, &.{ absent, .{ "EB_LOCAL_CVMFSEXEC_ENTERED", held } }), refusal);
+    }
+    try std.testing.expect(!try entered(&fx));
+
+    const boot: []const u8 = if (std.mem.eql(u8, f[0], "00000000-0000-4000-8000-000000000000")) "11111111-1111-4111-8111-111111111111" else "00000000-0000-4000-8000-000000000000";
+    const elsewhere = try std.fmt.allocPrint(fx.a, "{s}:{s}:{s}:{s}", .{ boot, f[1], f[2], f[3] });
+    const sibling = try std.fmt.allocPrint(fx.a, "{s}:{s}:{d}:{s}", .{ f[0], f[1], std.os.linux.getpid(), "18446744073709551615" });
+    const lapsed_marks = [_][]const u8{ elsewhere, mark, sibling };
+    for (lapsed_marks) |lapsed| {
+        const run = try fx.runTool(&.{ "--cvmfsexec", "env" }, &.{ absent, .{ "EB_LOCAL_CVMFSEXEC_ENTERED", lapsed }, .{ "CVMFSEXEC_DOUBLE_STATUS", "6" } });
+        try harness.expectExit(run, 6);
+        const again = try markFields(try recordedMark(&fx));
+        try harness.expectEqualBytes(run, again[0], f[0]);
+        try harness.expectEqualBytes(run, again[1], f[1]);
+        try forget(&fx);
+    }
+}
+
+test "a bare CVMFSEXEC name absent from the working directory is looked up on PATH" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    const bin = try prepare(&fx);
+    const double = try harness.absolutePath(fx.a, build_options.cvmfsexec_double);
+    const on_path = try std.fs.path.join(fx.a, &.{ bin, "cv-tool" });
+    try std.Io.Dir.cwd().symLink(io, double, on_path, .{});
+    const absent: Pair = .{ "EB_LOCAL_TEST_CVMFS_ERRNO", "ABSENT" };
+    const own: Pair = .{ "CVMFSEXEC_DOUBLE_SELF", "1" };
+    const named: Pair = .{ "CVMFSEXEC", "cv-tool" };
+    const missing = "eb-local: CVMFSEXEC={s} names no cvmfsexec program\n";
+
+    const found = try fx.runTool(&.{ "--cvmfsexec", "env" }, &.{ absent, own, named });
+    try harness.expectExit(found, 0);
+    try harness.expectIn(found, try record(&fx), try std.fmt.allocPrint(fx.a, "self={s}\n", .{on_path}));
+    try forget(&fx);
+
+    try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(fx.a, &.{ bin, "sub" }));
+    try std.Io.Dir.cwd().symLink(io, double, try std.fs.path.join(fx.a, &.{ bin, "sub", "cv-tool" }), .{});
+    const absent_names = [_][]const u8{ "./cv-tool", "sub/cv-tool", "cv-none" };
+    for (absent_names) |name| {
+        try expectStderr(try fx.runTool(&.{ "--cvmfsexec", "env" }, &.{ absent, .{ "CVMFSEXEC", name } }), try std.fmt.allocPrint(fx.a, missing, .{name}));
+    }
+
+    const blocked = try write(&fx, "cv-plain", "not a program\n");
+    try harness.chmodPath(blocked, 0o644);
+    try std.Io.Dir.cwd().symLink(io, double, try std.fs.path.join(fx.a, &.{ bin, "cv-plain" }), .{});
+    try expectStderr(try fx.runTool(&.{ "--cvmfsexec", "env" }, &.{ absent, .{ "CVMFSEXEC", "cv-plain" } }), try std.fmt.allocPrint(fx.a, missing, .{"cv-plain"}));
+    try std.testing.expect(!try entered(&fx));
+
+    const here = try fx.path(&.{"cv-tool"});
+    try std.Io.Dir.cwd().symLink(io, double, here, .{});
+    const local = try fx.runTool(&.{ "--cvmfsexec", "env" }, &.{ absent, own, named });
+    try harness.expectExit(local, 0);
+    try harness.expectIn(local, try record(&fx), try std.fmt.allocPrint(fx.a, "self={s}\n", .{here}));
+    try forget(&fx);
+
+    const checkout = try fx.path(&.{"cv-dir"});
+    try std.Io.Dir.cwd().createDirPath(io, checkout);
+    const within = try fx.path(&.{ "cv-dir", "cvmfsexec" });
+    try std.Io.Dir.cwd().symLink(io, double, within, .{});
+    try std.Io.Dir.cwd().symLink(io, double, try std.fs.path.join(fx.a, &.{ bin, "cv-dir" }), .{});
+    const dir = try fx.runTool(&.{ "--cvmfsexec", "env" }, &.{ absent, own, .{ "CVMFSEXEC", "cv-dir" } });
+    try harness.expectExit(dir, 0);
+    try harness.expectIn(dir, try record(&fx), try std.fmt.allocPrint(fx.a, "self={s}\n", .{within}));
 }

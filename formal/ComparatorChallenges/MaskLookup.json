@@ -1,0 +1,14 @@
+{
+  "challenge_module": "ComparatorChallenges.MaskLookup",
+  "solution_module": "MaskLookup",
+  "theorem_names": [
+    "mask_argument_follows_site_binaries"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

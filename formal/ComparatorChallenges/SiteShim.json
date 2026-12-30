@@ -1,0 +1,22 @@
+{
+  "challenge_module": "ComparatorChallenges.SiteShim",
+  "solution_module": "SiteShim",
+  "theorem_names": [
+    "shim_keeps_argv",
+    "shim_runs_zig",
+    "missing_binary_has_no_bash_fallback",
+    "setting_strips_quotes",
+    "under_repo_needs_slash",
+    "failure_tally_exits_nonzero",
+    "release_refuses_same_version",
+    "mask_keeps_only_profile_bits",
+    "scratch_removed_on_exit"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

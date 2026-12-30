@@ -902,6 +902,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/SiteShim-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/SiteShimModel.lean` defines `Target`, `Shim`, `delegate`, `isQuote`, `stripLead`, `stripTrail`, `setting`, `underRepo`, `failStatus`, `releaseAccepted`, `keptHwcap`, `Run` and `finish`.
+`formal/ComparatorChallenges/SiteShim.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/SiteBytes.lean` and `formal/SiteBytes.tla` cover the fixtures in `src/site_fixtures.zig`.
 They also cover `sMountrepo` in `src/site_dev.zig` and `pigzThroughModule` in `src/site_jobs.zig`.
@@ -937,6 +939,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/SiteBytes-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/SiteBytesModel.lean` defines `newline`, `multiline`, `heredoc`, `fixture`, `mountrepoStatus`, `Lookup`, `lookupBytes` and `pigzPath`.
+`formal/ComparatorChallenges/SiteBytes.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/ReleaseHook.lean` and `formal/ReleaseHook.tla` cover `tools/release-prepare`.
 `release_hook_runs_this_tree` says a successful build of this tree is the binary the release hook runs.
@@ -989,6 +993,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/ShimPath-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config after 31745 states generated and 31745 distinct states.
+`formal/ComparatorChallenges/ShimPathModel.lean` defines `dotSlash`, `hasSlash`, `PathDir`, `joinDir`, `pathLookup` and `shimPath`.
+`formal/ComparatorChallenges/ShimPath.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 `tests/cli/site_shim_cwd.zig` replays the three Lean 4 cases on all eleven shims.
 The same file runs a bare name that starts with a dash from its own directory and from PATH, and a broken symlink of the shim's name in the current directory, under `/bin/sh` and `/bin/bash`.
 `tests/cli/release_hook.zig` runs `tools/release-prepare` as `sh release-prepare` from `tools/` and checks that the hook builds this tree.
@@ -1009,6 +1015,8 @@ The model checker reports a violation of `MaskArgumentFollowsSiteBinaries` after
 The model checker reports a violation of `MaskForwardsArguments` after 98 states generated and 98 distinct states.
 `formal/MaskLookup-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config after 97 states generated and 97 distinct states.
+`formal/ComparatorChallenges/MaskLookupModel.lean` defines `Source`, `Run` and `maskBinary`.
+`formal/ComparatorChallenges/MaskLookup.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 `tests/cli/site_shim_cwd.zig` runs the mask shim under `/bin/sh` and `/bin/bash` in five lookup orders.
 
 The env undo tests in `tests/cli/env_undo.zig` run the installed binary under `/bin/bash` for `env --record` and `env --undo`.
@@ -1261,7 +1269,8 @@ The successor has `phase = "done"` and `skipped = TRUE`.
 The Temporal Logic of Actions checker reports a violation of `TypeOK` after 7 states generated and 7 distinct states.
 The successor has `phase = "lost"`.
 
-`formal/CvmfsexecEntry.lean` and `formal/CvmfsexecEntry.tla` cover `decide`, `inside`, `prefix`, `entryArgv` and `launch` in `src/cvmfsexec.zig` and `enterCvmfsexec` in `src/main.zig`.
+`formal/CvmfsexecEntry.lean` and `formal/CvmfsexecEntry.tla` cover `decide`, `prefix`, `entryArgv` and `launch` in `src/cvmfsexec.zig` and `enterCvmfsexec` in `src/main.zig`.
+Both take the result of `inside` as an input, and `formal/CvmfsexecScope.lean` and `formal/CvmfsexecScope.tla` cover how that result is computed.
 `entryChoice` is the choice for an opt-in flag, a mount kind, whether the process is inside a cvmfsexec namespace and whether the flag repeats.
 `entryArgv` puts the program, the repository, the separator and eb-local before the command.
 `innerOptedIn` is true when the command inside cvmfsexec starts with the flag.
@@ -1304,3 +1313,58 @@ The Temporal Logic of Actions checker reports a violation of `ChildStatusPassesT
 The Temporal Logic of Actions checker reports a violation of `TypeOK` after 187 states generated and 133 distinct states.
 `tests/cli/cvmfsexec.zig` checks the entry on the command line.
 `zig build fuzz` runs the bounded fuzz test of `src/cvmfsexec.zig` from an unstripped LLVM build.
+
+`formal/CvmfsexecScope.lean` and `formal/CvmfsexecScope.tla` cover `readMark`, `inside` and `lookup` in `src/cvmfsexec.zig` and `cvmfsexecProgram` and `enterCvmfsexec` in `src/main.zig`.
+`readMark` reads `EB_LOCAL_CVMFSEXEC_ENTERED` as absent, held or foreign from its form and from where the process runs.
+`insideRule` combines that reading with `CVMFSEXEC_CMDFD` and the host uid map.
+`lookupSource` is the place where `CVMFSEXEC` finds its program.
+`mark_holds_under_its_entry` says a recorded marker holds in another user namespace and for a descendant of the entry, and that a held marker counts as inside.
+`foreign_mark_lapses` says a marker inherited on another boot, or outside the entry in the recorded namespace, lapses.
+`unreadable_mark_holds` says a marker in another form, or one whose check finds `/proc` unreadable, holds.
+`cmdfd_counts_in_user_namespace` says `CVMFSEXEC_CMDFD` counts as inside only off the host uid map.
+`lookup_keeps_local_order` says the checkout comes before the program itself, and an unset `CVMFSEXEC` searches `PATH`.
+`bare_absent_name_uses_path` says a bare name absent from the working directory is looked up on `PATH`.
+`slashed_name_skips_path` says a value with a slash stays off `PATH`.
+`formal/CvmfsexecScope-broken-descendant.lean` keeps the theorems and drops the marker for a descendant in the recorded namespace.
+`decide` rejects `mark_holds_under_its_entry`.
+`formal/CvmfsexecScope-broken-foreign.lean` keeps the theorems and keeps the marker on another boot.
+`decide` rejects `foreign_mark_lapses`.
+`formal/CvmfsexecScope-broken-unreadable.lean` keeps the theorems and drops an unreadable marker.
+`decide` rejects `unreadable_mark_holds`.
+`formal/CvmfsexecScope-broken-cmdfd.lean` keeps the theorems and counts `CVMFSEXEC_CMDFD` on the host uid map.
+`decide` rejects `cmdfd_counts_in_user_namespace`.
+`formal/CvmfsexecScope-broken-order.lean` keeps the theorems and returns the program itself wherever a checkout resolves.
+`decide` rejects `lookup_keeps_local_order`.
+`formal/CvmfsexecScope-broken-path.lean` keeps the theorems and skips `PATH` for a bare name.
+`decide` rejects `bare_absent_name_uses_path`.
+`formal/CvmfsexecScope-broken-slash.lean` keeps the theorems and looks up a slashed value on `PATH`.
+`decide` rejects `slashed_name_skips_path`.
+`formal/ComparatorChallenges/CvmfsexecScopeModel.lean` defines `MarkValue`, `MarkPlace`, `MarkState`, `placeHolds`, `readMark`, `insideRule`, `LookupSource` and `lookupSource`.
+`formal/ComparatorChallenges/CvmfsexecScope.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
+`formal/CvmfsexecScope.cfg` sets `DropDescendant`, `KeepForeign`, `DropUnreadable`, `IgnoreHostIds`, `ItselfFirst`, `SkipPath`, `SearchSlashed` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 22368 states generated and 16224 distinct states, at depth 3.
+`MarkHoldsUnderEntry` says the process the entry started holds the marker, with or without a new namespace.
+`ForeignMarkLapses` says the marker lapses for a job on another host and for a job on the same host outside the entry in the recorded namespace.
+`UnreadableMarkHolds` says an uninterpretable marker holds.
+`CmdfdNeedsUserNamespace` says that without a held marker only `CVMFSEXEC_CMDFD` off the host uid map counts as inside.
+`LookupKeepsLocalOrder` says a checkout or program that resolves is chosen before `PATH`.
+`BareAbsentNameUsesPath` says a bare name absent from the working directory is taken from `PATH` when `PATH` has it.
+`SlashedNameSkipsPath` says a value with a slash is never found on `PATH`.
+`formal/CvmfsexecScope-broken-descendant.cfg` sets `DropDescendant = TRUE` and checks `TypeOK` before `MarkHoldsUnderEntry`.
+The Temporal Logic of Actions checker reports a violation of `MarkHoldsUnderEntry` after 12393 states generated and 12297 distinct states.
+`formal/CvmfsexecScope-broken-foreign.cfg` sets `KeepForeign = TRUE` and checks `TypeOK` before `ForeignMarkLapses`.
+The Temporal Logic of Actions checker reports a violation of `ForeignMarkLapses` after 12417 states generated and 12321 distinct states.
+`formal/CvmfsexecScope-broken-unreadable.cfg` sets `DropUnreadable = TRUE` and checks `TypeOK` before `UnreadableMarkHolds`.
+The Temporal Logic of Actions checker reports a violation of `UnreadableMarkHolds` after 12389 states generated and 12293 distinct states.
+`formal/CvmfsexecScope-broken-cmdfd.cfg` sets `IgnoreHostIds = TRUE` and checks `TypeOK` before `CmdfdNeedsUserNamespace`.
+The Temporal Logic of Actions checker reports a violation of `CmdfdNeedsUserNamespace` after 12388 states generated and 12292 distinct states.
+`formal/CvmfsexecScope-broken-order.cfg` sets `ItselfFirst = TRUE` and checks `TypeOK` before `LookupKeepsLocalOrder`.
+The Temporal Logic of Actions checker reports a violation of `LookupKeepsLocalOrder` after 10369 states generated and 10369 distinct states.
+`formal/CvmfsexecScope-broken-path.cfg` sets `SkipPath = TRUE` and checks `TypeOK` before `BareAbsentNameUsesPath`.
+The Temporal Logic of Actions checker reports a violation of `BareAbsentNameUsesPath` after 9313 states generated and 9313 distinct states.
+`formal/CvmfsexecScope-broken-slash.cfg` sets `SearchSlashed = TRUE` and checks `TypeOK` before `SlashedNameSkipsPath`.
+The Temporal Logic of Actions checker reports a violation of `SlashedNameSkipsPath` after 10849 states generated and 10849 distinct states.
+`formal/CvmfsexecScope-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 12385 states generated and 12289 distinct states.
+`tests/cli/cvmfsexec.zig` checks inherited markers and the lookup of a bare name on the command line.
+`zig build fuzz` runs the bounded fuzz test of the marker and the lookup in `src/cvmfsexec.zig`.

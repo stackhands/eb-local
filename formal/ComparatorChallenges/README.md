@@ -14,6 +14,11 @@
 `formal/ComparatorChallenges/DevLockModel.lean` is the vocabulary for the dev lock and static steps.
 `formal/ComparatorChallenges/StaticProbeModel.lean` is the vocabulary for the static compiler probe.
 `formal/ComparatorChallenges/LmodProbeModel.lean` is the vocabulary for the Lmod init probe.
+`formal/ComparatorChallenges/CvmfsexecScopeModel.lean` is the vocabulary for the cvmfsexec marker and the lookup of the program.
+`formal/ComparatorChallenges/ShimPathModel.lean` is the vocabulary for the lookup of a site shim path.
+`formal/ComparatorChallenges/MaskLookupModel.lean` is the vocabulary for the choice of the mask shim binary.
+`formal/ComparatorChallenges/SiteBytesModel.lean` is the vocabulary for the bytes and status of the site fixtures.
+`formal/ComparatorChallenges/SiteShimModel.lean` is the vocabulary for the site shim and its helpers.
 Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
@@ -29,6 +34,11 @@ Each challenge module imports its vocabulary and proves the statements that the 
 `formal/DevLock.lean` imports `formal/ComparatorChallenges/DevLockModel.lean`.
 `formal/StaticProbe.lean` imports `formal/ComparatorChallenges/StaticProbeModel.lean`.
 `formal/LmodProbe.lean` imports `formal/ComparatorChallenges/LmodProbeModel.lean`.
+`formal/CvmfsexecScope.lean` imports `formal/ComparatorChallenges/CvmfsexecScopeModel.lean`.
+`formal/ShimPath.lean` imports `formal/ComparatorChallenges/ShimPathModel.lean`.
+`formal/MaskLookup.lean` imports `formal/ComparatorChallenges/MaskLookupModel.lean`.
+`formal/SiteBytes.lean` imports `formal/ComparatorChallenges/SiteBytesModel.lean`.
+`formal/SiteShim.lean` imports `formal/ComparatorChallenges/SiteShimModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -49,6 +59,11 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `DevLock.lean` | `cache_refusal_skips_assign`, `cpu_mismatch_skips_lock`, `version_mismatch_skips_lock`, `probe_failure_restores`, `match_loads_lock`, `apply_starts_no_shell` |
 | `StaticProbe.lean` | `static_probe_runs_a_relative_compiler` |
 | `LmodProbe.lean` | `doctor_skips_init_without_module`, `doctor_skips_unreadable_init`, `doctor_names_first_defining_init`, `probe_starts_no_shell` |
+| `CvmfsexecScope.lean` | `mark_holds_under_its_entry`, `foreign_mark_lapses`, `unreadable_mark_holds`, `cmdfd_counts_in_user_namespace`, `lookup_keeps_local_order`, `bare_absent_name_uses_path`, `slashed_name_skips_path` |
+| `ShimPath.lean` | `bare_name_in_cwd_resolves_here`, `slashed_arg0_is_kept`, `bare_name_absent_uses_path` |
+| `MaskLookup.lean` | `mask_argument_follows_site_binaries` |
+| `SiteBytes.lean` | `fixture_keeps_heredoc_newline`, `mountrepo_status_is_grep`, `failed_lookup_replaces_pigz_path`, `early_pigz_failure_keeps_path` |
+| `SiteShim.lean` | `shim_keeps_argv`, `shim_runs_zig`, `missing_binary_has_no_bash_fallback`, `setting_strips_quotes`, `under_repo_needs_slash`, `failure_tally_exits_nonzero`, `release_refuses_same_version`, `mask_keeps_only_profile_bits`, `scratch_removed_on_exit` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

@@ -1,7 +1,6 @@
 /-
 src/cvmfsexec.zig
 decide
-inside
 prefix
 entryArgv
 launch

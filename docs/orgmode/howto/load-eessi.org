@@ -133,6 +133,7 @@ CVMFSEXEC=$HOME/cvmfsexec eb-local --cvmfsexec eb pigz-2.8-GCCcore-15.2.0.eb
 
 On a system mount the same command runs in place.
 Inside a cvmfsexec namespace =--cvmfsexec= refuses to enter again.
+A Slurm job on another node that inherits =EB_LOCAL_CVMFSEXEC_ENTERED= can still use =--cvmfsexec=.
 
 Three rough edges of cvmfsexec matter here.
 Mount the configuration repository before =mountrepo= mounts a software repository.

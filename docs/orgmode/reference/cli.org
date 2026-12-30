@@ -401,12 +401,23 @@ Between =v3.6.0= and =v3.7.0= the command line adds the =closure= and =mirror= s
 
 REPO is the last part of =EESSI_CVMFS_REPO=, by default =software.eessi.io=.
 =cvmfsexec= is the program in the checkout that =CVMFSEXEC= names, or =CVMFSEXEC= itself when it is the program.
+A =CVMFSEXEC= value without a slash is read in the working directory first.
+When the working directory has no entry of that name, eb-local looks the name up on =PATH=.
+A value with a slash is only a path.
 Without =CVMFSEXEC=, eb-local looks for =cvmfsexec= on =PATH=.
-When neither finds a program, eb-local exits 2.
+When no program is found, eb-local exits 2.
 The working directory stays the same, and eb-local exits with the status of =cvmfsexec=.
 
-The command inside cvmfsexec gets no =--cvmfsexec= and has =EB_LOCAL_CVMFSEXEC_ENTERED=1=.
-=--cvmfsexec= refuses with status 2 when that variable is set, when =CVMFSEXEC_CMDFD= is set in a user namespace, or when the flag is repeated.
+The command inside cvmfsexec gets no =--cvmfsexec= and has =EB_LOCAL_CVMFSEXEC_ENTERED= set to =BOOT:NS:PID:START=.
+That value records the boot id, the user namespace, the pid and the start time of the eb-local that started cvmfsexec.
+With an unreadable =/proc=, eb-local sets =1= instead.
+=--cvmfsexec= refuses with status 2 when that value applies, when =CVMFSEXEC_CMDFD= is set in a user namespace, or when the flag is repeated.
+The value applies on the same boot in any other user namespace, and in the recorded user namespace to descendants of the recorded process.
+On another boot the value is ignored.
+In the recorded user namespace the value is ignored outside those descendants.
+A Slurm job on another node can use =--cvmfsexec=.
+An empty value counts as unset.
+Any other non-empty value, such as =1=, applies everywhere, and so does a value that =/proc= gives too little to check.
 
 * Commands
 

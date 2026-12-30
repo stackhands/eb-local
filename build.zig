@@ -442,7 +442,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-view.cfg", ".zig-cache/tlc-vmguest-view", 12, "Invariant VerifiedReadsJobView is violated");
     addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-pwd.cfg", ".zig-cache/tlc-vmguest-pwd", 12, "Invariant CommandGetsWorkingDirectory is violated");
     addTlc(b, formal, tla_jar, "formal/VmGuest.tla", "formal/VmGuest-broken-type.cfg", ".zig-cache/tlc-vmguest-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "SiteShim.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "SiteShim-broken-argv.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SiteShim-broken-zig.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SiteShim-broken-fallback.lean", true);
@@ -463,7 +462,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/SiteShim.tla", "formal/SiteShim-broken-mask.cfg", ".zig-cache/tlc-siteshim-mask", 12, "Invariant MaskKeepsOnlyProfileBits is violated");
     addTlc(b, formal, tla_jar, "formal/SiteShim.tla", "formal/SiteShim-broken-scratch.cfg", ".zig-cache/tlc-siteshim-scratch", 12, "Invariant ScratchRemovedOnExit is violated");
     addTlc(b, formal, tla_jar, "formal/SiteShim.tla", "formal/SiteShim-broken-type.cfg", ".zig-cache/tlc-siteshim-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "SiteBytes.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "SiteBytes-broken-fixture.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SiteBytes-broken-mountrepo.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SiteBytes-broken-pigz.lean", true);
@@ -481,7 +479,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/ReleaseHook.tla", "formal/ReleaseHook-broken-tree.cfg", ".zig-cache/tlc-releasehook-tree", 12, "Invariant ReleaseHookRunsThisTree is violated");
     addTlc(b, formal, tla_jar, "formal/ReleaseHook.tla", "formal/ReleaseHook-broken-stop.cfg", ".zig-cache/tlc-releasehook-stop", 12, "Invariant ReleaseHookStopsWithoutBuild is violated");
     addTlc(b, formal, tla_jar, "formal/ReleaseHook.tla", "formal/ReleaseHook-broken-type.cfg", ".zig-cache/tlc-releasehook-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "ShimPath.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "ShimPath-broken-cwd.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ShimPath-broken-slash.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ShimPath-broken-path.lean", true);
@@ -490,7 +487,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/ShimPath.tla", "formal/ShimPath-broken-slash.cfg", ".zig-cache/tlc-shimpath-slash", 12, "Invariant SlashedArg0IsKept is violated");
     addTlc(b, formal, tla_jar, "formal/ShimPath.tla", "formal/ShimPath-broken-path.cfg", ".zig-cache/tlc-shimpath-path", 12, "Invariant BareNameAbsentUsesPath is violated");
     addTlc(b, formal, tla_jar, "formal/ShimPath.tla", "formal/ShimPath-broken-type.cfg", ".zig-cache/tlc-shimpath-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "MaskLookup.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "MaskLookup-broken-order.lean", true);
     addTlc(b, formal, tla_jar, "formal/MaskLookup.tla", "formal/MaskLookup.cfg", ".zig-cache/tlc-masklookup", 0, "");
     addTlc(b, formal, tla_jar, "formal/MaskLookup.tla", "formal/MaskLookup-broken-order.cfg", ".zig-cache/tlc-masklookup-order", 12, "Invariant MaskArgumentFollowsSiteBinaries is violated");
@@ -565,7 +561,7 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
-    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe" }) |name| {
+    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim" }) |name| {
         const model = b.addSystemCommand(&.{ "lake", "build", b.fmt("ComparatorChallenges.{s}Model", .{name}) });
         model.setCwd(b.path("formal"));
         model.has_side_effects = true;
@@ -585,6 +581,22 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry-broken-reenter.cfg", ".zig-cache/tlc-cvmfsexecentry-reenter", 12, "Invariant NoReentry is violated");
     addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry-broken-status.cfg", ".zig-cache/tlc-cvmfsexecentry-status", 12, "Invariant ChildStatusPassesThrough is violated");
     addTlc(b, formal, tla_jar, "formal/CvmfsexecEntry.tla", "formal/CvmfsexecEntry-broken-type.cfg", ".zig-cache/tlc-cvmfsexecentry-type", 12, "Invariant TypeOK is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecScope-broken-descendant.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecScope-broken-foreign.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecScope-broken-unreadable.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecScope-broken-cmdfd.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecScope-broken-order.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecScope-broken-path.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "CvmfsexecScope-broken-slash.lean", true);
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope.cfg", ".zig-cache/tlc-cvmfsexecscope", 0, "");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-descendant.cfg", ".zig-cache/tlc-cvmfsexecscope-descendant", 12, "Invariant MarkHoldsUnderEntry is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-foreign.cfg", ".zig-cache/tlc-cvmfsexecscope-foreign", 12, "Invariant ForeignMarkLapses is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-unreadable.cfg", ".zig-cache/tlc-cvmfsexecscope-unreadable", 12, "Invariant UnreadableMarkHolds is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-cmdfd.cfg", ".zig-cache/tlc-cvmfsexecscope-cmdfd", 12, "Invariant CmdfdNeedsUserNamespace is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-order.cfg", ".zig-cache/tlc-cvmfsexecscope-order", 12, "Invariant LookupKeepsLocalOrder is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-path.cfg", ".zig-cache/tlc-cvmfsexecscope-path", 12, "Invariant BareAbsentNameUsesPath is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-slash.cfg", ".zig-cache/tlc-cvmfsexecscope-slash", 12, "Invariant SlashedNameSkipsPath is violated");
+    addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-type.cfg", ".zig-cache/tlc-cvmfsexecscope-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     if (!std.mem.eql(u8, comparator_mode, "auto") and !std.mem.eql(u8, comparator_mode, "comparator") and !std.mem.eql(u8, comparator_mode, "fallback")) {
