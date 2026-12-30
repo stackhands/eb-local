@@ -1,13 +1,17 @@
 #+title: Readiness probe
 
-=eb-local-readiness= checks the EESSI client mount and local-module precedence on =MODULEPATH= without changing files or the environment.
-It lives at the root of the repository on =main= (outside the =eb-local= binary release archive).
+=eb-local readiness= checks the EESSI client mount and local-module precedence on =MODULEPATH= without changing files or the environment.
+The =eb-local-readiness= binary runs the same Zig probe.
+=zig build= installs =eb-local-readiness= beside =eb-local=, and a release ships it as =eb-local-readiness-VERSION-ARCH-linux-musl=.
 
 * Synopsis
 
 #+begin_example
+eb-local readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
 eb-local-readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
 #+end_example
+
+The probe runs when =readiness= is the first argument, and it reads the options that follow that word.
 
 * Options
 
@@ -21,8 +25,12 @@ eb-local-readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
 
 - =ok= :: the EESSI repository is mounted with =cvmfs= (including =fuse.cvmfs= and =fuse= mounts whose source is =cvmfs2=), or a module directory under =--prefix= precedes upstream EESSI on =MODULEPATH=.
 - =warn= :: the EESSI repository exists without a mount entry or on another filesystem (for example a bind mount), or no upstream module directory is on =MODULEPATH=.
-- =info= :: no local prefix is selected, so the =MODULEPATH= precedence check did not run.
+- =info= :: no local prefix is selected, and the probe reports only the repository mount.
 - =FAIL= :: the EESSI repository directory is missing, no module directory under =--prefix= is on =MODULEPATH=, upstream EESSI modules precede local modules, or =--mountinfo= cannot be read.
+
+A module directory is under =--prefix= when CPython =os.path.commonpath= of the two real paths equals that prefix.
+At a symbolic link loop, the real path follows CPython 3.12 =os.path.realpath= and keeps the rest of the path unresolved.
+CPython 3.13 and later resolve the rest of that path, so the probe can report a different module directory than the Python program run there.
 
 * Exit status
 

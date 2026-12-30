@@ -1,0 +1,16 @@
+{
+  "challenge_module": "ComparatorChallenges.ProbeText",
+  "solution_module": "ProbeText",
+  "theorem_names": [
+    "quoted_format_character_is_escaped",
+    "stderr_replaces_invalid_byte",
+    "usage_width_counts_code_points"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

@@ -30,6 +30,45 @@ def which_on_env_path(cmd: str):
     return shutil.which(cmd)
 
 
+def path_with_eb_stack(root: str, eb_stack: str) -> str:
+    """Return ROOT/private-tools with eb-stack linked to EB_STACK.
+
+    A bare name is resolved on the outer PATH, and a relative path from the working directory.
+    """
+    tools = support.host_tools(root)
+    target = eb_stack if os.sep in eb_stack else (which_on_env_path(eb_stack) or eb_stack)
+    os.symlink(os.path.abspath(target), os.path.join(tools, "eb-stack"))
+    return tools
+
+
+class PathWithEbStack(unittest.TestCase):
+    def test_absolute_relative_and_bare_eb_stack_are_linked(self):
+        with tempfile.TemporaryDirectory(prefix="eb-local-path-eb-stack-") as tmp:
+            root = Path(tmp)
+            outer = root / "outer"
+            outer.mkdir()
+            chosen = outer / "chosen-eb-stack"
+            chosen.write_text("#!/bin/sh\nprintf 'eb-stack 0.10.0\\n'\n", encoding="utf-8")
+            chosen.chmod(0o755)
+            forms = {
+                "absolute": os.path.abspath(chosen),
+                "relative": os.path.relpath(chosen),
+                "bare": chosen.name,
+            }
+            self.assertIn(os.sep, forms["relative"])
+            self.assertFalse(os.path.isabs(forms["relative"]))
+            outer_path = os.pathsep.join((str(outer), os.environ.get("PATH", os.defpath)))
+            with mock.patch.dict(os.environ, {"PATH": outer_path}):
+                for form, eb_stack in forms.items():
+                    with self.subTest(form=form):
+                        inner = root / form
+                        inner.mkdir()
+                        tools = path_with_eb_stack(str(inner), eb_stack)
+                        link = os.path.join(tools, "eb-stack")
+                        self.assertEqual(os.readlink(link), os.path.abspath(chosen))
+                        self.assertEqual(shutil.which("eb-stack", path=tools), link)
+
+
 @unittest.skipUnless(binary.BIN, "requires compiled eb-local binary")
 class ZeroPythonSkips(unittest.TestCase):
     def require_tool(self, available: bool, reason: str) -> None:
@@ -47,7 +86,7 @@ class ZeroPythonSkips(unittest.TestCase):
         self.require_tool(bool(eb_stack), reason or "eb-stack 0.8.0 or newer was not found on PATH")
         with tempfile.TemporaryDirectory(prefix="eb-local-zero-skips-") as tmp:
             env = {
-                "PATH": support.host_tools(tmp),
+                "PATH": path_with_eb_stack(tmp, eb_stack),
                 "HOME": tmp,
                 "PYTHONPATH": str(TESTS_DIR),
                 "EB_LOCAL_BIN": binary.BIN,

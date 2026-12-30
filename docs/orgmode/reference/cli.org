@@ -51,6 +51,7 @@ eb-local mirror plan --target CPU... [--module NAME...] [--output FILE]
 eb-local mirror sync --plan FILE DEST
 eb-local mirror missing --plan FILE [--mirror DIR] [--output FILE]
 eb-local mirror exec [--mirror DIR] [--] COMMAND...
+eb-local readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
 eb-local [OPTION]... closure <plan|have|export|verify|import|promote|publish|list|sign|exec|view> [options]
 eb-local help | -h | --help | --version
 #+end_example
@@ -294,6 +295,9 @@ directory you own.
                                        run COMMAND with the copy read-only at the EESSI path,
                                        in a user namespace, on a host without CernVM-FS;
                                        EB_LOCAL_MIRROR names the copy without --mirror
+  eb-local readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
+                                       check the EESSI client mount and that local
+                                       modules precede EESSI on MODULEPATH
   eb-local closure <plan|have|export|verify|import|promote|publish|list|sign|exec|view> [options]
                                        package, sign, verify, relocate, promote, or execute
                                        self-contained software closures across user prefixes,
@@ -1233,6 +1237,13 @@ If the working directory cannot be entered, the message is =exec: cannot enter D
 The staging directory is a writable tmpfs, and the command is not run from there.
 
 See [[file:../howto/use-eessi-without-cvmfs.org][Use EESSI on a host without CernVM-FS]].
+
+** readiness
+
+Checks the EESSI client mount and local-module precedence on =MODULEPATH= without changing files or the environment.
+=--repo PATH= names the EESSI repository, =--prefix PATH= names the local installation prefix, and =--mountinfo FILE= names the mount table.
+The =eb-local-readiness= binary runs the same probe.
+[[file:readiness.org][Readiness probe]] lists the output lines and exit status.
 
 ** closure
 

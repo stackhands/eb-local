@@ -1,0 +1,15 @@
+{
+  "challenge_module": "ComparatorChallenges.InnerEbStack",
+  "solution_module": "InnerEbStack",
+  "theorem_names": [
+    "inner_path_holds_resolved_eb_stack",
+    "inner_run_has_no_skip"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

@@ -1,0 +1,20 @@
+{
+  "challenge_module": "ComparatorChallenges.Readiness",
+  "solution_module": "Readiness",
+  "theorem_names": [
+    "octal_escape_decodes",
+    "under_stops_at_component_boundary",
+    "two_slash_root_stays_open",
+    "later_equal_mount_wins",
+    "fuse_cvmfs_is_cvmfs",
+    "local_before_upstream_passes",
+    "empty_option_exits_two"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

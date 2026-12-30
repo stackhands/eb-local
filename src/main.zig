@@ -57,6 +57,8 @@ pub const site_shim = @import("site.zig");
 pub const plan_check = @import("plan_check.zig");
 /// `eb-local mirror`: a partial EESSI copy for a host without CernVM-FS.
 pub const mirror = @import("mirror.zig");
+/// `eb-local readiness`: the EESSI client mount and local-module precedence.
+pub const readiness = @import("readiness.zig");
 /// The rewrite table of the loader hook, which `forward-map` writes.
 pub const forward_map = @import("forward_map.zig");
 /// Whether `env` and `dev` may name the loader hook of a prefix in `LD_AUDIT`.
@@ -321,6 +323,9 @@ const usage_text =
     \\                                       run COMMAND with the copy read-only at the EESSI path,
     \\                                       in a user namespace, on a host without CernVM-FS;
     \\                                       EB_LOCAL_MIRROR names the copy without --mirror
+    \\  eb-local readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
+    \\                                       check the EESSI client mount and that local
+    \\                                       modules precede EESSI on MODULEPATH
     \\  eb-local closure <plan|have|export|verify|import|promote|publish|list|sign|exec|view> [options]
     \\                                       package, sign, verify, relocate, promote, or execute
     \\                                       self-contained software closures across user prefixes,
@@ -12205,6 +12210,11 @@ fn runMain(init: std.process.Init) u8 {
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return vm.runGuest(a, c.env, rest);
     }
+    if (argv_all.len > 0 and std.mem.eql(u8, std.fs.path.basename(argv_all[0]), "eb-local-readiness")) {
+        const rest = a.alloc([]const u8, argv_all.len - 1) catch oom();
+        for (argv_all[1..], 0..) |arg, idx| rest[idx] = arg;
+        return readiness.run(a, c.env, "eb-local-readiness", rest);
+    }
     if (argv_all.len > 0) {
         const invoked = std.fs.path.basename(argv_all[0]);
         if (rpath.isWrapperName(invoked)) {
@@ -12247,6 +12257,12 @@ fn runMain(init: std.process.Init) u8 {
         const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
         for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
         return plan_check.run(a, c.env, rest);
+    }
+    // `readiness` takes options of its own, and none of the configuration.
+    if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "readiness")) {
+        const rest = a.alloc([]const u8, argv_all.len - 2) catch oom();
+        for (argv_all[2..], 0..) |arg, n| rest[n] = arg;
+        return readiness.run(a, c.env, "eb-local readiness", rest);
     }
     // `mirror` takes options of its own, and none of the configuration.
     if (argv_all.len > 1 and std.mem.eql(u8, argv_all[1], "mirror")) {
@@ -13145,6 +13161,7 @@ test {
     _ = @import("site_tools.zig");
     _ = @import("site_fixtures.zig");
     _ = mirror;
+    _ = readiness;
     _ = closure_tar;
     _ = closure_sig;
     _ = closure_ledger;

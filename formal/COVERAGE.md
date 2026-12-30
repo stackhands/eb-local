@@ -1080,3 +1080,175 @@ The model checker reports a violation of `SessionEnvSurvivesNarrowedPath` after 
 The model checker reports a violation of `SessionEnvKeepsRecorded` after 10 states generated and 10 distinct states.
 `formal/SessionEnv-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config after 10 states generated and 10 distinct states.
+
+`formal/Readiness.lean` and `formal/Readiness.tla` cover `src/readiness.zig`.
+`formal/ComparatorChallenges/Model.lean` holds `unescape`, `under`, `pick`, `isCvmfs`, `precedenceStatus` and `emptyStatus`.
+It also holds `splitSlash`, `pathComps`, `pathAbs`, `canonicalSpelling`, `commonSpelling` and `commonUnder`.
+`octal_escape_decodes` says a three-digit octal escape decodes, including `\400`, and a non-octal escape stays.
+`under_stops_at_component_boundary` says a path is under a root when the root's components begin the path.
+`two_slash_root_stays_open` says a root spelled `//a` covers neither `//a/b` nor `//a`.
+The same theorem says the root `/a` covers `//a/b` and `/a/b`.
+`commonUnder` of `/ab` under `/a` is false.
+`later_equal_mount_wins` says a later mount of the same depth replaces an earlier one and a shallower mount does not.
+`fuse_cvmfs_is_cvmfs` says `cvmfs`, `fuse.cvmfs` and `fuse` with a cvmfs source count as CVMFS.
+`local_before_upstream_passes` says local modules before upstream modules exit 0, upstream modules first exit 1, and a missing local module directory exits 1.
+`empty_option_exits_two` says an empty `--repo` or `--prefix` exits 2.
+Each of the six broken Readiness Lean 4 files keeps those theorems and changes one definition.
+`formal/Cover-broken-slash.lean` keeps `two_slash_root_stays_open` and replaces `commonUnder` with a byte prefix.
+`formal/ComparatorChallenges/Readiness.lean` states the seven theorems with `sorry`, and `formal/ComparatorChallenges/Readiness.json` pairs that challenge with `Readiness`.
+The Temporal Logic of Actions checker accepts `formal/Readiness.cfg` with 2211840 states generated and 1474560 distinct states.
+`formal/Readiness-broken-octal.cfg` violates `OctalEscapeDecodes` after 1179649 states generated and 1179649 distinct states.
+`formal/Readiness-broken-under.cfg` violates `UnderStopsAtBoundary` after 746497 states generated and 746497 distinct states.
+`formal/Readiness-broken-mount.cfg` violates `LaterEqualMountWins` after 738433 states generated and 738433 distinct states.
+`formal/Readiness-broken-fuse.cfg` violates `FuseCvmfsRecognized` after 737569 states generated and 737569 distinct states.
+`formal/Readiness-broken-order.cfg` violates `LocalFirstPasses` after 737301 states generated and 737301 distinct states.
+`formal/Readiness-broken-empty.cfg` violates `EmptyOptionRefused` after 737282 states generated and 737282 distinct states.
+`formal/Readiness-broken-type.cfg` violates `TypeOK` after 737281 states generated and 737281 distinct states.
+
+`formal/Cover.tla` computes the spelling that CPython `os.path.commonpath` returns.
+`TwoSlashRootStaysOpen` says `covers` is true exactly when that spelling equals the root.
+`formal/Cover.cfg` sets `AcceptRawTwo = FALSE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts `formal/Cover.cfg` with 243 states generated and 162 distinct states.
+`formal/Cover-broken-slash.cfg` sets `AcceptRawTwo = TRUE` and violates `TwoSlashRootStaysOpen` after 102 states generated and 102 distinct states.
+`formal/Cover-broken-type.cfg` sets `LoseType = TRUE` and violates `TypeOK` after 82 states generated and 82 distinct states.
+
+`formal/RealPath.lean` and `formal/RealPath.tla` cover the unresolved remainder of a symlink loop in `realPath`.
+`loop_remainder_stays_lexical` says the remainder `.up, .link` normalizes to `.link`, an empty remainder stays `.loop`, and a sole `.up` normalizes to the empty path.
+`formal/RealPath-broken-loop.lean` keeps that theorem and follows a final `.link` to `.dir`.
+Lean rejects that model.
+`LoopRemainderStaysLexical` says a finished resolution equals that lexical remainder.
+`formal/RealPath.cfg` sets `FollowAfterLoop = FALSE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 21 states generated and 14 distinct states.
+`formal/RealPath-broken-loop.cfg` sets `FollowAfterLoop = TRUE`.
+The model checker reports a violation of `LoopRemainderStaysLexical` after 11 states generated and 11 distinct states.
+`formal/RealPath-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The model checker violates `TypeOK` on that config after 8 states generated and 8 distinct states.
+
+`formal/ComparatorChallenges/RealPathModel.lean` defines `Step`, `push`, `norm`, `loopRemainder`, `Climb`, `climbStep`, `climb`, `CwdReply`, `CwdSource` and `cwdSource`.
+`formal/RealPath.lean` and `formal/ComparatorChallenges/RealPath.lean` import that model.
+`formal/ComparatorChallenges/RealPath.lean` states `loop_remainder_stays_lexical`, `parent_steps_keep_their_count` and `long_directory_is_rebuilt` with `sorry`.
+`formal/ComparatorChallenges/RealPath.json` names challenge_module ComparatorChallenges.RealPath and solution_module RealPath.
+`parent_steps_keep_their_count` says two and three parent steps from an empty relative path stay two and three parent steps, and that one directory followed by three parent steps leaves two.
+`formal/RealPath-broken-climb.lean` keeps that theorem and adds a second parent step when the relative path already ends in one.
+`long_directory_is_rebuilt` says a working directory the getcwd syscall rejects as too long is rebuilt, and a directory that fits comes from that syscall.
+`formal/RealPath-broken-cwd.lean` keeps that theorem and answers the root for a directory that is too long.
+`formal/Climb.tla` walks relative parent steps and chooses the source of the working directory.
+`TypeOK`, `ParentStepsKeepCount` and `LongDirectoryIsRebuilt` hold on `formal/Climb.cfg`.
+The Temporal Logic of Actions checker accepts that config with 81 states generated and 54 distinct states.
+`formal/Climb-broken-climb.cfg` sets `ExtraParent = TRUE` and violates `ParentStepsKeepCount` after 37 states generated and 37 distinct states.
+`formal/Climb-broken-cwd.cfg` sets `RootWhenLong = TRUE` and violates `LongDirectoryIsRebuilt` after 29 states generated and 29 distinct states.
+`formal/Climb-broken-type.cfg` sets `LoseType = TRUE` and violates `TypeOK` after 28 states generated and 28 distinct states.
+
+`formal/OptionDigits.lean` and `formal/OptionDigits.tla` cover `isNegativeNumber` and `columnCount`.
+They also cover the `zig build fuzz` artifact.
+`unicode_negative_number_is_value` says a Unicode decimal digit after a minus sign forms a negative number.
+`single_underscore_separates_columns` says one `_` between digits is read.
+A doubled, leading or trailing `_` is refused.
+`columns_overflow_saturates` says a value past the cap saturates at the cap.
+`fuzz_artifact_keeps_coverage` says the fuzz artifact is unstripped and compiled with LLVM.
+`formal/OptionDigits-broken-unicode.lean` refuses Unicode digits.
+`formal/OptionDigits-broken-underscore.lean` refuses every `_`.
+`formal/OptionDigits-broken-overflow.lean` turns an overflow into 0.
+`formal/OptionDigits-broken-fuzz.lean` strips the fuzz artifact.
+`formal/ComparatorChallenges/OptionDigits.lean` states the four theorems with `sorry`.
+The Temporal Logic of Actions checker accepts `formal/OptionDigits.cfg` with 93720 states generated and 62480 distinct states.
+`formal/OptionDigits-broken-unicode.cfg` violates `UnicodeNegativeIsValue` after 32803 states generated and 32803 distinct states.
+`formal/OptionDigits-broken-underscore.cfg` violates `SingleUnderscoreSeparates` after 31343 states generated and 31343 distinct states.
+`formal/OptionDigits-broken-overflow.cfg` violates `OverflowSaturates` after 31334 states generated and 31334 distinct states.
+`formal/OptionDigits-broken-fuzz.cfg` violates `FuzzArtifactKeepsCoverage` after 31241 states generated and 31241 distinct states.
+`formal/OptionDigits-broken-type.cfg` violates `TypeOK` after 31241 states generated and 31241 distinct states.
+
+`formal/CwdName.lean` and `formal/CwdName.tla` cover `nameInParent` in `src/readiness.zig`.
+`pickIndexed` returns the first entry whose directory index and inode equal the directory.
+`pickAny` returns the first entry whose inode equals the directory.
+`nameInParent` uses `pickIndexed` and falls back to `pickAny`.
+`nameAcrossDevice` uses `pickAny` when the parent is on another device and `nameInParent` on the same device.
+`indexed_entry_wins_over_earlier_mount` says an earlier same-filesystem bind mount is passed over while the indexed entry is present.
+`mount_is_used_when_index_misses` says the bind mount is used when no entry has that index.
+`other_device_takes_first_match` says a parent on another device returns the first entry with that device and inode.
+`formal/CwdName-broken-index.lean` keeps the theorems and uses `pickAny` alone.
+`decide` rejects `indexed_entry_wins_over_earlier_mount`.
+`formal/CwdName-broken-fallback.lean` keeps the theorems and uses `pickIndexed` alone.
+`decide` rejects `mount_is_used_when_index_misses`.
+`formal/CwdName-broken-device.lean` keeps the theorems and uses the directory index when the parent is on another device.
+`decide` rejects `other_device_takes_first_match`.
+`formal/ComparatorChallenges/CwdNameModel.lean` defines `nameInParent` and `nameAcrossDevice`.
+`formal/ComparatorChallenges/CwdName.lean` states the three theorems with `sorry`.
+`CwdName.cfg` sets `StatFirst = FALSE`, `NoFallback = FALSE`, `IndexAcrossDevice = FALSE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 36 states generated and 24 distinct states.
+`IndexedEntryWinsOverEarlierMount` says a finished same-device choice returns the indexed entry when it is present.
+`MountIsUsedWhenIndexMisses` says a finished same-device choice returns the bind mount when the indexed entry is absent.
+`OtherDeviceTakesFirstMatch` says a finished choice on another device returns the first matching entry.
+`formal/CwdName-broken-index.cfg` sets `StatFirst = TRUE`.
+The Temporal Logic of Actions checker reports a violation of `IndexedEntryWinsOverEarlierMount` after 17 states generated and 17 distinct states.
+The successor has `phase = "done"` and `chosen = 1`, and `chosen` stays in `0..3`.
+`formal/CwdName-broken-fallback.cfg` sets `NoFallback = TRUE`.
+The Temporal Logic of Actions checker reports a violation of `MountIsUsedWhenIndexMisses` after 13 states generated and 13 distinct states.
+The successor has `phase = "done"` and `chosen = 0`, and `chosen` stays in `0..3`.
+`formal/CwdName-broken-device.cfg` sets `IndexAcrossDevice = TRUE` and checks `TypeOK` before `OtherDeviceTakesFirstMatch`.
+The Temporal Logic of Actions checker reports a violation of `OtherDeviceTakesFirstMatch` after 18 states generated and 18 distinct states.
+The successor has `phase = "done"`, `otherDevice = TRUE` and `chosen = 2`, and `chosen` stays in `0..3`.
+`formal/CwdName-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 13 states generated and 13 distinct states.
+The successor has `phase = "lost"`.
+
+`formal/ProbeText.lean` and `formal/ProbeText.tla` cover `isPrintable`, `pyRepr`, `stderrText`, `formatUsage` and `usageLines` in `src/readiness.zig`.
+`quote` escapes a format character and an invalid byte inside quotes.
+`stderr` writes an invalid UTF-8 byte as a surrogate escape, and `stdout` keeps that byte.
+`usageWidth` counts code points.
+`quoted_format_character_is_escaped` says a format character inside quotes is escaped and a printable multibyte character stays.
+`stderr_replaces_invalid_byte` says standard error replaces an invalid byte and standard output keeps it.
+`usage_width_counts_code_points` says three code points have usage width 3 when two of them take two bytes.
+`formal/ProbeText-broken-quote.lean` keeps the theorems and leaves a format character raw inside quotes.
+`decide` rejects `quoted_format_character_is_escaped`.
+`formal/ProbeText-broken-stderr.lean` keeps the theorems and leaves an invalid byte raw on standard error.
+`decide` rejects `stderr_replaces_invalid_byte`.
+`formal/ProbeText-broken-width.lean` keeps the theorems and counts bytes.
+`decide` rejects `usage_width_counts_code_points`.
+`formal/ComparatorChallenges/ProbeTextModel.lean` defines `quote`, `stderr`, `stdout` and `usageWidth`.
+`formal/ComparatorChallenges/ProbeText.lean` states the three theorems with `sorry`.
+`ProbeText.cfg` sets `KeepFormat = FALSE`, `RawStderr = FALSE`, `ByteWidth = FALSE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 255 states generated and 170 distinct states.
+`QuotedFormatIsEscaped` says a finished quote escapes each format character.
+`StderrReplacesInvalidByte` says a finished standard error replaces each invalid byte and standard output equals the text.
+`UsageWidthCountsCodePoints` says a finished usage width equals the number of code points.
+`formal/ProbeText-broken-quote.cfg` sets `KeepFormat = TRUE` and checks `TypeOK` before `QuotedFormatIsEscaped`.
+The Temporal Logic of Actions checker reports a violation of `QuotedFormatIsEscaped` after 89 states generated and 89 distinct states.
+The successor has `phase = "done"` and `quoted = <<"format">>`.
+`formal/ProbeText-broken-stderr.cfg` sets `RawStderr = TRUE` and checks `TypeOK` before `StderrReplacesInvalidByte`.
+The Temporal Logic of Actions checker reports a violation of `StderrReplacesInvalidByte` after 90 states generated and 90 distinct states.
+The successor has `phase = "done"` and `err = <<"invalid">>`.
+`formal/ProbeText-broken-width.cfg` sets `ByteWidth = TRUE` and checks `TypeOK` before `UsageWidthCountsCodePoints`.
+The Temporal Logic of Actions checker reports a violation of `UsageWidthCountsCodePoints` after 88 states generated and 88 distinct states.
+The successor has `phase = "done"`, `text = <<"wide">>` and `width = 2`.
+`formal/ProbeText-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 86 states generated and 86 distinct states.
+The successor has `phase = "lost"`.
+
+`formal/InnerEbStack.lean` and `formal/InnerEbStack.tla` cover `path_with_eb_stack` and the inner run of `test_overlay_real_eb_stack_runs_from_path_with_zero_skips` in `tests/test_zero_skips.py`.
+`innerEbStack` returns the eb-stack that the inner PATH holds.
+`innerSkips` is true when that PATH holds no eb-stack.
+`inner_path_holds_resolved_eb_stack` says the inner PATH holds the eb-stack that the outer test resolved.
+`inner_run_has_no_skip` says the inner run skips no test.
+`formal/InnerEbStack-broken-dropped.lean` keeps the theorems and puts no eb-stack on the inner PATH.
+`decide` rejects both theorems in that file.
+`formal/InnerEbStack-broken-other.lean` keeps the theorems and puts another eb-stack on the inner PATH.
+`decide` rejects `inner_path_holds_resolved_eb_stack`.
+`formal/InnerEbStack-broken-skip.lean` keeps the theorems and skips the inner run.
+`decide` rejects `inner_run_has_no_skip`.
+`formal/ComparatorChallenges/InnerEbStackModel.lean` defines `innerEbStack` and `innerSkips`.
+`formal/ComparatorChallenges/InnerEbStack.lean` imports that vocabulary and states the same theorems for Comparator.
+`InnerEbStack.cfg` sets `DropStack = FALSE`, `SkipInner = FALSE` and `LoseType = FALSE`.
+The Temporal Logic of Actions checker accepts that config with 12 states generated and 9 distinct states, at depth 3.
+`InnerPathHoldsResolvedEbStack` says the inner PATH holds the resolved eb-stack once that PATH is built.
+`InnerRunHasNoSkip` says a finished inner run skipped nothing.
+`formal/InnerEbStack-broken-dropped.cfg` sets `DropStack = TRUE` and checks `TypeOK` before `InnerPathHoldsResolvedEbStack`.
+The Temporal Logic of Actions checker reports a violation of `InnerPathHoldsResolvedEbStack` after 4 states generated and 4 distinct states.
+The successor has `phase = "path"`, `inner = 0` and `resolved = 1`.
+`inner = 0` is in `0..3`, so that state satisfies `TypeOK`.
+`formal/InnerEbStack-broken-skip.cfg` sets `SkipInner = TRUE` and checks `TypeOK` before `InnerRunHasNoSkip`.
+The Temporal Logic of Actions checker reports a violation of `InnerRunHasNoSkip` after 7 states generated and 7 distinct states.
+The successor has `phase = "done"` and `skipped = TRUE`.
+`formal/InnerEbStack-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 7 states generated and 7 distinct states.
+The successor has `phase = "lost"`.
