@@ -24,6 +24,7 @@
 `formal/ComparatorChallenges/ListSizeModel.lean` is the vocabulary for the module sizes and totals of the size listing.
 `formal/ComparatorChallenges/VmGuestModel.lean` is the vocabulary for the guest setup steps and the guest test root.
 `formal/ComparatorChallenges/MirrorLoadModel.lean` is the vocabulary for the environment changes and failure report of a mirror module load.
+`formal/ComparatorChallenges/MountInfoModel.lean` is the vocabulary for the mount table escapes, the mount table entries and the callers of the shared parser.
 Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
@@ -49,6 +50,7 @@ Each challenge module imports its vocabulary and proves the statements that the 
 `formal/ListSize.lean` imports `formal/ComparatorChallenges/ListSizeModel.lean`.
 `formal/VmGuest.lean` imports `formal/ComparatorChallenges/VmGuestModel.lean`.
 `formal/MirrorLoad.lean` imports `formal/ComparatorChallenges/MirrorLoadModel.lean`.
+`formal/MountInfo.lean` imports `formal/ComparatorChallenges/MountInfoModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -79,6 +81,7 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `ListSize.lean` | `reported_total_is_sum`, `foldl_add`, `reported_total_is_sum_any`, `bar_is_module_file`, `demo_zen2_skips_link`, `demo_zen4_counts_inode_once`, `foo_skips_dir_and_mount`, `seeded_bytes_are_listed`, `link_adds_nothing`, `mount_adds_nothing`, `bind_mount_adds_nothing`, `dir_adds_nothing`, `addFile_empty`, `addFile_same`, `one_file`, `second_name_once`, `seeded_columns`, `seeded_columns_are_grand`, `absent_adds_nothing`, `present_append`, `sumOf_append`, `columns_sum_to_reported` |
 | `VmGuest.lean` | `guest_starts_no_shell`, `refusal_skips_command`, `user_command_keeps_argv`, `archdetect_stays_external`, `verified_command_runs`, `command_keeps_forwarded_env`, `guest_root_needs_no_host_cvmfs`, `command_keeps_forwarded_gcc`, `guest_root_leaves_host_cvmfs`, `refused_user_namespace_skips`, `refused_private_mount_skips`, `required_tools_fail_refused_user_namespace`, `required_tools_fail_refused_private_mount`, `verified_reads_job_cpu_view`, `command_gets_working_directory` |
 | `MirrorLoad.lean` | `mirror_load_starts_no_shell`, `mirror_load_applies_in_order`, `mirror_load_unsets`, `mirror_load_reports_last_error`, `mirror_load_reports_nonzero`, `mirror_load_reports_success` |
+| `MountInfo.lean` | `table_escape_decodes`, `table_bad_escape_stays`, `table_scan_left_to_right`, `table_buffer_limit`, `table_short_line_skipped`, `table_entry_fields`, `table_callers_read_entries`, `table_vm_decodes_target` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

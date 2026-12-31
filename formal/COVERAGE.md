@@ -1378,3 +1378,68 @@ The Temporal Logic of Actions checker reports a violation of `SlashedNameSkipsPa
 The Temporal Logic of Actions checker reports a violation of `TypeOK` after 12385 states generated and 12289 distinct states.
 `tests/cli/cvmfsexec.zig` checks inherited markers and the lookup of a bare name on the command line.
 `zig build fuzz` runs the bounded fuzz test of the marker and the lookup in `src/cvmfsexec.zig`.
+
+`formal/MountInfo.lean` and `formal/MountInfo.tla` cover `unescape`, `unescapeInto` and `entries` in `src/mountinfo.zig` of zig-common, which `mountOf` in `src/storage.zig`, `bindSource` and `hostLibs` in `src/foreign.zig`, `classify` in `src/cvmfs.zig`, `remountMountinfoLine` in `src/vm.zig` and `mountsUnder` in `src/mirror.zig` call.
+These theorems describe only the Lean 4 model, which is separate from the Zig code.
+Seven theorems quantify over their parameters, and `table_scan_left_to_right` checks four fixed examples.
+A byte is a natural number, and a line of the mount table comes already split, as a separator flag, two field counts and five fields.
+The Lean 4 model leaves out splitting, allocation and the `mount_id` field.
+Each caller is reduced to the choice of which lines it reads, without the path matching that follows.
+The Lean 4 model has one parser, and every caller in it reads through that parser.
+`table_escape_decodes` states that every triple of octal digits whose first digit is at most 3 decodes to its octal value, and that this value is below 256.
+`table_bad_escape_stays` states that every other triple decodes to nothing, and that the decoder then copies the backslash and consumes no further byte.
+`table_scan_left_to_right` states that two backslashes before 040 give a backslash and a space, that an escape between `a` and `b` gives a space, that the escape 04 at the end stays as written, and that the escape 377 before the byte 255 gives two bytes of 255.
+`table_buffer_limit` states that for every input and buffer size the decoder returns its output when that output fits and nothing otherwise.
+`table_short_line_skipped` states that a line without the separator, with fewer than five fields before it or with fewer than two fields after it adds no entry.
+`table_entry_fields` states that every other line adds one entry before the entries of the later lines, with decoded root, target and source, the filesystem type as written, and the options as written only when a sixth field exists.
+`table_callers_read_entries` states that for every line the `foreign`, `cvmfs` and `mirror` callers read its entry exactly when the parser keeps that line, and that the `storage` caller also requires a sixth leading field.
+`table_vm_decodes_target` states that for every line and buffer size the `vm` caller returns the decoded target exactly when the line has at least five leading fields and that target fits, whatever the separator flag and the trailing fields are.
+`formal/MountInfo-broken-escape.lean` keeps the theorems and refuses a first digit of 3.
+`decide` rejects `table_escape_decodes`.
+`formal/MountInfo-broken-bad.lean` keeps the theorems and accepts a first digit above 3.
+`decide` rejects `table_bad_escape_stays`.
+`formal/MountInfo-broken-scan.lean` keeps the theorems and consumes two digits after an escape instead of three.
+`decide` rejects `table_scan_left_to_right`.
+`formal/MountInfo-broken-buffer.lean` keeps the theorems and measures the input instead of the decoded output against the buffer.
+`decide` rejects `table_buffer_limit`.
+`formal/MountInfo-broken-skip.lean` keeps the theorems and keeps a line without a source.
+`decide` rejects `table_short_line_skipped`.
+`formal/MountInfo-broken-fields.lean` keeps the theorems and gives a line with five leading fields an options field.
+`decide` rejects `table_entry_fields`.
+`formal/MountInfo-broken-caller.lean` keeps the theorems and lets the `storage` caller read entries without options.
+`decide` rejects `table_callers_read_entries`.
+`formal/MountInfo-broken-vm.lean` keeps the theorems and limits the `vm` caller to the lines that the parser keeps.
+`decide` rejects `table_vm_decodes_target`.
+`formal/ComparatorChallenges/MountInfoModel.lean` defines `tableIsEscape`, `tableValue`, `tableEscape`, `tableStep`, `tableScan`, `tableDecode`, `tableDecodeInto`, `TableLine`, `TableEntry`, `tableKept`, `tableOptions`, `tableEntry`, `tableEntries`, `tableSample`, `TableCaller`, `tableHasOptions`, `tableKeeps`, `tableCallerEntries` and `tableVmTarget`.
+`formal/ComparatorChallenges/MountInfo.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
+`formal/MountInfo.tla` follows one caller through a table of two lines: it picks a parser, checks each line, decodes the target of each kept line byte by byte, records the entry and then reads the entries.
+The spec starts from each of 5 callers, each of 5 shapes and 12 targets for the first line, and a buffer with room for 1 or 4 bytes, which gives 600 starting states.
+The second line is fixed.
+Only the `vm` caller has a buffer limit, and it decodes every line with at least five leading fields.
+The parser choice is a label, and both labels run the same steps.
+`formal/MountInfo.cfg` sets `RefuseHigh`, `AcceptFour`, `KeepSourceLess`, `DropOptions`, `IgnoreRoom`, `KeepFormer`, `ReadAll` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 5808 states generated and 5208 distinct states, at depth 12.
+`EscapeDecoded` requires that a recorded target whose input has a valid escape equals the expected decoding, when that decoding fits.
+`BadEscapeStays` requires that a recorded target whose input has no valid escape equals its input, when that input fits.
+`BufferLimit` requires that an entry is marked as overflowing exactly when its expected decoding exceeds the buffer of the `vm` caller.
+`LinesKeptInOrder` requires that after parsing the entries are those of the expected lines, in input order.
+`OptionsFollowSixthField` requires that an entry has options exactly when its line has six leading fields.
+`CallerUsesShared` requires that after the first step the caller uses the shared parser.
+`CallerReadsItsLines` requires that at the end the `storage` caller has read only entries with options and every other caller has read all entries.
+`formal/MountInfo-broken-escape.cfg` sets `RefuseHigh = TRUE` and checks `TypeOK` before `EscapeDecoded`.
+The Temporal Logic of Actions checker reports a violation of `EscapeDecoded` after 3401 states generated and 3401 distinct states.
+`formal/MountInfo-broken-bad.cfg` sets `AcceptFour = TRUE` and checks `TypeOK` before `BadEscapeStays`.
+The Temporal Logic of Actions checker reports a violation of `BadEscapeStays` after 2475 states generated and 2475 distinct states.
+`formal/MountInfo-broken-buffer.cfg` sets `IgnoreRoom = TRUE` and checks `TypeOK` before `BufferLimit`.
+The Temporal Logic of Actions checker reports a violation of `BufferLimit` after 3361 states generated and 3361 distinct states.
+`formal/MountInfo-broken-skip.cfg` sets `KeepSourceLess = TRUE` and checks `TypeOK` before `LinesKeptInOrder`.
+The Temporal Logic of Actions checker reports a violation of `LinesKeptInOrder` after 4217 states generated and 4209 distinct states.
+`formal/MountInfo-broken-options.cfg` sets `DropOptions = TRUE` and checks `TypeOK` before `OptionsFollowSixthField`.
+The Temporal Logic of Actions checker reports a violation of `OptionsFollowSixthField` after 2419 states generated and 2419 distinct states.
+`formal/MountInfo-broken-caller.cfg` sets `KeepFormer = TRUE` and checks `TypeOK` before `CallerUsesShared`.
+The Temporal Logic of Actions checker reports a violation of `CallerUsesShared` after 1081 states generated and 1081 distinct states.
+`formal/MountInfo-broken-read.cfg` sets `ReadAll = TRUE` and checks `TypeOK` before `CallerReadsItsLines`.
+The Temporal Logic of Actions checker reports a violation of `CallerReadsItsLines` after 4805 states generated and 4493 distinct states.
+`formal/MountInfo-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 601 states generated and 601 distinct states.
+`src/readiness.zig` keeps its own parser, which `formal/Readiness.lean` and `formal/Readiness.tla` cover.

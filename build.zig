@@ -556,7 +556,7 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
-    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad" }) |name| {
+    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo" }) |name| {
         const model = b.addSystemCommand(&.{ "lake", "build", b.fmt("ComparatorChallenges.{s}Model", .{name}) });
         model.setCwd(b.path("formal"));
         model.has_side_effects = true;
@@ -592,6 +592,23 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-path.cfg", ".zig-cache/tlc-cvmfsexecscope-path", 12, "Invariant BareAbsentNameUsesPath is violated");
     addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-slash.cfg", ".zig-cache/tlc-cvmfsexecscope-slash", 12, "Invariant SlashedNameSkipsPath is violated");
     addTlc(b, formal, tla_jar, "formal/CvmfsexecScope.tla", "formal/CvmfsexecScope-broken-type.cfg", ".zig-cache/tlc-cvmfsexecscope-type", 12, "Invariant TypeOK is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "MountInfo-broken-escape.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MountInfo-broken-bad.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MountInfo-broken-scan.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MountInfo-broken-buffer.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MountInfo-broken-skip.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MountInfo-broken-fields.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MountInfo-broken-caller.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "MountInfo-broken-vm.lean", true);
+    addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo.cfg", ".zig-cache/tlc-mountinfo", 0, "");
+    addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-escape.cfg", ".zig-cache/tlc-mountinfo-escape", 12, "Invariant EscapeDecoded is violated");
+    addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-bad.cfg", ".zig-cache/tlc-mountinfo-bad", 12, "Invariant BadEscapeStays is violated");
+    addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-buffer.cfg", ".zig-cache/tlc-mountinfo-buffer", 12, "Invariant BufferLimit is violated");
+    addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-skip.cfg", ".zig-cache/tlc-mountinfo-skip", 12, "Invariant LinesKeptInOrder is violated");
+    addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-options.cfg", ".zig-cache/tlc-mountinfo-options", 12, "Invariant OptionsFollowSixthField is violated");
+    addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-caller.cfg", ".zig-cache/tlc-mountinfo-caller", 12, "Invariant CallerUsesShared is violated");
+    addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-read.cfg", ".zig-cache/tlc-mountinfo-read", 12, "Invariant CallerReadsItsLines is violated");
+    addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-type.cfg", ".zig-cache/tlc-mountinfo-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     if (!std.mem.eql(u8, comparator_mode, "auto") and !std.mem.eql(u8, comparator_mode, "comparator") and !std.mem.eql(u8, comparator_mode, "fallback")) {
