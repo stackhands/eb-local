@@ -34,6 +34,8 @@ That Lean run exits 1.
 `formal/DirBuffer-fresh.lean` keeps `fresh_walk_two_buffers` and leaves the buffer count unchanged on a fresh buffer.
 `decide` rejects `(listInto false (record false start 0) [Nm.none, Nm.b]).buffers = 2` at `DirBuffer-fresh.lean:36:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/DirBufferModel.lean` defines `Nm`, `Handle`, `readName`, `capture`, `Walk`, `listInto`, `record`, `AllCopied`, `NamesStay`, `start`, `copiedWalk` and `borrowedWalk`.
+`formal/ComparatorChallenges/DirBuffer.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 The `formal` build step requires each broken variant to fail on its intended property.
 
 `formal/Aged.lean` and `formal/Aged.tla` cover `Collect.aged` in `src/main.zig`.
