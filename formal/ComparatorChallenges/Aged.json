@@ -1,0 +1,25 @@
+{
+  "challenge_module": "ComparatorChallenges.Aged",
+  "solution_module": "Aged",
+  "theorem_names": [
+    "aged_keeps_older",
+    "aged_skips_newer",
+    "aged_records_clean_children",
+    "aged_records_sub",
+    "aged_appends_listed_children",
+    "aged_keeps_prior",
+    "aged_listing_survives_scan",
+    "aged_records_six",
+    "aged_records_sub_directory",
+    "aged_drain_keeps_recorded",
+    "aged_scan_keeps_listed",
+    "aged_append_keeps_prior"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

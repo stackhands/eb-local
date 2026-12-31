@@ -32,6 +32,8 @@
 `formal/ComparatorChallenges/ReleaseHookModel.lean` is the vocabulary for whether the release hook runs the tree binary or stops.
 `formal/ComparatorChallenges/ReparentReportModel.lean` is the vocabulary for the signal delivery, wait and report steps of one worker.
 `formal/ComparatorChallenges/VersionClassModel.lean` is the vocabulary for the byte classes that the version and variant checks keep.
+`formal/ComparatorChallenges/AgedModel.lean` is the vocabulary for the cutoff check and the steps that record listed children.
+`formal/ComparatorChallenges/ModuleHashModel.lean` is the vocabulary for the chunked replacement of a pattern under a length limit.
 Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
@@ -65,6 +67,8 @@ Each challenge module imports its vocabulary and proves the statements that the 
 `formal/ReleaseHook.lean` imports `formal/ComparatorChallenges/ReleaseHookModel.lean`.
 `formal/ReparentReport.lean` imports `formal/ComparatorChallenges/ReparentReportModel.lean`.
 `formal/VersionClass.lean` imports `formal/ComparatorChallenges/VersionClassModel.lean`.
+`formal/Aged.lean` imports `formal/ComparatorChallenges/AgedModel.lean`.
+`formal/ModuleHash.lean` imports `formal/ComparatorChallenges/ModuleHashModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -103,6 +107,8 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `ReleaseHook.lean` | `release_hook_runs_this_tree`, `release_hook_stops_without_build` |
 | `ReparentReport.lean` | `early_delivery_is_seen`, `early_delivery_reports`, `delivery_during_poll_reports`, `armed_wait_is_not_lost` |
 | `VersionClass.lean` | `spelled_version_matches_zig`, `spelled_variant_matches_zig`, `utf8_nonascii_version_is_refused`, `utf8_nonascii_variant_is_refused`, `ascii_version_is_kept` |
+| `Aged.lean` | `aged_keeps_older`, `aged_skips_newer`, `aged_records_clean_children`, `aged_records_sub`, `aged_appends_listed_children`, `aged_keeps_prior`, `aged_listing_survives_scan`, `aged_records_six`, `aged_records_sub_directory`, `aged_drain_keeps_recorded`, `aged_scan_keeps_listed`, `aged_append_keeps_prior` |
+| `ModuleHash.lean` | `chunk_is_64k`, `limit_is_16m`, `model_is_smaller`, `empty_matches`, `straddle_matches`, `overlap_matches`, `triple_matches`, `exact_model_limit`, `one_past_model_limit`, `every_file_within_bound` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

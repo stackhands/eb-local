@@ -74,6 +74,8 @@ That Lean run exits 1.
 `rfl` rejects `(agedScan s).listed = s.listed` at `Aged-replace.lean:60:2`.
 `simp` leaves `(agedAppend cutoff s).recorded.take s.recorded.length = s.recorded` unsolved at `Aged-replace.lean:63:74`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/AgedModel.lean` defines `Child`, `agedKeeps`, `agedRecords`, `cleanChildren`, `Name`, `Entry`, `readEntry`, `Aged`, `prior`, `childEntries`, `agedInit`, `agedDrain`, `agedScan`, `agedAppend`, `agedRun` and `Names`.
+`formal/ComparatorChallenges/Aged.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 The `lean --version` run in `formal/` must report Lean 4.34.1.
 
 `formal/ClosureSwap.tla` covers `performImport` in `src/closure.zig`.
@@ -290,6 +292,8 @@ That TLC run exits 12.
 TLC violates `LimitHolds` at state 4.
 That state has `file = <<"a", "a", "a", "a", "a">>`, `phase = "done"`, and `total = 5`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/ModuleHashModel.lean` defines `chunkLen`, `moduleByteLimit`, `modelChunk`, `modelLimit`, `pat`, `marker`, `findFrom`, `replace`, `consume`, `fold`, `run`, `spec`, `ofLen`, `through` and `agrees`.
+`formal/ComparatorChallenges/ModuleHash.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/ReparentReport.lean` and `formal/ReparentReport.tla` cover the signal wait in `LATE_WRITER`.
 `LATE_WRITER` is the script in `tests/test_child_pgroup_reap_cli.py`.

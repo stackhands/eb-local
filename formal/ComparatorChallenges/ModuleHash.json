@@ -1,0 +1,23 @@
+{
+  "challenge_module": "ComparatorChallenges.ModuleHash",
+  "solution_module": "ModuleHash",
+  "theorem_names": [
+    "chunk_is_64k",
+    "limit_is_16m",
+    "model_is_smaller",
+    "empty_matches",
+    "straddle_matches",
+    "overlap_matches",
+    "triple_matches",
+    "exact_model_limit",
+    "one_past_model_limit",
+    "every_file_within_bound"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

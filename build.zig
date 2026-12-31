@@ -240,7 +240,6 @@ pub fn build(b: *std.Build) void {
     addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer-borrowed.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "DirBuffer-fresh.lean", true);
-    addDirBufferLean(b, formal, &lean_pin.step, "Aged.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "Aged-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "Aged-return.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "Aged-borrowed.lean", true);
@@ -266,7 +265,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap.cfg", ".zig-cache/tlc-reap", 0, "");
     addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap-broken.cfg", ".zig-cache/tlc-reap-broken", 12, "Invariant ExitBetweenScansIsReaped is violated");
     addTlc(b, formal, tla_jar, "formal/SettleReap.tla", "formal/SettleReap-broken-foreign.cfg", ".zig-cache/tlc-reap-foreign", 12, "Invariant LiveParentStays is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash-limit.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ModuleHash-broken-chunk.lean", true);
@@ -550,7 +548,7 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
-    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap", "FixtureDouble", "ReleaseHook", "ReparentReport", "VersionClass" }) |name| {
+    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap", "FixtureDouble", "ReleaseHook", "ReparentReport", "VersionClass", "Aged", "ModuleHash" }) |name| {
         const model = b.addSystemCommand(&.{ "lake", "build", b.fmt("ComparatorChallenges.{s}Model", .{name}) });
         model.setCwd(b.path("formal"));
         model.has_side_effects = true;
