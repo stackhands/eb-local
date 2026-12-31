@@ -1,6 +1,6 @@
 name = "eb_local_formal"
 version = "0.1.0"
-defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "InnerEbStack", "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ComparatorChallenges"]
+defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "InnerEbStack", "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap", "ComparatorChallenges"]
 
 [[lean_lib]]
 name = "EnvUndo"
@@ -79,6 +79,15 @@ name = "MirrorLoad"
 
 [[lean_lib]]
 name = "MountInfo"
+
+[[lean_lib]]
+name = "ClosureSwap"
+
+[[lean_lib]]
+name = "SettleGrace"
+
+[[lean_lib]]
+name = "SettleReap"
 
 [[lean_lib]]
 name = "ComparatorChallenges"

@@ -1,0 +1,16 @@
+{
+  "challenge_module": "ComparatorChallenges.SettleGrace",
+  "solution_module": "SettleGrace",
+  "theorem_names": [
+    "remaining_at_arm",
+    "remains_until_the_budget",
+    "deadline_fits"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

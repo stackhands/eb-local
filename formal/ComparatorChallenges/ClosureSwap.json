@@ -1,0 +1,23 @@
+{
+  "challenge_module": "ComparatorChallenges.ClosureSwap",
+  "solution_module": "ClosureSwap",
+  "theorem_names": [
+    "every_error_keeps_backup_when_live_changed",
+    "every_error_drops_backup_when_previous_still_live",
+    "landed_stop_keeps_backup",
+    "exchanged_needs_intervention_keeps_backup",
+    "intent_clear_after_exchange_keeps_backup",
+    "failed_after_exchange_keeps_backup",
+    "partial_fallback_keeps_backup",
+    "needs_intervention_before_rename_drops_backup",
+    "unlanded_failure_drops_backup",
+    "unlanded_refusal_drops_backup"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

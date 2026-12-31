@@ -1,13 +1,4 @@
-/-
-  Data invariants for reapBesideLeader in src/main.zig.
--/
-
-def reapBesideLeader (sawZombie sawLive confirmZombie foreignZombie : Bool) : Bool :=
-  if sawZombie then true
-  else if sawLive then true
-  else if confirmZombie then true
-  else if foreignZombie then false
-  else false
+import ComparatorChallenges.SettleReapModel
 
 theorem exit_between_scans_is_collected :
     reapBesideLeader false false true false = true := by

@@ -25,6 +25,9 @@
 `formal/ComparatorChallenges/VmGuestModel.lean` is the vocabulary for the guest setup steps and the guest test root.
 `formal/ComparatorChallenges/MirrorLoadModel.lean` is the vocabulary for the environment changes and failure report of a mirror module load.
 `formal/ComparatorChallenges/MountInfoModel.lean` is the vocabulary for the mount table escapes, the mount table entries and the callers of the shared parser.
+`formal/ComparatorChallenges/ClosureSwapModel.lean` is the vocabulary for whether the backup is removed when the previous install is still live.
+`formal/ComparatorChallenges/SettleGraceModel.lean` is the vocabulary for the grace deadline and the time left from that deadline.
+`formal/ComparatorChallenges/SettleReapModel.lean` is the vocabulary for a zombie or a live member beside the group leader.
 Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
@@ -51,6 +54,9 @@ Each challenge module imports its vocabulary and proves the statements that the 
 `formal/VmGuest.lean` imports `formal/ComparatorChallenges/VmGuestModel.lean`.
 `formal/MirrorLoad.lean` imports `formal/ComparatorChallenges/MirrorLoadModel.lean`.
 `formal/MountInfo.lean` imports `formal/ComparatorChallenges/MountInfoModel.lean`.
+`formal/ClosureSwap.lean` imports `formal/ComparatorChallenges/ClosureSwapModel.lean`.
+`formal/SettleGrace.lean` imports `formal/ComparatorChallenges/SettleGraceModel.lean`.
+`formal/SettleReap.lean` imports `formal/ComparatorChallenges/SettleReapModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -82,6 +88,9 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `VmGuest.lean` | `guest_starts_no_shell`, `refusal_skips_command`, `user_command_keeps_argv`, `archdetect_stays_external`, `verified_command_runs`, `command_keeps_forwarded_env`, `guest_root_needs_no_host_cvmfs`, `command_keeps_forwarded_gcc`, `guest_root_leaves_host_cvmfs`, `refused_user_namespace_skips`, `refused_private_mount_skips`, `required_tools_fail_refused_user_namespace`, `required_tools_fail_refused_private_mount`, `verified_reads_job_cpu_view`, `command_gets_working_directory` |
 | `MirrorLoad.lean` | `mirror_load_starts_no_shell`, `mirror_load_applies_in_order`, `mirror_load_unsets`, `mirror_load_reports_last_error`, `mirror_load_reports_nonzero`, `mirror_load_reports_success` |
 | `MountInfo.lean` | `table_escape_decodes`, `table_bad_escape_stays`, `table_scan_left_to_right`, `table_buffer_limit`, `table_short_line_skipped`, `table_entry_fields`, `table_callers_read_entries`, `table_vm_decodes_target` |
+| `ClosureSwap.lean` | `every_error_keeps_backup_when_live_changed`, `every_error_drops_backup_when_previous_still_live`, `landed_stop_keeps_backup`, `exchanged_needs_intervention_keeps_backup`, `intent_clear_after_exchange_keeps_backup`, `failed_after_exchange_keeps_backup`, `partial_fallback_keeps_backup`, `needs_intervention_before_rename_drops_backup`, `unlanded_failure_drops_backup`, `unlanded_refusal_drops_backup` |
+| `SettleGrace.lean` | `remaining_at_arm`, `remains_until_the_budget`, `deadline_fits` |
+| `SettleReap.lean` | `exit_between_scans_is_collected`, `first_zombie_is_collected`, `live_member_is_not_empty`, `no_member_is_empty`, `foreign_zombie_keeps_a_live_member`, `ignores_foreign_zombie` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

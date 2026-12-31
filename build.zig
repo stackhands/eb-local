@@ -252,11 +252,9 @@ pub fn build(b: *std.Build) void {
     addAgedTlc(b, formal, tla_jar, "formal/Aged.cfg", ".zig-cache/tlc-aged", 0, "");
     addAgedTlc(b, formal, tla_jar, "formal/Aged-broken.cfg", ".zig-cache/tlc-aged-broken", 12, "Invariant AgedRecordsChildren is violated");
     addAgedTlc(b, formal, tla_jar, "formal/Aged-broken-listed.cfg", ".zig-cache/tlc-aged-broken-listed", 12, "Invariant ListedStays is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace-broken-until.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleGrace-broken-fits.lean", true);
-    addDirBufferLean(b, formal, &lean_pin.step, "SettleReap.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleReap-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleReap-broken-first.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "SettleReap-broken-live.lean", true);
@@ -556,7 +554,7 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
-    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo" }) |name| {
+    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap" }) |name| {
         const model = b.addSystemCommand(&.{ "lake", "build", b.fmt("ComparatorChallenges.{s}Model", .{name}) });
         model.setCwd(b.path("formal"));
         model.has_side_effects = true;
@@ -731,11 +729,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/ProbeText.tla", "formal/ProbeText-broken-type.cfg", ".zig-cache/tlc-probetext-type", 12, "Invariant TypeOK is violated");
 
     const formal_dir = b.path("formal");
-    const lean_run = b.addSystemCommand(&.{ "lean", "ClosureSwap.lean" });
-    lean_run.setCwd(formal_dir);
-    lean_run.has_side_effects = true;
-    lean_run.step.dependOn(&lean_pin.step);
-    formal.dependOn(&lean_run.step);
     const lean_broken_files = [_][]const u8{
         "broken-exchanged.lean",
         "broken-failed.lean",

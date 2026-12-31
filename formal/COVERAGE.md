@@ -129,6 +129,8 @@ That Lean run exits 1.
 That Lean run exits 1.
 `decide` rejects `dropUnlandedBackup SwapError.refused false true = true` at `broken-refused.lean:13:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/ClosureSwapModel.lean` defines `SwapError`, `dropUnlandedBackup`, `SwapOutcome`, `intentClearAfterExchange`, `failedAfterExchange`, `partialFallback` and `removesBackup`.
+`formal/ComparatorChallenges/ClosureSwap.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 `zig build formal` runs `lean --version` in `formal/` before the other Lean checks.
 Every later Lean check depends on that run, and each Lean command runs in `formal/`.
 `zig build formal` also runs each model-checker config.
@@ -162,6 +164,8 @@ That Lean run exits 1.
 `decide` rejects `earlyRemaining 400 0 graceBudget = graceBudget` at `SettleGrace-broken.lean:8:2`.
 `decide` rejects `remaining 400 400 graceBudget = graceBudget` at `SettleGrace-broken.lean:18:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/SettleGraceModel.lean` defines `graceBudget`, `maxMillis`, `graceDeadline` and `remaining`.
+`formal/ComparatorChallenges/SettleGrace.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/SettleGrace.tla` models `settleGroup`.
 `Budget = 3` and `ClassifyCost = 2` stand for the 500 ms budget and a classification that finishes inside it.
@@ -219,6 +223,8 @@ That Lean run exits 1.
 TLC violates `LiveParentStays` at state 2.
 That state has `member = "live"`, `phase = "done"`, and `reported = "empty"`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/SettleReapModel.lean` defines `reapBesideLeader`.
+`formal/ComparatorChallenges/SettleReap.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 The module file is read in 64 KiB chunks.
 The digest matches a hash of the whole module file.
