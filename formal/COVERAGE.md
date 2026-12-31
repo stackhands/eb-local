@@ -386,6 +386,8 @@ That TLC run exits 12.
 TLC violates `StderrReported` at state 2.
 That state has `phase = "loaded"` and `stderrShown = FALSE`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/LauncherModel.lean` defines `Phase`, `Launch`, `loadModule`, `restore`, `afterLoad`, `sample`, `underVersions`, `extendInside`, `extendRootInside`, `extendLoadStatus`, `extendBeforeLoad` and `restoreStderr`.
+`formal/ComparatorChallenges/Launcher.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/FixtureDouble.lean` covers `fixtureInstallPath` and `fixtureOp` in `src/launcher.zig`.
 `control_install_is_honoured` says an explicit control path wins over the CVMFS software path.
@@ -507,6 +509,8 @@ That TLC run exits 12.
 TLC violates `DoctorPickRuns` at state 2.
 That state has `profileDef = TRUE`, `profileRuns = FALSE` and `doctorPick = "profile"`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/LmodInitsModel.lean` defines `Repo`, `Ver`, `Entry`, `repoRejected`, `verRejected`, `eessiInit`, `lmodInitsEessi`, `order`, `listed`, `failureListing`, `defines`, `doctorNames` and `replayListing`.
+`formal/ComparatorChallenges/LmodInits.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/VersionClass.lean` covers `oneSegment` and `variantOk` in `src/launcher.zig`, `lmod_init` in `src/main.zig`, and `build_head`, `build_tail` and `extend_script` in `src/legacy_explain.zig`.
 `spelled_version_matches_zig` says the spelled ASCII version class keeps a byte only when `oneSegment` keeps it.
