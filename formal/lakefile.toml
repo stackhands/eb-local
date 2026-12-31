@@ -1,6 +1,6 @@
 name = "eb_local_formal"
 version = "0.1.0"
-defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "InnerEbStack", "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap", "ComparatorChallenges"]
+defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "InnerEbStack", "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap", "FixtureDouble", "ReleaseHook", "ReparentReport", "VersionClass", "ComparatorChallenges"]
 
 [[lean_lib]]
 name = "EnvUndo"
@@ -88,6 +88,18 @@ name = "SettleGrace"
 
 [[lean_lib]]
 name = "SettleReap"
+
+[[lean_lib]]
+name = "FixtureDouble"
+
+[[lean_lib]]
+name = "ReleaseHook"
+
+[[lean_lib]]
+name = "ReparentReport"
+
+[[lean_lib]]
+name = "VersionClass"
 
 [[lean_lib]]
 name = "ComparatorChallenges"

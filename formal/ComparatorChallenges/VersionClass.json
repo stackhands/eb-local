@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.VersionClass",
+  "solution_module": "VersionClass",
+  "theorem_names": [
+    "spelled_version_matches_zig",
+    "spelled_variant_matches_zig",
+    "utf8_nonascii_version_is_refused",
+    "utf8_nonascii_variant_is_refused",
+    "ascii_version_is_kept"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

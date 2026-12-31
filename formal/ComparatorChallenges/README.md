@@ -28,6 +28,10 @@
 `formal/ComparatorChallenges/ClosureSwapModel.lean` is the vocabulary for whether the backup is removed when the previous install is still live.
 `formal/ComparatorChallenges/SettleGraceModel.lean` is the vocabulary for the grace deadline and the time left from that deadline.
 `formal/ComparatorChallenges/SettleReapModel.lean` is the vocabulary for a zombie or a live member beside the group leader.
+`formal/ComparatorChallenges/FixtureDoubleModel.lean` is the vocabulary for the install path and the effects of fixture operations.
+`formal/ComparatorChallenges/ReleaseHookModel.lean` is the vocabulary for whether the release hook runs the tree binary or stops.
+`formal/ComparatorChallenges/ReparentReportModel.lean` is the vocabulary for the signal delivery, wait and report steps of one worker.
+`formal/ComparatorChallenges/VersionClassModel.lean` is the vocabulary for the byte classes that the version and variant checks keep.
 Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
@@ -57,6 +61,10 @@ Each challenge module imports its vocabulary and proves the statements that the 
 `formal/ClosureSwap.lean` imports `formal/ComparatorChallenges/ClosureSwapModel.lean`.
 `formal/SettleGrace.lean` imports `formal/ComparatorChallenges/SettleGraceModel.lean`.
 `formal/SettleReap.lean` imports `formal/ComparatorChallenges/SettleReapModel.lean`.
+`formal/FixtureDouble.lean` imports `formal/ComparatorChallenges/FixtureDoubleModel.lean`.
+`formal/ReleaseHook.lean` imports `formal/ComparatorChallenges/ReleaseHookModel.lean`.
+`formal/ReparentReport.lean` imports `formal/ComparatorChallenges/ReparentReportModel.lean`.
+`formal/VersionClass.lean` imports `formal/ComparatorChallenges/VersionClassModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -91,6 +99,10 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `ClosureSwap.lean` | `every_error_keeps_backup_when_live_changed`, `every_error_drops_backup_when_previous_still_live`, `landed_stop_keeps_backup`, `exchanged_needs_intervention_keeps_backup`, `intent_clear_after_exchange_keeps_backup`, `failed_after_exchange_keeps_backup`, `partial_fallback_keeps_backup`, `needs_intervention_before_rename_drops_backup`, `unlanded_failure_drops_backup`, `unlanded_refusal_drops_backup` |
 | `SettleGrace.lean` | `remaining_at_arm`, `remains_until_the_budget`, `deadline_fits` |
 | `SettleReap.lean` | `exit_between_scans_is_collected`, `first_zombie_is_collected`, `live_member_is_not_empty`, `no_member_is_empty`, `foreign_zombie_keeps_a_live_member`, `ignores_foreign_zombie` |
+| `FixtureDouble.lean` | `control_install_is_honoured`, `cvmfs_install_uses_software`, `load_starts_no_shell` |
+| `ReleaseHook.lean` | `release_hook_runs_this_tree`, `release_hook_stops_without_build` |
+| `ReparentReport.lean` | `early_delivery_is_seen`, `early_delivery_reports`, `delivery_during_poll_reports`, `armed_wait_is_not_lost` |
+| `VersionClass.lean` | `spelled_version_matches_zig`, `spelled_variant_matches_zig`, `utf8_nonascii_version_is_refused`, `utf8_nonascii_variant_is_refused`, `ascii_version_is_kept` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

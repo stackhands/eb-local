@@ -325,6 +325,8 @@ That TLC run exits 12.
 `formal/ReparentReport-broken.lean` keeps `armed_wait_is_not_lost` and ends the wait after the signal is seen.
 `decide` rejects `(lost (enter (deliverEarly armed))).phase = Phase.seen` at `ReparentReport-broken.lean:39:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/ReparentReportModel.lean` defines `Phase`, `Worker`, `deliverEarly`, `enter`, `deliverDuring`, `report`, `lost` and `armed`.
+`formal/ComparatorChallenges/ReparentReport.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/Launcher.lean` covers `buildLaunch`, `extendLaunch` and `Saved.restore` in `src/launcher.zig`.
 `build_restores_kept_value` says the kept build variables return after a module load.
@@ -422,6 +424,8 @@ TLC violates `ReachExec` at state 3.
 The trace starts at start, loads the fixture, and ends at stopped while the fixture stays applied.
 That state has `phase = "stopped"` and `shell = FALSE`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/FixtureDoubleModel.lean` defines `Choice`, `installPath`, `FixtureOp`, `Effect`, `fixtureOp`, `fixtureOps` and `startsShell`.
+`formal/ComparatorChallenges/FixtureDouble.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/LmodInits.lean` covers `locateLmod`, `eessiInit` and `buildLaunch` in `src/launcher.zig`.
 It covers `lmodInits`, `doctor` and `explainBuild` in `src/main.zig`, and `build_head` of the build replay in `src/legacy_explain.zig`.
@@ -539,6 +543,8 @@ That Lean run exits 1.
 `formal/VersionClass-broken-ascii.lean` keeps `ascii_version_is_kept` and refuses an ASCII byte.
 `decide` rejects `shellVersion .spelled .utf8 [.ascii, .ascii] = true ∧ zigVersionOk [.ascii, .ascii] = true` at `VersionClass-broken-ascii.lean:73:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/VersionClassModel.lean` defines `Byte`, `Locale`, `Class`, `zigVersion`, `zigVariant`, `shellKeeps`, `shellVersion`, `zigVersionOk`, `shellVariant` and `zigVariantOk`.
+`formal/ComparatorChallenges/VersionClass.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 The Temporal Logic of Actions model `formal/VersionClass.tla` covers the same version and variant classes.
 `VersionAgrees` says the shell version class agrees with `oneSegment`.
@@ -978,6 +984,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/ReleaseHook-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/ReleaseHookModel.lean` defines `Binary`, `Outcome` and `releaseHook`.
+`formal/ComparatorChallenges/ReleaseHook.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/ShimPath.lean` and `formal/ShimPath.tla` cover the `case $0` lookup in the eleven POSIX shims.
 The Lean 4 model reads `$0` as a list of characters.

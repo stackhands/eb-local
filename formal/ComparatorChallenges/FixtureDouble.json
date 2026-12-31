@@ -1,0 +1,16 @@
+{
+  "challenge_module": "ComparatorChallenges.FixtureDouble",
+  "solution_module": "FixtureDouble",
+  "theorem_names": [
+    "control_install_is_honoured",
+    "cvmfs_install_uses_software",
+    "load_starts_no_shell"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

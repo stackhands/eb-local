@@ -280,7 +280,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/ModuleHash.tla", "formal/ModuleHash.cfg", ".zig-cache/tlc-modulehash", 0, "");
     addTlc(b, formal, tla_jar, "formal/ModuleHash.tla", "formal/ModuleHash-broken.cfg", ".zig-cache/tlc-modulehash-broken", 12, "Invariant NormalizedMatches is violated");
     addTlc(b, formal, tla_jar, "formal/ModuleHash.tla", "formal/ModuleHash-broken-limit.cfg", ".zig-cache/tlc-modulehash-limit", 12, "Invariant LimitHolds is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "ReparentReport.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "ReparentReport-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ReparentReport-broken-seen.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ReparentReport-broken-poll.lean", true);
@@ -324,7 +323,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-first.cfg", ".zig-cache/tlc-lmodinits-first", 12, "Invariant DoctorNamesFirst is violated");
     addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-replay.cfg", ".zig-cache/tlc-lmodinits-replay", 12, "Invariant ReplayListsRecorded is violated");
     addTlc(b, formal, tla_jar, "formal/LmodInits.tla", "formal/LmodInits-broken-runs.cfg", ".zig-cache/tlc-lmodinits-runs", 12, "Invariant DoctorPickRuns is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "VersionClass.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "VersionClass-broken-version.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "VersionClass-broken-variant.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "VersionClass-broken-nonascii.lean", true);
@@ -334,7 +332,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/VersionClass.tla", "formal/VersionClass-broken-version.cfg", ".zig-cache/tlc-versionclass-version", 12, "Invariant VersionAgrees is violated");
     addTlc(b, formal, tla_jar, "formal/VersionClass.tla", "formal/VersionClass-broken-variant.cfg", ".zig-cache/tlc-versionclass-variant", 12, "Invariant VariantAgrees is violated");
     addTlc(b, formal, tla_jar, "formal/VersionClass.tla", "formal/VersionClass-broken-nonascii.cfg", ".zig-cache/tlc-versionclass-nonascii", 12, "Invariant NonAsciiRefused is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "FixtureDouble.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "FixtureDouble-broken-control.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "FixtureDouble-broken-shell.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "FixtureDouble-broken-cvmfs.lean", true);
@@ -465,7 +462,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/SiteBytes.tla", "formal/SiteBytes-broken-pigz.cfg", ".zig-cache/tlc-sitebytes-pigz", 12, "Invariant FailedLookupReplacesPigzPath is violated");
     addTlc(b, formal, tla_jar, "formal/SiteBytes.tla", "formal/SiteBytes-broken-early.cfg", ".zig-cache/tlc-sitebytes-early", 12, "Invariant EarlyPigzFailureKeepsPath is violated");
     addTlc(b, formal, tla_jar, "formal/SiteBytes.tla", "formal/SiteBytes-broken-type.cfg", ".zig-cache/tlc-sitebytes-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "ReleaseHook.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "ReleaseHook-broken-tree.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ReleaseHook-broken-stop.lean", true);
     addTlc(b, formal, tla_jar, "formal/ReleaseHook.tla", "formal/ReleaseHook.cfg", ".zig-cache/tlc-releasehook", 0, "");
@@ -554,7 +550,7 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
-    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap" }) |name| {
+    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap", "FixtureDouble", "ReleaseHook", "ReparentReport", "VersionClass" }) |name| {
         const model = b.addSystemCommand(&.{ "lake", "build", b.fmt("ComparatorChallenges.{s}Model", .{name}) });
         model.setCwd(b.path("formal"));
         model.has_side_effects = true;
