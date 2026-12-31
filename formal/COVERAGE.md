@@ -643,6 +643,8 @@ The model checker reports that `AbsentExcluded` is violated.
 That state has `zen2 = 19`, `zen4 = 14`, and `total = 31`.
 That run generates 2 states, finds 2 distinct states, and reaches depth 2.
 That run exits 12.
+`formal/ComparatorChallenges/ListSizeModel.lean` defines `sumOf`, `listed`, `reportedTotal`, `Node`, `hasKey`, `addFile`, `moduleBytesGo`, `moduleBytes`, `barZen2`, `demoZen2`, `demoZen4`, `fooZen4`, `present`, `zen2Cells` and `zen4Cells`.
+`formal/ComparatorChallenges/ListSize.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/LmodProbe.lean` and `formal/LmodProbe.tla` cover `initDefinesModule` in `src/main.zig` and `probeInit` in `src/launcher.zig`.
 `doctor_skips_init_without_module` says doctor passes over an init that leaves the module command undefined.

@@ -21,6 +21,7 @@
 `formal/ComparatorChallenges/SiteShimModel.lean` is the vocabulary for the site shim and its helpers.
 `formal/ComparatorChallenges/LauncherModel.lean` is the vocabulary for the restore, install path and load steps of the build and extend launchers.
 `formal/ComparatorChallenges/LmodInitsModel.lean` is the vocabulary for the choice and order of the Lmod init files.
+`formal/ComparatorChallenges/ListSizeModel.lean` is the vocabulary for the module sizes and totals of the size listing.
 Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
@@ -43,6 +44,7 @@ Each challenge module imports its vocabulary and proves the statements that the 
 `formal/SiteShim.lean` imports `formal/ComparatorChallenges/SiteShimModel.lean`.
 `formal/Launcher.lean` imports `formal/ComparatorChallenges/LauncherModel.lean`.
 `formal/LmodInits.lean` imports `formal/ComparatorChallenges/LmodInitsModel.lean`.
+`formal/ListSize.lean` imports `formal/ComparatorChallenges/ListSizeModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -70,6 +72,7 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `SiteShim.lean` | `shim_keeps_argv`, `shim_runs_zig`, `missing_binary_has_no_bash_fallback`, `setting_strips_quotes`, `under_repo_needs_slash`, `failure_tally_exits_nonzero`, `release_refuses_same_version`, `mask_keeps_only_profile_bits`, `scratch_removed_on_exit` |
 | `Launcher.lean` | `build_restores_kept_value`, `build_refuses_outside_versions`, `build_refuses_dotdot`, `extend_refuses_outside_root`, `extend_slash_root_accepts_absolute`, `extend_failed_load_keeps_status`, `extend_load_hides_plan_check`, `restore_reports_stderr` |
 | `LmodInits.lean` | `doctor_eessi_is_locate_eessi`, `rejected_repo_is_absent`, `rejected_version_is_absent`, `leading_dot_version_is_absent`, `unset_values_use_defaults`, `failure_lists_located_order`, `failure_lists_named_order`, `doctor_skips_absent_eessi`, `doctor_names_first_defining_init`, `replay_failure_lists_recorded_order` |
+| `ListSize.lean` | `reported_total_is_sum`, `foldl_add`, `reported_total_is_sum_any`, `bar_is_module_file`, `demo_zen2_skips_link`, `demo_zen4_counts_inode_once`, `foo_skips_dir_and_mount`, `seeded_bytes_are_listed`, `link_adds_nothing`, `mount_adds_nothing`, `bind_mount_adds_nothing`, `dir_adds_nothing`, `addFile_empty`, `addFile_same`, `one_file`, `second_name_once`, `seeded_columns`, `seeded_columns_are_grand`, `absent_adds_nothing`, `present_append`, `sumOf_append`, `columns_sum_to_reported` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

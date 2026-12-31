@@ -1,0 +1,35 @@
+{
+  "challenge_module": "ComparatorChallenges.ListSize",
+  "solution_module": "ListSize",
+  "theorem_names": [
+    "reported_total_is_sum",
+    "foldl_add",
+    "reported_total_is_sum_any",
+    "bar_is_module_file",
+    "demo_zen2_skips_link",
+    "demo_zen4_counts_inode_once",
+    "foo_skips_dir_and_mount",
+    "seeded_bytes_are_listed",
+    "link_adds_nothing",
+    "mount_adds_nothing",
+    "bind_mount_adds_nothing",
+    "dir_adds_nothing",
+    "addFile_empty",
+    "addFile_same",
+    "one_file",
+    "second_name_once",
+    "seeded_columns",
+    "seeded_columns_are_grand",
+    "absent_adds_nothing",
+    "present_append",
+    "sumOf_append",
+    "columns_sum_to_reported"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

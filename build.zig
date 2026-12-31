@@ -343,7 +343,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/FixtureDouble.tla", "formal/FixtureDouble.cfg", ".zig-cache/tlc-fixture", 0, "");
     addTlc(b, formal, tla_jar, "formal/FixtureDouble.tla", "formal/FixtureDouble-broken-shell.cfg", ".zig-cache/tlc-fixture-shell", 12, "Invariant NoShell is violated");
     addTlc(b, formal, tla_jar, "formal/FixtureDouble.tla", "formal/FixtureDouble-broken-fixture.cfg", ".zig-cache/tlc-fixture-apply", 12, "Invariant ReachExec is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "ListSize.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken-link.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "ListSize-broken-inode.lean", true);
@@ -559,7 +558,7 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
-    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits" }) |name| {
+    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize" }) |name| {
         const model = b.addSystemCommand(&.{ "lake", "build", b.fmt("ComparatorChallenges.{s}Model", .{name}) });
         model.setCwd(b.path("formal"));
         model.has_side_effects = true;
