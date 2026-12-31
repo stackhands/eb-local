@@ -547,7 +547,7 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
-    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap", "FixtureDouble", "ReleaseHook", "ReparentReport", "VersionClass", "Aged", "ModuleHash", "DirBuffer" }) |name| {
+    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap", "FixtureDouble", "ReleaseHook", "ReparentReport", "VersionClass", "Aged", "ModuleHash", "DirBuffer", "SourceFetch" }) |name| {
         const model = b.addSystemCommand(&.{ "lake", "build", b.fmt("ComparatorChallenges.{s}Model", .{name}) });
         model.setCwd(b.path("formal"));
         model.has_side_effects = true;
@@ -600,6 +600,17 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-caller.cfg", ".zig-cache/tlc-mountinfo-caller", 12, "Invariant CallerUsesShared is violated");
     addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-read.cfg", ".zig-cache/tlc-mountinfo-read", 12, "Invariant CallerReadsItsLines is violated");
     addTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-type.cfg", ".zig-cache/tlc-mountinfo-type", 12, "Invariant TypeOK is violated");
+    addDirBufferLean(b, formal, &lean_pin.step, "SourceFetch-broken-build.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "SourceFetch-broken-save.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "SourceFetch-broken-hit.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "SourceFetch-broken-order.lean", true);
+    addDirBufferLean(b, formal, &lean_pin.step, "SourceFetch-broken-none.lean", true);
+    addTlc(b, formal, tla_jar, "formal/SourceFetch.tla", "formal/SourceFetch.cfg", ".zig-cache/tlc-sourcefetch", 0, "");
+    addTlc(b, formal, tla_jar, "formal/SourceFetch.tla", "formal/SourceFetch-broken-build.cfg", ".zig-cache/tlc-sourcefetch-build", 12, "Invariant BuildOnlyVerified is violated");
+    addTlc(b, formal, tla_jar, "formal/SourceFetch.tla", "formal/SourceFetch-broken-cache.cfg", ".zig-cache/tlc-sourcefetch-cache", 12, "Invariant CacheOnlyVerified is violated");
+    addTlc(b, formal, tla_jar, "formal/SourceFetch.tla", "formal/SourceFetch-broken-fallback.cfg", ".zig-cache/tlc-sourcefetch-fallback", 12, "Invariant FallbackFindsVerified is violated");
+    addTlc(b, formal, tla_jar, "formal/SourceFetch.tla", "formal/SourceFetch-broken-hit.cfg", ".zig-cache/tlc-sourcefetch-hit", 12, "Invariant VerifiedHitSkipsSources is violated");
+    addTlc(b, formal, tla_jar, "formal/SourceFetch.tla", "formal/SourceFetch-broken-type.cfg", ".zig-cache/tlc-sourcefetch-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     if (!std.mem.eql(u8, comparator_mode, "auto") and !std.mem.eql(u8, comparator_mode, "comparator") and !std.mem.eql(u8, comparator_mode, "fallback")) {

@@ -35,6 +35,7 @@
 `formal/ComparatorChallenges/AgedModel.lean` is the vocabulary for the cutoff check and the steps that record listed children.
 `formal/ComparatorChallenges/ModuleHashModel.lean` is the vocabulary for the chunked replacement of a pattern under a length limit.
 `formal/ComparatorChallenges/DirBufferModel.lean` is the vocabulary for the copied and borrowed names recorded from a reused buffer.
+`formal/ComparatorChallenges/SourceFetchModel.lean` is the vocabulary for the choice of a verified reply from a cache entry and a list of sources.
 Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
@@ -71,6 +72,7 @@ Each challenge module imports its vocabulary and proves the statements that the 
 `formal/Aged.lean` imports `formal/ComparatorChallenges/AgedModel.lean`.
 `formal/ModuleHash.lean` imports `formal/ComparatorChallenges/ModuleHashModel.lean`.
 `formal/DirBuffer.lean` imports `formal/ComparatorChallenges/DirBufferModel.lean`.
+`formal/SourceFetch.lean` imports `formal/ComparatorChallenges/SourceFetchModel.lean`.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems.
 It also checks that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -112,6 +114,7 @@ It also checks that the solution uses only `propext`, `Quot.sound` and `Classica
 | `Aged.lean` | `aged_keeps_older`, `aged_skips_newer`, `aged_records_clean_children`, `aged_records_sub`, `aged_appends_listed_children`, `aged_keeps_prior`, `aged_listing_survives_scan`, `aged_records_six`, `aged_records_sub_directory`, `aged_drain_keeps_recorded`, `aged_scan_keeps_listed`, `aged_append_keeps_prior` |
 | `ModuleHash.lean` | `chunk_is_64k`, `limit_is_16m`, `model_is_smaller`, `empty_matches`, `straddle_matches`, `overlap_matches`, `triple_matches`, `exact_model_limit`, `one_past_model_limit`, `every_file_within_bound` |
 | `DirBuffer.lean` | `copied_name_equals_listed`, `copied_handle_ignores_buffer`, `one_buffer_is_reused`, `fresh_buffer_adds_one`, `map_read_copied`, `copied_walk_survives_reuse`, `record_copied_stays`, `record_copied_all`, `copied_walk_keeps_name`, `borrowed_walk_loses_name`, `fresh_walk_two_buffers` |
+| `SourceFetch.lean` | `fetch_build_verified`, `fetch_save_verified`, `fetch_cache_hit_used`, `fetch_first_verified`, `fetch_none_when_all_bad` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 `formal/comparator_check.zig` reads every `formal/ComparatorChallenges/*.json` and refuses an empty challenge set.

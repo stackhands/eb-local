@@ -1463,3 +1463,59 @@ The Temporal Logic of Actions checker reports a violation of `CallerReadsItsLine
 `formal/MountInfo-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The Temporal Logic of Actions checker reports a violation of `TypeOK` after 601 states generated and 601 distinct states.
 `src/readiness.zig` keeps its own parser, which `formal/Readiness.lean` and `formal/Readiness.tla` cover.
+
+`formal/SourceFetch.lean` and `formal/SourceFetch.tla` are written after the steps "restore the cached pigz source", "fetch the pigz source, checked" and "cache the verified pigz source" in `.github/workflows/workstation.yml` and `.github/workflows/arm-mask.yml`.
+These theorems describe only the Lean 4 model, which is separate from the workflow steps.
+Each of the 5 theorems ranges over its arguments under one to three hypotheses, and none checks only a fixed example.
+A `FetchReply` record pairs a source number with a digest, and both are natural numbers.
+`fetchVerified` accepts a reply exactly when its digest equals the expected digest.
+`fetchPick` returns the first accepted reply of a list, or nothing.
+`fetchCached` returns the cache entry when `fetchVerified` accepts it, and nothing otherwise.
+`fetchBuild` returns what `fetchCached` returns, and otherwise what `fetchPick` returns.
+`fetchSave` returns what `fetchPick` returns when there is no cache entry, and nothing when there is one.
+`fetchSample` builds the fixed replies that the proofs check first.
+The Lean 4 model leaves out failed downloads, the second round, timeouts, the cache key and SHA-256 itself.
+`fetch_build_verified` states that whenever `fetchBuild` returns a reply, the digest of that reply equals the expected digest.
+`fetch_save_verified` states that whenever `fetchSave` returns a reply, there was no cache entry and the digest of that reply equals the expected digest.
+`fetch_cache_hit_used` states that when the cache entry has the expected digest, `fetchBuild` returns that entry for every list of replies.
+`fetch_first_verified` states that when the cache entry and every reply before a chosen reply have other digests and the chosen reply has the expected digest, `fetchBuild` returns the chosen reply, whatever replies follow it.
+`fetch_none_when_all_bad` states that when there is no cache entry and no reply has the expected digest, `fetchBuild` and `fetchSave` both return nothing.
+`formal/SourceFetch-broken-build.lean` keeps the theorems and lets `fetchCached` return every cache entry.
+`decide` rejects `fetch_build_verified`.
+`formal/SourceFetch-broken-save.lean` keeps the theorems and lets `fetchSave` return the first reply without checking its digest.
+`decide` rejects `fetch_save_verified`.
+`formal/SourceFetch-broken-hit.lean` keeps the theorems and lets `fetchBuild` ignore an accepted cache entry.
+`decide` rejects `fetch_cache_hit_used`.
+`formal/SourceFetch-broken-order.lean` keeps the theorems and stops `fetchPick` at the first rejected reply.
+`decide` rejects `fetch_first_verified`.
+`formal/SourceFetch-broken-none.lean` keeps the theorems and lets `fetchPick` return a fixed reply at the end of the list.
+`decide` rejects `fetch_none_when_all_bad`.
+`formal/ComparatorChallenges/SourceFetchModel.lean` defines `FetchReply`, `fetchVerified`, `fetchPick`, `fetchCached`, `fetchBuild`, `fetchSave` and `fetchSample`.
+`formal/ComparatorChallenges/SourceFetch.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
+`formal/SourceFetch.tla` follows one run of the three steps.
+`Restore` checks the restored cache entry and ends the run in phase `done` when that entry is good.
+Otherwise `Download` fetches a reply and `Accept` or `Reject` checks it, for up to three sources in up to two rounds.
+After `Accept`, `Save` records the bytes when the cache had no entry and ends the run in phase `done`.
+`Reject` ends the run in phase `failed` when no source and no round is left.
+The spec starts from each of 3 cache states (absent, good, bad) and each of 3 replies (good, bad, failed download) for each of 3 sources.
+Those four choices give 3 times 3 times 3 times 3, which is 81 starting states.
+Each source gives the same reply in both rounds.
+The spec leaves out timeouts, pauses, the cache key and a reply that changes between rounds.
+`formal/SourceFetch.cfg` sets `TrustCache`, `SaveEarly`, `GiveUpEarly`, `IgnoreCache` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 605 states generated and 524 distinct states, at depth 14.
+`BuildOnlyVerified` requires that the build gets nothing or good bytes, and good bytes once the run has succeeded.
+`CacheOnlyVerified` requires that the run saves nothing or good bytes, and nothing when the cache had an entry, good or bad.
+`FallbackFindsVerified` requires that a failed run had no good cache entry and no good source.
+It also requires that a successful run without a good cache entry had a good source and stopped at the first one.
+`VerifiedHitSkipsSources` requires that a run with a good cache entry downloads nothing.
+`TypeOK` requires each of the 9 state variables to stay in its declared range.
+`formal/SourceFetch-broken-build.cfg` sets `TrustCache = TRUE` and checks `TypeOK` before `BuildOnlyVerified`.
+The Temporal Logic of Actions checker reports a violation of `BuildOnlyVerified` after 109 states generated and 109 distinct states.
+`formal/SourceFetch-broken-cache.cfg` sets `SaveEarly = TRUE` and checks `TypeOK` before `CacheOnlyVerified`.
+The Temporal Logic of Actions checker reports a violation of `CacheOnlyVerified` after 226 states generated and 199 distinct states.
+`formal/SourceFetch-broken-fallback.cfg` sets `GiveUpEarly = TRUE` and checks `TypeOK` before `FallbackFindsVerified`.
+The Temporal Logic of Actions checker reports a violation of `FallbackFindsVerified` after 361 states generated and 325 distinct states.
+`formal/SourceFetch-broken-hit.cfg` sets `IgnoreCache = TRUE` and checks `TypeOK` before `VerifiedHitSkipsSources`.
+The Temporal Logic of Actions checker reports a violation of `VerifiedHitSkipsSources` after 163 states generated and 163 distinct states.
+`formal/SourceFetch-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 109 states generated and 109 distinct states.

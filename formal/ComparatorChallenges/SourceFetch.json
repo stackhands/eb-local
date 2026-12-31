@@ -1,0 +1,18 @@
+{
+  "challenge_module": "ComparatorChallenges.SourceFetch",
+  "solution_module": "SourceFetch",
+  "theorem_names": [
+    "fetch_build_verified",
+    "fetch_save_verified",
+    "fetch_cache_hit_used",
+    "fetch_first_verified",
+    "fetch_none_when_all_bad"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}
