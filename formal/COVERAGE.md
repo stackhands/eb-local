@@ -715,6 +715,8 @@ The model checker violates `SuccessReported` on that config.
 The model checker violates `TypeOK` on that config.
 `tests/cli/mirror_load.zig` checks `eb-local mirror plan` against a Zig Lmod double.
 That plan loads modules through `python load`, and a module Lmod refuses fails the plan.
+`formal/ComparatorChallenges/MirrorLoadModel.lean` defines `Change`, `apply`, `applyAll`, `lastError`, `Load` and `lmodLoad`.
+`formal/ComparatorChallenges/MirrorLoad.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/EnvApply.lean` and `formal/EnvApply.tla` cover `prelude`, `apply` and `restore` in `src/envapply.zig`.
 `pure_clears_loader` says a pure dev clears the loader variables before the stack loads.
@@ -842,6 +844,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/VmGuest-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/VmGuestModel.lean` defines `Guest`, `start`, `check`, `launch`, `guest`, `GuestRoot`, `bareHost`, `enterGuestRoot`, `Outcome`, `skipOrFail` and `inNamespaceRoot`.
+`formal/ComparatorChallenges/VmGuest.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/SiteShim.lean` and `formal/SiteShim.tla` cover `main`, `underRepo` and `failStatus` in `src/site.zig`.
 They also cover `setting` in `src/site_jobs.zig`.

@@ -367,7 +367,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/LmodProbe.tla", "formal/LmodProbe-broken-unreadable.cfg", ".zig-cache/tlc-lmodprobe-unreadable", 12, "Invariant NamesFirstDefining is violated");
     addTlc(b, formal, tla_jar, "formal/LmodProbe.tla", "formal/LmodProbe-broken-defines.cfg", ".zig-cache/tlc-lmodprobe-defines", 12, "Invariant NamesFirstDefining is violated");
     addTlc(b, formal, tla_jar, "formal/LmodProbe.tla", "formal/LmodProbe-broken-type.cfg", ".zig-cache/tlc-lmodprobe-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad-broken-shell.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad-broken-order.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "MirrorLoad-broken-unset.lean", true);
@@ -410,7 +409,6 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/StaticProbe.tla", "formal/StaticProbe.cfg", ".zig-cache/tlc-staticprobe", 0, "");
     addTlc(b, formal, tla_jar, "formal/StaticProbe.tla", "formal/StaticProbe-broken.cfg", ".zig-cache/tlc-staticprobe-broken", 12, "Invariant RelativeCompilerRuns is violated");
     addTlc(b, formal, tla_jar, "formal/StaticProbe.tla", "formal/StaticProbe-broken-type.cfg", ".zig-cache/tlc-staticprobe-type", 12, "Invariant TypeOK is violated");
-    addDirBufferLean(b, formal, &lean_pin.step, "VmGuest.lean", false);
     addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-shell.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-refusal.lean", true);
     addDirBufferLean(b, formal, &lean_pin.step, "VmGuest-broken-argv.lean", true);
@@ -558,7 +556,7 @@ pub fn build(b: *std.Build) void {
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-dropped.cfg", ".zig-cache/tlc-innerebstack-dropped", 12, "Invariant InnerPathHoldsResolvedEbStack is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-skip.cfg", ".zig-cache/tlc-innerebstack-skip", 12, "Invariant InnerRunHasNoSkip is violated");
     addTlc(b, formal, tla_jar, "formal/InnerEbStack.tla", "formal/InnerEbStack-broken-type.cfg", ".zig-cache/tlc-innerebstack-type", 12, "Invariant TypeOK is violated");
-    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize" }) |name| {
+    for ([_][]const u8{ "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad" }) |name| {
         const model = b.addSystemCommand(&.{ "lake", "build", b.fmt("ComparatorChallenges.{s}Model", .{name}) });
         model.setCwd(b.path("formal"));
         model.has_side_effects = true;
