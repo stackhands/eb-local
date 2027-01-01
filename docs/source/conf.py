@@ -48,7 +48,7 @@ extensions = [
 # exported Org pages are reStructuredText.
 source_suffix = {".rst": "restructuredtext", ".md": "markdown"}
 myst_enable_extensions = ["colon_fence", "deflist", "fieldlist"]
-exclude_patterns = []
+exclude_patterns = ["_extra"]
 
 # Every cross-reference must resolve: sphinx-build runs with -W -n.
 nitpicky = True
@@ -187,7 +187,7 @@ def _edit_link(app, pagename, templatename, context, doctree):
         context["page_source_suffix"] = ".org"
 
 
-html_extra_path = ["robots.txt", "llms.txt"]
+html_extra_path = ["_extra"]
 
 
 def _manual_preview(app, pagename, templatename, context, doctree):

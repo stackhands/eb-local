@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "eb-local",
+      "type": "skill-md",
+      "description": "Build on EESSI-extend inside a Slurm job's node-local disk, compile with RPATH, list/uninstall per CPU target, and export/promote/import signed relocatable module closures",
+      "url": "https://stackhands.github.io/eb-local/.well-known/agent-skills/eb-local/SKILL.md",
+      "digest": "sha256:41712ff8c422f0b877bc7f8e947fd7b69fae02a40ec1bd5a832e0695b420058e"
+    }
+  ]
+}
