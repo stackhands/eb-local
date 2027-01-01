@@ -3,8 +3,8 @@
 Use this when EESSI provides a module, a consumer in your prefix loads it, and you need a patched copy of it without rebuilding the consumer.
 The steps wrap =eb-staged-rebuild=, which has to be on =PATH= or named by =tools.eb_staged_rebuild=; [[file:../explanation/providers-consumers-shadows.org][Providers, consumers and shadows]] says what each tool does.
 
-The commands below ran against a fixture: a base tree with =demo/1=, an empty user prefix, a stand-in for EasyBuild that writes a complete install, and a consumer =app/1.0= linked against =demo/1=.
-The fixture sits under =/home/alice/fixture=; the paths, the user name and the generated run identifiers in the output are the fixture's, written in place of the ones that run printed.
+The commands below ran against a fixture containing a base tree with =demo/1= and an empty user prefix. That fixture includes a stand-in for EasyBuild that writes a complete install, plus a consumer =app/1.0= linked against =demo/1=.
+The fixture sits under =/home/alice/fixture=, supplying every path, user name, and generated run identifier shown below.
 All commands use the CPU target =x86_64/amd/zen4=, which the shell's =EESSI_SOFTWARE_SUBDIR= names; =--target= selects another.
 
 1. Adopt the module, before anything is installed under its name:

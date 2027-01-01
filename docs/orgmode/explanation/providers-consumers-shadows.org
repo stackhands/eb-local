@@ -1,14 +1,14 @@
 #+title: Providers, consumers and shadows
 
-A module name is resolved twice, by two mechanisms that do not know about each other.
+A module name is resolved twice, by two independent mechanisms.
 Lmod resolves =NAME/VERSION= when you =module load= it: the first directory on =MODULEPATH= that has it wins, and that can change the day you install a copy somewhere higher up.
 The linker resolved every library when the program was built, and wrote the absolute install directory of each dependency into the binary.
 That never changes.
-So choosing which copy of a module a shell loads costs nothing, and choosing which copy an existing binary loads is not possible without rebuilding or rewriting it.
+Switching which copy of a module a shell loads costs nothing, whereas redirecting an existing binary requires rebuilding or rewriting it.
 
 * Vocabulary
 
-- A *provider* is one installed tree of a module, in one layer, for one CPU target. A name can have several providers: in a user prefix, a project prefix, the site tree and the EESSI base under =/cvmfs=.
+- A *provider* is one installed tree of a module, in one layer, for one CPU target. A name can have multiple providers: in a user prefix, a project prefix, the site tree and the EESSI base under =/cvmfs=.
 - The *active* provider is the one Lmod loads in a given shell: the first on =MODULEPATH=.
 - A *consumer* is an installed tree that records another provider's path, or its name.
 - A *forwarder* is a provider whose =software/NAME/VERSION= is a symbolic link to another provider tree; see [[*Forwarders][Forwarders]].
@@ -21,10 +21,10 @@ EESSI binaries carry =DT_RPATH=, not =DT_RUNPATH=. The dynamic loader reads =DT_
 Three consequences follow:
 
 1. Putting a fixed library earlier on =MODULEPATH= changes what =module load= gives a new shell. It changes nothing for a binary that already recorded the old library's directory.
-2. Setting =LD_LIBRARY_PATH= to the fixed library does not change it either, for the same reason: the recorded run path comes first. =eb-local dev= warns about =LD_LIBRARY_PATH= for this reason.
-3. Removing or replacing a provider breaks its consumers, because they bind to the provider's path, not to its name.
+2. Setting =LD_LIBRARY_PATH= to the fixed library leaves existing binaries on the old library, since the recorded run path takes precedence. =eb-local dev= warns when =LD_LIBRARY_PATH= is set.
+3. Removing or replacing a provider breaks its consumers, which bind to the provider's path rather than its name.
 
-A consumer that loads a module by name (the =module= kind) follows the active provider when it changes. A consumer bound by path (=rpath=, =needed=, =interp=, =shebang=, =text=) does not. A consumer that only lists the dependency in its recipe (=declared=) shows no link at all: a static library, a header-only dependency or vendored source left no trace in the ELF files, and only a rebuild takes a fix.
+A consumer that loads a module by name (the =module= kind) follows the active provider when it changes. Path-bound consumers (=rpath=, =needed=, =interp=, =shebang=, =text=) stay pinned to their recorded directory. Recipes that only declare a dependency (=declared=) leave no trace in Executable and Linkable Format (ELF) files (as with static libraries, header-only dependencies, or vendored source), so only a rebuild applies a fix.
 
 * What eb-local records and shows
 
@@ -33,20 +33,20 @@ A consumer that loads a module by name (the =module= kind) follows the active pr
 - =eb-local providers= lists every provider of a name across the layers, the active one marked, with its age and consumer count. A forwarder shows as =forwarder -> TARGET=.
 - =env=, =dev= and =doctor= say when your prefix shadows a lower layer, and when the lower copy is newer. The setting =env.shadows= chooses what that does.
 - =eb-local uninstall= refuses to remove a provider while trees bind to it by path.
-- =eb-local check FILE= starts from one program in place of a module name: for each library the file needs it says when the copy that loads is not the active provider, when the directory the file recorded is gone and where the module is now, and when the library loads through a forwarder; see [[file:../howto/find-which-copy-a-program-loads.org][Find which copy of a module a program loads]].
+- =eb-local check FILE= starts from one program in place of a module name: for each library the file needs it says when the loaded copy differs from the active provider, when the directory the file recorded is gone and where the module is now, and when the library loads through a forwarder; see [[file:../howto/find-which-copy-a-program-loads.org][Find which copy of a module a program loads]].
 
 The base, under =/cvmfs=, has hundreds of modules and is not scanned. Its consumer counts cover the prefixes you name.
 
 * Forwarders
 
-A forwarder is, in a local layer, a module =NAME/VERSION= that the read-only base stack also provides, with =software/NAME/VERSION= as a symbolic link to another provider tree: the base tree, or a hidden generation, =software/NAME/.VERSION.ID= in the same tree, that holds a locally patched build.
+A forwarder is, in a local layer, a module =NAME/VERSION= that the read-only base stack also provides, with =software/NAME/VERSION= as a symbolic link to another provider tree: the base tree, or a hidden generation, =software/NAME/.VERSION.ID= in the same tree, that stores a locally patched build.
 The module file =modules/all/NAME/VERSION.lua= names the local path as its root.
 Another tool, =eb-staged-rebuild=, creates a forwarder and retargets it; eb-local reads them and wraps three of that tool's commands; see [[*Commands][Commands]].
 =providers= shows one as =forwarder -> TARGET=, with =base=, =generation= or =other= for where the target lies.
 
 ** Commands
 
-=eb-staged-rebuild= owns the link, the hidden generations and their journal. eb-local owns what that tool cannot know: which layer is selected, which CPU target the shell works for, where the base repository is, which module an easyconfig installs, and which trees bind to the name. Three commands join the two:
+=eb-staged-rebuild= manages the link, the hidden generations, and their journal. eb-local supplies the layer context that tool lacks: which layer is selected, which CPU target the shell works for, where the base repository lives, which module an easyconfig installs, and which trees bind to the name. Three commands join the two:
 
 | Command                 | Runs                       | What eb-local adds                                                                        |
 |-------------------------+----------------------------+-------------------------------------------------------------------------------------------|
@@ -59,7 +59,7 @@ The coverage line comes first because a switch changes only what loads through t
 
 ** Why the local path gets recorded
 
-EasyBuild's RPATH wrappers take the run-path directories of a build from the roots of the modules it loaded.
+EasyBuild's runtime library search path (RPATH) wrappers take the run-path directories of a build from the roots of the modules it loaded.
 A consumer built in the layer sees the local path as the root of =NAME/VERSION=, so it records the local path, and the loader follows the link there.
 Retargeting the link then changes what every such consumer loads, with no rebuild: take over for a fix, give back when the base has it.
 
@@ -70,7 +70,7 @@ A build that takes its flags from them can put the base directory ahead of the l
 The wrapper script of EasyBuild 5.4.2 keeps the first path to a directory and drops later paths to the same directory, comparing by inode, so the consumer records the base path and never follows the link.
 Nothing fails; the consumer runs on the base copy.
 
-=EASYBUILD_RPATH_FILTER= holds comma-separated regular expressions, each matched against a whole path (=^...$=).
+=EASYBUILD_RPATH_FILTER= takes comma-separated regular expressions, each matched against a whole path (=^...$=).
 A path that matches is left out of the run path.
 Setting it replaces EasyBuild's defaults, =/lib.*,/usr.*=, so a build repeats them.
 For each forwarded module whose target is the base, or a generation adopted from it, a build and =eb-local eb= add =<base root>/.*= to the value in force, with the =.= and =+= of the path escaped, and keep a value the caller or EESSI-extend set.
@@ -83,42 +83,40 @@ A =--rpath-filter= on the command line overrides the environment, and a build sa
 EasyBuild prepares an install directory by cleaning it through the path.
 When =software/NAME/VERSION= is a link to a writable tree, =eb --rebuild NAME= empties the tree behind it: the base copy of a hand-made target, or the generation that is the working build.
 A link one level up, =software/NAME=, sends the whole install into the tree it points to.
-A build whose install path holds a link at either level therefore asks =eb -D= what the run would install, and stops with status 2 when the install directory of a listed name is a link or is reached through a linked =software/NAME=.
-When =eb -D= itself fails, or prints a plan that names no module, there is no plan to read, and the build stops with status 2 as well: run =eb -D= with the same arguments to see why.
-Rebuild a forwarded name with the staged-rebuild tool.
-There is no option to build through the link.
+A build whose install path contains a link at either level therefore asks =eb -D= what the run would install, and stops with status 2 when the install directory of a listed name is a link or is reached through a linked =software/NAME=.
+When =eb -D= itself fails, or prints a plan listing no module, the build stops with status 2 as well: run =eb -D= with the same arguments to see why.
+Rebuild a forwarded name with the staged-rebuild tool; no option builds through the link.
 
 ** What coverage means
 
 =eb-local consumers NAME/VERSION= ends, for a forwarded name, with four counts of installed trees and one sentence:
 
 - Trees that load it through the forwarder: a run path or loader entry into the local path.
-- Trees that bind to the base copy directly: they recorded the base path, so a switch of the link does not reach them until they are rebuilt. They are the =bypasses the forwarder= group.
+- Trees that bind to the base copy directly: they recorded the base path, so retargeting the link leaves them on the base copy until they are rebuilt. They are the =bypasses the forwarder= group.
 - Trees that follow the name only: their module file loads whichever provider is active.
 - Trees that have it compiled in: the recipe declares the dependency and no file shows a path, as with static linking or vendored sources.
 
-The loader takes a library from the first run-path directory that holds it.
-A tree whose run path lists the base directory after the local one, and whose library is in both, loads through the link and is not a bypass.
+The loader takes a library from the first run-path directory containing it.
+A tree whose run path lists the base directory after the local one, and whose library exists in both, loads through the link cleanly.
 A tree that lists the base first loads the base copy.
 Each tree counts once, as a bypass first.
-A tree counts as bypassing when it sits in the forwarder's CPU target, in its layer or one above, because a build there sees the forwarder.
+A tree counts as bypassing when it sits in the forwarder's CPU target, in its layer or one above, where builds see the forwarder.
 
-The scan reads the files of installed trees.
-It does not determine consumers that load the library as a plugin of another program, such as Python extensions and MPI components: they get the copy the host process loaded first.
+The scan inspects files in installed trees and omits consumers that load the library as a plugin of another program, such as Python extensions and Message Passing Interface (MPI) components, which receive whichever copy the host process loaded first.
 =doctor= warns for each bypassing tree and names the base path it recorded.
 It also warns for a forwarder with a missing target, and for a target that is neither the base nor a generation of the same tree: whoever can write the target decides what every consumer runs.
 It warns for a module file that is missing or names another root, and for a name forwarded in one CPU target tree of a prefix and not in another that has installs.
 
-** Consumers the link does not reach
+** Consumers beyond the link
 
 A switch of the link reaches a consumer whose files name the local path.
 Three kinds of consumer name the base path instead: a tree counted as binding to the base copy directly, a base-built library that the consumer loads and that brings the forwarded library in by its own run path, and a program of the base stack.
 eb-local has three more levels for them.
 
-- =eb-local rebind= rewrites a tree of your layer that recorded the base path, so that its files name the forwarder. It is the one level that edits a consumer, and the one whose effect needs nothing set in the shell or the job afterwards. A path inside a binary file keeps its length. When the local path is longer than the base path, a run path names the forwarder relative to the file that holds it, with =$ORIGIN=; a tree that holds the base path elsewhere in a binary file is refused.
+- =eb-local rebind= rewrites a tree of your layer that recorded the base path, so that its files name the forwarder. It is the one level that edits a consumer, and the one whose effect needs nothing set in the shell or the job afterwards. A path inside a binary file keeps its length. When the local path is longer than the base path, a run path names the forwarder relative to the containing file, with =$ORIGIN=; eb-local refuses any tree embedding the base path elsewhere in a binary file.
 
-- The loader hook is an audit library for the dynamic loader. In each process that loads it, a load from the base directory of a forwarded module goes to the forwarder, whatever object asked for it. =eb-local forward-map= writes the hook and its table, and =forwarders.hook= makes =env= and =dev= set the variables.
-  The loader runs an audit library inside every process of the shell, and the table decides which file each load opens, so write access to the hook, to the table or to a directory above them is the ability to run code as whoever loads the hook. =env= and =dev= therefore name a hook only when it has the bytes of the hook eb-local carries, when the caller or root owns it, its table and every directory from theirs up to =/=, when none of those is writable by group or others (a sticky directory excepted) and when none is a symbolic link. A project prefix, which its group writes, never passes, and the mount is the level for it.
+- The loader hook is an audit library for the dynamic loader. In any process loading the hook, loads from a forwarded module's base directory resolve to the forwarder regardless of the caller. =eb-local forward-map= writes the hook and its table, and =forwarders.hook= makes =env= and =dev= set the variables.
+  If another user can modify the hook, its table, or a parent directory, they can run code as whoever loads the hook. =env= and =dev= therefore emit a hook only when its bytes match the bundled hook. The caller or root must have ownership of the hook, its table, and every parent directory up to =/=, with no symbolic links and no group or world write access (except sticky directories). A group-writable project prefix fails this check; use the mount namespace there.
 - The mount runs one command in a namespace where the target of each forwarder sits over the base directory, so every way of opening the base path gets the forwarder's files: =eb-local forward-exec=.
 
 Neither reaches code that was linked statically or built from headers, and a process that is already running keeps the files it mapped.
@@ -134,19 +132,19 @@ The order is therefore: adopt each name for each CPU target first, then build wh
 =[forwarders] names= states the site's list, as =NAME=, =NAME/VERSION-PREFIX= or =NAME/VERSION=; see the [[file:../reference/configuration.org][configuration reference]] for how an entry matches.
 =missing= says what to do when the list and the stack disagree.
 
-- A build and =eb-local eb= run =eb -D= with the arguments of the build and read the plan. A module the plan marks as present, that the base provides for this CPU target, that an entry covers and that has no forwarder in the selected prefix or a layer below it for that target, is a missing forwarder. With =fail= the build stops with status 2 and lists each module with the reason: a consumer built now would record the base path and never follow a take over. With =warn= the list goes to stderr and the build proceeds. With =ignore=, or with no names, no extra =eb -D= run happens; when the guard against a linked install directory needs the plan, the two checks share one run.
-- =doctor= looks at each CPU-target tree of the prefix that has installs. It warns for a listed module the base provides, that a tree of the prefix binds to by path and that has no forwarder; it notes an entry that matches nothing the base provides for that target, because a misspelt entry switches the policy off for that name.
+- A build and =eb-local eb= run =eb -D= with the arguments of the build and read the plan. A module the plan marks as present, that the base provides for this CPU target, that an entry covers and that has no forwarder in the selected prefix or a layer below it for that target, is a missing forwarder. Setting =fail= stops the build with status 2 and lists each module with the reason: a consumer built now would record the base path and never follow a take over. Setting =warn= writes the list to stderr and proceeds. Leaving =missing= at =ignore= (or leaving names empty) skips the extra =eb -D= run unless the linked-install-directory guard already needs the plan, in which case both checks share one run.
+- =doctor= inspects each CPU-target tree of the prefix that has installs. It warns when a prefix tree binds by path to a listed base module lacking a forwarder, and notes any entry matching nothing in the base for that target, catching typos that would leave the policy unmatched.
 - =providers= tags the base copy of a listed module that has no forwarder in the layers shown with =[listed, not forwarded]=.
 
 The check has limits.
-It cannot change consumers that exist: a tree built before the forwarder keeps the base path until it is rebuilt, and =doctor= and =consumers= name those trees.
-It reads the plan, so a dependency that the plan does not list, such as a library a build fetches or vendors, is not seen.
-It does not determine plugin consumers, as the coverage line says.
-A forwarder in a layer above the selected one does not count, because a build in the selected layer does not see it.
+Consumers built before the forwarder keep the base path until rebuilt; =doctor= and =consumers= report those trees.
+Reading the plan omits dependencies absent from the plan, such as fetched or vendored libraries.
+Plugin consumers remain outside the scan, as the coverage line notes.
+A forwarder in a layer above the selected one is ignored, since builds in the selected layer only see their own layer and those below.
 
 * Limits
 
 A change of active provider never edits a consumer, and nothing is rebuilt. =eb-local rebind= is the one command that rewrites the paths a tree recorded, and only for the trees of your layer that bind to the base copy of a module you forward.
-The record cannot show a dependency that left no trace in the files, which is why =declared= exists as its own kind.
+The record only captures dependencies visible in files, which is why =declared= exists as its own kind.
 
 See [[file:../howto/see-what-binds-to-a-module.org][See what binds to a module before you remove or replace it]] for the commands in use.

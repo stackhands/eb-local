@@ -1,6 +1,6 @@
 #+title: Build for every node type
 
-A module is built for the CPU target of the node that built it, so a cluster with several node types needs one build on each.
+A module is built for the CPU target of the node that built it, so a cluster with multiple node types needs one build on each.
 The site file lists the node types; =eb-local --explain= then prints an =sbatch= line for each, which runs the same build as a batch job on that node type.
 These steps list the node types, as the site, and build a recipe on all of them, as a user.
 

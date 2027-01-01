@@ -4,34 +4,34 @@
 
 * Archive format
 
-Every closure archive is a deterministic PAX =tar= stream optionally compressed with Zstandard (=.tar.zst=, default) or gzip (=.tar.gz=):
+Every closure archive is a deterministic Portable Archive Exchange (PAX) =tar= stream optionally compressed with Zstandard (=.tar.zst=, default) or gzip (=.tar.gz=):
 
 - Entry 0 is always =closure-manifest.json= (=schema_version: 1=, =kind: "eb-local-closure-manifest"=).
 - All remaining entries are sorted lexicographically by archive path with normalized metadata (=uid=0=, =gid=0=, =mtime=0=, =uname=""=, =gname=""=, setuid/setgid/sticky bits stripped).
 - Paths or link targets longer than 100 bytes use PAX =x= extended headers (=path== / =linkpath==).
 - =closure_id= is the lowercase hex SHA-256 over the canonical table of payload entry kinds, modes, sizes, paths, and digests, and each regular-file entry also records its =prefix_offsets= where =source_prefix= appears.
 - The manifest records =created_at=, the time of the export. Two exports of an unchanged module therefore have the same =closure_id= and the same payload entries, and differ in the manifest and in the SHA-256 of the archive file. Compare =closure_id= to ask whether two archives carry the same closure; pin the archive SHA-256 (=--expect=) to accept one particular file.
-- Every reader of an archive, =closure verify= with or without a trust option included, holds the file to its own checksums before it reads an entry: the content checksum of each Zstandard frame, the CRC-32 and length of the gzip trailer, the checksum of each tar header, and zero bytes after the end-of-archive marker. A mismatch fails with =ChecksumMismatch=, =DecompressionFailed= or =InvalidArchive=. Each payload entry is then compared with its row of the manifest (path, kind, mode, size, SHA-256), and =closure_id= is recomputed. An unsigned archive that passes prints =sig=unsigned= and exits 0: that says the file is intact, not who made it.
-- Every command that reads an archive (=verify=, =import=, =promote=, =exec=, =view=) checks the path fields of the manifest before it uses one. =closure_id= covers the payload entries, not these fields, so they are held to a form that cannot leave the directory they are joined to: =trees[].rel_root=, =modules[].rel_tree=, =easystack_path= and a non-empty =delta_required[].rel_tree= are relative paths with no empty, =.= or =..= component; =modules[].name= and =modules[].version= are one path component each that starts with neither =.= nor =-=; =modules[].id= is that name and version around one slash, and =delta_required[].module= has the same form; =source_prefix= is an absolute path in normal form and not =/=; =external_deps[].path= is absolute. A manifest that breaks a rule fails with =UnsafeManifestField= and a line that names the field, and nothing is extracted. =closure export= applies the same rules to the manifest it is about to write, and =closure verify --installed= fails with =UnsafeReceiptField= on a receipt whose tree or module names break them.
+- Every archive reader (including =closure verify= with or without a trust option) checks the file's own checksums before reading any entry: the content checksum of each Zstandard frame, the CRC-32 and length of the gzip trailer, the checksum of each tar header, and zero bytes after the end-of-archive marker. A mismatch fails with =ChecksumMismatch=, =DecompressionFailed= or =InvalidArchive=. Each payload entry is then compared with its row of the manifest (path, kind, mode, size, SHA-256), and =closure_id= is recomputed. An unsigned archive that passes prints =sig=unsigned= and exits 0: that says the file is intact, not who made it.
+- Every command that reads an archive (=verify=, =import=, =promote=, =exec=, =view=) checks the path fields of the manifest before it uses one. =closure_id= covers the payload entries, not these fields, so they must stay confined inside the directory they are joined to: =trees[].rel_root=, =modules[].rel_tree=, =easystack_path= and a non-empty =delta_required[].rel_tree= are relative paths with no empty, =.= or =..= component; =modules[].name= and =modules[].version= are one path component each that starts with neither =.= nor =-=; =modules[].id= is that name and version around one slash, and =delta_required[].module= has the same form; =source_prefix= is an absolute path in normal form and not =/=; =external_deps[].path= is absolute. A manifest that breaks a rule fails with =UnsafeManifestField= and a line naming the field, and nothing is extracted. =closure export= applies the same rules to the manifest it is about to write, and =closure verify --installed= fails with =UnsafeReceiptField= on a receipt whose tree or module names break them.
 - =closure import= copies the bytes of a module file and of =modules/all/.modulerc.lua= from the staged tree into the prefix. The archive must carry the module file =<rel_tree>/modules/all/<name>/<version>.lua= of each module it installs as a regular-file entry, and =<rel_tree>/software/<name>/<version>=, when present, as a directory entry; otherwise the import fails with =ModuleFileNotRegular= or =SoftwareTreeNotDirectory= before anything is staged. Import opens those staged files relative to the stage directory with =O_NOFOLLOW= on every component, so it never reads through a symbolic link of the archive, whose target may be any absolute path.
-- Extraction rejects absolute paths, =..= components, NUL bytes, control characters, duplicate paths, special device/FIFO entries, and symlinks or hardlinks escaping the extraction root, walking parent directories with =O_NOFOLLOW=.
+- Extraction walks parent directories with =O_NOFOLLOW= and rejects absolute paths, =..= components, =NUL= bytes, control characters, duplicate paths, special device or named-pipe (=FIFO=) entries, and symlinks or hardlinks escaping the extraction root.
 
-* Trust gate and signatures
+* Trust checks and signatures
 
-Every =closure import= requires either =--expect sha256:ID= (matching =closure_id= or =archive_sha256=), a signature verified against =allowed_signers=, or an =eb-stack= RFC 9162 inclusion proof verified against =ledger_pubkeys=.
+Every =closure import= requires either =--expect sha256:ID= (matching =closure_id= or =archive_sha256=), a signature verified against =allowed_signers=, or an =eb-stack= Request for Comments (RFC) 9162 inclusion witness verified against =ledger_pubkeys=.
 
-The three do not cover the same bytes:
+The three cover different byte ranges:
 
 | What the caller trusts | Covers |
 |------------------------+--------|
-| =--expect= with =closure_id= | The payload entries: path, kind, mode, size and SHA-256 of each. Not the manifest. |
+| =--expect= with =closure_id= | The payload entries only (path, kind, mode, size, and SHA-256 of each), excluding the manifest. |
 | =--expect= with the SHA-256 of the archive file | The whole file: manifest and payload. |
 | Signature of an allowed signer | The whole file: SSHSIG signs the bytes of the archive. |
-| Ledger proof under a trusted key | The whole file when the ledger entry is its SHA-256; the payload entries when the entry is the =closure_id=. |
+| Ledger witness under a trusted key | The whole file when the ledger entry is its SHA-256; the payload entries when the entry is the =closure_id=. |
 
 =closure_id= is computed as it always was, so an id published for an archive keeps verifying. It leaves the manifest open: =created_at=, =source_prefix=, the module names and trees, =external_deps= and =delta_required= may differ between two archives of one id. The path fields are held to a safe form whatever the caller trusts (see [[*Archive format][Archive format]]); the values themselves are bound only by a digest or a signature over the file. =--expect= asks the SHA-256 of the file first and the =closure_id= second.
 =closure verify= ends its line with =manifest=expect=, =manifest=signature= or =manifest=ledger= for the first thing in that order that covers the file, and with =manifest=unbound= when nothing does; =--json= carries the same as =manifest_bound_by=, null for unbound. A signature that verifies without =allowed_signers= names no signer the caller trusts and counts as unbound.
-=closure import=, =exec= and =view= go on when the trust gate passes on =closure_id= alone, and print a note on standard error that names the =--expect sha256:= value which accepts that archive file only. =closure promote= expects the SHA-256 of the archive it has just written.
+=closure import=, =exec= and =view= continue when the trust check passes on =closure_id= alone, printing a note on standard error naming the =--expect sha256:= value that accepts only that archive file. =closure promote= expects the SHA-256 of the archive it has just written.
 Re-importing the same =closure_id= into the same prefix is idempotent (all modules are skipped without writing).
 =closure verify --installed [CLOSURE_ID]= (or =closure verify= with no archive path) rechecks recorded imports on disk.
 
@@ -39,13 +39,13 @@ Re-importing the same =closure_id= into the same prefix is idempotent (all modul
 |----------+--------+--------------|
 | Archive signature | OpenSSH =SSHSIG= v1 Ed25519, namespace =eb-local-closure-v1= | =<archive>.sig= |
 | Restricted export grant | JSON (=kind: "closure-grant"=) signed under =eb-local-closure-grant-v1= | =--grant FILE= |
-| Transparency proof | =eb-stack= RFC 9162 §2.1.3.2 inclusion proof + =eb-stack-ledger-v1= Ed25519 signed head | =<archive>.ledger-proof.json= |
+| Transparency witness | =eb-stack= RFC 9162 Section 2.1.3.2 inclusion record + =eb-stack-ledger-v1= Ed25519 signed head | =<archive>.ledger-proof.json= |
 
-Both =SSHSIG= verification and RFC 9162 Merkle proof verification execute in pure Zig with no external subprocesses.
+Both =SSHSIG= verification and RFC 9162 Merkle inclusion verification execute in pure Zig with no external subprocesses.
 
 * JSON schemas
 
-Machine-readable =--json= outputs follow =schema_version: 1= schemas shipped under =docs/orgmode/reference/json/=:
+Machine-readable =--json= outputs follow =schema_version: 1= schemas included under =docs/orgmode/reference/json/=:
 
 - [[file:json/closure-manifest.schema.json][closure-manifest.schema.json]] (=closure-manifest.json= entry 0)
 - [[file:json/closure-plan.schema.json][closure-plan.schema.json]] (=eb-local closure plan --json=)
@@ -72,8 +72,8 @@ All keys live under =[closure]= in =config.toml= (see [[file:configuration.org][
 * Receipts and locks
 
 - Imported closures write an atomic JSON receipt to =<prefix>/.eb-local/closures/<closure_id>.json=.
-- Staging happens under =<prefix>/.eb-local/staging/= on the same filesystem so directory moves and =renameat2(RENAME_EXCHANGE)= swaps are atomic. =import= and =promote= make that directory with mode 0700 and use it only when the caller owns it and neither its group nor others can write it. Otherwise, as for a second member of a project or a =staging= directory an earlier release left group-writable, they stage in a fresh 0700 =staging-UID-RANDOM= beside it and remove that afterwards. The stage directory has a random name that only the caller can list, and is opened below a descriptor on that private directory. Extraction, relocation and the reads of module files go through the descriptor of the stage directory; before each step that takes its path (the scan, the ELF audit, each move into the prefix) the path is compared with that descriptor, and a difference fails with =StageDirectoryReplaced=.
-  =import= and =promote= with =--force= exchange an installed software directory with the staged one.
+- Staging happens under =<prefix>/.eb-local/staging/= on the same filesystem so directory moves and =renameat2(RENAME_EXCHANGE)= swaps are atomic. =import= and =promote= make that directory with mode 0700 and use it only when the caller owns it and neither its group nor others can write it. Otherwise, such as for a second project member or a group-writable =staging= directory from an earlier release, they stage in a fresh 0700 =staging-UID-RANDOM= beside it and remove that directory afterwards. The stage directory uses a random name that only the caller can list, opened through a directory descriptor. Extraction, relocation, and module-file reads run through that descriptor. Before each path-based step, eb-local compares the path against the descriptor (for the scan, the Executable and Linkable Format (ELF) audit, and each move into the prefix) and fails with =StageDirectoryReplaced= on any mismatch.
+  With =--force=, =import= and =promote= exchange an installed software directory with the staged one.
   The exchange leaves the contents and the mode of each directory unchanged.
   A mode of 0555 stays 0555.
   A failed flush after the exchange keeps the previous directory.
@@ -83,7 +83,7 @@ All keys live under =[closure]= in =config.toml= (see [[file:configuration.org][
   =.eb-local= itself stays writable by the group of a project, so a member can rename =staging= while an import runs: the import then fails, and reads or moves nothing from another directory unless the random name is guessed between a check and the step after it.
 - =import --mode rebuild= moves nothing out of the stage directory and gives =eb= the recipe and the sources by path, so it stages in =$TMPDIR= (=/tmp= when unset) as =eb-local-import.RANDOM=. That directory must be one the caller owns and nobody else writes, or have the sticky bit; otherwise the import fails with =StagingNotPrivate=. Before each =eb= run the path is compared with the directory the archive was extracted into, and a difference fails with =StageDirectoryReplaced=.
 - Extraction drops write permission for the group and for others from every file and directory mode in the archive, so =0775= extracts as =0755= and =0666= as =0644=. An import into a shared project directory then grants the group the owner's permissions.
-- User prefixes lock with =RootLock=; shared project directories (setgid or =--project= / =promote --to=) lock with =GroupLock=.
+- User prefixes lock with =RootLock=. Shared project directories use =GroupLock= (for setgid, =--project=, or =promote --to= directories).
 
 * Exit codes
 

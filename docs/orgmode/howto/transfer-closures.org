@@ -5,7 +5,7 @@ If colleagues on the same cluster share one filesystem, prefer installing direct
 
 * Inspect what a closure will bundle
 
-Run =plan= first to verify transitive dependencies, base EESSI references, ELF prefix usage, and licence gating:
+Run =plan= first to verify transitive dependencies, base EESSI references, Executable and Linkable Format (ELF) prefix usage, and licence checks:
 
 #+begin_src sh
 eb-local closure plan MyApp/2.0-GCCcore-15.2.0
@@ -62,7 +62,7 @@ eb-local closure export MyApp/2.0-GCCcore-15.2.0 \
 
 This writes =myapp-2.0.tar.zst= and the detached OpenSSH =SSHSIG= signature =myapp-2.0.tar.zst.sig= under namespace =eb-local-closure-v1=.
 Pass =--format gz= or =--format tar= where =zstd= is not installed.
-Build logs are omitted by default; pass =--include-logs= to include them after automatic secret, token, URL credential, and PEM private-key redaction.
+Build logs are omitted by default; pass =--include-logs= to include them after automatic secret, token, URL credential, and Privacy-Enhanced Mail (PEM) private-key redaction.
 
 2. Verify the archive on the destination host before touching any prefix:
 
@@ -73,7 +73,7 @@ eb-local closure verify myapp-2.0.tar.zst \
 
 Verification runs in pure Zig (zero external =ssh-keygen= or =zstd= subprocesses needed on the receiver).
 With or without a trust option it checks the checksums the archive carries and every entry against the manifest, so a file damaged in transit fails with status 1; without one, an intact archive ends with =sig=unsigned= and status 0.
-If an =eb-stack= RFC 9162 Merkle ledger proof accompanies the archive (=myapp-2.0.tar.zst.ledger-proof.json= or =--ledger-proof FILE=), pass =--ledger-pubkey FILE= (or set =closure.ledger_pubkeys=) to verify the signed tree head and inclusion proof as well.
+If an =eb-stack= Request for Comments (RFC) 9162 Merkle ledger certificate accompanies the archive (=myapp-2.0.tar.zst.ledger-proof.json= or =--ledger-proof FILE=), pass =--ledger-pubkey FILE= (or set =closure.ledger_pubkeys=) to verify the signed tree head and inclusion record as well.
 
 3. Import into the destination prefix (passing either =--expect sha256:ID= for unsigned archives or =--allowed-signers= / =--ledger-pubkey= for signed archives):
 
@@ -82,8 +82,8 @@ eb-local --project /projects/dest/eessi closure import myapp-2.0.tar.zst \
     --allowed-signers /etc/eb-local/allowed_signers
 #+end_src
 
-For an unsigned archive, pass the SHA-256 of the file (=sha256sum myapp-2.0.tar.zst= on the exporting host, sent apart from the archive) as =--expect sha256:DIGEST=: it covers the manifest as well as the payload.
-The =closure_id= is accepted too, and covers the payload only; the import then prints a note that names the digest of the file.
+For an unsigned archive, pass the file's SHA-256 (=sha256sum myapp-2.0.tar.zst= on the exporting host, sent out of band) via =--expect sha256:DIGEST= to cover both the manifest and the payload.
+Passing =closure_id= covers only the payload, and the import prints a note containing the file's digest.
 Running =closure import= a second time for the same =closure_id= skips all already-installed modules cleanly.
 Run =eb-local --project /projects/dest/eessi closure verify --installed= at any time to recheck imported modules and ELF binaries against their receipts.
 

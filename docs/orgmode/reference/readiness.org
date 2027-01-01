@@ -2,7 +2,7 @@
 
 =eb-local readiness= checks the EESSI client mount and local-module precedence on =MODULEPATH= without changing files or the environment.
 The =eb-local-readiness= binary runs the same Zig probe.
-=zig build= installs =eb-local-readiness= beside =eb-local=, and a release ships it as =eb-local-readiness-VERSION-ARCH-linux-musl=.
+=zig build= installs =eb-local-readiness= beside =eb-local=, and releases package it as =eb-local-readiness-VERSION-ARCH-linux-musl=.
 
 * Synopsis
 
@@ -26,7 +26,7 @@ The probe runs when =readiness= is the first argument, and it reads the options 
 - =ok= :: the EESSI repository is mounted with =cvmfs= (including =fuse.cvmfs= and =fuse= mounts whose source is =cvmfs2=), or a module directory under =--prefix= precedes upstream EESSI on =MODULEPATH=.
 - =warn= :: the EESSI repository exists without a mount entry or on another filesystem (for example a bind mount), or no upstream module directory is on =MODULEPATH=.
 - =info= :: no local prefix is selected, and the probe reports only the repository mount.
-- =FAIL= :: the EESSI repository directory is missing, no module directory under =--prefix= is on =MODULEPATH=, upstream EESSI modules precede local modules, or =--mountinfo= cannot be read.
+- =FAIL= :: the EESSI repository directory is missing, no module directory under =--prefix= is on =MODULEPATH=, upstream EESSI modules precede local modules, or =--mountinfo= is unreadable.
 
 A module directory is under =--prefix= when CPython =os.path.commonpath= of the two real paths equals that prefix.
 At a symbolic link loop, the real path follows CPython 3.12 =os.path.realpath= and keeps the rest of the path unresolved.

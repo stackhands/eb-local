@@ -2,7 +2,7 @@
 
 =eb-local dev= loads EESSI, the modules you name, and a build environment whose compiler wrappers record where each library lives.
 The program then runs with no modules loaded and without =LD_LIBRARY_PATH=.
-These steps build a C program that uses FFTW and OpenMP for one node type, check it, and run it from a job script.
+These steps build a C program that uses the Fastest Fourier Transform in the West (FFTW) and OpenMP for one node type, check it, and run it from a job script.
 [[file:../explanation/run-paths.org][Run paths, and one build per CPU target]] says why each step is there.
 
 * Before you start
@@ -60,7 +60,7 @@ These steps build a C program that uses FFTW and OpenMP for one node type, check
 
    The =RPATH= line, one directory for each library directory the link could use, is cut short here.
 
-   To audit every ELF file in the dev tree, rather than the one program:
+   To audit every Executable and Linkable Format (ELF) file in the dev tree, rather than the one program:
 
    #+begin_src bash
    eb-local check --dev --quiet
@@ -69,12 +69,12 @@ These steps build a C program that uses FFTW and OpenMP for one node type, check
    =--quiet= prints a file only when it has a problem. A file that is not ELF is skipped.
    Add =--recursive= to audit resolved transitive shared libraries as well.
 
-5. Repeat steps 1 to 4 on each other node type that will run the program.
+5. Repeat steps 1 to 4 on each other node type to audit every shared library and binary built for it.
    Each build goes into the directory for its own CPU target.
 
 * Run it from a job script
 
-A job script loads EESSI first, so that =EESSI_SOFTWARE_SUBDIR= names the CPU target of the node it lands on, and runs the build for that target:
+A job script loads EESSI first so =EESSI_SOFTWARE_SUBDIR= names the compute node's CPU target, then runs the matching build:
 
 #+begin_src bash
 #!/bin/bash
@@ -94,16 +94,16 @@ The program runs without the FFTW module, and without =LD_LIBRARY_PATH=.
 |----------------------------------------------+---------------------------------------------------------------------------------------------|
 | C with FFTW and OpenMP                       | =eval "$(eb-local dev FFTW/3.3.10-GCC-15.2.0)"=                                             |
 | Fortran with OpenMP                          | =eval "$(eb-local dev)"=, then =gfortran -O2 -fopenmp=                                      |
-| MPI (C or Fortran)                           | =eval "$(eb-local dev)"=, then =mpicc= or =mpifort=                                         |
-| CMake against GSL                            | =eval "$(eb-local dev GSL/2.8-GCC-15.2.0 CMake/3.31.11-GCCcore-15.2.0)"=                     |
+| Message Passing Interface (MPI) (C or Fortran) | =eval "$(eb-local dev)"=, then =mpicc= or =mpifort=                                         |
+| CMake against the =GSL= library              | =eval "$(eb-local dev GSL/2.8-GCC-15.2.0 CMake/3.31.11-GCCcore-15.2.0)"=                     |
 | A Python virtual environment, with packages that compile C | =eval "$(eb-local dev Python/3.14.2-GCCcore-15.2.0)"=, then =python -m venv= and =pip install= |
-| A setuptools extension against GSL           | =eval "$(eb-local dev GSL/2.8-GCC-15.2.0 Python/3.14.2-GCCcore-15.2.0)"= |
-| A meson-python extension against GSL         | =eval "$(eb-local dev GSL/2.8-GCC-15.2.0 Python/3.14.2-GCCcore-15.2.0)"= |
-| A scikit-build-core extension against GSL    | =eval "$(eb-local dev GSL/2.8-GCC-15.2.0 Python/3.14.2-GCCcore-15.2.0 CMake/3.31.11-GCCcore-15.2.0)"= |
+| A setuptools extension against =GSL=         | =eval "$(eb-local dev GSL/2.8-GCC-15.2.0 Python/3.14.2-GCCcore-15.2.0)"= |
+| A meson-python extension against =GSL=       | =eval "$(eb-local dev GSL/2.8-GCC-15.2.0 Python/3.14.2-GCCcore-15.2.0)"= |
+| A scikit-build-core extension against =GSL=  | =eval "$(eb-local dev GSL/2.8-GCC-15.2.0 Python/3.14.2-GCCcore-15.2.0 CMake/3.31.11-GCCcore-15.2.0)"= |
 | R packages, into a library of your own       | =eval "$(eb-local dev R/4.6.1-gfbf-2026.1)"=, then =install.packages()= into your library, which =R_LIBS= names |
 
-Each of the three extension tasks builds a module that calls GSL, then reads the module with =readelf=.
-The task passes when the module has a =DT_RPATH= entry naming the GSL directory and =readelf= shows no =DT_RUNPATH= entry.
+Each of the three extension tasks builds a module that calls =GSL=, then reads the module with =readelf=.
+The task passes when the module has a =DT_RPATH= entry naming the =GSL= directory and =readelf= shows no =DT_RUNPATH= entry.
 The task then imports the module with =env -i=, with no modules loaded.
 
 * Build language packages
@@ -146,8 +146,7 @@ EOF
 R CMD INSTALL PACKAGE
 #+end_src
 
-The bare compiler names in =Makevars= ensure that R does not bypass the
-build environment with a compiler path recorded in its own configuration.
+Bare compiler names in =Makevars= route R through the build environment's wrappers instead of a hardcoded compiler path.
 
 ** Rust
 
@@ -190,7 +189,7 @@ eval "$(eb-local dev GHC/VERSION GSL/2.8-GCC-15.2.0)"
 cabal build
 #+end_src
 
-When a GHC module is loaded and =CABAL_CONFIG= is unset, =dev= writes =EB_LOCAL_DEV_PREFIX/cabal/config= and points =CABAL_CONFIG= at it.
+When a Glasgow Haskell Compiler (GHC) module is loaded and =CABAL_CONFIG= is unset, =dev= writes =EB_LOCAL_DEV_PREFIX/cabal/config= and points =CABAL_CONFIG= at it.
 That file sets =extra-lib-dirs= from =LIBRARY_PATH= and =extra-include-dirs= from =C_INCLUDE_PATH=.
 Cabal reads =ghc-options= only inside =program-default-options=.
 It splits that value on spaces.
@@ -199,8 +198,7 @@ GHC then compiles and links C with the build environment's =gcc=.
 
 When =build.clear_foreign_prefixes= is on, =dev= drops the same foreign entries from the dev shell that a build drops, before it sets the language defaults above.
 
-For every native extension, package shared object, or executable, check the
-link result:
+Verify the recorded run path for every native extension, package shared object, or executable:
 
 #+begin_src bash
 readelf -d FILE | grep -E 'RPATH|RUNPATH'
@@ -218,14 +216,14 @@ The modules on the =dev= line choose the build environment:
 | CUDA                        | =buildenv/default-foss-2026.1-CUDA-13.3.0=, else the GCC one |
 | =llvm-compilers= (lfoss)    | =buildenv/default-lfoss-2026.1=                           |
 | =intel-compilers=           | =buildenv/default-intel-2026.1=                           |
-| NVHPC                       | none                                                      |
+| =NVHPC=                     | none                                                      |
 
 EESSI 2026.06 ships =buildenv/default-foss-2026.1= and has no =default-lfoss= or =default-intel= build environment yet.
 
 When Lmod has no such module, =dev= looks for one at the compiler's own toolchain level: =buildenv/default-llvm-compilers-VERSION=, =buildenv/default-intel-compilers-VERSION= or =buildenv/default-NVHPC-VERSION=, with the version of the compiler module that is loaded.
-A site that builds =buildenv-default-NVHPC-26.9.eb= therefore gives its NVHPC users EasyBuild's own wrappers with no setting anywhere.
+A site that builds =buildenv-default-NVHPC-26.9.eb= therefore gives its =NVHPC= users EasyBuild's own wrappers with no setting anywhere.
 
-When Lmod has neither, =dev= writes RPATH wrappers for the compilers and linkers on =PATH= into =~/.cache/eb-local=, puts them first, and says so.
+When Lmod has neither, =dev= writes runtime library search path (RPATH) wrappers for the compilers and linkers on =PATH= into =~/.cache/eb-local=, puts them first, and says so.
 It does the same for each =clang=, =clang++=, =flang=, =flang-new= or =ld.lld= on =PATH= that no wrapper covers, whichever build environment loads:
 
 #+begin_example

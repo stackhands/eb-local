@@ -1,7 +1,7 @@
 #+title: Install a recipe of your own, and prebuilt software
 
-EasyBuild ships recipes for thousands of packages, and [[file:install-software.org][Install software on top of EESSI with EasyBuild]] builds one of those by its file name.
-A package it has no recipe for, or a version it does not have yet, needs a recipe file of your own.
+EasyBuild distributes recipes for thousands of packages, and [[file:install-software.org][Install software on top of EESSI with EasyBuild]] builds one of those by its file name.
+A missing package or newer version needs a recipe file of your own.
 These steps build such a file, give it sources you already hold, install software that its authors publish only as prebuilt libraries, and run two builds into one prefix.
 
 * Before you start
@@ -24,12 +24,12 @@ A recipe that depends on other recipes of yours finds them when =--robot= names 
 eb-local ~/recipes/mycode-1.0-foss-2026.1.eb --robot=$HOME/recipes
 #+end_src
 
-EasyBuild looks in that directory first, and then among the recipes it ships.
+EasyBuild looks in that directory first, and then among its bundled recipes.
 
 * Give it the sources
 
-EasyBuild downloads what the recipe's =source_urls= name, and keeps the files under =.eb-local/sources= in your install prefix, so a second build does not download them again.
-A source that cannot be downloaded, such as an archive of your own code, goes in a directory that =--sourcepath= names:
+EasyBuild downloads what the recipe's =source_urls= name and caches the files under =.eb-local/sources= in your install prefix, so later builds reuse them.
+Private or offline archives go in a directory named by =--sourcepath=:
 
 #+begin_src bash
 eb-local ~/recipes/mycode-1.0-foss-2026.1.eb --robot=$HOME/recipes --sourcepath=$HOME/recipes
@@ -41,7 +41,7 @@ The recipe's =checksums= are checked either way.
 * Install prebuilt software
 
 Some software is published only as libraries that its authors built, with no source release that builds the same thing.
-A recipe for it unpacks the archive and writes a module, and compiles nothing.
+A recipe for it extracts the archive and writes a module, and compiles nothing.
 This one installs the C++ distribution of PyTorch:
 
 #+begin_src python
@@ -73,10 +73,10 @@ sanity_check_paths = {
 moduleclass = 'lib'
 #+end_src
 
-- =easyblock = 'Tarball'= unpacks the archive into the installation directory.
+- =easyblock = 'Tarball'= extracts the archive into the installation directory.
 - =toolchain = SYSTEM= says that no compiler of the stack built it.
 - =download_filename= is the name on the server, and =filename= the name the file is kept under; they differ here because the server's name has a =+= in it.
-- =check_readelf_rpath = False= tells EasyBuild not to look for a run path into the stack in each library. These libraries find the libraries they ship with through a run path of their own. Leave the check on for anything a compiler of the stack built: without it, a build that lost its run paths installs a module that fails only when it is used.
+- =check_readelf_rpath = False= tells EasyBuild not to look for a run path into the stack in each library. These libraries locate their bundled companions through their own run path. Leave the check on for anything a compiler of the stack built: without it, a build that lost its run paths installs a module that fails only when it is used.
 
 Build it as any other recipe:
 
@@ -120,7 +120,7 @@ A recipe that depends on it then uses that module.
 
 * Run two builds into one prefix
 
-A build holds a lock on its install prefix for as long as it runs, so two builds into one prefix run one after the other.
+A build acquires a lock on its install prefix for as long as it runs, so two builds into one prefix run one after the other.
 The second prints, while it waits:
 
 #+begin_example
@@ -133,7 +133,7 @@ It waits five minutes, and then stops:
 eb-local: timed out after 300000 ms waiting for lock /home/alice/eessi/.eb-local/.lock (held by pid=4821 host=node01 slurm_job_id=123456); set EB_LOCAL_LOCK_TIMEOUT_MS to wait longer
 #+end_example
 
-A build that takes longer than that needs the second job to wait longer, in milliseconds; this is three hours:
+For longer builds, raise the wait limit in milliseconds (here three hours):
 
 #+begin_src bash
 export EB_LOCAL_LOCK_TIMEOUT_MS=10800000
@@ -158,7 +158,7 @@ When no other build of that recipe is running, =--ignore-locks= among EasyBuild'
 eb-local ~/recipes/mycode-1.0-foss-2026.1.eb --robot=$HOME/recipes --ignore-locks
 #+end_src
 
-It skips EasyBuild's lock only; the lock on the prefix, in the section above, still holds.
+It skips EasyBuild's lock only; the prefix lock described above remains active.
 
 * Related
 

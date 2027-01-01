@@ -6,7 +6,7 @@ A change to behaviour changes the page that describes it in the same pull reques
 * Record the change
 
 Every change adds a news fragment to =changelog.d/=: =PR.TYPE.md=, with the pull request's number, which the release notes link to, or =+SLUG.TYPE.md=, with a short slug for the change.
-TYPE is one of the types =towncrier.toml= configures:
+=TYPE= is one of the types =towncrier.toml= configures:
 
 | Type      | Section of the release notes |
 |-----------+------------------------------|
@@ -16,7 +16,7 @@ TYPE is one of the types =towncrier.toml= configures:
 | =removal= | Removals                     |
 | =misc=    | Miscellaneous                |
 
-A fragment is one paragraph in the present tense that names the commands, options, settings and files it is about in backticks, as the entries in the [[file:changelog.org][Changelog]] do.
+Write each fragment as one present-tense paragraph with backticks around commands, options, settings, and files, matching the entries in the [[file:changelog.org][Changelog]].
 With towncrier 26.9.0 installed, this prints the release notes the fragments make, for the version in =build.zig.zon=:
 
 #+begin_src bash
@@ -47,7 +47,7 @@ directory from =EB_LOCAL_TEST_ROOT=.
 =python3 -m unittest discover -s tests= runs the shared suite through the =eb-local= shim at the top of the repository and its build at =zig-out/bin/eb-local=.
 
 =tests/site/test_dev_locked_eessi.py= checks =eb-local dev --locked= on a live EESSI 2026.06 mount.
-=tests/site= is not a Python package, so that discover leaves the file out of the zero-skip =zig= job.
+=tests/site= lacks an =__init__.py= file, so =unittest discover= leaves the file out of the zero-skip =zig= job.
 The =live-eessi= job in the =zig= workflow mounts EESSI 2026.06 and runs the file.
 Run the file where the init file is present. Without the Zig build or that file, the run fails.
 =EB_LOCAL_LIVE_EESSI_INIT= selects the init file. The default is =/cvmfs/software.eessi.io/versions/2026.06/init/lmod/bash=.
@@ -63,7 +63,7 @@ zig build --release=safe --prefix out
 out/bin/eb-local --version
 #+end_src
 
-=prek run --all-files= runs the hooks in =prek.toml=, and =prek install= runs them on each commit: whitespace and end-of-file fixes, YAML and TOML checks, =zig fmt --check=, shellcheck and codespell.
+=prek run --all-files= runs the hooks in =prek.toml=, and =prek install= runs them on each commit: whitespace and end-of-file fixes, YAML and Tom's Obvious Minimal Language (TOML) checks, =zig fmt --check=, shellcheck and codespell.
 
 * Run the formal checks
 
@@ -84,12 +84,12 @@ zig build formal -Dtla2tools=/path/to/tla2tools.jar
 * Run the site acceptance scripts
 
 The scripts in =tests/site/= run eb-local on a cluster with EESSI 2026.06, Lmod and Slurm.
-Each takes a directory, =EB_LOCAL_TEST_ROOT=, that holds the configuration as =eb-local.conf= and gets the installs in =eessi/=; remove it afterwards.
+Each takes a directory, =EB_LOCAL_TEST_ROOT=, that stores the configuration as =eb-local.conf= and gets the installs in =eessi/=; remove it afterwards.
 =EB_LOCAL_BIN= names the eb-local under test; without it, =build-job.sh= and =dev-tasks.sh= test the repository shim, and =rtrash-job.sh= stops, as it does without =RTRASH=, the rtrash under test.
 
 | Script          | What it checks                                                                                                                                                                                      |
 |-----------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =dev-tasks.sh=  | The tasks of [[file:howto/compile.org][Compile your code against EESSI]], each program then run with no modules and no =LD_LIBRARY_PATH=. It needs network access for pip and CRAN.                       |
+| =dev-tasks.sh=  | The tasks of [[file:howto/compile.org][Compile your code against EESSI]], each program then run with no modules and no =LD_LIBRARY_PATH=. It needs network access for pip and =CRAN=.                       |
 | =build-job.sh=  | In a batch job: a build that leaves no workspace, its module used through =env= and its program with no modules, a failed build that keeps its workspace until =clean= removes it, =clean= of old logs without rtrash, and =dev-tasks.sh=. |
 | =rtrash-job.sh= | In a batch job: =clean= and =uninstall= with the real rtrash, and =restore=, which brings an installation back read-only.                                                                             |
 
@@ -100,7 +100,7 @@ sbatch -p PARTITION --output=DIR/job-%j.out --export=ALL,EB_LOCAL_TEST_ROOT=DIR,
 #+end_src
 
 Submit the batch jobs from the top of the repository, with the options that place them on a node with a node-local disk.
-They start with =module purge=, so submit them from a shell with Lmod's =module= command and the EESSI module on =MODULEPATH=, where =eb-local doctor= finds nothing that stops a build; =--export=ALL= passes both to the job.
+Each script starts with =module purge=. Submit from a shell where =eb-local doctor= passes, with Lmod's =module= command and the EESSI module on =MODULEPATH=; =--export=ALL= passes both to the job.
 =build-job.sh= counts the workspaces in the job's directory, which it works out from =node_local_root= and =node_local_mount= in =DIR/eb-local.conf=.
 eb-local reads that file in place of the site file only when root or the owner of the eb-local under test owns it, so give it one of those owners.
 Each script ends with a line that counts the checks that passed and failed, and exits 1 when one failed.
@@ -121,7 +121,7 @@ The =pages= workflow runs the same tasks and publishes =docs/build/html/= on =ma
 
 * Where things are
 
-| Path                     | What it holds                                                     |
+| Path                     | Contents                                                          |
 |--------------------------+-------------------------------------------------------------------|
 | =src/=                   | the Zig source of eb-local                                        |
 | =tests/=                 | the command-line suite, the tests of the pages, and =tests/site/= |
@@ -131,7 +131,7 @@ The =pages= workflow runs the same tasks and publishes =docs/build/html/= on =ma
 | =docs/source/_ext/=      | the Sphinx domain for Zig declarations                            |
 | =docs/tools/=            | =zig_api.zig=, =check_site.py=, and =test_export.py=              |
 | =pixi.toml= / =pixi.lock= | the pinned documentation environment                             |
-| =examples/sites/=        | a worked site file, for a site that does not exist                |
+| =examples/sites/=        | a worked site file for a fictional cluster                        |
 | =changelog.d/=           | the news fragments of the next release                            |
 | =eb-local=               | the shell shim that delegates to the Zig program                 |
 
@@ -145,7 +145,7 @@ Add a page to the =toctree= of its quadrant's =index.org=.
 
 Write in the present tense, one sentence per line, and name commands, options and files as eb-local prints them.
 A how-to guide has an introduction, then Before you start, Steps, Check that it worked, If it fails and Related, as the guides here do.
-Examples use the user =alice=, paths such as =/home/alice=, and sites that do not exist; a real site's names stay out of the pages and the code, which the =shellcheck= workflow checks.
+Examples use the user =alice=, paths such as =/home/alice=, and fictional cluster names; a real site's names stay out of the pages and the code, which the =shellcheck= workflow checks.
 
 Every command a page shows was run against a built eb-local, and the output under it is what that printed.
 Tests hold the pages to the program:

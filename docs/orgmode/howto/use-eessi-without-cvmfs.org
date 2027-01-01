@@ -11,7 +11,7 @@ On a cluster without a CernVM-FS client, and without root, =eb-local mirror= cop
 - On the cluster, unprivileged user namespaces, which most distributions allow.
   Once a copy exists, =eb-local mirror exec --mirror DIR -- true= checks it: where they are disabled it exits 125 and names the step, for example
   =eb-local: mirror: exec: unshare: ...= followed by =this kernel or site does not let an unprivileged user create a user namespace=.
-- Space for the copy: the foss toolchain, EasyBuild and EESSI-extend for two CPU targets took 11 GB, of which the compatibility layer is 1.4 GB.
+- Space for the copy: 11 GB for two CPU targets with the foss toolchain, EasyBuild, and EESSI-extend (including 1.4 GB for the compatibility layer).
 
 * Find the CPU targets
 
@@ -39,7 +39,7 @@ eb-local mirror plan \
 eb-local: mirror plan: N paths for 2 target(s) of EESSI 2026.06
 #+end_example
 
-The plan is a list of paths under the repository root, one per line, which you can read before copying anything:
+The plan lists paths under the repository root, one per line, for inspection before copying:
 
 #+begin_example
 defaults
@@ -65,7 +65,7 @@ Each =--module= is loaded the way a job loads it, so its dependencies come with 
 The compatibility layer comes without the subtrees only Gentoo's package tools read: the ebuild repository =var/db/repos=, about a hundred thousand small files, the package cache and the documentation pages.
 The directories that hold them are listed entry by entry, as above.
 Beside each module file the plan takes the =.modulerc.lua=, =.modulerc=, =.version= and =default= files that pick a default version, so =module load foss= resolves as it does on the real mount.
-A module that is not in the plan is absent from the copy, and a build that needs it builds it into your own prefix.
+Unplanned modules stay absent from the copy; builds needing them compile them into your own prefix.
 
 * Copy it
 :PROPERTIES:
@@ -84,7 +84,7 @@ When neither host can reach the other, stream it through a machine that reaches 
 ssh eessi-host eb-local mirror sync --plan cluster.plan - | ssh cluster tar -C /project/eessi-mirror -xf -
 #+end_src
 
-A few files of the compatibility layer, such as =etc/ssl/private=, only root can read; users cannot read them on the real mount either.
+A few files in the compatibility layer, such as =etc/ssl/private=, are root-only on the real mount as well.
 rsync copies everything else and exits 23; the tar stream warns and exits 0.
 
 * Run from the copy
@@ -98,7 +98,7 @@ eb-local mirror exec --mirror /project/eessi-mirror -- bash -c '
   mpirun --version'
 #+end_src
 
-The command runs under your own uid with the copy read-only at =/cvmfs/software.eessi.io=; everything else on the host is where it was:
+The command runs under your own uid with the copy mounted read-only at =/cvmfs/software.eessi.io=. All other host paths stay unchanged:
 
 #+begin_example
 $ eb-local mirror exec --mirror /project/eessi-mirror -- touch /cvmfs/software.eessi.io/versions/x
@@ -109,27 +109,27 @@ $ eb-local mirror exec --mirror /project/eessi-mirror -- sh -c 'exit 7'; echo $?
 
 The command is put in its own process group.
 On a terminal that group is in the foreground, so Ctrl-C reaches the command, and =exec= takes the terminal back when the command has finished.
-A =TERM= or =HUP= sent to =exec=, as a batch system does when time runs out, goes to the whole group.
-When the command exits, =exec= stops anything it left running in the background and reaps it before the copy is unmounted; the status is still the command's.
+On =TERM= or =HUP= (for example at a batch time limit), =exec= forwards the signal to the whole group.
+When the command exits, =exec= stops and reaps any background processes before unmounting the copy. The exit status remains the command's.
 
 A signal that arrives while =exec= is preparing the mount stops it before the command runs.
 It exits 128 plus the signal and removes its staging directory.
 
-If =exec= cannot enter the working directory, it prints =eb-local: mirror: exec: cannot enter DIR: ...= and exits 125.
+When entering the working directory fails, =exec= prints =eb-local: mirror: exec: cannot enter DIR: ...= and exits 125.
 The command is not started in the staging directory, which is a writable tmpfs.
 
-To build into your own prefix on top of the copy, run eb-local itself under =exec=, in a Slurm job on the node type the software is for:
+Inside a Slurm job on the target node type, run =eb-local= under =exec= from your working directory to build into a writable prefix on top of the mirror copy:
 
 #+begin_src bash
 srun -p PARTITION -c 16 -t 2:00:00 \
   eb-local mirror exec --mirror /project/eessi-mirror -- eb-local RECIPE.eb
 #+end_src
 
-The modules it installs load from the same =exec=, as [[file:load-eessi.org][Load EESSI and the software you installed]] describes.
+Installed modules load from the same =exec=; see [[file:load-eessi.org][Load EESSI and the software you installed]].
 
 * Compile your own code on the copy
 
-=eb-local dev= works under =exec= as on a host with the real mount: it loads the modules and puts EasyBuild's RPATH compiler wrappers first, so what you build runs later from the same copy with no modules loaded.
+=eb-local dev= works under =exec= as on a host with the real mount: it loads the modules and puts EasyBuild's runtime library search path (RPATH) compiler wrappers first, so what you build runs later from the same copy with no modules loaded.
 Put the build in a script and run the script under =exec=:
 
 #+begin_src bash
@@ -166,7 +166,7 @@ eb-local mirror plan --target x86_64/intel/cascadelake --target x86_64/intel/ice
   --module Rust/1.95.0-GCCcore-15.2.0 --output full.plan
 #+end_src
 
-Copy =full.plan= to the cluster and list what the copy does not have yet:
+Copy =full.plan= to the cluster and list every path still missing from the copy:
 
 #+begin_src bash
 eb-local mirror missing --plan full.plan --output topup.plan
@@ -176,7 +176,7 @@ eb-local mirror missing --plan full.plan --output topup.plan
 eb-local: mirror missing: 32 of 195 paths of full.plan are absent from /project/eessi-mirror
 #+end_example
 
-The status is 1 while a path is absent and 0 once the copy holds them all, so a script can check a copy before it runs a job.
+The status is 1 while a path is absent and 0 once the copy contains them all, so a script can check a copy before it runs a job.
 Bring =topup.plan= back to the host with EESSI and copy those paths, as in [[*Copy it][Copy it]]:
 
 #+begin_src bash
@@ -184,16 +184,16 @@ ssh eessi-host eb-local mirror sync --plan topup.plan - | ssh cluster tar -C /pr
 #+end_src
 
 A path counts as held when it exists in the copy, so a copy that stopped part-way through a directory still lists that directory as held.
-Copy that directory again with a plan that names it, after the jobs reading it have finished.
+Copy that directory again using a plan listing it, after the jobs reading it have finished.
 
-* What the copy does not do
+* Limits of the copy
 
 - The copy is read-only, so EasyBuild installs into a prefix outside it, such as one under your home or project directory, which =exec= leaves writable.
-- =host_injections= is copied as the symlink EESSI ships, which points at a directory of the host, =/opt/eessi= by default.
+- =host_injections= is copied as EESSI's symlink pointing at a host directory, =/opt/eessi= by default.
   Software that needs files a site installs there, such as the CUDA libraries for GPU builds, finds them only if that directory exists on the cluster.
 - Inside =exec= your supplementary groups and files owned by other users show as =65534=: an unprivileged user namespace maps only your own uid and gid.
   The kernel still checks access with your real groups, so only programs that compare group ids themselves see a difference.
-- A library that a module's programs link to but that no loaded module names is absent; plan with the module that provides it as another =--module=.
-- On an automounted directory, such as a =/proj= served by autofs, the kernel does not mount on behalf of =exec='s namespace.
+- Unloaded libraries stay absent even when a program links against them; include the providing module as another =--module= in the plan.
+- On an automounted directory, such as a =/proj= served by autofs, the kernel skips automounting inside =exec='s namespace.
   Directories already mounted outside, such as =/proj/yourgroup=, work as before; a name that is neither mounted nor present fails with =Operation not permitted= instead of =No such file or directory=.
   A tool that searches parent directories for a configuration file can stop on that error: uv does at =/proj/uv.toml=, and =UV_NO_CONFIG=1= keeps it from searching.

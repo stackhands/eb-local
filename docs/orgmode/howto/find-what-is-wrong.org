@@ -1,12 +1,12 @@
 #+title: Find what is wrong with a build or a module
 
-When a build stops before it starts, or a module you installed does not load, two commands say why.
+Two commands diagnose builds that stop before starting and installed modules that fail to load.
 =eb-local doctor= checks, one line each, what would stop a build, =eb-local eb= or a module load, and =eb-local list= shows the CPU targets each module is built for.
 These steps run them and read what they say.
 
 * Before you start
 
-- A shell where the problem happens: inside the allocation for a build, and on the node type where it does not load for a module.
+- A shell reproducing the failure: inside the job allocation for a build, or on the affected node type for a module load.
 
 * Find what stops a build or a load
 
@@ -38,9 +38,9 @@ These steps run them and read what they say.
 
    Each line says =ok=, =info=, =warn= or =FAIL=, and a =warn= or =FAIL= line says what to change.
    =doctor= changes nothing, and exits 1 when a line says =FAIL= (or =warn= with =--strict=).
-   With a site file, what stops a build is a =FAIL=, and what stops only =eb-local eb= is a =warn=; without one, builds cannot run, so what stops =eb-local eb= is the =FAIL=.
+   With a site file, build blockers show as =FAIL= and =eb-local eb= blockers show as =warn=. Without a site file, builds stay disabled so =eb-local eb= blockers become =FAIL=.
    Here =EESSI_PROJECT_INSTALL= would send EESSI-extend, loaded by hand or by =eb-local eb=, to a project directory that is not there; =unset EESSI_PROJECT_INSTALL LD_LIBRARY_PATH= clears both warnings.
-   A site that preloads XALT's =libxalt_init.so= for every login gets an =info= line for =LD_PRELOAD= instead of a =warn=: builds leave it out, and =--strict= does not fail on it.
+   A site that preloads the job-tracking tool (XALT) via =libxalt_init.so= at login gets an =info= line for =LD_PRELOAD= instead of a =warn=: builds omit it and =--strict= passes.
 
 2. With EESSI loaded, see which CPU targets the module is built for:
 
@@ -74,14 +74,14 @@ These steps run them and read what they say.
    module load pigz/2.8-GCCcore-15.2.0
    #+end_src
 
-   For a module that is not on =MODULEPATH=, here =pigz/9.9=, Lmod says:
+   For a module absent from =MODULEPATH=, here =pigz/9.9=, Lmod says:
 
    #+begin_example
    Lmod has detected the following error: The following module(s) are unknown:
    "pigz/9.9"
    #+end_example
 
-   A build that cannot load a module prints Lmod's reason itself, indented below the module's name, keeps its workspace, and exits 1:
+   When a module fails to load during a build, =eb-local= prints Lmod's message indented under the module name, keeps the workspace, and exits 1:
 
    #+begin_example
    eb-local: could not load EESSI/2099.01:
@@ -89,9 +89,9 @@ These steps run them and read what they say.
      "EESSI/2099.01"
    #+end_example
 
-   Here =EB_LOCAL_STACK_MODULE= named an EESSI version this host does not have; =eb-local config= shows each setting and where it was set.
+   Here =EB_LOCAL_STACK_MODULE= named an EESSI version absent on this host; =eb-local config= shows each setting and its source.
 
-   Where the shell has Lmod's =module= command and no directory on =MODULEPATH= holds the EESSI module, a build adds =init/modules= under =EESSI_CVMFS_REPO=; where that does not hold it either, a build cannot load =EESSI/2026.06=; with nothing on =MODULEPATH=, Lmod's reason starts =Lmod Warning: MODULEPATH is undefined.=
+   When Lmod's =module= command is active and no =MODULEPATH= directory contains the EESSI module, a build adds =init/modules= under =EESSI_CVMFS_REPO=. If that directory also lacks the file, loading =EESSI/2026.06= fails; with an empty =MODULEPATH=, Lmod begins with =Lmod Warning: MODULEPATH is undefined.=
    =eb-local doctor= names the directory to add:
 
    #+begin_src bash
@@ -102,11 +102,11 @@ These steps run them and read what they say.
    FAIL no directory on MODULEPATH in this shell holds stack.module, EESSI/2026.06 [default], so builds, env and dev cannot load it; module use /cvmfs/software.eessi.io/init/modules adds EESSI's module directory
    #+end_example
 
-4. For a build that stops before it starts, read its refusal: the first line says what was refused and why, and the next what to change, with the setting and where it was set.
+4. When a build stops early, read its refusal message: line one states what failed and why, and line two names the setting, source, and fix.
    [[file:../reference/refusals.org][Refusals]] lists each one.
    =eb-local --explain RECIPE= prints the checks a build makes, and a shell replay of the Zig launcher the build runs.
 
-When you ask the site for help, include the output of =eb-local doctor= and of =eb-local config=; neither shows the value of a secret.
+When reporting a refusal to site support, attach the output of =eb-local doctor= and =eb-local config=; both omit secret values.
 
 * Check the EESSI client and module order
 
@@ -126,15 +126,15 @@ eb-local readiness --prefix /opt/site/eessi
 #+end_src
 
 =zig build= also installs the same probe as the binary =zig-out/bin/eb-local-readiness=.
-A release ships that binary as =eb-local-readiness-VERSION-ARCH-linux-musl=.
+Each release distributes that binary as =eb-local-readiness-VERSION-ARCH-linux-musl=.
 
 The repository defaults to =EESSI_CVMFS_REPO=, or =/cvmfs/software.eessi.io=.
 The prefix defaults to =EB_LOCAL_PREFIX=, =EESSI_SITE_SOFTWARE_PREFIX=, =EESSI_PROJECT_INSTALL= or =EESSI_USER_INSTALL=, in that order.
 When none of these is set and =--prefix= is omitted, the probe prints an =info= line and skips the =MODULEPATH= precedence check (exit 0 unless the repository itself is missing).
-A ready shell reports that the repository is mounted with CVMFS and that local modules precede EESSI on =MODULEPATH=.
+A ready shell reports that the repository is mounted with CernVM File System (CVMFS) and that local modules precede EESSI on =MODULEPATH=.
 
 The probe exits 1 when the repository is missing, or (with a prefix selected) no local module directory is on =MODULEPATH= or upstream EESSI modules occur first.
-It warns but exits 0 for another filesystem because a site may deliberately expose CVMFS through a bind mount.
+It warns but exits 0 for another filesystem when a site exposes CVMFS through a bind mount.
 Use =--mountinfo FILE= to check a saved node mount table or a container's view.
 See [[file:../reference/readiness.org][Readiness probe]] for every option and exit status.
 
@@ -162,7 +162,7 @@ Neither is set unless you set it.
 
 =eb-local doctor --cvmfs= checks the repository this shell would read.
 It reports the mount, the HTTP proxy in force and the file or variable that set it, and the result of =cvmfs_config probe= and =cvmfs_config chksetup= when that program is on =PATH=.
-A build does not run this check.
+Builds skip this check.
 
 #+begin_src bash
 eb-local doctor --cvmfs
@@ -180,11 +180,11 @@ When the CernVM-FS client exposes virtual extended attributes on the mounted rep
 =--cvmfs-parallel N=, or =doctor.cvmfs_parallel=, reads repository metadata from N tasks, and only inside an allocation.
 It uses =srun= when that is on =PATH=.
 
-* An MPI transport
+* Transport checks for =mpirun=
 
-=eb-local doctor --mpi= reports =fi_info=, =ucx_info= and any Slurm CPU or memory bind.
+=eb-local doctor --mpi= checks Message Passing Interface (MPI) transports by reporting =fi_info=, =ucx_info=, and any Slurm CPU or memory bind.
 Inside an allocation it runs a two-rank hello for each transport in =doctor.mpi_transports=.
-A build does not set the variables that hello uses.
+Builds leave those hello-test variables unset.
 
 #+begin_src bash
 eb-local doctor --mpi

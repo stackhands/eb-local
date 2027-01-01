@@ -3,11 +3,11 @@
 Use this when a forwarder points at your copy of a base module and some program still runs the base copy.
 [[file:take-a-base-module-over.org][Take a base module over]] sets the forwarder up; [[file:../explanation/providers-consumers-shadows.org][Providers, consumers and shadows]] says why a consumer can miss it.
 
-There are four levels, and each reaches what the one before it does not:
+Four levels apply in sequence, each covering cases missed by the previous one:
 
-| Level       | What it changes                                                          | Reaches                                                                                      | Does not reach                                                    |
+| Level       | What it changes                                                          | Reaches                                                                                      | Leaves uncovered                                                  |
 |-------------+--------------------------------------------------------------------------+----------------------------------------------------------------------------------------------+-------------------------------------------------------------------|
-| Link        | =software/NAME/VERSION= in your prefix is a link                         | Consumers built in your prefix, whose run path names the local path                          | Anything that names the base path                                 |
+| Link        | =software/NAME/VERSION= in your prefix is a link                         | Consumers built in your prefix with local run paths                                          | Binaries embedding the base path                                  |
 | Rebind      | The files of a tree of your prefix name the forwarder in place of the base directory | A tree of your prefix that recorded the base path, in every shell and job, with nothing set | A tree where the local path is longer than the base path; base-built libraries and programs |
 | Loader hook | An audit library in each process sends a load from the base directory to the forwarder | A tree that recorded the base path; a library that comes in through a base-built library; plugins | Programs that open the base path themselves; setuid programs      |
 | Mount       | In a namespace, the forwarder's target sits over the base directory      | Every open of the base path, by programs of the base stack too                               | Processes outside the namespace                                   |
@@ -15,7 +15,7 @@ There are four levels, and each reaches what the one before it does not:
 None of the four reaches code that was linked statically or built from the module's headers: that code is inside the consumer and a rebuild is the way to change it.
 A process that is already running keeps the files it mapped.
 
-The commands below ran against a fixture under =/home/alice/fixture=: the base has =val/1.0= and =mid/1.0=, and =libmid.so.1= of the base has a run path into the base =val/1.0=.
+To trace how each level changes a process's mapped files, these examples ran against a fixture under =/home/alice/fixture=: the base has =val/1.0= and =mid/1.0=, and =libmid.so.1= of the base has a run path into the base =val/1.0=.
 The user prefix forwards =val/1.0= to a generation, =.1.0.g1=, and has =app/1.0=, whose program loads =libmid.so.1= and prints the value its =libval.so.1= returns: =1= from the base copy, =2= from the generation.
 =tool/1.0= in the prefix was built before the forwarder existed and recorded the base path.
 The paths and the user name in the output are the fixture's, written in place of the ones that run printed.
@@ -65,7 +65,7 @@ The paths and the user name in the output are the fixture's, written in place of
 
    =--dry-run= counts the files of each tree that name the base directory, and the second command rewrites them, each by a rename: the base directory becomes =software/val/1.0= of the prefix.
    The tree then loads the library through the link in every shell and job, with nothing set, and follows the next take over or give back.
-   A path inside a binary file keeps its length. When the local path is longer than the base path, the run path of each ELF file gets entries relative to the file (=$ORIGIN/../../../val/1.0/lib=), and the output says so. A tree with the base path elsewhere in a binary file is refused and left as it was; the next level reaches it.
+   A path inside a binary file keeps its length. When the local path is longer than the base path, the run path of each Executable and Linkable Format (ELF) file gets entries relative to the file (=$ORIGIN/../../../val/1.0/lib=), and the output says so. A tree with the base path elsewhere in a binary file is refused and left as it was; the next level reaches it.
    =app/1.0= is not touched: none of its files names =val/1.0=.
    The steps below ran without this one, so their output still shows =tool/1.0= bound to the base copy, and what the other levels do for it.
 
@@ -130,16 +130,16 @@ hook = "env"
 
    =env= and =dev= name a hook only when nobody else can change what it does.
    The loader runs the hook inside every process started from the shell, and the table says where those processes load libraries from, so whoever can replace either runs code as you.
-   The lines are added when all of this holds, and otherwise a warning on standard error says which part does not and no =LD_AUDIT= is set:
+   The lines are added only when every check passes; otherwise a warning on standard error names the failing condition and leaves =LD_AUDIT= unset:
 
    - The hook has the bytes of the hook this eb-local carries.
-   - You or root own the hook, =forward.map=, their directory and every directory above it up to =/=.
+   - You or root must be the owner of the hook, =forward.map=, their directory, and every parent directory up to =/=.
    - None of them is writable by group or others. A directory with the sticky bit, such as =/tmp=, is accepted.
    - None of them is a symbolic link.
 
-   A project prefix is written by its group, so it does not meet the rule and =forwarders.hook= sets nothing there; use the mount of the next step, which names no file of the prefix in your environment.
+   A group-writable project prefix fails those ownership and permission checks, leaving =forwarders.hook= inactive; use the namespace mount in the next step, which keeps prefix paths out of your environment.
 
-6. For a program that opens the base path itself, or a program of the base stack, use the mount:
+6. Use the mount for programs opening the base path directly or programs from the base stack:
 
    #+begin_src bash
    eb-local forward-exec --dry-run -- /home/alice/fixture/user/versions/2026.06/software/linux/x86_64/amd/zen4/software/app/1.0/bin/app
@@ -167,7 +167,7 @@ hook = "env"
    7f6362ab7000-7f6362ab8000 r-xp 00001000 00:22 38560940                   /home/alice/fixture/cvmfs/software.eessi.io/versions/2026.06/software/linux/x86_64/amd/zen4/software/val/1.0/lib/libval.so.1
    #+end_example
 
-   A forwarder that points at the base needs no mount, and with none to make the command runs as it is.
+   Forwarders pointing at the base need no mount, and zero mounts run the command directly.
    The mount is read-only, the command keeps its user, its directory and its environment, and its exit status is the command's.
 
 7. In a job, put =forward-exec= in front of each task:
@@ -179,13 +179,13 @@ srun eb-local forward-exec -- app
    The tasks of one job on a node join one namespace.
    The first task makes it; the others find it through a state file, =slurm-JOBID@NODE.ns=, in =$XDG_RUNTIME_DIR/eb-local-forward= or, without that directory, =/dev/shm/eb-local-forward-UID=.
    =--share KEY= names the group, and =--no-share= gives a task a namespace of its own.
-   Start-up reads the links under =software/*/*= of the prefix and nothing else: it loads no module and does not start EESSI.
+   Start-up reads only the links under =software/*/*= of the prefix, skipping module loads and EESSI initialization.
 
 * Against a real EESSI stack
 
 The same three levels, with eb-local 3.11.1, on EESSI 2026.06 for =x86_64/amd/zen5=.
 The forwarder is =SQLite/3.51.1-GCCcore-15.2.0= in a user prefix, pointing at a copy of the base tree, and the program is the base =python3= of =Python/3.14.2-GCCcore-15.2.0=.
-That program starts through the compatibility layer's loader, =compat/linux/x86_64/lib64/ld-linux-x86-64.so.2= (glibc 2.43), and carries the base path of SQLite in its run path, so the link alone does not reach it.
+That program starts through the compatibility layer's loader, =compat/linux/x86_64/lib64/ld-linux-x86-64.so.2= (glibc 2.43), and embeds the base SQLite path in its run path, bypassing the link alone.
 
 | Run                                  | =libsqlite3.so.3.51.1= mapped from                      |
 |--------------------------------------+---------------------------------------------------------|
@@ -200,11 +200,11 @@ The hook loads under the compatibility layer's loader as under the host's, and t
 
 - A program built in your prefix: the link. Nothing to do.
 - A program of your prefix that reaches the library through a base-built library, a Python extension or another plugin: the loader hook.
-- An MPI program: the loader hook. It needs no namespace, so the ranks of a node keep their shared-memory transport whatever starts them.
-- A program of the base stack, or one that opens files of the module by the base path, such as data files or helper programs: the mount.
+- A Message Passing Interface (MPI) program: the loader hook. Skipping namespaces lets ranks on one node keep shared-memory transport under any launcher.
+- A base-stack program, or one opening module data files or helpers by base path: the mount.
 
 The mount and MPI: processes in separate user namespaces may not open each other's files under =/proc/PID=, and the shared-memory transport of an MPI library does that between the ranks of a node.
-With a namespace for each rank, UCX refuses the transport with =mm_posix.c: UCX ERROR open(file_name=/proc/PID/fd/N) failed: Permission denied=.
+With one namespace per rank, Unified Communication X (=UCX=) rejects the transport with =mm_posix.c: UCX ERROR open(file_name=/proc/PID/fd/N) failed: Permission denied=.
 =forward-exec= puts the ranks it starts under one key in one namespace, which is why the key defaults to the job.
 A rank started outside =forward-exec=, or under another key, is in another namespace and has the limit.
 =--no-share= warns once when the environment is an MPI launcher's.
@@ -268,12 +268,12 @@ The path shown is the one the object asked for; the device and inode before it a
 * If it fails
 
 - =doctor= warns that the loader hook, or its table, is missing: run =eb-local forward-map --write=. Until then =env= and =dev= set neither variable.
-- =env= or =dev= warns that the lines set no =LD_AUDIT=, and =doctor= warns that =eb-local env and eb-local dev set no LD_AUDIT=: the hook fails the rule of step 5, and the line names the file or directory. When the hook is not the one this eb-local carries, run =eb-local forward-map --write=. When a file or directory is writable by group or others, =chmod go-w= it if the prefix is yours alone; in a prefix a group shares, use =forward-exec=.
+- =env= or =dev= warns that the lines set no =LD_AUDIT=, and =doctor= warns that =eb-local env and eb-local dev set no LD_AUDIT=: the hook fails the rule of step 5, and the line names the file or directory. When the hook differs from the one this eb-local carries, run =eb-local forward-map --write=. When a file or directory is writable by group or others, =chmod go-w= it if the prefix is yours alone; in a prefix a group shares, use =forward-exec=.
 - =doctor= warns that =LD_AUDIT loads a loader hook that someone else can replace=: the shell names a hook that fails the same rule. Unset =LD_AUDIT=.
 - =doctor= warns that =forward.map= is stale: a forwarder was added or removed by hand. Run =eb-local forward-map --write=.
-- =doctor= warns that the loader hook cannot be loaded: the line carries the loader's message. A program still starts, because the loader skips an audit library it cannot load.
+- =doctor= warns that the loader hook failed to load: the line prints the loader's diagnostic, and programs still start since the loader skips unloadable audit libraries.
 - A program runs the base copy with the hook set. The hook reads its table once, when the process starts; it rewrites nothing when the table is malformed, has more than 256 lines or 64 KiB, or names a path longer than 4096 bytes. =doctor= reports each. A setuid program ignores =LD_AUDIT= with a path in it, and so does a process whose environment was cleared: the hook is per process tree.
-- =forward-exec= exits with status 125 and says that the kernel or the site does not let an unprivileged user create a user namespace. Use the loader hook, or ask the site.
+- =forward-exec= exits with status 125 when the kernel or site disables unprivileged user namespaces. Use the loader hook, or ask the site.
 - An MPI program started through =forward-exec= reports that a shared-memory transport is refused: its ranks are in more than one namespace. Start every rank through =forward-exec= with one key, or use the loader hook.
 - A task that outlives the member list: a state file records the process ids of its members, and a later task joins through one that is still alive. When the recorded processes have all exited and only their children remain, a later task makes a new namespace.
 
@@ -281,8 +281,8 @@ The path shown is the one the object asked for; the device and inode before it a
 
 - Static and header-only use is not covered by any level.
 - A running process keeps what it mapped; the hook and the mount act when a process loads a library or opens a file.
-- The hook is ignored for setuid programs and is per process tree: a process started with a cleared environment does not load it.
-- =forwarders.hook= sets nothing for a prefix that a group or others can write to, a project prefix included. =LD_AUDIT= set by hand, and =-Wl,--depaudit==, get no such check: name a hook there only when you trust everyone who can write to it, to its table and to the directories above them.
+- The hook is ignored for setuid programs and applies per process tree: starting a process with a cleared environment drops it.
+- =forwarders.hook= stays inactive for group- or world-writable prefixes, including project prefixes. Manual =LD_AUDIT= and =-Wl,--depaudit== bypass those checks, so point them only at hooks, tables, and parent directories whose writers you trust.
 - The mount is per namespace and per Slurm task: a process outside the namespace, such as a daemon or a task started without =forward-exec=, sees the base.
 - With a glibc older than 2.35, any audit library makes the loader route lazily bound calls between objects through its profiling path, which costs time on each call. From 2.35 the loader does that for audit libraries with call hooks only, and this one has none.
 - The hook rewrites loads of shared objects by the dynamic loader. A program that opens a data file under the base path gets the base file; the mount covers that.
