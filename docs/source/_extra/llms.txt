@@ -10,3 +10,5 @@
 - [Reference](https://stackhands.github.io/eb-local/reference/index.html)
 - [Design](https://stackhands.github.io/eb-local/explanation/index.html)
 - [Source](https://github.com/stackhands/eb-local)
+- [Agent Skills Manifest](https://stackhands.github.io/eb-local/.well-known/agent-skills/index.json)
+- [Security Policy](https://stackhands.github.io/eb-local/.well-known/security.txt)
