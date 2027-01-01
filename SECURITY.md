@@ -1,4 +1,4 @@
-# Security Policy
+# Security policy
 
 ## Supported versions
 
@@ -22,7 +22,7 @@ Please **do not** open a public GitHub issue for security vulnerabilities.
 
 Email the maintainer privately at [rgoswami@ieee.org](mailto:rgoswami@ieee.org)
 with the affected version/tag or commit SHA, a minimal reproducer, and the
-observed impact. Do not include credentials or private site configuration.
+observed impact. Omit credentials and private site configuration.
 
 ## Response targets
 
@@ -33,5 +33,5 @@ observed impact. Do not include credentials or private site configuration.
 
 ## Safe harbor
 
-Good-faith security research that avoids degrading service availability or
-exfiltrating user data will not face legal action.
+Good-faith security researchers who avoid service disruption and data
+exfiltration face no legal action.

@@ -1,4 +1,4 @@
-#+title: eb-local
+#+title: Local builds with eb-local
 
 #+begin_export rst
 .. raw:: html
@@ -24,7 +24,7 @@
 #+end_export
 
 eb-local builds your own code and installs software on top of the European Environment for Scientific Software Installations (EESSI) 2026.06 into a directory you or your project own.
-It is one static Zig binary with zero runtime dependencies beyond EESSI on CVMFS (and a Slurm allocation for cluster builds).
+It is one static Zig binary with zero runtime dependencies beyond EESSI on the CernVM File System (CVMFS) (and a Slurm allocation for cluster builds).
 
 #+begin_src sh
 eval "$(eb-local dev FFTW/3.3.10-GCC-15.2.0)"     # RPATH wrappers; binary runs with no modules loaded
@@ -35,11 +35,11 @@ eval "$(eb-local env)"                            # load installed modules in a 
 * Why eb-local over stock EESSI-extend and manual EasyBuild
 
 eb-local loads EESSI's own =EESSI-extend= module unchanged and runs =eb= with EESSI's hooks.
-If you build interactively on one CPU type and need none of the guardrails below, =module load EESSI-extend && eb= produces the same install.
+Interactive builds on one CPU type produce the same install with =module load EESSI-extend && eb= when you need none of the guardrails listed in the table.
 
 | Task or failure mode | Stock =EESSI-extend= / manual =eb= | ~eb-local~ |
 |----------------------+------------------------------------+------------|
-| Compiling your own code against EESSI | Manual =LD_LIBRARY_PATH= breaks in new shells and jobs | =eb-local dev= wraps =gcc=/=mpicc= with EasyBuild's RPATH wrappers |
+| Compiling your own code against EESSI | Manual =LD_LIBRARY_PATH= breaks in new shells and jobs | =eb-local dev= wraps =gcc=/=mpicc= with EasyBuild's runtime library search path (RPATH) wrappers |
 | Scratch disk safety | =eb= builds on shared scratch or RAM-backed =tmpfs= | Verifies filesystem before creating files; requires node-local disk |
 | Tracking multi-arch installs | Separate trees per =EESSI_SOFTWARE_SUBDIR= with no overview | =eb-local list= shows installed modules per CPU target |
 | Uninstalling read-only EB trees | Neither =eb= nor Lmod removes read-only installs or modules | =eb-local uninstall= removes tree and module file across targets |
@@ -52,8 +52,8 @@ Read [[file:explanation/vs-stock-eessi.org][Why eb-local over stock EESSI-extend
 
 | Need | Read |
 |------+------|
-| Walk through installing and loading software start to finish | [[file:tutorials/index.org][Tutorials]] |
-| Compile your own C/C++/Fortran/MPI code with RPATH | [[file:howto/compile.org][Compile your code against EESSI]] |
+| Install and load software start to finish | [[file:tutorials/index.org][Tutorials]] |
+| Compile your own C/C++/Fortran/Message Passing Interface (MPI) code with RPATH | [[file:howto/compile.org][Compile your code against EESSI]] |
 | Install an EasyBuild recipe on a cluster or workstation | [[file:howto/install-software.org][Install software]], [[file:howto/eb-without-a-site-file.org][Without a site file]] |
 | Build for every node type, another CPU, GPU modules, or profiling | [[file:howto/build-for-every-node-type.org][Every node type]], [[file:howto/build-against-a-site-gpu-module.org][Site GPU module]] |
 | Share, promote, or transfer built stacks across prefixes and clusters | [[file:howto/share-modules.org][Share modules]], [[file:howto/transfer-closures.org][Transfer closures]] |

@@ -37,7 +37,7 @@
 `formal/ComparatorChallenges/DirBufferModel.lean` is the vocabulary for the copied and borrowed names recorded from a reused buffer.
 `formal/ComparatorChallenges/SourceFetchModel.lean` is the vocabulary for the choice of a verified reply from a cache entry and a list of sources.
 `formal/ComparatorChallenges/ChallengeDiscoveryModel.lean` is the vocabulary for the choice of challenges from the entries of a directory and for the order of their builds and checks.
-Each challenge module imports its vocabulary and proves the statements that the comparator checks against the solution module.
+Each challenge module imports its vocabulary and verifies the statements that the comparator checks against the solution module.
 `formal/EnvUndo.lean` and `formal/DevLang.lean` import the same vocabulary and Lean 4 checks those statements.
 `formal/LookupPath.lean` imports `formal/ComparatorChallenges/LookupPathModel.lean`.
 `formal/SessionEnv.lean` imports `formal/ComparatorChallenges/SessionEnvModel.lean`.

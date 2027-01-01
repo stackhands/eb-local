@@ -16,17 +16,16 @@ This page says what goes where, why eb-local refuses other places before it make
 
 Inside the prefix, each EESSI version and CPU target has a tree of its own.
 With the prefix =/home/alice/eessi= on a Sapphire Rapids node, jq 1.8.1 is in =/home/alice/eessi/versions/2026.06/software/linux/x86_64/intel/sapphirerapids/software/jq/1.8.1-GCCcore-15.2.0=, and its module file in =modules/all/jq/= of the same tree.
-The workspace holds =build=, =cache=, =cargo=, =source-index= and =tmp=.
+The workspace contains =build=, =cache=, =cargo=, =source-index= and =tmp=.
 A build that succeeds removes it; one that fails keeps it for you to inspect until =eb-local clean --workspaces= removes it.
 
-When =sbatch= is not on =PATH= and no nonempty =SLURM_*= variable marks a
-Slurm context, eb-local automatically uses workstation mode.
+When =sbatch= is absent from =PATH= and no nonempty =SLURM_*= variable is set, eb-local automatically uses workstation mode.
 =--workstation= or =storage.mode = "local"= selects it explicitly, including
-on a machine where Slurm is installed.  A safe =$TMPDIR= may be used only when it is on local,
-non-memory-backed storage; otherwise the workspace is below the XDG cache.
+on a machine where Slurm is installed. A safe =$TMPDIR= may be used only when it is on local,
+non-memory-backed storage; otherwise the workspace sits below =$XDG_CACHE_HOME=.
 The =eb-local-UID= and =work= parents below =$TMPDIR=, and the corresponding
-XDG parents, are opened without following links, owned by the user, and
-private.  Foreign-owned, group/world-writable and symbolic-link parents are
+=$XDG_CACHE_HOME= parents, are opened without following links, owned by the user, and
+private. Foreign-owned, group/world-writable and symbolic-link parents are
 refused. Network, shared and tmpfs workspace file systems are refused.
 The durable =PREFIX/.eb-local= state records each local root, so
 =clean --workspaces= still finds a failed build after =$TMPDIR= changes.
@@ -38,7 +37,7 @@ On the node's own disk they stay off the file systems that other jobs share, and
 tmpfs would hold them in the node's memory, which the compilers and the job need.
 
 So a build works only in a mount made for its job, of the file system type the site file names, owned by you.
-A shared parallel file system (=gpfs=, =lustre=, =beegfs=, =ceph=, =wekafs=), network storage (=nfs=, =cifs=, =sshfs=), desktop virtual FUSE (=fuse.gvfsd-fuse=), =tmpfs=, a =noexec= mount, a directory inside a larger mount, and a symbolic link are each identified via kernel =statfs(2)= plus =/proc/self/mountinfo= FUSE disambiguation and refused before anything is made: a link could lead the build onto another job's storage or a shared one.
+eb-local inspects kernel =statfs(2)= and =/proc/self/mountinfo= before creating any file, disambiguating Filesystem in Userspace (FUSE) mounts. It refuses shared parallel file systems (=gpfs=, =lustre=, =beegfs=, =ceph=, =wekafs=), network storage (=nfs=, =cifs=, =sshfs=), desktop virtual FUSE mounts (=fuse.gvfsd-fuse=), =tmpfs=, =noexec= mounts, and subdirectories inside a larger mount. It also refuses symbolic links that could redirect a build onto another job's storage or shared storage.
 When a build cleans up its workspace on exit, =eb-local= batches directory =statx(2)= checks via =io_uring= with =AT_STATX_DONT_SYNC= while preserving strict same-device and mount-boundary guards.
 =eb-local doctor= checks the mount in an allocation the same way, and says on one line what a build would refuse.
 
@@ -47,23 +46,23 @@ When a build cleans up its workspace on exit, =eb-local= batches directory =stat
 Installs, sources and logs must outlive the job, so the prefix may be neither on shared scratch nor below the node-local root.
 The sources there let the next build that needs an archive use it again, and the logs keep the record of a failed build after its workspace has gone.
 eb-local removes the values of secrets from the logs of a build.
-=eb-local clean= clears logs older than =clean.logs_older_than_days=, 30 days unless set, and with =--sources= the archives, as [[file:../howto/clean-up.org][Clean up after builds, and remove what you installed]] shows.
+=eb-local clean= removes logs older than =clean.logs_older_than_days= (30 days by default), and =--sources= removes cached archives; see [[file:../howto/clean-up.org][Clean up after builds, and remove what you installed]].
 
-* Why the default prefix is $HOME/eessi
+* Why the default prefix is =$HOME/eessi=
 
 EESSI-extend, loaded with no install variable set, installs under =$HOME/eessi=.
 eb-local's default is the same directory, so the modules installed with a build, with =eb-local eb= and with EESSI-extend loaded by hand are in one tree, with the same permissions.
 Any other default would split one user's modules into two trees, of which =eb-local env= loads one.
 
 Before eb-local 3.0 the default was =$HOME/.local/eessi=.
-Where that directory holds an install (a =versions= tree, or eb-local's own =.eb-local=) and =$HOME/eessi= does not exist, eb-local keeps using it, and =env=, =config= and =doctor= say so first:
+Where that directory contains an install (a =versions= tree, or eb-local's own =.eb-local=) and =$HOME/eessi= is absent, eb-local keeps using it, and =env=, =config= and =doctor= say so first:
 
 #+begin_example
 eb-local: using /home/alice/.local/eessi, the default before eb-local 3.0; EESSI-extend and `eb-local eb` use /home/alice/eessi.
   Keep it with prefix = "~/.local/eessi" in ~/.config/eb-local/config.toml, or move it to /home/alice/eessi.
 #+end_example
 
-An empty =$HOME/.local/eessi= holds nothing to keep, so the default stays =$HOME/eessi= and nothing is said.
+An empty =~/.local/eessi= contains nothing to keep, so the default stays =~/eessi= and nothing is said.
 
 =prefix= chooses either for good.
 A site that wants another default for everyone sets it where EESSI-extend reads it too, as [[file:../howto/set-site-defaults.org][Set a site's EasyBuild defaults and default prefix]] shows.

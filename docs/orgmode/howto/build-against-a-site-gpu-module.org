@@ -2,12 +2,12 @@
 
 Some sites install modules of their own on top of EESSI for their GPU nodes, such as a CUDA build of PyTorch.
 A recipe of yours can depend on one, and then builds against it on the node type that has it.
-These steps build such a recipe, give its programs a run path into a library directory that the site's module does not announce, and check the result before you use it.
+These steps build the recipe and add a run path for an unannounced library directory. The last step verifies the installation before use.
 
 * Before you start
 
-- A recipe that depends on the site's module by name and version, such as =('PyTorch', '2.10.0', '-CUDA-13.3.0')=, and on the =CUDA= module of the same version, as [[file:install-your-own-recipe.org][Install a recipe of your own, and prebuilt software]] describes.
-- A site file whose node types include the GPU node, as [[file:build-for-every-node-type.org][Build for every node type]] shows.
+- A recipe depending on the site's module by name and version (such as =('PyTorch', '2.10.0', '-CUDA-13.3.0')=) and on the matching =CUDA= module; see [[file:install-your-own-recipe.org][Install a recipe of your own, and prebuilt software]].
+- A site file listing the GPU node type; see [[file:build-for-every-node-type.org][Build for every node type]].
 
 * Build on the GPU node
 
@@ -28,7 +28,7 @@ EasyBuild finds the site's module and uses it, and builds nothing for it:
 
 A program built by EasyBuild finds its libraries through run paths that EasyBuild's compiler wrappers record when it links: one for each directory named with =-L= and for each entry of =LIBRARY_PATH=.
 A module of a C or C++ library puts its library directory on =LIBRARY_PATH=.
-A module of a Python package often does not: PyTorch keeps its libraries in =lib/pythonX.Y/site-packages/torch/lib= of its installation, and its module leaves that directory off =LIBRARY_PATH=.
+Python package modules often omit theirs: PyTorch keeps its libraries in =lib/pythonX.Y/site-packages/torch/lib= under its installation and leaves that directory off =LIBRARY_PATH=.
 
 A program that links those libraries through a full path still runs.
 A library that one of them opens later by name does not, such as =libtorch.so= when torch loads a compiled model:
@@ -48,7 +48,7 @@ preinstallopts = local_torch_lib + preinstallopts
 
 Every program and library the build links then records that directory as a run path.
 
-A library opened at run time by another library that carries a =RUNPATH= of its own is searched for through that run path, not the program's, as can happen when torch loads a compiled model.
+When a library carries its own =RUNPATH= and opens another library at run time, the loader searches that =RUNPATH= instead of the program's (as when torch loads a compiled model).
 If the error stays after the change above, the program has to load the library by its full path before that happens, and no recipe option does that.
 
 * Check the installation
@@ -62,11 +62,11 @@ eb-local check "$EBROOTMYCODE"/bin/* "$EBROOTMYCODE"/lib/*.so
 #+end_src
 
 It lists, for each file, where every library it needs resolves, ignoring =LD_LIBRARY_PATH=, and reports a =RUNPATH= and a library found only through =LD_LIBRARY_PATH= as problems.
-It cannot see what a library opens at run time, so also run one real calculation in a GPU job before you depend on the module.
+Static inspection misses libraries opened at run time, so run one real calculation in a GPU job before depending on the module.
 
 * Libraries an install step copies
 
-A recipe or a build system that copies a library into the installation, instead of linking it there, keeps the run path the library had in the build directory.
+Copying a library into the installation instead of linking it there preserves the build directory's run path.
 Those entries name a directory that is gone after the build, and the library's own dependencies are then found only by chance.
 =eb-local check= on the installed library shows its run path; one with a directory under the build tree needs the copy step to rewrite it, for example with =patchelf --force-rpath --set-rpath '$ORIGIN:...'=.
 

@@ -1,11 +1,11 @@
 #+title: Build for another CPU target
 
 A build on a Zen 5 machine installs for =x86_64/amd/zen5=.
-These steps build the same recipe for =x86_64/amd/zen4=, =x86_64/amd/zen3=, or an Intel target such as =x86_64/intel/icelake=, on that machine, so the tree is installed in the subdirectory the nodes of that target read.
+These steps build the same recipe on that machine for =x86_64/amd/zen4=, =x86_64/amd/zen3=, or an Intel target such as =x86_64/intel/icelake=, installing the tree into that target's subdirectory.
 
 * Before you start
 
-- eb-local that builds on this machine, as [[file:install-software.org][Install software on top of EESSI with EasyBuild]] describes; on a workstation without Slurm, add =--workstation=.
+- A working eb-local setup on this machine (see [[file:install-software.org][Install software on top of EESSI with EasyBuild]]); on a workstation without Slurm, add =--workstation=.
 - A C compiler (=cc=), =unshare= and =mount= on =PATH=, for the =cpuid= route.
 - The easyconfig of the package. Here it is =zlib-2.3.2-GCCcore-15.2.0.eb=.
 
@@ -15,8 +15,7 @@ These steps build the same recipe for =x86_64/amd/zen4=, =x86_64/amd/zen3=, or a
 eb-local doctor --cpu-target zen4
 #+end_src
 
-The lines under =host:= say whether CPUID faulting works (AMD CPUs need Linux 6.17 or later), whether =/dev/kvm= and the QEMU binaries exist, and the last line says which route =--mask auto= takes for the target.
-A target with no mask profile, or a host that cannot present it, shows as a =warn= line with the reason.
+The =host:= lines report whether Central Processing Unit Identification (CPUID) faulting works (Advanced Micro Devices (AMD) CPUs require Linux 6.17 or later) and whether =/dev/kvm= and the Quick Emulator (QEMU) binaries exist. The final line shows which route =--mask auto= picks for the target. Any target lacking a mask profile or host support prints a =warn= line with the reason.
 
 * Build
 
@@ -59,11 +58,11 @@ Each directory the build installed has =easybuild/eb-local-build-mode.json=:
 #+end_src
 
 =isa_audit= is =skipped= with =--no-audit=.
-The audit, =eb-local audit-isa DIR --target TARGET=, looks for instructions the target does not have; a failure fails the run and the installed tree stays for inspection.
+The audit (=eb-local audit-isa DIR --target TARGET=) checks for instructions absent from the target; a violation fails the run while keeping the installed tree for inspection.
 
 * When the software selects its instructions at run time
 Some software carries code for wider instruction sets than the target and picks a version after a CPU check when it starts: Highway's dynamic dispatch, GCC's =target_clones=, and Rust crates that test =is_x86_feature_detected!= all do this.
-The audit reads which instructions a file holds, so it reports that code as violations and the build fails:
+The audit scans every instruction encoded in a file, so it flags that dispatch code as violations and fails the build:
 
 #+begin_example
 violation: avx512f x22931 in .../software/eOn/3.7.1-foss-2026.1/lib/libeonclib.so, first at 0x466e8a: vbroadcastsd zmm2,QWORD PTR [rip+0x6675dc]
@@ -72,7 +71,7 @@ eb-local: the ISA audit of .../software/eOn/3.7.1-foss-2026.1 for x86_64/amd/zen
 
 Before allowing it, find the function each first address lies in and confirm that a CPU check selects it.
 =nm -C --defined-only -n FILE= lists the symbols by address; here =0x466e8a= lies in =eonc::pbc::N_AVX3::wrapMinimumImage=, one of Highway's per-target copies.
-Then name the package and the features in a file, with the reason, and give it to the build:
+Then list the package, features, and reason in an allow file for the build:
 
 #+begin_src text
 # dispatch-allow.txt
@@ -83,16 +82,16 @@ eOn avx512f,avx512dq,avx512bw,avx512vl,vpclmulqdq,fma4  # Highway dynamic dispat
 eb-local --cpu-target zen2 --audit-allow dispatch-allow.txt eOn-3.7.1-foss-2026.1.eb
 #+end_src
 
-The audit then prints those findings as =dispatch= and passes; a feature the file does not list, or the same feature in another package, still fails it.
-The entries add to the list eb-local ships. =--no-audit= skips the audit for every package the build installs, so prefer the file.
+The audit then prints those findings as =dispatch= and passes; any unlisted feature, or the same feature in another package, still fails.
+These entries extend eb-local's built-in list. Prefer the file over =--no-audit=, which disables auditing across every installed package.
 
 * When a build refuses
 
 | Message | Meaning |
 |---------+---------|
-| =CPUID faulting is not available= | The kernel cannot make =CPUID= fault. Use =--mask kvm= on the same architecture, or run on a newer kernel. |
-| =the zen4 profile cannot be shown on a GenuineIntel CPU= | The profile for an AMD target keeps the host's vendor string; an Intel host cannot present it. |
-| =this CPU lacks avx512_fp16= | A mask removes features and cannot add them. =sapphirerapids= needs a host that has AVX512-FP16 and AMX. |
+| =CPUID faulting is not available= | The kernel lacks =CPUID= faulting support. Use =--mask kvm= on the same architecture, or run on a newer kernel. |
+| =the zen4 profile cannot be shown on a GenuineIntel CPU= | The profile for an AMD target keeps the host's vendor string, so an Intel host refuses it. |
+| =this CPU lacks avx512_fp16= | A mask only strips host features and never synthesizes new ones. =sapphirerapids= requires a host with AVX512-FP16 and Advanced Matrix Extensions (AMX). |
 | =no mask profile exists for ...= | Only the virtual machine routes can present that target. |
 | =preflight FAILED: archspec names ...= | An easyblock that asks archspec would build for another CPU than the tree is labelled for. |
 | =the kvm route could not run the build ...= | =__vm-run= exited 125: the virtual machine failed to start or reported no status. The console log path is in the lines above. |
@@ -102,15 +101,15 @@ The entries add to the list eb-local ships. =--no-audit= skips the audit for eve
 | =/dev/fd is missing= | EESSI's =eessi_archdetect.sh= fails without it and EESSI falls back to the generic target. |
 | =__vm-run= | This eb-local has no virtual machine helper; the =kvm= and =tcg= routes refuse. |
 
-* GROMACS and Intel targets
+* Target-specific GROMACS builds
 
-GROMACS chooses the SIMD level of a CPU whose brand string says Intel by timing AVX-512 FMA loops.
-A Zen 5 core measures one unit and GROMACS picks =AVX2_256=, so an Ice Lake tree built there would be an AVX2 build, unlike the tree EESSI ships.
+GROMACS chooses the Single Instruction, Multiple Data (SIMD) level of a CPU whose brand string says Intel by timing AVX-512 Fused Multiply-Add (FMA) loops.
+A Zen 5 core measures one unit and GROMACS picks =AVX2_256=, so an Ice Lake tree built there would be an AVX2 build, unlike EESSI's own tree.
 A =--cpu-target= build adds =-DGMX_SIMD= from the target to every GROMACS configure line (=AVX_512= for =skylake_avx512=, =cascadelake=, =icelake=, =sapphirerapids=, =zen4= and =zen5=; =AVX2_256= for =haswell=, =zen2= and =zen3=), unless the easyconfig sets it.
 The EasyBuild log of the build says =eb-local: setting GMX_SIMD=LEVEL for CPU target TARGET=.
 
-* What the mask does not reach
+* Mask limits
 
 - Statically linked programs, and code that runs before the dynamic loader's constructors, see the real CPU.
-- On x86_64, the =cpuid= route masks the CPUID instruction only. =XGETBV= is not trapped, so a feature that GCC reads from the extended control registers, such as AMX, stays as the host has it.
-- On aarch64 the kernel's emulated reads of ID registers cannot be masked; =getauxval= and =/proc/cpuinfo= are.
+- On x86_64, the =cpuid= route masks the CPUID instruction only. =XGETBV= is untrapped, so features GCC reads from extended control registers, such as AMX, reflect the real host.
+- On aarch64, kernel-emulated reads of ID registers remain unmasked; =getauxval= and =/proc/cpuinfo= are masked.

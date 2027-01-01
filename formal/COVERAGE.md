@@ -1,5 +1,7 @@
 # Formal coverage
 
+This document summarizes the Lean 4 theorems and Temporal Logic of Actions models verified for `eb-local`, contrasting each passing specification against broken variants that must fail.
+
 `formal/DirBuffer.lean` covers the module walks in `src/main.zig`.
 Those walks are `walkElfsOn`, `Collect.walk`, `newestBelowOn`, `removeEmptyDirsOn`, `findTreesOn`, `findInstallsOn`, `findDependentsOn`, `makeWritableOn`, `makeReadOnlyOn`, `installedSince`, `treeModules` and `originPlanOn`.
 A copied name equals the name that was listed.
@@ -57,7 +59,7 @@ The model checker reports a violation of `AgedRecordsChildren` with the three pr
 `formal/Aged-broken-listed.cfg` sets `ReturnAtOnce = FALSE` and `BorrowListed = TRUE`.
 The model checker reports a violation of `ListedStays` at state 2.
 That state has `phase = "drained"`, `buf = "none"` and the three children unowned in `listed`.
-That TLC run exits 12.
+That Temporal Logic Checker (TLC) run exits 12.
 `formal/Aged-broken.lean` keeps `aged_records_clean_children` and makes `agedKeeps` keep only children newer than the cutoff.
 `decide` rejects `agedRecords cleanChildren 2 = cleanChildren` at `Aged-broken.lean:17:2`.
 That Lean run exits 1.
@@ -186,9 +188,9 @@ That TLC run exits 12.
 The three scans and the foreign zombie are booleans, so the decision has 16 inputs.
 A foreign zombie is a child of another member.
 `wait4` on that zombie returns `ECHILD`.
-The result ignores that zombie.
+The return value ignores that zombie.
 `ignores_foreign_zombie` says the foreign flag leaves all 16 inputs equal to the three own scans.
-A true result means the group is not reported empty.
+A true return value means the group is not reported empty.
 `exit_between_scans_is_collected` says a confirming zombie look collects an exit the first two looks missed.
 `formal/SettleReap-broken-first.lean` ignores the first zombie look.
 `decide` rejects `reapBesideLeader true false false false = true` at `SettleReap-broken-first.lean:6:2`.
@@ -208,7 +210,7 @@ Membership is `live`, `zombie`, or `absent`.
 The phases are the zombie scan, the live scan, the confirming scan, and done.
 `Confirm = TRUE` runs the confirming zombie scan.
 The passing run generates 15 states, finds 10 distinct states, and reaches depth 4, with no error.
-`ExitBetweenScansIsReaped` says an empty report does not leave a zombie unreaped.
+`ExitBetweenScansIsReaped` requires every zombie to be reaped before reporting empty.
 `formal/SettleReap-broken.cfg` sets `Confirm = FALSE`.
 `OwnChild` stays `TRUE` in that config.
 TLC violates `ExitBetweenScansIsReaped` at state 4.
@@ -222,7 +224,7 @@ That Lean run exits 1.
 `decide` rejects `reapBesideLeader false true false true = true` at `SettleReap-broken-foreign.lean:6:2`.
 That Lean run exits 1.
 `formal/SettleReap.tla` uses `OwnChild = TRUE` to skip the foreign zombie.
-`LiveParentStays` says an empty report is not a live member.
+`LiveParentStays` forbids reporting empty while a member stays live.
 `formal/SettleReap-broken-foreign.cfg` sets `OwnChild = FALSE`.
 TLC violates `LiveParentStays` at state 2.
 That state has `member = "live"`, `phase = "done"`, and `reported = "empty"`.
@@ -276,8 +278,8 @@ That Lean run exits 1.
 `decide` rejects `one_past_model_limit` with `run [0, 0, 0, 0, 0] = none` at `ModuleHash-limit.lean:73:2`.
 That Lean run exits 1.
 `formal/ModuleHash.tla` models the same read.
-`ChunkLen = 3` stands for the 64 KiB chunk.
-`Limit = 4` stands for the 16 MiB cap.
+`ChunkLen = 3` models the 64 KiB chunk.
+`Limit = 4` models the 16 MiB cap.
 Files are sequences of `a` and `x` of length 0 through `Limit + 1`.
 That bound is 63 files.
 The prefix is `<<"a", "a">>` and the marker is `<<"P">>`.
@@ -300,13 +302,13 @@ That TLC run exits 12.
 `formal/ReparentReport.lean` and `formal/ReparentReport.tla` cover the signal wait in `LATE_WRITER`.
 `LATE_WRITER` is the script in `tests/test_child_pgroup_reap_cli.py`.
 The worker is the child that `LATE_WRITER` forks.
-The C handler writes the pipe that the worker polls when the signal is delivered.
+The C handler writes the pipe that the worker polls when the signal arrives.
 `WorkerReportsReparent` says a finished worker has written its reparent report.
 The bound is one worker and one signal.
 `formal/ReparentReport.cfg` sets `Wakeup = TRUE` and `WriteReport = TRUE`.
 The passing run generates 7 states, finds 5 distinct states, and reaches depth 4, with no error.
-`early_delivery_reports` says a signal delivered before the wait produces the report.
-`delivery_during_poll_reports` says a signal delivered during the wait produces the report.
+`early_delivery_reports` says a signal arriving before the wait produces the report.
+`delivery_during_poll_reports` says a signal arriving during the wait produces the report.
 `formal/ReparentReport-broken-seen.lean` leaves the pipe empty when the signal arrives early.
 `decide` rejects `(enter (deliverEarly armed)).phase = Phase.seen` at `ReparentReport-broken-seen.lean:51:2`.
 That Lean run exits 1.
@@ -336,11 +338,11 @@ That Lean run exits 1.
 
 `formal/Launcher.lean` covers `buildLaunch`, `extendLaunch` and `Saved.restore` in `src/launcher.zig`.
 `build_restores_kept_value` says the kept build variables return after a module load.
-`build_refuses_outside_versions` and `build_refuses_dotdot` say a build install path outside the checked versions tree, or with `..`, is refused.
+`build_refuses_outside_versions` and `build_refuses_dotdot` refuse build install paths outside the checked versions tree or containing `..`.
 `extend_refuses_outside_root` says an extend install path outside the selected root is refused.
-`extend_slash_root_accepts_absolute` says an extend root of `/` holds an absolute install path.
+`extend_slash_root_accepts_absolute` says an extend root of `/` accepts an absolute install path.
 `extend_failed_load_keeps_status` says a failed extend load returns the nonzero Lmod status.
-`extend_load_hides_plan_check` says `extendLaunch` does not write `eb_local_plan_check` before EESSI-extend loads.
+`extend_load_hides_plan_check` says `extendLaunch` omits `eb_local_plan_check` before EESSI-extend loads.
 `restore_reports_stderr` says the initial EESSI restore prints Lmod's stderr.
 `formal/Launcher-broken-restore.lean` keeps `build_restores_kept_value` and leaves the loaded value in place.
 `decide` rejects `(afterLoad sample 2).current = sample.saved` at `Launcher-broken-restore.lean:29:2`.
@@ -371,7 +373,7 @@ The Temporal Logic of Actions model `formal/Launcher.tla` covers the same restor
 `KeptRestored` says the kept value is restored before exec.
 `OutsideRefused` says exec happens only when the install path is inside the checked tree.
 `SlashRootAccepted` says an absolute install path under a root of `/` is not refused.
-`PlanUnseen` says the extend load does not see `eb_local_plan_check`.
+`PlanUnseen` says `eb_local_plan_check` stays hidden during the extend load.
 `FailedLoadStatus` says a failed extend load returns the Lmod status.
 `StderrReported` says the initial EESSI restore prints Lmod's stderr.
 `formal/Launcher.cfg` sets `RestoreKept = TRUE`, `CheckInstall = TRUE`, `SlashRoot = TRUE`, `PlanHidden = TRUE`, `LmodStatus = TRUE` and `ReportStderr = TRUE`.
@@ -404,7 +406,7 @@ That TLC run exits 12.
 `formal/ComparatorChallenges/Launcher.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/FixtureDouble.lean` covers `fixtureInstallPath` and `fixtureOp` in `src/launcher.zig`.
-`control_install_is_honoured` says an explicit control path wins over the CVMFS software path.
+`control_install_is_honoured` says an explicit control path wins over the CernVM File System (CVMFS) software path.
 `cvmfs_install_uses_software` says a set CVMFS install uses the software path when no control path is set.
 `load_starts_no_shell` says none of the operations `fixtureOp` performs starts a shell.
 `formal/FixtureDouble-broken-control.lean` keeps `control_install_is_honoured` and ignores the control path.
@@ -482,7 +484,7 @@ The Temporal Logic of Actions model `formal/LmodInits.tla` covers `locateLmod`, 
 `UnsetDefault` says an unset repository and an unset version use the defaults.
 `FailureListsLocated` says the build failure lists the order `locateLmod` built.
 `DoctorNamesFirst` says doctor names the first readable init in that order whose shell defines `module` and from which the build launcher can run Lmod.
-`hostDef`, `eessiDef` and `profileDef` record which of the three inits define `module`, and an absent EESSI entry does not.
+`hostDef`, `eessiDef`, and `profileDef` record which of the three inits define `module`, leaving an absent EESSI entry false.
 `hostRuns`, `eessiRuns` and `profileRuns` record from which of the three inits `runsLmodFrom` finds the Lmod executable `locateLmod` would run.
 `DoctorPickRuns` says the build launcher can run Lmod from the init doctor names.
 A usable `LMOD_PKG` puts the host init first in that order.
@@ -529,7 +531,7 @@ That TLC run exits 12.
 `formal/ComparatorChallenges/LmodInits.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/VersionClass.lean` covers `oneSegment` and `variantOk` in `src/launcher.zig`, `lmod_init` in `src/main.zig`, and `build_head`, `build_tail` and `extend_script` in `src/legacy_explain.zig`.
-`spelled_version_matches_zig` says the spelled ASCII version class keeps a byte only when `oneSegment` keeps it.
+`spelled_version_matches_zig` says the spelled American Standard Code for Information Interchange (ASCII) version class keeps a byte only when `oneSegment` keeps it.
 `spelled_variant_matches_zig` says the spelled ASCII variant class keeps a byte only when `variantOk` keeps it.
 `utf8_nonascii_version_is_refused` says a non-ASCII version byte is refused by the spelled class under `en_US.UTF-8`.
 `utf8_nonascii_variant_is_refused` says a non-ASCII variant byte is refused by the spelled class under `en_US.UTF-8`.
@@ -590,7 +592,7 @@ A second name of one inode adds nothing.
 `present` drops an absent cell.
 `absent_adds_nothing` says an absent cell leaves the reported total unchanged.
 `columns_sum_to_reported` says the sum of two target totals equals the reported total of both targets' cells.
-`zen2Cells` holds `4`, `14`, and an absent cell, and `zen4Cells` holds an absent cell, `6`, and `7`.
+`zen2Cells` contains `4`, `14`, and an absent cell, and `zen4Cells` contains an absent cell, `6`, and `7`.
 `seeded_columns` says those targets total 18 and 13.
 `seeded_columns_are_grand` says 18 and 13 add to the reported total of `listed`.
 `formal/ListSize.cfg` sets `RecordWrite`, `DropLast`, `CountTwice`, `FollowLink`, `CrossDevice`, `BindMount`, and `IncludeAbsent` to `FALSE`.
@@ -599,7 +601,7 @@ A second name of one inode adds nothing.
 `HardLinkOnce` says the second target's `Demo/1.0` is 6 bytes.
 `LinkSkipped` says `Bar/1.0` is 4 bytes and the first target's `Demo/1.0` is 14 bytes.
 `MountSkipped` says `Foo/2.0` is 7 bytes.
-`BindMountSkipped` says `Foo/2.0` is 7 bytes when that module holds a same-device bind mount.
+`BindMountSkipped` says `Foo/2.0` is 7 bytes when that module contains a same-device bind mount.
 `AbsentExcluded` says each target total is the sum of the modules present on that target.
 The passing run generates 3 states, finds 2 distinct states, and reaches depth 2, with no error.
 The average outdegree is 1, the minimum is 0, the maximum is 1, and the 95th percentile is 1.
@@ -693,7 +695,7 @@ The model checker violates `NamesFirstDefining` on that config.
 `formal/LmodProbe-broken-type.cfg` sets `LoseType = TRUE`, so the index moves to 9.
 The model checker violates `TypeOK` on that config.
 `formal/ComparatorChallenges/LmodProbeModel.lean` defines `Init`, `Candidate`, `firstDefining`, `Probe` and `probeInit`.
-`formal/ComparatorChallenges/LmodProbe.lean` imports that vocabulary and proves the same theorems for Comparator.
+`formal/ComparatorChallenges/LmodProbe.lean` imports that vocabulary and verifies the same theorems for Comparator.
 `tests/cli/lmod_probe.zig` checks that order on `eb-local doctor`.
 An init file is read as data, so the probe starts no Bash.
 
@@ -752,11 +754,11 @@ The Temporal Logic of Actions model `formal/EnvApply.tla` covers those same step
 The Temporal Logic of Actions checker accepts that config.
 The broken Lean files keep the original theorem and change the model.
 The broken Temporal Logic of Actions configs violate one property each.
-`TypeOK` says each variable holds a value of its type.
+`TypeOK` says each variable stores a value of its type.
 `formal/EnvApply-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
 `formal/ComparatorChallenges/EnvApplyModel.lean` defines `Env`, `start`, `purge`, `prelude`, `assignLocal` and `probe`.
-`formal/ComparatorChallenges/EnvApply.lean` imports that vocabulary and proves the same theorems for Comparator.
+`formal/ComparatorChallenges/EnvApply.lean` imports that vocabulary and verifies the same theorems for Comparator.
 
 `formal/DevLock.lean` and `formal/DevLock.tla` cover `staticCache`, `staticProbe`, `staticExport` and `lockedBody` in `src/envapply.zig`.
 `cache_refusal_skips_assign` says a refused static cache leaves the dev assignments unset.
@@ -781,11 +783,11 @@ The checker then covers every refused cache, CPU mismatch, version mismatch and 
 The Temporal Logic of Actions checker accepts that config with 66 states generated and 50 distinct states.
 The broken Lean files keep the original theorem and change the model.
 The broken Temporal Logic of Actions configs violate one property each.
-`TypeOK` says each variable holds a value of its type.
+`TypeOK` says each variable stores a value of its type.
 `formal/DevLock-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
 `formal/ComparatorChallenges/DevLockModel.lean` defines `Dev`, `start`, `cache`, `afterCache`, `lockStep` and `probe`.
-`formal/ComparatorChallenges/DevLock.lean` imports that vocabulary and proves the same theorems for Comparator.
+`formal/ComparatorChallenges/DevLock.lean` imports that vocabulary and verifies the same theorems for Comparator.
 
 `formal/StaticProbe.lean` and `formal/StaticProbe.tla` cover `staticProbe` in `src/envapply.zig`.
 `static_probe_runs_a_relative_compiler` says a static dev apply starts the absolute path of a gcc named by a relative PATH entry.
@@ -794,11 +796,11 @@ The model checker violates `TypeOK` on that config.
 The Temporal Logic of Actions checker accepts that config.
 `formal/StaticProbe-broken.lean` keeps that theorem word for word and leaves the relative compiler unresolved.
 `formal/StaticProbe-broken.cfg` sets `Resolves` to `FALSE` and violates `RelativeCompilerRuns`.
-`TypeOK` says each variable holds a value of its type.
+`TypeOK` says each variable stores a value of its type.
 `formal/StaticProbe-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
 `formal/ComparatorChallenges/StaticProbeModel.lean` defines `Entry` and `probeStatus`.
-`formal/ComparatorChallenges/StaticProbe.lean` imports that vocabulary and proves the same theorems for Comparator.
+`formal/ComparatorChallenges/StaticProbe.lean` imports that vocabulary and verifies the same theorems for Comparator.
 
 `formal/VmGuest.lean` and `formal/VmGuest.tla` cover `verify`, `cpuView` and `run` in `src/vmguest.zig`.
 They also cover `enterGuestRoot`, `inNamespaceRoot` and `childEnter` in `tests/cli/vm_guest.zig` and `skipOrFail` in `tests/cli/harness.zig`.
@@ -859,7 +861,7 @@ Lean rejects that model.
 The model checker reports a violation of `CommandGetsWorkingDirectory`.
 `formal/VmGuest-broken-pwd.lean` keeps `command_gets_working_directory` and leaves `PWD` unset.
 Lean rejects that model.
-`TypeOK` says each variable holds a value of its type.
+`TypeOK` says each variable stores a value of its type.
 `formal/VmGuest-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
 `formal/ComparatorChallenges/VmGuestModel.lean` defines `Guest`, `start`, `check`, `launch`, `guest`, `GuestRoot`, `bareHost`, `enterGuestRoot`, `Outcome`, `skipOrFail` and `inNamespaceRoot`.
@@ -927,7 +929,7 @@ Lean rejects that model.
 Lean rejects that model.
 `formal/SiteShim-broken-scratch.lean` keeps `scratch_removed_on_exit` and leaves the scratch directory.
 Lean rejects that model.
-`TypeOK` says each variable holds a value of its type.
+`TypeOK` says each variable stores a value of its type.
 `formal/SiteShim-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
 `formal/ComparatorChallenges/SiteShimModel.lean` defines `Target`, `Shim`, `delegate`, `isQuote`, `stripLead`, `stripTrail`, `setting`, `underRepo`, `failStatus`, `releaseAccepted`, `keptHwcap`, `Run` and `finish`.
@@ -964,7 +966,7 @@ Lean rejects that model.
 Lean rejects that model.
 `formal/SiteBytes-broken-early.lean` keeps `early_pigz_failure_keeps_path` and rewrites pigz-path after an earlier failure.
 Lean rejects that model.
-`TypeOK` says each variable holds a value of its type.
+`TypeOK` says each variable stores a value of its type.
 `formal/SiteBytes-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
 `formal/ComparatorChallenges/SiteBytesModel.lean` defines `newline`, `multiline`, `heredoc`, `fixture`, `mountrepoStatus`, `Lookup`, `lookupBytes` and `pigzPath`.
@@ -972,7 +974,7 @@ The model checker violates `TypeOK` on that config.
 
 `formal/ReleaseHook.lean` and `formal/ReleaseHook.tla` cover `tools/release-prepare`.
 `release_hook_runs_this_tree` says a successful build of this tree is the binary the release hook runs.
-That holds for every earlier binary and for another `eb-local` on `PATH`.
+That applies to every earlier binary and to another `eb-local` on `PATH`.
 `release_hook_stops_without_build` says the release hook stops when `zig` is absent or the build fails.
 The Temporal Logic of Actions model `formal/ReleaseHook.tla` covers those same steps.
 `ReleaseHookRunsThisTree` says a finished hook after a successful build runs this tree's binary.
@@ -987,7 +989,7 @@ The model checker reports a violation of `ReleaseHookStopsWithoutBuild`.
 Lean rejects that model.
 `formal/ReleaseHook-broken-stop.lean` keeps `release_hook_stops_without_build` and runs the binary after a failed build.
 Lean rejects that model.
-`TypeOK` says each variable holds a value of its type.
+`TypeOK` says each variable stores a value of its type.
 `formal/ReleaseHook-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
 `formal/ComparatorChallenges/ReleaseHookModel.lean` defines `Binary`, `Outcome` and `releaseHook`.
@@ -996,7 +998,7 @@ The model checker violates `TypeOK` on that config.
 `formal/ShimPath.lean` and `formal/ShimPath.tla` cover the `case $0` lookup in the eleven POSIX shims.
 The Lean 4 model reads `$0` as a list of characters.
 The model computes the shim path from that list, the current-directory entries and the PATH directories.
-`bare_name_in_cwd_resolves_here` says every name without a slash that the current directory holds resolves to `./` followed by that name.
+`bare_name_in_cwd_resolves_here` says every name without a slash present in the current directory resolves to `./` followed by that name.
 `slashed_arg0_is_kept` says every `$0` that contains a slash is the result.
 `bare_name_absent_uses_path` says every name without a slash that is absent from the current directory resolves to the PATH lookup.
 The Temporal Logic of Actions model `formal/ShimPath.tla` enumerates `$0` strings of up to two characters.
@@ -1020,7 +1022,7 @@ Lean rejects that model.
 Lean rejects that model.
 `formal/ShimPath-broken-path.lean` keeps `bare_name_absent_uses_path` and prefixes `./` to a bare name absent from the current directory.
 Lean rejects that model.
-`TypeOK` says each variable holds a value of its type.
+`TypeOK` says each variable stores a value of its type.
 `formal/ShimPath-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config after 31745 states generated and 31745 distinct states.
 `formal/ComparatorChallenges/ShimPathModel.lean` defines `dotSlash`, `hasSlash`, `PathDir`, `joinDir`, `pathLookup` and `shimPath`.
@@ -1031,7 +1033,7 @@ The same file runs a bare name that starts with a dash from its own directory an
 
 `formal/MaskLookup.lean` and `formal/MaskLookup.tla` cover the binary lookup of `tools/mask/check_arm_mask.sh`.
 `maskBinary` chooses `zig-out/bin/eb-local`, then `EB_LOCAL_SITE_BIN`, then `EB_LOCAL_BIN`, then an executable first argument whose basename is `eb-local`, then an `eb-local` on PATH.
-`mask_argument_follows_site_binaries` says that order holds for every combination of present candidates and that the chosen binary receives the shim's arguments.
+`mask_argument_follows_site_binaries` says that order applies to every combination of present candidates and that the chosen binary receives the shim's arguments.
 `formal/MaskLookup-broken-order.lean` keeps `mask_argument_follows_site_binaries` and reads the first argument before `EB_LOCAL_SITE_BIN` and `EB_LOCAL_BIN`.
 Lean rejects that model.
 The Temporal Logic of Actions model enumerates the 32 combinations of the five candidates and three argument lists.
@@ -1073,10 +1075,10 @@ Each `formal/DevLang-broken-*.lean` changes the model and keeps the theorems.
 `zig build comparator` checks the solutions against those statements.
 
 `formal/LookupPath.lean` and `formal/LookupPath.tla` cover the PATH that `a failed command -v still replaces pigz-path` in `src/site_jobs.zig` gives to `command -v pigz`.
-`isolatedPath` holds the test bin and a private tools directory.
-`failed_lookup_stays_failed` says that a lookup of pigz fails when neither directory holds pigz.
+`isolatedPath` contains the test bin and a private tools directory.
+`failed_lookup_stays_failed` says that a lookup of pigz fails when neither directory contains pigz.
 `bin_pigz_is_found` says that a pigz in the test bin is the one the lookup finds.
-`formal/LookupPath-broken-host.lean` keeps the theorems and appends a host directory that holds pigz to `isolatedPath`.
+`formal/LookupPath-broken-host.lean` keeps the theorems and appends a host directory that contains pigz to `isolatedPath`.
 `decide` rejects `failed_lookup_stays_failed`.
 `formal/LookupPath-broken-bin.lean` keeps the theorems and drops the test bin from `isolatedPath`.
 `decide` rejects `bin_pigz_is_found`.
@@ -1084,13 +1086,13 @@ Each `formal/DevLang-broken-*.lean` changes the model and keeps the theorems.
 `formal/ComparatorChallenges/LookupPath.lean` imports that vocabulary and states the same theorems for Comparator.
 `formal/comparator_check.zig` checks every `formal/ComparatorChallenges/*.json`.
 The Temporal Logic of Actions model enumerates the test bin over the subsets of pigz and guard and the tools directory over the subsets of bash, env and chmod.
-`FailedLookupStaysFailed` says a finished lookup fails when neither directory holds pigz.
+`FailedLookupStaysFailed` says a finished lookup fails when neither directory contains pigz.
 `BinPigzIsFound` says a finished lookup finds a pigz in the test bin.
 `failed_guard_lookup_stays_failed` says a lookup of eessi-arch-guard fails when the test bin and the tools directory hold no eessi-arch-guard.
 `bin_guard_is_found` says an eessi-arch-guard in the test bin is the one the lookup finds.
-`FailedGuardLookupStaysFailed` says a finished lookup of eessi-arch-guard fails when neither directory holds it.
-`BinGuardIsFound` says a finished lookup returns the bin id when the bin holds eessi-arch-guard.
-`formal/LookupPath-broken-guard.lean` appends a host directory that holds eessi-arch-guard, and `decide` rejects `failed_guard_lookup_stays_failed`.
+`FailedGuardLookupStaysFailed` says a finished lookup of eessi-arch-guard fails when neither directory contains it.
+`BinGuardIsFound` says a finished lookup returns the bin id when the bin contains eessi-arch-guard.
+`formal/LookupPath-broken-guard.lean` appends a host directory that contains eessi-arch-guard, and `decide` rejects `failed_guard_lookup_stays_failed`.
 `formal/LookupPath-broken-guard-bin.lean` skips every directory when the command is eessi-arch-guard, and `decide` rejects `bin_guard_is_found`.
 `formal/LookupPath.cfg` sets `AppendHost = FALSE`, `AppendGuard = FALSE`, `DropBin = FALSE` and `LoseType = FALSE`.
 The Temporal Logic of Actions checker accepts that config with 96 states generated and 64 distinct states.
@@ -1106,10 +1108,10 @@ The model checker reports a violation of `BinGuardIsFound` after 49 states gener
 The model checker violates `TypeOK` on that config after 33 states generated and 33 distinct states.
 
 `formal/SessionEnv.lean` and `formal/SessionEnv.tla` cover `__site_env` in `session_driver` of `src/site.zig`.
-`sessionEnv` returns the env path recorded when the session starts, whether or not the current PATH holds env.
+`sessionEnv` returns the env path recorded when the session starts, whether or not the current PATH contains env.
 `session_env_survives_narrowed_path` says that a PATH without env still leaves the recorded env path.
 `session_env_keeps_recorded` says that the session dumps through that recorded path for either PATH.
-`formal/SessionEnv-broken-narrowed.lean` keeps the theorems and returns no path when PATH holds no env.
+`formal/SessionEnv-broken-narrowed.lean` keeps the theorems and returns no path when PATH lacks env.
 `decide` rejects `session_env_survives_narrowed_path` because `sessionEnv 7 false = some 7` is false.
 `rfl` rejects `session_env_keeps_recorded` in that file: env still on PATH returns the recorded path, and the statement covers both values of PATH.
 `formal/SessionEnv-broken-recorded.lean` keeps the theorems and returns a path other than the recorded one.
@@ -1118,7 +1120,7 @@ The model checker violates `TypeOK` on that config after 33 states generated and
 `formal/ComparatorChallenges/SessionEnv.lean` imports that vocabulary and states the same theorems for Comparator.
 `SessionEnv.cfg` sets `ForgetEnv = FALSE`, `ShiftEnv = FALSE` and `LoseType = FALSE`.
 The Temporal Logic of Actions checker accepts that config with 21 states generated and 15 distinct states.
-`SessionEnvSurvivesNarrowedPath` says a finished dump uses the recorded env path when PATH holds no env.
+`SessionEnvSurvivesNarrowedPath` says a finished dump uses the recorded env path when PATH lacks env.
 `SessionEnvKeepsRecorded` says a finished dump uses the recorded env path.
 `formal/SessionEnv-broken-narrowed.cfg` sets `ForgetEnv = TRUE`.
 The model checker reports a violation of `SessionEnvSurvivesNarrowedPath` after 10 states generated and 10 distinct states.
@@ -1128,8 +1130,8 @@ The model checker reports a violation of `SessionEnvKeepsRecorded` after 10 stat
 The model checker violates `TypeOK` on that config after 10 states generated and 10 distinct states.
 
 `formal/Readiness.lean` and `formal/Readiness.tla` cover `src/readiness.zig`.
-`formal/ComparatorChallenges/Model.lean` holds `unescape`, `under`, `pick`, `isCvmfs`, `precedenceStatus` and `emptyStatus`.
-It also holds `splitSlash`, `pathComps`, `pathAbs`, `canonicalSpelling`, `commonSpelling` and `commonUnder`.
+`formal/ComparatorChallenges/Model.lean` defines `unescape`, `under`, `pick`, `isCvmfs`, `precedenceStatus` and `emptyStatus`.
+It also defines `splitSlash`, `pathComps`, `pathAbs`, `canonicalSpelling`, `commonSpelling` and `commonUnder`.
 `octal_escape_decodes` says a three-digit octal escape decodes, including `\400`, and a non-octal escape stays.
 `under_stops_at_component_boundary` says a path is under a root when the root's components begin the path.
 `two_slash_root_stays_open` says a root spelled `//a` covers neither `//a/b` nor `//a`.
@@ -1141,7 +1143,7 @@ The same theorem says the root `/a` covers `//a/b` and `/a/b`.
 `empty_option_exits_two` says an empty `--repo` or `--prefix` exits 2.
 Each of the six broken Readiness Lean 4 files keeps those theorems and changes one definition.
 `formal/Cover-broken-slash.lean` keeps `two_slash_root_stays_open` and replaces `commonUnder` with a byte prefix.
-`formal/ComparatorChallenges/Readiness.lean` proves the seven theorems, and `formal/ComparatorChallenges/Readiness.json` pairs that challenge with `Readiness`.
+`formal/ComparatorChallenges/Readiness.lean` verifies the seven theorems, and `formal/ComparatorChallenges/Readiness.json` pairs that challenge with `Readiness`.
 The Temporal Logic of Actions checker accepts `formal/Readiness.cfg` with 2211840 states generated and 1474560 distinct states.
 `formal/Readiness-broken-octal.cfg` violates `OctalEscapeDecodes` after 1179649 states generated and 1179649 distinct states.
 `formal/Readiness-broken-under.cfg` violates `UnderStopsAtBoundary` after 746497 states generated and 746497 distinct states.
@@ -1172,7 +1174,7 @@ The model checker violates `TypeOK` on that config after 8 states generated and 
 
 `formal/ComparatorChallenges/RealPathModel.lean` defines `Step`, `push`, `norm`, `loopRemainder`, `Climb`, `climbStep`, `climb`, `CwdReply`, `CwdSource` and `cwdSource`.
 `formal/RealPath.lean` and `formal/ComparatorChallenges/RealPath.lean` import that model.
-`formal/ComparatorChallenges/RealPath.lean` proves `loop_remainder_stays_lexical`, `parent_steps_keep_their_count` and `long_directory_is_rebuilt`.
+`formal/ComparatorChallenges/RealPath.lean` verifies `loop_remainder_stays_lexical`, `parent_steps_keep_their_count` and `long_directory_is_rebuilt`.
 `formal/ComparatorChallenges/RealPath.json` names challenge_module ComparatorChallenges.RealPath and solution_module RealPath.
 `parent_steps_keep_their_count` says two and three parent steps from an empty relative path stay two and three parent steps, and that one directory followed by three parent steps leaves two.
 `formal/RealPath-broken-climb.lean` keeps that theorem and adds a second parent step when the relative path already ends in one.
@@ -1196,7 +1198,7 @@ A doubled, leading or trailing `_` is refused.
 `formal/OptionDigits-broken-underscore.lean` refuses every `_`.
 `formal/OptionDigits-broken-overflow.lean` turns an overflow into 0.
 `formal/OptionDigits-broken-fuzz.lean` strips the fuzz artifact.
-`formal/ComparatorChallenges/OptionDigits.lean` proves the four theorems.
+`formal/ComparatorChallenges/OptionDigits.lean` verifies the four theorems.
 The Temporal Logic of Actions checker accepts `formal/OptionDigits.cfg` with 93720 states generated and 62480 distinct states.
 `formal/OptionDigits-broken-unicode.cfg` violates `UnicodeNegativeIsValue` after 32803 states generated and 32803 distinct states.
 `formal/OptionDigits-broken-underscore.cfg` violates `SingleUnderscoreSeparates` after 31343 states generated and 31343 distinct states.
@@ -1219,7 +1221,7 @@ The Temporal Logic of Actions checker accepts `formal/OptionDigits.cfg` with 937
 `formal/CwdName-broken-device.lean` keeps the theorems and uses the directory index when the parent is on another device.
 `decide` rejects `other_device_takes_first_match`.
 `formal/ComparatorChallenges/CwdNameModel.lean` defines `nameInParent` and `nameAcrossDevice`.
-`formal/ComparatorChallenges/CwdName.lean` proves the three theorems.
+`formal/ComparatorChallenges/CwdName.lean` verifies the three theorems.
 `CwdName.cfg` sets `StatFirst = FALSE`, `NoFallback = FALSE`, `IndexAcrossDevice = FALSE` and `LoseType = FALSE`.
 The Temporal Logic of Actions checker accepts that config with 36 states generated and 24 distinct states.
 `IndexedEntryWinsOverEarlierMount` says a finished same-device choice returns the indexed entry when it is present.
@@ -1252,7 +1254,7 @@ The successor has `phase = "lost"`.
 `formal/ProbeText-broken-width.lean` keeps the theorems and counts bytes.
 `decide` rejects `usage_width_counts_code_points`.
 `formal/ComparatorChallenges/ProbeTextModel.lean` defines `quote`, `stderr`, `stdout` and `usageWidth`.
-`formal/ComparatorChallenges/ProbeText.lean` proves the three theorems.
+`formal/ComparatorChallenges/ProbeText.lean` verifies the three theorems.
 `ProbeText.cfg` sets `KeepFormat = FALSE`, `RawStderr = FALSE`, `ByteWidth = FALSE` and `LoseType = FALSE`.
 The Temporal Logic of Actions checker accepts that config with 255 states generated and 170 distinct states.
 `QuotedFormatIsEscaped` says a finished quote escapes each format character.
@@ -1272,9 +1274,9 @@ The Temporal Logic of Actions checker reports a violation of `TypeOK` after 86 s
 The successor has `phase = "lost"`.
 
 `formal/InnerEbStack.lean` and `formal/InnerEbStack.tla` cover `path_with_eb_stack` and the inner run of `test_overlay_real_eb_stack_runs_from_path_with_zero_skips` in `tests/test_zero_skips.py`.
-`innerEbStack` returns the eb-stack that the inner PATH holds.
-`innerSkips` is true when that PATH holds no eb-stack.
-`inner_path_holds_resolved_eb_stack` says the inner PATH holds the eb-stack that the outer test resolved.
+`innerEbStack` returns the eb-stack that the inner PATH contains.
+`innerSkips` is true when that PATH lacks eb-stack.
+`inner_path_holds_resolved_eb_stack` says the inner PATH contains the eb-stack that the outer test resolved.
 `inner_run_has_no_skip` says the inner run skips no test.
 `formal/InnerEbStack-broken-dropped.lean` keeps the theorems and puts no eb-stack on the inner PATH.
 `decide` rejects both theorems in that file.
@@ -1286,7 +1288,7 @@ The successor has `phase = "lost"`.
 `formal/ComparatorChallenges/InnerEbStack.lean` imports that vocabulary and states the same theorems for Comparator.
 `InnerEbStack.cfg` sets `DropStack = FALSE`, `SkipInner = FALSE` and `LoseType = FALSE`.
 The Temporal Logic of Actions checker accepts that config with 12 states generated and 9 distinct states, at depth 3.
-`InnerPathHoldsResolvedEbStack` says the inner PATH holds the resolved eb-stack once that PATH is built.
+`InnerPathHoldsResolvedEbStack` says the inner PATH contains the resolved eb-stack once that PATH is built.
 `InnerRunHasNoSkip` says a finished inner run skipped nothing.
 `formal/InnerEbStack-broken-dropped.cfg` sets `DropStack = TRUE` and checks `TypeOK` before `InnerPathHoldsResolvedEbStack`.
 The Temporal Logic of Actions checker reports a violation of `InnerPathHoldsResolvedEbStack` after 4 states generated and 4 distinct states.
@@ -1300,7 +1302,7 @@ The Temporal Logic of Actions checker reports a violation of `TypeOK` after 7 st
 The successor has `phase = "lost"`.
 
 `formal/CvmfsexecEntry.lean` and `formal/CvmfsexecEntry.tla` cover `decide`, `prefix`, `entryArgv` and `launch` in `src/cvmfsexec.zig` and `enterCvmfsexec` in `src/main.zig`.
-Both take the result of `inside` as an input, and `formal/CvmfsexecScope.lean` and `formal/CvmfsexecScope.tla` cover how that result is computed.
+Both take the output of `inside`, which `formal/CvmfsexecScope.lean` and `formal/CvmfsexecScope.tla` model.
 `entryChoice` is the choice for an opt-in flag, a mount kind, whether the process is inside a cvmfsexec namespace and whether the flag repeats.
 `entryArgv` puts the program, the repository, the separator and eb-local before the command.
 `innerOptedIn` is true when the command inside cvmfsexec starts with the flag.
@@ -1321,7 +1323,7 @@ Both take the result of `inside` as an input, and `formal/CvmfsexecScope.lean` a
 `formal/CvmfsexecEntry-broken-status.lean` keeps the theorems and returns 0 for every child.
 `decide` rejects `child_status_passes_through`.
 `formal/ComparatorChallenges/CvmfsexecEntryModel.lean` defines `MountKind`, `EntryChoice`, `entryChoice`, `entryArgv`, `innerOptedIn` and `launchStatus`.
-`formal/ComparatorChallenges/CvmfsexecEntry.lean` imports that vocabulary and proves the same theorems for Comparator.
+`formal/ComparatorChallenges/CvmfsexecEntry.lean` imports that vocabulary and verifies the same theorems for Comparator.
 `formal/CvmfsexecEntry.cfg` sets `IgnoreKind`, `IgnoreOptIn`, `DropSeparator`, `KeepFlag`, `LoseStatus` and `LoseType` to `FALSE`.
 The Temporal Logic of Actions checker accepts that config with 198 states generated and 138 distinct states, at depth 5.
 `EntryFollowsMountKind` says the choice outside a namespace follows the mount kind.
@@ -1348,9 +1350,9 @@ The Temporal Logic of Actions checker reports a violation of `TypeOK` after 187 
 `readMark` reads `EB_LOCAL_CVMFSEXEC_ENTERED` as absent, held or foreign from its form and from where the process runs.
 `insideRule` combines that reading with `CVMFSEXEC_CMDFD` and the host uid map.
 `lookupSource` is the place where `CVMFSEXEC` finds its program.
-`mark_holds_under_its_entry` says a recorded marker holds in another user namespace and for a descendant of the entry, and that a held marker counts as inside.
+`mark_holds_under_its_entry` says a recorded marker stays active in another user namespace and for a descendant of the entry, and that a held marker counts as inside.
 `foreign_mark_lapses` says a marker inherited on another boot, or outside the entry in the recorded namespace, lapses.
-`unreadable_mark_holds` says a marker in another form, or one whose check finds `/proc` unreadable, holds.
+`unreadable_mark_holds` says a marker in another form, or one whose check finds `/proc` unreadable, stays active.
 `cmdfd_counts_in_user_namespace` says `CVMFSEXEC_CMDFD` counts as inside only off the host uid map.
 `lookup_keeps_local_order` says the checkout comes before the program itself, and an unset `CVMFSEXEC` searches `PATH`.
 `bare_absent_name_uses_path` says a bare name absent from the working directory is looked up on `PATH`.
@@ -1373,9 +1375,9 @@ The Temporal Logic of Actions checker reports a violation of `TypeOK` after 187 
 `formal/ComparatorChallenges/CvmfsexecScope.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 `formal/CvmfsexecScope.cfg` sets `DropDescendant`, `KeepForeign`, `DropUnreadable`, `IgnoreHostIds`, `ItselfFirst`, `SkipPath`, `SearchSlashed` and `LoseType` to `FALSE`.
 The Temporal Logic of Actions checker accepts that config with 22368 states generated and 16224 distinct states, at depth 3.
-`MarkHoldsUnderEntry` says the process the entry started holds the marker, with or without a new namespace.
+`MarkHoldsUnderEntry` says the process the entry started retains the marker, with or without a new namespace.
 `ForeignMarkLapses` says the marker lapses for a job on another host and for a job on the same host outside the entry in the recorded namespace.
-`UnreadableMarkHolds` says an uninterpretable marker holds.
+`UnreadableMarkHolds` says an uninterpretable marker stays active.
 `CmdfdNeedsUserNamespace` says that without a held marker only `CVMFSEXEC_CMDFD` off the host uid map counts as inside.
 `LookupKeepsLocalOrder` says a checkout or program that resolves is chosen before `PATH`.
 `BareAbsentNameUsesPath` says a bare name absent from the working directory is taken from `PATH` when `PATH` has it.

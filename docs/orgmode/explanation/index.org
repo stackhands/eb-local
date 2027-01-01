@@ -1,6 +1,6 @@
 #+title: Explanation
 
-These pages explain how eb-local works with EESSI-extend, RPATH wrappers, node-local disks, and sibling stackhands tools.
+These pages explain how eb-local works with EESSI-extend, runtime library search path (RPATH) wrappers, node-local disks, and sibling stackhands tools.
 Start with [[file:vs-stock-eessi.org][Why eb-local over stock EESSI-extend and manual EasyBuild]] for the direct comparison against bare EESSI-extend.
 
 #+begin_export rst

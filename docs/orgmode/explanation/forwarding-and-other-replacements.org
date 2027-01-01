@@ -11,26 +11,26 @@ Each statement about another tool is from its own documentation or source, linke
 |-----------+--------------+----------------|
 | [[https://guix.gnu.org/manual/devel/en/html_node/Security-Updates.html][Guix graft]] | A =replacement= field on the package | Each installed dependent is rewritten to refer to the replacement, recursively |
 | [[https://github.com/NixOS/nixpkgs/blob/master/pkgs/build-support/replace-dependencies.nix][Nixpkgs =replaceDependencies=]] | A list of old and new dependencies | Each dependent is copied with the store path replaced in its files |
-| [[https://spack.readthedocs.io/en/latest/build_settings.html#splicing][Spack splice]] | A =concretizer: splice= entry, or =can_splice= in a package | A copy of each dependent is installed with binaries, text and links changed; it keeps a =build_spec= that names the original |
+| [[https://spack.readthedocs.io/en/latest/build_settings.html#splicing][Spack splice]] | A =concretizer: splice= entry, or =can_splice= in a package | A copy of each dependent is installed with binaries, text and links changed; it keeps a =build_spec= referencing the original |
 | [[https://www.eessi.io/docs/site_specific_config/host_injections/][EESSI =host_injections=]] | A directory the site controls, through a variant symbolic link | A dependent loads from it when its run path, or the loader's trusted directories, already name that directory |
-| Forwarder | One symbolic link in your prefix, =software/NAME/VERSION= | A dependent that names the link follows it; =rebind=, the loader hook and =forward-exec= reach the ones that do not |
+| Forwarder | One symbolic link in your prefix, =software/NAME/VERSION= | A dependent referencing the link follows it; =rebind=, the loader hook and =forward-exec= reach the ones that do not |
 
-The first three make a new copy of every dependent, so the cost of a replacement grows with what depends on it, and the old and new copies exist side by side.
-The EESSI override and the forwarder change one name and leave the dependents where they are; they differ in when the dependent has to learn the name.
-The EESSI override for MPI works for software whose build put the override directory in its run path, through EasyBuild's =--rpath-override-dirs= ([[https://www.eessi.io/docs/blog/2025/11/14/EESSI-on-Cray-Slingshot/][EESSI on Cray Slingshot]]).
+The first three copy every dependent, so replacement cost grows with dependent count while old and new copies coexist.
+Both the EESSI override and the forwarder swap one name and leave dependents in place, differing only in when dependents learn that name.
+The EESSI override for Message Passing Interface (MPI) works for software whose build put the override directory in its run path, through EasyBuild's =--rpath-override-dirs= ([[https://www.eessi.io/docs/blog/2025/11/14/EESSI-on-Cray-Slingshot/][EESSI on Cray Slingshot]]).
 A forwarder is made after the dependents were built, which is why it has levels of reach.
 
 EasyBuild itself documents no way to replace a dependency under installed software: [[https://docs.easybuild.io/version-specific/eb-help/][=--rebuild= and =--force=]] build it again.
 
 * What the two paths must have in common
 
-A path inside a binary file cannot grow, and each tool answers that differently.
+Paths embedded inside binary files have a fixed byte length, and each tool handles that limit differently.
 
-- Guix: "the length of the name and version of the graft and that of the package it replaces ... must be equal", because "grafting works by patching files, including binary files, directly".
-- Nixpkgs: "each old dependency and the corresponding new dependency MUST have the same-length name"; a pair that differs is refused.
-- Spack relocates a prefix into a copy of the tree and replaces the run path and the interpreter of each ELF file in place.
+- Guix: "the length of the name and version of the graft" and the replaced package "must be equal", since "grafting works by patching files, including binary files, directly".
+- Nixpkgs requires each old dependency and its replacement to share the same name length, and refuses mismatched pairs.
+- Spack relocates a prefix into a copy of the tree and replaces the run path and the interpreter of each Executable and Linkable Format (ELF) file in place.
 - A forwarder needs nothing of the kind for a dependent that already names the link, for the loader hook, or for =forward-exec=: none of them edits a file of the dependent.
-- =eb-local rebind= edits files, so it meets the same limit. A shorter live path is padded with =/=. A longer one gets a run path relative to the file, =$ORIGIN= and the way to the forwarder in the same software directory, which is a few components whatever the prefix is. It refuses a tree that holds the base path anywhere else in a binary file, and changes nothing in it.
+- =eb-local rebind= edits files, so it meets the same limit. A shorter live path is padded with =/=. A longer one gets a run path relative to the file, =$ORIGIN= and the way to the forwarder in the same software directory, which is a few components whatever the prefix is. It refuses a tree that contains the base path anywhere else in a binary file, and changes nothing in it.
 
 =$ORIGIN= has one rule =rebind= keeps to. In a set-user-ID or set-group-ID program the loader ignores a run path entry with =$ORIGIN= unless the path is rooted in a trusted directory ([[https://github.com/bminor/glibc/blob/master/elf/dl-load.c][=elf/dl-load.c=]]), so =rebind= refuses such a file.
 
@@ -45,22 +45,22 @@ A path inside a binary file cannot grow, and each tool answers that differently.
 | Forwarder | Checked on the two files, when a tree takes over the name |
 
 =eb-staged-rebuild= compares the libraries of the tree the link leaves with those of the tree it goes to: the sonames, the exported symbols, the sizes of data symbols and the version definitions.
-A tree whose libraries lack an exported symbol, change the size of a data symbol or lack a version definition of the current provider's is refused. =eb-staged-rebuild forward --allow-abi-change= turns each refusal into a warning, and the journal keeps the override and the findings. [[https://stackhands.github.io/eb-staged-rebuild/][eb-staged-rebuild]] documents the check and its =abi= command.
-The check reads the dynamic symbol table, not debug information, so it sees less than [[https://sourceware.org/libabigail/manual/abidiff.html][=abidiff=]] does with DWARF: a changed structure layout behind an unchanged symbol passes it.
+The check refuses any tree whose libraries drop an exported symbol, resize a data symbol, or miss a version definition from the current provider. =eb-staged-rebuild forward --allow-abi-change= turns each refusal into a warning, and the journal keeps the override and the findings. [[https://stackhands.github.io/eb-staged-rebuild/][eb-staged-rebuild]] documents the check and its =abi= command.
+The check reads the dynamic symbol table, not debug information, so it sees less than [[https://sourceware.org/libabigail/manual/abidiff.html][=abidiff=]] does with =DWARF= debug data: a changed structure layout behind an unchanged symbol passes it.
 
 * Measured: one library under 10, 100 and 1000 dependents
 
-=tests/site/replace-under-dependents.sh= builds a library =val= in two versions and N programs linked against the first, each with a pkg-config file that names it, and then makes every program load the second version with =eb-local rebind=, with =patchelf= and =sed= by hand, and with Nixpkgs =replaceDependencies=.
+=tests/site/replace-under-dependents.sh= builds a library =val= in two versions and N programs linked against the first, each with a pkg-config file referencing it, and then makes every program load the second version with =eb-local rebind=, with =patchelf= and =sed= by hand, and with Nixpkgs =replaceDependencies=.
 =tests/site/spack-splice-under-dependents.sh= and =tests/site/guix-graft-under-dependents.sh= do the same with a Spack splice and a Guix graft.
 The programs are small, 16 kB each, so the figures are the cost of the mechanism and not of reading large files.
 In every run, on all three hosts, every program loaded the replacement afterwards.
 
 Each span is what a person waits for after asking for the replacement.
-For Nix, Guix and Spack that includes evaluating or concretizing the package set, and for Nix and Guix a round trip to the build daemon; the replacement library is built before the clock starts in all five.
+Every run builds the replacement library before starting the timer. For Nix, Guix, and Spack, the measured span includes evaluating or concretizing the package set (plus a build-daemon round trip for Nix and Guix).
 
 ** All five mechanisms, on a virtual machine
 
-An 8-core x86-64 KVM guest with Ubuntu 24.04 and an ext4 disk, with eb-local 3.14.0, patchelf 0.18.0, Nix 2.36.0 with nixpkgs 27.05pre1139721, Guix 1.5.0 at commit 230aa37 and Spack 1.2.2.
+An 8-core x86-64 Kernel-based Virtual Machine (KVM) guest with Ubuntu 24.04 and an ext4 disk, with eb-local 3.14.0, patchelf 0.18.0, Nix 2.36.0 with nixpkgs 27.05pre1139721, Guix 1.5.0 at commit 230aa37 and Spack 1.2.2.
 The figures are medians of three runs.
 Spack's are from two further machines of the same kind, each run in a new install tree; one run for 1000 on the first machine took 129.22 s.
 
@@ -79,7 +79,7 @@ The copies of Nix and Guix hold the same two files as the original, 16 MB for 10
 
 Spack's time is its concretizer.
 Concretizing the same specs with nothing to install took 11.31 s, 16.59 s and 98.03 s, so the rewiring of the prefixes is the small remainder, and for 10 dependents it is within the noise: the splice took less time than concretization alone in two of the three runs.
-The Guix span holds the evaluation of the package file and the computing of 1000 derivations as well as the grafts, and the Nix span the evaluation of its expression.
+The Guix span includes evaluating the package file and computing 1000 derivations as well as the grafts, and the Nix span includes evaluating its expression.
 No mechanism compiled a dependent again.
 
 ** Three mechanisms, on a workstation
@@ -95,8 +95,8 @@ An 8-core x86-64 host with a local disk, with eb-local 3.13.0, patchelf 0.19.2, 
 
 ** Two mechanisms, on a cluster
 
-One compute node of an HPC cluster, 8 cores of an AMD Zen 2 processor, with eb-local 3.14.1 and patchelf 0.18.0; medians of three runs.
-The trees were once on the cluster's parallel file system, GPFS, and once on the node's own XFS disk.
+One compute node of an HPC cluster, 8 cores of an Advanced Micro Devices (AMD) Zen 2 processor, with eb-local 3.14.1 and patchelf 0.18.0; medians of three runs.
+The trees were once on the cluster's parallel file system, General Parallel File System (GPFS), and once on the node's own =xfs= disk.
 Nix, Guix and Spack are not installed there.
 
 | Method | File system | 10 | 100 | 1000 |
@@ -104,16 +104,16 @@ Nix, Guix and Spack are not installed there.
 | =eb-local rebind=, once | GPFS | 0.12 s | 1.08 s | 11.27 s |
 | =patchelf --set-rpath= and =sed=, by hand | GPFS | 0.06 s | 0.50 s | 5.78 s |
 | The link, each later switch | GPFS | 0.004 s | 0.004 s | 0.005 s |
-| =eb-local rebind=, once | node-local XFS | 0.04 s | 0.19 s | 1.71 s |
-| =patchelf --set-rpath= and =sed=, by hand | node-local XFS | 0.04 s | 0.42 s | 4.14 s |
-| The link, each later switch | node-local XFS | 0.004 s | 0.004 s | 0.004 s |
+| =eb-local rebind=, once | node-local =xfs= | 0.04 s | 0.19 s | 1.71 s |
+| =patchelf --set-rpath= and =sed=, by hand | node-local =xfs= | 0.04 s | 0.42 s | 4.14 s |
+| The link, each later switch | node-local =xfs= | 0.004 s | 0.004 s | 0.004 s |
 
 ** What the figures say
 
 =rebind= costs from 2 ms to 3 ms for each tree on a local disk and 11 ms on GPFS, in proportion to their number.
 Against the by-hand loop it has no fixed place: the loop was faster by a factor near three on the workstation and near two on GPFS, took the same time on the virtual machine, and was slower by a factor of 2.4 on the cluster's node-local disk.
 The loop starts two processes for each tree, and =rebind= makes an =fsync= and a rename for each file, so which is faster follows what the host charges for each; the hosts were not compared further.
-What =rebind= does and the loop leaves out is the same on both: it holds the lock of the prefix, replaces each file by a rename after an =fsync=, so a crash leaves each file whole, and writes the binding record =consumers= reads.
+What =rebind= does and the loop leaves out is the same on both: it acquires the lock of the prefix, replaces each file by a rename after an =fsync=, so a crash leaves each file whole, and writes the binding record =consumers= reads.
 A system-call count for 300 dependents on the workstation has 1500 =fsync= and 1200 =renameat= calls, and they are about a third of the time spent in system calls.
 
 =replaceDependencies=, the graft and the splice wrote as many bytes as the other two or more, into new places, and took from five to seventy times as long as =rebind= for 100 and 1000 dependents.
@@ -136,13 +136,13 @@ The first prints the file system of =WORKDIR= in its first line.
 Give the Spack script one N for each =WORKDIR=: it keeps its install tree, and a dependent spliced for a smaller N is not spliced again for a larger one.
 It makes =WORKDIR= absolute before it sets =SPACK_USER_CONFIG_PATH=: Spack resolves a relative value against its own =etc/spack=, reads no splice from there, and installs nothing new while it reports success.
 
-* What a forwarder does not do
+* Forwarder limits
 
 - It serves one prefix. A graft or a splice is part of the package set, and everyone who installs from it gets the replacement; a forwarder is a link in a project or user prefix, and another prefix adopts the name for itself.
-- It does not make a new, separately named copy of each dependent. There is one set of dependents, and what they load depends on where the link points; =eb-local consumers= says which of them follow it, and the journal of =eb-staged-rebuild= says where it pointed and when.
+- It reuses the existing dependents in place instead of creating separately named copies. One set of dependents remains on disk, and what they load depends on where the link points; =eb-local consumers= lists which ones follow it, and the =eb-staged-rebuild= journal records where it pointed and when.
 - The loader hook and =forward-exec= reach a process only when it is started with them. =rebind= is the level that needs nothing set, and it edits only trees of your own prefix.
 
 * Undo
 
 A Guix graft is switched off for one command with =--no-grafts=, and a Nix or Spack replacement is undone by installing without it.
-A forwarder is given back with =eb-local giveback=, which points the link at the base tree again; the dependents, rebound or not, follow, because they name the link.
+A forwarder is given back with =eb-local giveback=, which points the link at the base tree again; all dependents referencing the link follow it automatically.

@@ -1,9 +1,9 @@
 #+title: Set a site's EasyBuild defaults and default prefix
 
 A site can give every user EasyBuild settings of its own when EESSI-extend loads, with an Lmod hook, and needs no eb-local setting for them.
-A default install prefix other than =$HOME/eessi= cannot come from that hook: it goes into the users' environment before EESSI-extend loads, and into eb-local's site file.
+A default install prefix other than =$HOME/eessi= belongs in the users' environment before EESSI-extend loads and in eb-local's site file, outside the hook.
 These steps set EasyBuild's source and build paths with a hook, then make =$HOME/.local/eessi= the default prefix for EESSI-extend and eb-local alike.
-[[file:../explanation/install-variables.org][Where EESSI-extend installs]] says why an install path or a prefix cannot come from the hook.
+[[file:../explanation/install-variables.org][Where EESSI-extend installs]] explains why install paths and prefixes stay outside the hook.
 
 * Before you start
 
@@ -89,7 +89,7 @@ sourcepath                               (E) = /home/alice/eessi/.eb-local/sourc
    fi
    #+end_src
 
-   EESSI-extend refuses to load for a user directory that does not exist, so the script creates it, private, as eb-local creates a prefix.
+   EESSI-extend requires an existing user directory before loading, so the script creates it privately, matching how eb-local creates a prefix.
 
 2. Set the same prefix in eb-local's site file, before its first table:
 
@@ -156,7 +156,7 @@ reuse existing sources for packages.
 | =eb-local: EESSI-extend set the install path to DIR, outside PREFIX, where a user install goes; nothing was built.=           | The hook sets =EASYBUILD_INSTALLPATH=, =EASYBUILD_INSTALLPATH_SOFTWARE= or =EASYBUILD_INSTALLPATH_MODULES=; =eb-local eb= exits 2 before =eb= runs. | Take the install path out of the hook.                       |
 | =eb-local: loading EESSI-extend/2026.06-easybuild set the install path to DIR, outside PREFIX/versions, the tree eb-local checked; nothing was built.= | The same, in a build.                                                                                                                   | Take the install path out of the hook.                       |
 | =eb-local: loading EESSI-extend/2026.06-easybuild set EESSI_USER_INSTALL=DIR; this build still installs into PREFIX, but=     | The hook sets an install variable, which only the next load in that shell uses.                                                         | Take it out of the hook, and set a default prefix as above.  |
-| =Lmod has detected the following error: The location of EESSI_USER_INSTALL (DIR) does not exist or is not a folder=          | EESSI-extend, loaded by hand, for a prefix that does not exist yet.                                                                     | Create it, as the login script does; eb-local creates it at the first build. |
+| =Lmod has detected the following error: The location of EESSI_USER_INSTALL (DIR) does not exist or is not a folder=          | EESSI-extend was loaded by hand against a missing prefix directory.                                                                     | Create it, as the login script does; eb-local creates it at the first build. |
 | =warn EESSI_USER_INSTALL=DIR is set in this shell; eb-local builds clear it, but EESSI-extend or eb run by hand would use it= | The login script and =prefix= name different directories.                                                                               | Make them the same.                                          |
 
 * Related
