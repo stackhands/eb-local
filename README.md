@@ -5,9 +5,9 @@
   </picture>
 </p>
 
-# eb-local
+# Local builds with eb-local
 
-Build your own code and install software on top of [EESSI](https://www.eessi.io) (the European Environment for Scientific Software Installations) 2026.06, without knowing EasyBuild's RPATH wrappers, `buildenv` or `LD_LIBRARY_PATH`.
+Build your own code and install software on top of [EESSI](https://www.eessi.io) (the European Environment for Scientific Software Installations) 2026.06, without knowing EasyBuild's runtime library search path (RPATH) wrappers, `buildenv` or `LD_LIBRARY_PATH`.
 
 Documentation: <https://stackhands.github.io/eb-local/>
 
@@ -15,7 +15,7 @@ Documentation: <https://stackhands.github.io/eb-local/>
 ## When EESSI-extend alone is enough
 
 eb-local loads EESSI's own `EESSI-extend` module unchanged and runs `eb`; the install goes where EESSI-extend puts it, with EESSI's hooks.
-If you build on one node type, interactively, and need nothing below, `module load EESSI-extend` and `eb` is the same install ([Building on top of EESSI](https://www.eessi.io/docs/using_eessi/building_on_eessi/)).
+You can run `module load EESSI-extend` and `eb` directly if you build interactively on one node type and need none of the guardrails below ([Building on top of EESSI](https://www.eessi.io/docs/using_eessi/building_on_eessi/)).
 eb-local adds what that leaves to each user:
 
 - `eb-local dev` puts EasyBuild's RPATH compiler wrappers in front of your own `gcc` or `mpicc`, so a program you compile runs later with no modules loaded;
@@ -39,8 +39,8 @@ gcc -O2 -fopenmp prog.c -lfftw3 -o prog
 eb-local pigz-2.8-GCCcore-15.2.0.eb --robot   # on a workstation, or inside a Slurm job
 ```
 
-On a cluster, run it inside an allocation on the node type that will run the software, such as `salloc -p <partition> -n 16 -t 02:00:00` on nodes with a node-local disk.
-On a workstation, a laptop or a CI runner with the EESSI mount, it needs no site file and no Slurm: with no `sbatch` on `PATH` and no `SLURM_*` variable set, the build works under `$TMPDIR` when that is a local disk, else under `$XDG_CACHE_HOME` or `~/.cache`. `--workstation` asks for the same where Slurm is installed.
+Start a Slurm allocation on the target node type before building on a cluster, such as `salloc -p <partition> -n 16 -t 02:00:00` on nodes with a node-local disk.
+You need no site file and no Slurm on a workstation, laptop, or CI runner with the EESSI mount. The build uses `$TMPDIR` when it is a local disk, or falls back to `$XDG_CACHE_HOME` or `~/.cache`, whenever `sbatch` is absent from `PATH` and no `SLURM_*` variable is set. Pass `--workstation` for the same mode where Slurm is installed.
 
 [Install software on top of EESSI with EasyBuild](docs/orgmode/howto/install-software.org) has the steps, a build for a group, and what each failure means; [Load EESSI and the software you installed](docs/orgmode/howto/load-eessi.org) loads the modules in a new shell or job.
 
@@ -54,7 +54,7 @@ eb-local eb -- pigz-2.8-GCCcore-15.2.0.eb --robot   # configured prefix, no Slur
 It uses the configured prefix or project unless an install variable is already exported.
 [Run EasyBuild through EESSI-extend without a site file](docs/orgmode/howto/eb-without-a-site-file.org) has the steps, and [Where EESSI-extend installs](docs/orgmode/explanation/install-variables.org) says where each install variable sends an install and what eb-local checks.
 A build and `eb-local eb` run the Zig launcher.
-`eb-local --explain RECIPE` and `eb-local --explain eb -- ARGS` print a shell replay of that launcher; [The eb-local command](docs/orgmode/reference/cli.org) says what each holds.
+`eb-local --explain RECIPE` and `eb-local --explain eb -- ARGS` print a shell replay of that launcher; [The eb-local command](docs/orgmode/reference/cli.org) documents both replays.
 
 ## Where things go
 
@@ -73,13 +73,13 @@ A module is built for the CPU target of the node that built it; where the site f
 
 ## What you have, and what is wrong
 
-Each CPU target has its own tree, so a module built on one node type is not there on another.
-`eb-local list` shows the modules you installed, with a column per CPU target, and `eb-local doctor` checks, one line each, what would stop a build, `eb-local eb` or a module load.
+Each CPU target has its own tree, so a module built on one node type is absent on another.
+`eb-local list` prints a table of your installed modules across CPU targets, and `eb-local doctor` prints one diagnostic line for each prerequisite of a build, `eb-local eb`, or module load.
 [Find what is wrong with a build or a module](docs/orgmode/howto/find-what-is-wrong.org) has the steps, and [The eb-local command](docs/orgmode/reference/cli.org) lists what `doctor` checks.
 
 ## What binds to a module
 
-A binary built on EESSI records the absolute path of each library it uses, so installing a second copy of a module under the same name does not change what an existing binary loads.
+A binary built on EESSI records the absolute path of each library it uses, so existing binaries keep loading their original libraries even after you install a second copy of a module under the same name.
 `eb-local providers` lists the modules with copies in more than one layer, and `eb-local consumers NAME/VERSION` lists the installed trees that bind to one.
 `env`, `dev` and `doctor` say when your prefix shadows a lower layer, and `uninstall` refuses to remove a module that installed trees bind to by path.
 [See what binds to a module before you remove or replace it](docs/orgmode/howto/see-what-binds-to-a-module.org) has the steps, and [Providers, consumers and shadows](docs/orgmode/explanation/providers-consumers-shadows.org) the reasons.
@@ -101,14 +101,14 @@ Without `rtrash` on `PATH`, `clean` and `uninstall` refuse and remove nothing un
 ## Other commands
 
 - `eb-local check FILE...` prints a binary's loader, `RPATH` or `RUNPATH`, and where each library it needs resolves, ignoring `LD_LIBRARY_PATH`. It names the copy of a module a library comes from when `module load` gives another one, and where a module is now when the directory the binary recorded is gone: [Find which copy of a module a program loads](docs/orgmode/howto/find-which-copy-a-program-loads.org).
-- `eb-local audit-isa PATH --target TARGET` disassembles the ELF files under PATH and reports every instruction that needs a CPU feature the EESSI target lacks, per file with counts.
+- `eb-local audit-isa PATH --target TARGET` disassembles the Executable and Linkable Format (ELF) files under PATH and reports every instruction that needs a CPU feature the EESSI target lacks, per file with counts.
 - `eb-local rpath-wrappers` writes RPATH wrappers for the compilers and linkers on `PATH` and prints the lines that put them first.
 - `eb-local lmod-cache` writes Lmod's spider cache and a timestamp one second older, so new modules show in `module avail`: [Refresh the Lmod spider cache](docs/orgmode/howto/refresh-the-module-cache.org).
 - `eb-local modulerc` writes the defaults, aliases and hidden versions you name to a module tree's `.modulerc.lua`: [Set module defaults and aliases](docs/orgmode/howto/set-module-defaults-and-aliases.org).
 - `eb-local overlay` applies a digest-pinned overlay of site changes to an upstream easyconfig: [Overlay a recipe](docs/orgmode/howto/overlay-a-recipe.org).
-- `eb-local closure` exports, signs (`SSHSIG`), verifies (including `eb-stack` RFC 9162 Merkle ledger proofs), relocates, promotes, or runs self-contained software closures across prefixes and clusters: [Transfer and promote software closures](docs/orgmode/howto/transfer-closures.org).
+- `eb-local closure` exports, signs (`SSHSIG`), verifies, relocates, promotes, and runs self-contained software closures across prefixes and clusters, including `eb-stack` Request for Comments (RFC) 9162 Merkle ledger proofs: [Transfer and promote software closures](docs/orgmode/howto/transfer-closures.org).
 - `eb-local site` lists, shows, installs and checks site-file templates: [Write the site file for a cluster](docs/orgmode/howto/write-a-site-file.org).
-- `eb-local doctor --cvmfs` also checks the CernVM-FS client, and `--mpi` reports libfabric and UCX and, inside an allocation, runs a small MPI test; [The eb-local command](docs/orgmode/reference/cli.org) has both.
+- `eb-local doctor --cvmfs` also checks the CernVM-FS client, and `--mpi` reports `libfabric` and `UCX` and, inside an allocation, runs a small Message Passing Interface (MPI) test; [The eb-local command](docs/orgmode/reference/cli.org) has both.
 - `eb-local --cvmfsexec COMMAND...` runs that command inside `cvmfsexec` when the CernVM-FS repository is absent or a mountrepo mount: [The eb-local command](docs/orgmode/reference/cli.org).
 
 ## Configuration
@@ -119,22 +119,22 @@ Settings come from, lowest first: built-in defaults, the site file, a site profi
 
 ## Secrets
 
-A build that needs a credential, such as a licence server or a token for a private source mirror, names in `[secrets]` where its value comes from, `env:VARIABLE` or `file:PATH` (the third, deprecated prefix that [the configuration reference](docs/orgmode/reference/configuration.org) names is removed in 4.0.0), and never the value.
+Builds that need credentials (such as a licence server or a private source mirror token) declare each secret's source in `[secrets]` as `env:VARIABLE` or `file:PATH`, leaving the secret value out of configuration. The deprecated third prefix listed in [the configuration reference](docs/orgmode/reference/configuration.org) is removed in 4.0.0.
 A build gets every secret unless `build.secrets` names the ones it gets, and the logs written during it are cleaned of each value it gets.
 [Give a secret only to the builds that need it](docs/orgmode/howto/scope-secrets.org) has the steps, and [What happens to a secret](docs/orgmode/explanation/secrets.org) says when a value is read, where it goes and what is cleaned.
 
 ## Install
 
 On a cluster whose site installs eb-local, load its module.
-Otherwise, download the static binary for your architecture from a [release](https://github.com/stackhands/eb-local/releases), or build it from source with Zig 0.17.1: [Install eb-local](docs/orgmode/howto/install.org) has the steps and the checks.
+Download the static binary for your architecture from a [release](https://github.com/stackhands/eb-local/releases), or build from source with Zig 0.17.1; [Install eb-local](docs/orgmode/howto/install.org) lists the steps and checks.
 In a source checkout, `./eb-local` is a small shell shim that resolves its real directory, tries `zig-out/bin/eb-local` there, then searches each `PATH` directory for another `eb-local`.
 The shim has no command behavior of its own.
 
 ## Contributing
 
-[Contributing](docs/orgmode/contributing.org) has the tests, the news fragment each change adds, the site acceptance scripts in `tests/site/`, and how to build these pages.
+[Contributing](docs/orgmode/contributing.org) documents the tests, news fragments, site acceptance scripts in `tests/site/`, and documentation build.
 
-`zig build formal` checks the Lean 4 proofs and the Temporal Logic of Actions models in `formal/`.
+Alongside those site acceptance scripts and tests, `zig build formal` checks the Lean 4 proofs and the Temporal Logic of Actions models in `formal/`.
 Install `elan` so that `lean` is on `PATH`.
 `formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
 `elan` reads that pin from `formal/`.
@@ -148,7 +148,7 @@ zig build formal -Dtla2tools=/path/to/tla2tools.jar
 
 ## License
 
-MIT, see [LICENSE](https://github.com/stackhands/eb-local/blob/main/LICENSE).
+Licensed under the Massachusetts Institute of Technology (MIT) license; see [LICENSE](https://github.com/stackhands/eb-local/blob/main/LICENSE).
 
 ## Lesson
 
@@ -169,7 +169,7 @@ eb-local is one of the [stackhands](https://github.com/stackhands) tools for bui
 
 | Tool | Job | Docs |
 |---|---|---|
-| [eb-stack](https://github.com/stackhands/eb-stack) | Turn conda-forge, Spack, PyPI, CRAN and Cargo recipes into easyconfigs; solve, shard and plan an EasyBuild build list | [docs](https://eb-stack.rgoswami.me/) |
+| [eb-stack](https://github.com/stackhands/eb-stack) | Turn conda-forge, Spack, PyPI, `CRAN` and Cargo recipes into easyconfigs; solve, shard and plan an EasyBuild build list | [docs](https://eb-stack.rgoswami.me/) |
 | [eb-staged-rebuild](https://github.com/stackhands/eb-staged-rebuild) | Rebuild an installation beside the live one and swap it in, for a stack outside CernVM-FS that jobs read during the rebuild | [docs](https://stackhands.github.io/eb-staged-rebuild/) |
 | [eessi-arch-guard](https://github.com/stackhands/eessi-arch-guard) | Reload EESSI and apply hardware-keyed [[env]] rules in a Slurm task that inherited a stack loaded for another CPU or GPU, as srun from a login shell does | [docs](https://stackhands.github.io/eessi-arch-guard/) |
 | **eb-local** | Build on EESSI-extend inside a Slurm job's node-local disk, compile with RPATH, list/uninstall per CPU target, and export/promote/import signed relocatable module closures | [docs](https://stackhands.github.io/eb-local/) |

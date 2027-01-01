@@ -3,7 +3,8 @@
 A build checks where it would work and where it would install, and stops before it makes anything there when either is wrong.
 =eb-local clean= checks the trees it would remove from before it removes anything, and =eb-local doctor= reports what a build would refuse.
 This page lists each refusal: what it refused, why, and what to change.
-[[file:../explanation/where-things-go.org][Where a build puts things, and why]] says where each thing goes, and [[file:../explanation/install-variables.org][Where EESSI-extend installs]] has the refusals of =eb-local eb= and of an install path EESSI-extend moves.
+[[file:../explanation/where-things-go.org][Where a build puts things, and why]] explains storage locations.
+[[file:../explanation/install-variables.org][Where EESSI-extend installs]] lists refusals for =eb-local eb= and moved install paths.
 
 * The form
 
@@ -14,7 +15,7 @@ eb-local: WHAT WAS REFUSED, AND WHY; WHAT THE COMMAND DID NOT DO.
   WHAT TO CHANGE.
 #+end_example
 
-The first line ends with what the command then did not do: =nothing was built= for a build, =a build would stop here= for =eb-local --explain=, =nothing was removed= for =eb-local clean=, and =doctor checks no further= when =eb-local doctor= cannot tell your user name.
+The first line ends with what the command then did not do: =nothing was built= for a build, =a build would stop here= for =eb-local --explain=, =nothing was removed= for =eb-local clean=, and =doctor checks no further= when =eb-local doctor= fails to resolve your user name.
 The next line names a setting with its value and, in square brackets, where it was set, as =eb-local config= shows it; or it names the variable, option or command to use.
 Where the reason is not plain from the first line, that line starts with it.
 
@@ -32,9 +33,9 @@ Where the reason is not plain from the first line, that line starts with it.
 FAIL Slurm job 4242: the node-local mount /local/alice.4242 is on tmpfs, not xfs; builds refuse it. A build's workspace must be on node-local disk, not shared or memory-backed storage; storage.node_local_fstype, xfs [site /etc/eb-local/config.toml:4], names the nodes' file system: set it in the site file if their disks use another, or build in an allocation that has a node-local disk
 #+end_example
 
-A site file that sets a storage setting wrongly, such as a =storage.node_local_mount= without =%j=, stops eb-local as it reads the file, with the file and line.
+Invalid storage settings in a site file (such as =storage.node_local_mount= without =%j=) stop eb-local during parsing and report the file and line.
 
-* Outside a Slurm job
+* Outside a cluster job
 
 When =sbatch= is absent from =PATH= and no nonempty =SLURM_*= variable marks
 a Slurm context, a build uses workstation mode automatically. It creates a private workspace below
@@ -79,10 +80,10 @@ The checks run in this order, and the first that fails is the refusal:
 - =the node-local mount MOUNT belongs to uid N, not to you (uid M)= :: =storage.node_local_mount= names your job's own mount below =storage.node_local_root=: set them in the site file to where Slurm mounts your job's node-local disk.
 - =no mount in /proc/self/mountinfo holds the node-local mount MOUNT= :: eb-local reads the mount table to check that the mount is node-local: run it where =/proc= is mounted.
 - =the node-local mount MOUNT is on TYPE, not FSTYPE= :: A workspace must be on node-local disk, not shared or memory-backed storage: set =storage.node_local_fstype= in the site file if the nodes' disks use another file system, or build in an allocation that has a node-local disk.
-- =the node-local mount MOUNT is not a mount of its own but part of TARGET= :: Each job's workspace must be a mount made for the job, which goes with it; then as for a mount that does not exist.
+- =the node-local mount MOUNT is not a mount of its own but part of TARGET= :: Each job's workspace must be a mount made for the job, which goes with it; then follow the missing-mount steps above.
 - =the node-local mount MOUNT is not mounted read-write (OPTIONS)= :: A build writes its workspace there: build in an allocation whose node-local disk is writable, and tell the site.
 
-Once the checks of the install prefix below pass, and the secrets the build needs are found, the build makes its workspace in the mount.
+The build creates its workspace in the mount once the install-prefix checks below pass and all required secrets resolve.
 When it cannot:
 
 #+begin_example
@@ -106,23 +107,23 @@ It refuses the trees a build writes below the prefix when they lead there or out
 
 * A static link
 
-=dev --static= refuses a build environment that is not the GCC one.
+=dev --static= requires a GCC build environment and refuses other toolchains.
 The message names the module and the family, and the command exits 2.
 
 =dev --static=musl= refuses Rust.
 EESSI Rust has no musl standard library.
 The same mode refuses a library module when the mode comes from configuration or from =EB_LOCAL_DEV_STATIC=.
-Passing =--static=musl= on the command warns and continues, because the library was built for glibc.
+Passing =--static=musl= on the command warns and continues; the library was built for glibc.
 
 The lines return 2 when they find no =gcc= outside the run-path wrappers, or when =gcc -print-file-name=libc.a= returns the bare name.
 That second case is a compatibility layer with no static libc.
-=musl= does not ask for =libc.a=. It refuses when zig is not on =PATH= and =dev.zig= is empty.
+=musl= skips the =libc.a= check and refuses only when =zig= is absent from =PATH= and =dev.zig= is empty.
 
 * EESSI mounted outside /cvmfs
 
-=env=, =dev= and =eb= exit 2 when the repository is a mountrepo mount and the compatibility =bash= names an interpreter that is not a file.
+=env=, =dev=, and =eb= exit 2 when the repository uses a mountrepo mount and the compatibility =bash= points to a missing interpreter file.
 Programs in that mount need their interpreter under =/cvmfs=.
 The message names the mount and the interpreter, and it points at =cvmfsexec=.
 Binding the mount onto =/cvmfs/<repository>= is the other way through.
 =eb-local --cvmfsexec COMMAND= enters cvmfsexec from that mount and runs COMMAND there.
-=doctor --cvmfs= warns for the same mount and does not refuse.
+=doctor --cvmfs= prints a warning for the same mount and continues.

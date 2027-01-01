@@ -1,11 +1,11 @@
 #+title: Why eb-local over stock EESSI-extend and manual EasyBuild
 
-EESSI ships the =EESSI-extend= module so researchers can install additional software on top of EESSI with EasyBuild.
-~eb-local~ loads =EESSI-extend= unchanged and runs =eb= with EESSI's own hooks; it adds the safety checks, RPATH developer shell, and per-architecture lifecycle management that stock =EESSI-extend= leaves to each user.
+EESSI provides the =EESSI-extend= module so researchers can install additional software on top of EESSI with EasyBuild.
+~eb-local~ loads =EESSI-extend= unchanged and runs =eb= with EESSI's own hooks; it adds the safety checks, runtime library search path (RPATH) developer shell, and per-architecture lifecycle management that stock =EESSI-extend= leaves to each user.
 
 * When stock EESSI-extend alone is enough
 
-If you build interactively on a single CPU architecture, already manage your own node-local scratch path, never compile standalone C/C++/Fortran/MPI code against EESSI libraries, and rarely uninstall packages, running =module load EESSI-extend= and =eb RECIPE.eb --robot= produces the same EasyBuild installation.
+Running =module load EESSI-extend= and =eb RECIPE.eb --robot= produces the same EasyBuild installation when you build interactively on one CPU architecture, manage your own node-local scratch path, compile no standalone C/C++/Fortran/Message Passing Interface (MPI) code against EESSI libraries, and rarely uninstall packages.
 
 * Where stock EESSI-extend and manual =eb= workflows stop
 
@@ -22,7 +22,7 @@ If you build interactively on a single CPU architecture, already manage your own
 
 - [[https://stackhands.github.io/eessi-arch-guard/][eessi-arch-guard]] runs inside =eb-local env= (=eessi-arch-guard --shell=) when installed, and =eb-local doctor= displays the target the guard chooses.
 - [[https://stackhands.github.io/easybuild-workflow-template/][easybuild-workflow-template]] drives ~eb-local~ from Snakemake into content-addressed prefixes keyed on the recipe, local sources, and =EESSI_SOFTWARE_SUBDIR=.
-- [[https://eb-stack.rgoswami.me/][eb-stack]] generates EasyBuild recipes from conda-forge, Spack, PyPI, CRAN, and Cargo that ~eb-local~ installs directly ([[file:eb-local-and-eb-stack.org][eb-local and eb-stack]]).
+- [[https://eb-stack.rgoswami.me/][eb-stack]] generates EasyBuild recipes from conda-forge, Spack, PyPI, =CRAN=, and Cargo that ~eb-local~ installs directly ([[file:eb-local-and-eb-stack.org][eb-local and eb-stack]]).
 - [[https://stackhands.github.io/zig-common/][zig-common]] provides the descriptor-checked filesystem and child-process primitives inside the static binary.
 
 * See also
@@ -30,4 +30,4 @@ If you build interactively on a single CPU architecture, already manage your own
 - [[file:../howto/compile.org][Compile your code against EESSI]] for =eb-local dev= workflows.
 - [[file:../howto/install-software.org][Install software on top of EESSI with EasyBuild]] for cluster and workstation builds.
 - [[file:run-paths.org][Run paths, and one build per CPU target]] and [[file:install-variables.org][Where EESSI-extend installs]].
-- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] for the end-to-end walkthrough across every ~stackhands~ tool.
+- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] for the full walkthrough across every ~stackhands~ tool.

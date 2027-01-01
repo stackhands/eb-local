@@ -1,6 +1,7 @@
 #+title: The eb-local command
 
-=eb-local= builds and installs software with EasyBuild on top of EESSI 2026.06, into a directory you or your project own, and prints the shell lines that load EESSI and what you installed.
+=eb-local= installs software with EasyBuild on top of EESSI 2026.06 into a user- or project-owned directory.
+It also prints the shell lines that load EESSI and your installed modules.
 This page describes the static binary on this branch's =main=.
 The repository's shell shim delegates every command to this Zig program.
 
@@ -356,27 +357,27 @@ After =eb=, every word goes to =eb= except =-h= and =--help=; after =eb --=, eve
 
 | Option                 | Meaning                                                                                                                                                                        |
 |------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =--profile NAME=       | Use the profile NAME, in place of =EB_LOCAL_PROFILE= and =default_profile=.                                                                                                    |
-| =--project DIR=        | Install into, and load from, the project directory DIR instead of the prefix, as the =project= setting does.                                                                    |
+| =--profile NAME=       | Use profile =NAME= in place of =EB_LOCAL_PROFILE= and =default_profile=.                                                                                                       |
+| =--project DIR=        | Install into, and load from, project directory =DIR= instead of the prefix, matching the =project= setting.                                                                    |
 | =--workstation=        | Force managed recipe builds to use private local workspace storage on this machine, even when Slurm is present.                                                                |
-| =--config FILE=        | Read FILE in place of the site file when root or the owner of this program owns it; otherwise in place of =~/.config/eb-local/config.toml=, when you own it. The other file is still read. |
+| =--config FILE=        | Read =FILE= in place of the site file when root or the owner of this program owns it; otherwise in place of =~/.config/eb-local/config.toml=, when you own it. The other file is still read. |
 | =--explain=            | Before an easyconfig, or before =eb=: print a shell replay of the Zig launcher, and create and run nothing.                                                                    |
 | =--variant NAME=       | Before an easyconfig: build it as the =perf= or =debug= variant, described in the =--variant= section below. Before =submit=: =submit= keeps the option and puts it on the batch command. Another command refuses it. |
 | =--cpu-target TARGET= | Before an easyconfig: build for the CPU target TARGET on this machine, described in the =--cpu-target= section below. Before =submit=: =submit= keeps it. Another command refuses it with status 2; =doctor= takes its own =--cpu-target= after the word =doctor=. |
 | =--mask ROUTE=         | With =--cpu-target=: =auto=, =cpuid=, =kvm= or =tcg=. Without =--cpu-target=, this option, =--mask-allow-archspec-mismatch=, =--no-audit= and =--audit-allow= are refused with status 2. |
 | =--mask-allow-archspec-mismatch= | With =--cpu-target= on the kvm or tcg route: accept an archspec name that differs from the target. archspec reports =aarch64= under qemu-user for lack of =evtstrm=, so an aarch64 =--mask tcg= build needs it. |
 | =--no-audit=           | With =--cpu-target=: skip the instruction audit after the build. |
-| =--audit-allow FILE=   | With =--cpu-target=: add the packages FILE lists to the audit's list of packages with run-time dispatch, in the format of =audit-isa --allow=. FILE is read before the build starts; a FILE that cannot be read, or the option together with =--no-audit=, ends with status 2. |
+| =--audit-allow FILE=   | With =--cpu-target=: add the packages =FILE= lists to the audit's list of packages with run-time dispatch, in the format of =audit-isa --allow=. =FILE= is read before the build starts; an unreadable =FILE=, or passing this option alongside =--no-audit=, exits with status 2. |
 | =-h=, =--help=, =help= | Print the usage on stdout and exit 0.                                                                                                                                          |
 | =--version=            | Print the version line on stdout and exit 0.                                                                                                                                   |
 | =--json=                | On =list=, =check=, =doctor=, =modulerc=, =clean=, =config=, =profiles=, and =site list=: print one line of JSON with =schema_version= 1 on stdout instead of the text report. Not with =config --env= or =config --get=. |
 
 Each option that takes a value also takes it after an equals sign, as in =--profile=gpu=.
 An empty value is refused either way, with =OPTION needs a value=.
-=eb= applies =--profile=, =--project= and =--config= through the same configuration selection as =env=; =site= and =rpath-wrappers= take them and do not use them.
+=eb= applies =--profile=, =--project= and =--config= through the same configuration selection as =env=; =site= and =rpath-wrappers= accept and ignore them.
 =check= uses them only to find the selected prefix, when a library lies in a software directory or a run path names one; see [[*check][check]].
 
-The version line names the program, its version, the target and optimize mode of the build, the Zig version, and the commit given to =zig build= as =-Dcommit=, or =unknown=.
+The =--version= option prints the program name, its version, the target and optimize mode of the build, the Zig version, and the commit given to =zig build= as =-Dcommit=, or =unknown=.
 Built with =zig build --release=safe -Dcommit=0123abc=, it prints:
 
 #+begin_example
@@ -413,8 +414,8 @@ That value records the boot id, the user namespace, the pid and the start time o
 With an unreadable =/proc=, eb-local sets =1= instead.
 =--cvmfsexec= refuses with status 2 when that value applies, when =CVMFSEXEC_CMDFD= is set in a user namespace, or when the flag is repeated.
 The value applies on the same boot in any other user namespace, and in the recorded user namespace to descendants of the recorded process.
-On another boot the value is ignored.
-In the recorded user namespace the value is ignored outside those descendants.
+Different boots ignore the marker.
+Processes outside those descendants in the recorded user namespace also ignore it.
 A Slurm job on another node can use =--cvmfsexec=.
 An empty value counts as unset.
 Any other non-empty value, such as =1=, applies everywhere, and so does a value that =/proc= gives too little to check.
@@ -425,8 +426,8 @@ Any other non-empty value, such as =1=, applies everywhere, and so does a value 
 
 Build =<easyconfig>= with EasyBuild through EESSI-extend, for the CPU target of this node, and install it into the prefix, or into the project directory with =--project=.
 On a Slurm site a build runs only inside a Slurm job, in a workspace of its own in the job's node-local mount, =<storage.node_local_root>/<storage.node_local_mount>=.
-On a machine with Slurm, outside a job it builds nothing: it names the allocation the site suggests, and an =sbatch= line for each node type in =build.node_types=, and exits 2.
-On a machine with no =sbatch= and no Slurm variables, or with =--workstation=, or with =storage.mode = "local"=, the build runs where it is, in private local storage.
+Outside a Slurm job on a Slurm machine, eb-local refuses the run, prints the suggested site allocation along with an =sbatch= line per node type in =build.node_types=, and exits 2.
+Without =sbatch= and Slurm variables, or with =--workstation= or =storage.mode = "local"=, the build runs in place inside private local storage.
 Its first line names the command that prints what it runs:
 
 #+begin_example
@@ -440,27 +441,27 @@ eb-local: done. To use the modules in a new shell or job:
   eval "$(eb-local env)"
 #+end_example
 
-A build in a prefix that holds a [[file:../explanation/providers-consumers-shadows.org][forwarder]] does two more things, and =eb-local eb= does the same:
+A build in a prefix containing a [[file:../explanation/providers-consumers-shadows.org][forwarder]] does two more things, and =eb-local eb= does the same:
 
-- It adds the base directory of each forwarded module to EasyBuild's run-path filter, =EASYBUILD_RPATH_FILTER=, and prints a line that names the value. A value the caller or EESSI-extend set stays, and the new entries follow it; with none set, the value starts with EasyBuild's defaults, =/lib.*,/usr.*=. A build that passes =--rpath-filter= on the command line replaces this value, and says so.
-- It stops with status 2, building nothing, when the install directory of an easyconfig it would build is a symbolic link, because EasyBuild would clean the tree behind the link, or when =software/NAME= above it is one, because the install would land in another tree. When the install path holds a link at either level, the build first runs =eb -D= with the same arguments to learn what would be installed. With =--rebuild= or =--force= every name in that plan counts, as =-D= lists a rebuilt name as installed. When that =eb -D= run fails or its plan names no module, the build stops with status 2 too, since no plan says the run stays out of the link. A forwarded name is rebuilt with the staged-rebuild tool. No option lifts this.
+- It appends the base directory of each forwarded module to EasyBuild's run-path filter, =EASYBUILD_RPATH_FILTER=, and prints the resulting value. Any value set by the caller or EESSI-extend stays in front; when unset, the value begins with EasyBuild's defaults (=/lib.*,/usr.*=). Passing =--rpath-filter= on the command line replaces this value and logs the override.
+- It stops with status 2 before building when an easyconfig's install directory is a symbolic link (which EasyBuild would wipe behind the link) or when =software/NAME= above it is a symbolic link (which would redirect the install into another tree). When the install path contains a link at either level, the build first runs =eb -D= with the same arguments to inspect the install plan. With =--rebuild= or =--force= every name in that plan counts, as =-D= lists a rebuilt name as installed. When that =eb -D= run fails or its plan names no module, the build stops with status 2 as well, since no plan confirms the run stays clear of the link. A forwarded name is rebuilt with the staged-rebuild tool. No option lifts this.
 
 When =forwarders.names= lists entries and =forwarders.missing= is =warn= or =fail=, a build and =eb-local eb= also check the names the site forwards, with the plan of the same =eb -D= run (one run serves both checks; with =ignore= or an empty list, no run is added). A module that the plan marks =x= (present), that the base provides for the build's CPU target, that an entry covers and that has no forwarder, and no install of its own, in the selected prefix or a layer below it for that target, would bind a consumer to the base path for good. With =fail= the build stops with status 2 before =eb= builds, and lists each such module with its base copy, the entry that covers it and the reason; with =warn= it prints the same list on stderr and builds. A plan-only run (=-D=, =-x=, =--dry-run=) passes. =--explain= shows the policy and the variables the Zig launcher reads.
 
 A failed build keeps its workspace until the job ends.
 A build exits with =eb='s status.
-In a shell without a module command, the Zig launcher of a build applies the first init in this order from which it can run Lmod.
-With =LMOD_PKG= unset, empty, or containing =..= or a newline, that order is EESSI's own init, then =/usr/share/lmod/lmod/init/bash=, then =/etc/profile.d/lmod.sh=.
-With =LMOD_PKG= set to a path with neither =..= nor a newline, that order is =$LMOD_PKG/init/bash=, then EESSI's own init, then =/etc/profile.d/lmod.sh=.
+In a shell without a module command, the build launcher applies the first init from which it can run Lmod.
+When =LMOD_PKG= is unset, empty, or contains =..= or a newline, search order is EESSI's own init, =/usr/share/lmod/lmod/init/bash=, and =/etc/profile.d/lmod.sh=.
+With a clean =LMOD_PKG= path (no =..= or newlines), search starts at =$LMOD_PKG/init/bash=, followed by EESSI's init and =/etc/profile.d/lmod.sh=.
 The Zig launcher of =eb-local eb= applies only the EESSI init.
 =env= and =dev= print lines that source that order, using the caller's shell and skipping =/etc/profile.d/lmod.sh= unless the shell is bash.
-=eb-local doctor= names the first readable init in that order whose shell defines =module= and from which the build launcher can run Lmod, and the note says the build applies it.
-When no readable init whose shell defines =module= gives the build launcher an Lmod executable, =eb-local doctor= names the first init whose shell defines =module= and says builds find no Lmod executable for it and stop there.
-The Zig launcher of a build applies a readable init from which it can run Lmod, whatever that init's shell defines.
-=doctor= considers only an init whose shell defines =module=.
-Take a first init that defines =module= and has no Lmod executable, and a later init with an Lmod executable beside a shell that holds only =true=.
-=doctor= then prints that failure note for the first init.
-The build launcher applies the later init.
+=eb-local doctor= reports the first readable init in that order that defines =module= and yields an Lmod executable, noting that builds apply it.
+If every candidate defining =module= lacks an Lmod executable, =doctor= reports the first such file and notes that builds stop there.
+The build launcher itself accepts any readable init yielding an Lmod executable, regardless of whether the file defines =module=.
+=doctor= restricts its check to files defining =module=.
+Take a first init that defines =module= without an Lmod executable, followed by a second init with an Lmod executable beside a shell containing only =true=.
+=doctor= then prints that failure note for the first file.
+The build launcher applies the second init.
 In a shell whose module command finds no =stack.module= on =MODULEPATH=, such as one a distribution's Lmod package sets up, a build, =eb-local eb=, =env= and =dev= first add EESSI's module directory, =init/modules= under =EESSI_CVMFS_REPO=, =/cvmfs/software.eessi.io= unless set.
 Stopped by a signal, it removes the secret values from the logs and then stops with the same signal.
 
@@ -469,10 +470,10 @@ Stopped by a signal, it removes the secret values from the logs and then stops w
 A build runs the Zig launcher.
 =eb-local --explain= prints a shell replay of that launcher, and creates and runs nothing, inside a Slurm job or outside one.
 The output is, in order: comments that say where the build installs, the checks it makes first, and whether each secret reaches =eb=; the variables it sets for the replay, with =W= standing for its workspace, and, when the prefix forwards a module, =EB_LOCAL_RPATH_FILTER_ADD= with a comment that shows the =EASYBUILD_RPATH_FILTER= the replay then sets; when =forwarders.names= has entries, a comment that states the policy and the =EB_LOCAL_FWDCHECK_*= variables the replay reads; a =set --= line with its arguments; and the replay itself.
-With =build.node_types= in the site file, the comments also hold an =sbatch= line for each node type, which runs the same build as a batch job there.
+When the site file defines =build.node_types=, the comments include one =sbatch= line per node type to submit the same build as a batch job.
 
 The replay does what you would type to use EESSI-extend by hand: clear the install variables a login shell may carry, set one of =EESSI_USER_INSTALL= or =EESSI_PROJECT_INSTALL=, load =EESSI/2026.06=, then =EESSI-extend=, which reads that variable as it loads, check that the install path EESSI-extend set is in =<prefix>/versions=, and run =eb=.
-With =W= set to a workspace a build made, which holds =build=, =cache=, =cargo=, =source-index= and =tmp=, such as one a failed build kept or one kept with =EB_LOCAL_KEEP_WORK=1=, =bash= runs the printed text as a shell replay of the Zig launcher a build runs; the checks before it and the cleaning of logs after it are eb-local's own.
+To replay the Zig launcher directly, point =W= at an existing workspace (=build=, =cache=, =cargo=, =source-index=, and =tmp=, retained after a failure or via =EB_LOCAL_KEEP_WORK=1=) and pipe the output to =bash=. Pre-build checks and post-build log scrubbing stay inside =eb-local=.
 
 ** =--variant=
 
@@ -484,7 +485,7 @@ eb-local copies the easyconfig into the workspace, with =eb --copy-ec= when it i
 | =perf=  | =debug= (=-g=), and =-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer= in the C, C++ and Fortran flags; the optimisation stays | =-perf=                |
 | =debug= | =debug= (=-g=) and =noopt= (=-O0=)                                                                                   | =-debug=               |
 
-The flags reach the C, C++ and Fortran compilers through EasyBuild's toolchain; Rust, Go and other compilers do not get them.
+The flags reach the C, C++ and Fortran compilers through EasyBuild's toolchain, leaving Rust, Go, and other compilers untouched.
 An easyconfig with the =SYSTEM= toolchain keeps its options and gets only the suffix.
 Dependencies build as usual.
 =--explain= shows the variant as =EB_LOCAL_VARIANT= and =EB_LOCAL_VARIANT_BLOCK=, the lines appended.
@@ -502,24 +503,24 @@ TARGET is an EESSI software subdirectory such as =x86_64/amd/zen4=, =x86_64/inte
 | =--mask= | Route | Reaches |
 |----------+-------+---------|
 | =auto=   | =cpuid= when this host can present TARGET that way, else =kvm= for the same architecture, else =tcg=; the host's own target needs no mask | |
-| =cpuid=  | CPUID faulting (x86_64) or a masked =getauxval= (aarch64), and a =/proc/cpuinfo= of the target bound in a user and mount namespace | x86_64 targets with a profile, on a host that traps CPUID (Intel since Linux 4.12, AMD since 6.17); aarch64 targets with a profile on an aarch64 host |
+| =cpuid=  | Central Processing Unit Identification (CPUID) faulting (x86_64) or a masked =getauxval= (aarch64), and a =/proc/cpuinfo= of the target bound in a user and mount namespace | x86_64 targets with a profile, on a host that traps CPUID (Intel since Linux 4.12, Advanced Micro Devices (AMD) since 6.17); aarch64 targets with a profile on an aarch64 host |
 | =kvm=    | =eb-local __vm-run --mode kvm=, a virtual machine with the target's CPU model | targets of the host's architecture whose instructions the host has |
 | =tcg=    | =eb-local __vm-run --mode tcg=, an emulated CPU | any architecture, slowly |
 
-The =kvm= and =tcg= routes refuse, naming =__vm-run=, in an eb-local that does not have the helper.
-A KVM guest runs its instructions on the host CPU, so the =kvm= route, chosen by name or by =auto=, refuses a target with a profile that needs a CPU flag the host lacks: a Zen 2 host has no AVX-512 and refuses =x86_64/amd/zen4=, naming =avx512f=. It builds older targets on newer hosts, not the reverse.
+The =kvm= and =tcg= routes refuse, naming =__vm-run=, in an eb-local binary built without that helper.
+A Kernel-based Virtual Machine (KVM) guest runs its instructions on the host CPU, so the =kvm= route (explicit or via =auto=) refuses any target whose profile requires a CPU flag the host lacks: a Zen 2 host lacks AVX-512 and refuses =x86_64/amd/zen4=, naming =avx512f=. Newer hosts can compile for older targets; older hosts require emulation for newer targets.
 
 The profiles for the =cpuid= route are in =share/eb-local/mask/profiles.conf=, which =tools/mask/gen_profiles.py= writes from =tools/mask/targets.toml= and the CPUID rule files in =tools/mask/rules=.
 They cover =x86_64/amd/zen2=, =zen3=, =zen4=, =x86_64/intel/skylake_avx512=, =cascadelake=, =icelake=, =sapphirerapids=, =aarch64/neoverse_n1= and =aarch64/generic=.
-A mask only removes what the host has: =sapphirerapids= needs a host with AVX512-FP16 and AMX, so an AMD host refuses it.
+A mask only removes what the host has: =sapphirerapids= needs a host with AVX512-FP16 and Advanced Matrix Extensions (AMX), so an AMD host refuses it.
 
 The =cpuid= route runs the whole build in an unprivileged user and mount namespace that keeps your user id, with the target's =/proc/cpuinfo= bound over the real one, and a library in =LD_PRELOAD= that answers every CPUID as the target.
-The library is compiled with the host's =cc= on first use into =$XDG_CACHE_HOME/eb-local/mask-KEY= (=~/.cache/eb-local/mask-KEY=), where KEY is a hash of its source, the compiler's target triple and the C library's version.
+The library is compiled with the host's =cc= on first use into =$XDG_CACHE_HOME/eb-local/mask-KEY= (=~/.cache/eb-local/mask-KEY=), where =KEY= is a hash of its source, the compiler's target triple and the C library's version.
 A host without CPUID faulting is refused; the build never falls back to a native one.
 =--cpu-target= with the target this host already is needs no mask.
 
-All routes set =EESSI_SOFTWARE_SUBDIR_OVERRIDE= to TARGET for the build, and run EasyBuild with the hooks of the EESSI stack plus one rule: GROMACS gets =-DGMX_SIMD= from TARGET (=AVX_512= for the AVX-512 targets, =AVX2_256= for zen2 and zen3), unless its configure options set it.
-GROMACS chooses the SIMD level of a CPU with an Intel brand string by timing AVX-512 FMA loops, and a Zen 5 host measures one unit and picks =AVX2_256=, so without the rule the Ice Lake tree on such a host holds an AVX2 build.
+Every route sets =EESSI_SOFTWARE_SUBDIR_OVERRIDE= to TARGET and runs EasyBuild with the EESSI stack hooks. One extra rule passes =-DGMX_SIMD= from TARGET to GROMACS (=AVX_512= for AVX-512 targets, =AVX2_256= for zen2 and zen3) unless its configure options specify it.
+GROMACS chooses the Single Instruction, Multiple Data (SIMD) level of a CPU with an Intel brand string by timing AVX-512 Fused Multiply-Add (FMA) loops, and a Zen 5 host measures one unit and picks =AVX2_256=, so without the rule the Ice Lake tree on such a host would contain an AVX2 build.
 
 Before =eb= starts, in the mask, the build checks and refuses to go on unless each of these names TARGET:
 
@@ -532,20 +533,20 @@ Before =eb= starts, in the mask, the build checks and refuses to go on unless ea
 | CPUID vendor, faulting | a probe run in the mask |
 
 After a successful build, =eb-local audit-isa DIR --target TARGET= runs on each directory the build installed, and a non-zero result fails the run; =--no-audit= skips it, and is required in an eb-local that has no =audit-isa=.
-=--audit-allow FILE= passes FILE to that audit as =--also-allow=, for a package whose own code selects wider instructions at run time.
+=--audit-allow FILE= passes =FILE= to that audit as =--also-allow= so packages with run-time dispatch can keep wider instructions.
 Each installed directory gets =easybuild/eb-local-build-mode.json=, with =cpu_target=, =route=, =profile=, =host_cpu=, =kernel=, =eb_local_version= and =isa_audit= (=pass=, =fail= or =skipped=).
 
-=--explain= shows the route and the variables it sets, =EB_LOCAL_CPU_TARGET= and =EESSI_SOFTWARE_SUBDIR_OVERRIDE=.
+Before a build installs anything, =--explain= shows the selected route, audit flags, and the variables =EB_LOCAL_CPU_TARGET= and =EESSI_SOFTWARE_SUBDIR_OVERRIDE=.
 The =sbatch= lines of =submit=, and the replay hints, carry =--cpu-target=, =--mask=, =--mask-allow-archspec-mismatch=, =--no-audit= and =--audit-allow= with the absolute path of its file.
 =eb-local doctor --cpu-target TARGET= reports whether CPUID faulting works here, whether =/dev/kvm= and the Quick Emulator (QEMU) binaries exist, and which route =auto= would take.
-When =auto= would take the =kvm= route and =qemu-system-x86_64= (=qemu-system-aarch64= on an Arm host) is neither on =PATH= nor in =EB_LOCAL_QEMU_DIR=, the last line is a =warn= that names the missing program, because =__vm-run= refuses without it.
+When =auto= would take the =kvm= route and =qemu-system-x86_64= (=qemu-system-aarch64= on an Arm host) is absent from =PATH= and =EB_LOCAL_QEMU_DIR=, the last line emits a =warn= identifying the missing program needed by =__vm-run=.
 
 ** eb
 
 =eb-local eb= runs the Zig launcher, which loads EESSI and EESSI-extend and runs =eb= with the arguments, with no Slurm job.
 With no install variable set, it exports =EESSI_USER_INSTALL= for the configured =prefix=, or =EESSI_PROJECT_INSTALL= for the configured =project=, exactly as =env= does.
 An install variable already in the environment remains authoritative.
-=doctor= warns when that explicit variable selects a different mode or path from the configured destination; it does not warn when no install variable is exported because =eb= supplies the configuration itself.
+=doctor= warns when that explicit variable selects a different mode or path from the configured destination, and stays silent when no install variable is exported since =eb= supplies the configuration itself.
 EESSI-extend takes the install mode from the install variables, of which at most one of =EESSI_USER_INSTALL=, =EESSI_PROJECT_INSTALL=, =EESSI_SITE_INSTALL= and =EESSI_CVMFS_INSTALL= may be set; a present, empty one counts.
 With more than one set, =eb= runs nothing and the command exits 3.
 
@@ -557,12 +558,12 @@ With more than one set, =eb= runs nothing and the command exits 3.
 | =EESSI_CVMFS_INSTALL=   | cvmfs   | the EESSI software path                                       | 022           |
 | none                    | user or project | the configured =prefix= (by default =$HOME/eessi=) or =project= | 077 or 002    |
 
-The module sets =EASYBUILD_UMASK= to the same end, with the sticky bit for a user prefix and the setgid bit for a project, and =eb= gets no =--umask=, so that value stands.
-User installs therefore change from umask 022 in the 1.x script to 077 in the Zig program, and other users can no longer read them.
-An argument of =eb='s still overrides it: =--umask=022= is what a user-namespace build needs when Lmod, running as uid 0, skips a directory that others cannot search.
-The module's help text says =$HOME/EESSI=; on EESSI 2026.06 it uses =$HOME/eessi=.
+The module sets =EASYBUILD_UMASK= to the same end, with the sticky bit for a user prefix and the setgid bit for a project, and =eb= gets no =--umask=, so that value remains active.
+The Zig program sets umask 077 for user installs instead of the 1.x script's 022, restricting access to the owner.
+An argument of =eb='s still overrides it: =--umask=022= is needed for a user-namespace build where Lmod, running as uid 0, skips directories that lack search permission for others.
+The module's help text says =~/EESSI=; on EESSI 2026.06 it uses =~/eessi=.
 Before EESSI-extend loads, the Zig launcher unsets host Rust and CMake wrappers, such as =RUSTC_WRAPPER= and =CMAKE_C_COMPILER_LAUNCHER=, and puts the compatibility layer's =usr/bin=, with its =ld=, first on =PATH=, even when =rustc= is not installed.
-EasyBuild builds under =$WORKING_DIR/easybuild=; the module sets =WORKING_DIR= to =/tmp/$USER= when it is not set, and =eb= leaves it as you set it.
+EasyBuild builds under =$WORKING_DIR/easybuild=. When unset, the module sets =WORKING_DIR= under =/tmp= per user account; =eb= preserves any value you set.
 Downloaded source archives stay in =<install-prefix>/.eb-local/sources=, rather than below that temporary working directory, unless the shell already exports =EASYBUILD_SOURCEPATH=.
 Configured =[eessi]= variables and =build.site_toolchains= reach the EESSI hooks; an exported variable of the same name takes precedence.
 =--profile=, =--project= and =--config= select the same settings for =eb= as for =env=.
@@ -586,17 +587,17 @@ When the shell that runs the lines has no =module= command, they return 1 before
 
 | Option     | Meaning                                                                                                              |
 |------------+----------------------------------------------------------------------------------------------------------------------|
-| =--strict= | Check that the EESSI init file exists in the emitted lines and exit 2 if absent (also when =EB_LOCAL_ENV_STRICT=1=). The =exit= is in the lines, so it ends the shell that evaluates them: meant for a job script, not an interactive shell. |
+| =--strict= | Check that the EESSI init file exists in the emitted lines and exit 2 if absent (also when =EB_LOCAL_ENV_STRICT=1=). The =exit= is in the lines and ends the evaluating shell, suited to batch job scripts. |
 | =--json=   | Print, in place of the lines, the change they make to the environment, as one line of JSON. |
 | =--record= | Print the same lines and end =eb_local_apply= with =export EB_LOCAL_UNDO=, the original and applied value of each name those lines change. With =--json=, that name is added to the =env= document. |
-| =--undo=   | Print the inverse of =EB_LOCAL_UNDO=. A name is restored only when its current value still equals the applied value. A name changed afterwards is left alone, named on stderr, and kept in =EB_LOCAL_UNDO=. The command exits 0. =--json= prints one document of kind =env-undo=. Pairing =--undo= with =--strict= is a usage error, because =--undo= restores recorded values and =--strict= checks the EESSI init file. |
+| =--undo=   | Print the inverse of =EB_LOCAL_UNDO=. A name is restored only when its current value still equals the applied value. A name changed afterwards is left alone, named on stderr, and kept in =EB_LOCAL_UNDO=. The command exits 0. =--json= prints one document of kind =env-undo=. Pairing =--undo= with =--strict= is a usage error, since =--undo= restores recorded values while =--strict= checks the EESSI init file. |
 
-When the prefix, or the project directory, holds a module that hides the same =NAME/VERSION= in a lower layer, =env= and =dev= print one line on stderr with the count, how many have a newer lower copy, and the command that lists them: =eb-local providers=.
-The check reads directory listings and makes one =stat= for each module in a layer below; it reads no ELF file.
+When the prefix, or the project directory, contains a module that shadows the same =NAME/VERSION= in a lower layer, =env= and =dev= print one line on stderr with the count, how many have a newer lower copy, and the command that lists them: =eb-local providers=.
+The check reads directory listings and makes one =stat= for each module in a layer below; it reads no Executable and Linkable Format (ELF) file.
 =env.shadows= in the configuration chooses =ignore=, =warn= (the default) or =fail=; with =fail=, =env= and =dev= print nothing and exit 1.
 
 With =--json=, eb-local applies the environment changes in Zig and prints how that environment then differs from the caller's: ={"schema_version":1,"kind":"env","set":[{"name":...,"value":...}],"unset":[...]}=, both lists sorted by name.
-A shell that cannot evaluate POSIX lines applies that JSON.
+Shells unable to evaluate POSIX lines apply that JSON directly.
 Nushell does it this way:
 
 #+begin_src text
@@ -618,15 +619,15 @@ If the changes fail, stdout stays empty and the status is the failure status.
 ** dev
 
 Print the lines =env= prints, then the lines that load the modules =dev.modules= names and those named on the line, then a build environment, and that set =EB_LOCAL_DEV_PREFIX= to =<prefix>/dev/<EESSI version>/<CPU target>=, with the GPU target appended when EESSI found one.
-When =rpath-wrappers= fails, the lines return its status before setting =EB_LOCAL_DEV_PREFIX=. Evaluating them in an interactive shell does not close that shell.
+When =rpath-wrappers= fails, the lines return its status before setting =EB_LOCAL_DEV_PREFIX=. Evaluating them in an interactive shell leaves that shell open.
 Static mode records the real compilers and puts a shim first on =PATH=.
 The shim drops run-path flags on a link. A compile is left unchanged, except =musl=, which rewrites it through zig.
-It also replaces =gfortran= and =ld=. The compiler runs =ld= from =PATH=, and in static mode the shim comes first, which is why =ld= is replaced: the build environment's wrapper would write the run path. A direct =gfortran= link is the same shim. The GCC build environment does not wrap =f77= or =f95=.
+It also replaces =gfortran= and =ld=. The compiler runs =ld= from =PATH=, and in static mode the shim comes first, which is why =ld= is replaced: the build environment's wrapper would write the run path. A direct =gfortran= link is the same shim. The GCC build environment leaves =f77= and =f95= unwrapped.
 A bare =--static= is =exec= and adds =-static=.
 =pie= adds =-fPIE= and =-static-pie=.
 =musl= sets =CC= and =CXX= to zig with a musl target.
-The lines refuse a build environment that is not the GCC one.
-=musl= refuses Rust, because EESSI has no musl standard library for it.
+The lines require the GCC build environment and refuse any other.
+=musl= refuses Rust, as EESSI lacks a musl standard library for it.
 A library module is refused when =musl= comes from configuration, and warned about when the flag is on the command.
 The lines also set =PKG_CONFIG= to query static libraries, and they comment the Meson flags =--default-library=static --prefer-static=.
 
@@ -652,17 +653,17 @@ The program is named by its own path, and =--config=, =--profile=, =--project= a
 | =--lock=            | Apply the dev environment in Zig, write what loaded to =eb-local.lock= in the working directory, and print nothing on stdout. |
 | =--locked=          | Print the lines that load exactly the modules of =eb-local.lock=, from a purged shell. Takes no MODULE. |
 
-=dev --lock MODULE...= records what a dev environment resolved to: =stack.module=, the EESSI version, the CPU target (=EESSI_SOFTWARE_SUBDIR=), the accelerator target, and every loaded module with its version, in load order, the build environment among them. The file is one line of JSON with =kind= =dev-lock=. It is not written when the lines load no module.
+=dev --lock MODULE...= records what a dev environment resolved to: =stack.module=, the EESSI version, the CPU target (=EESSI_SOFTWARE_SUBDIR=), the accelerator target, and every loaded module with its version, in load order, the build environment among them. The file is one line of JSON with =kind= =dev-lock=. Empty module lists skip writing the file.
 
-=dev --locked= loads that list and nothing else: it purges first, as =--pure= does, and names every module in full, so Lmod resolves nothing. A lock written with another =stack.module= is refused. When the shell's CPU target is not the lock's, the lines say so and load none of its modules; node types with the same CPU target share their binaries, so a lock from one loads on the other. When the lock records an EESSI version and the shell's =EESSI_VERSION= is different, the lines say so and load none of its modules. A lock with no recorded version still loads. =--json= and =--envrc= work with =--locked=: =dev --envrc --locked= writes the locked line to =.envrc=.
-=dev --static= with =--json= or =--lock=, and =dev --locked --json=, apply the static cache, the compiler probe and the static exports in Zig.
+=dev --locked= loads only that recorded list: it purges first, as =--pure= does, and names every module in full, so Lmod resolves nothing. A lock written with another =stack.module= is refused. When the shell's CPU target differs from the lock's, the lines warn and skip loading its modules; node types with the same CPU target share their binaries, so a lock from one loads on the other. When the lock names a different =EESSI_VERSION= from the shell's, the output warns and leaves those modules unloaded. A lock with no recorded version still loads. =--json= and =--envrc= work with =--locked=: =dev --envrc --locked= writes the locked line to =.envrc=.
+In Zig, =dev --static= with =--json= or =--lock= (and =dev --locked --json=) apply the static cache, compiler probe, and static exports.
 A cache that is not absolute returns 2 before a name changes.
 A failed compiler probe puts the environment back and returns 2.
 A lock whose CPU target or recorded EESSI version differs from the shell's loads none of the lock's modules.
 
-Without =--pure=, the modules the shell already has stay loaded beside the ones =dev= names, and the loader variables stay as they are, with a warning for =LD_LIBRARY_PATH=. With it, the build environment is the stack, the named modules and the build environment only. Sticky modules survive =module purge=. A site that preloads a library for every process (XALT through =LD_PRELOAD=) loses that in this shell.
+Without =--pure=, existing loaded modules stay alongside the modules =dev= loads, and loader variables remain unchanged (with a warning for =LD_LIBRARY_PATH=). With it, the build environment contains only the stack, the named modules, and the build environment itself. Sticky modules survive =module purge=, while =--pure= clears site-wide =LD_PRELOAD= libraries such as the job-tracking tool (XALT).
 
-A =MODULE= starts with a letter or digit and holds letters, digits, =.=, =_=, =+=, =-= and single slashes, with none at the end.
+Each named =MODULE= argument starts with a letter or digit; remaining characters in a module name may be letters, digits, =.=, =_=, =+=, =-=, or non-trailing single slashes.
 With =LD_LIBRARY_PATH= set in the shell, =dev= warns on stderr.
 
 ** leave
@@ -676,7 +677,7 @@ The lines unload modules absent from the recorded prior list, reload that list i
 =eb-local-dev-v3=, =eb-local-dev-v2= and =eb-local-dev-v1= remain accepted.
 =leave= restores what a record stored.
 A =leave= of a =v1=, =v2= or =v3= record leaves =CC=, =CFLAGS= and the other v4-only names untouched.
-A direct =leave= of a =v1= or =v2= record unsets the =v3= names that record did not store.
+Leaving directly from a =v1= or =v2= record unsets any =v3= variables absent from that format.
 A promoted record records the live value of every name the dev script assigns or unsets that the older record did not store.
 That is the install variables, =CMAKE_ARGS=, =EB_LOCAL_MESON_INSTALL_RPATH=, the language paths, the Cargo variables, and every name =dev --static= assigns, including =CC=, =CFLAGS=, =LDFLAGS=, =LD_RUN_PATH= and =EB_LOCAL_DEV_STATIC=.
 =leave= restores a set value and unsets one that was unset.
@@ -685,7 +686,7 @@ A missing, malformed or unsupported record is refused.
 
 ** rpath-wrappers
 
-Write RPATH wrappers for the compilers and linkers on =PATH= into a directory below =$XDG_CACHE_HOME/eb-local=, or =$HOME/.cache/eb-local= without it, and print the lines that put that directory first on =PATH= and name it in =EB_LOCAL_RPATH_WRAPPERS=.
+Write runtime library search path (RPATH) wrappers for the compilers and linkers on =PATH= into a directory below =$XDG_CACHE_HOME/eb-local=, or =~/.cache/eb-local= without it, and print the lines that put that directory first on =PATH= and name it in =EB_LOCAL_RPATH_WRAPPERS=.
 The names it wraps are =gcc=, =g++=, =c++=, =cc=, =gfortran=, =clang=, =clang++=, =flang=, =flang-new=, =icx=, =icpx=, =ifx=, =nvc=, =nvc++=, =nvfortran=, =ld=, =ld.bfd=, =ld.gold= and =ld.lld=.
 
 | Option         | Meaning                                                                                                                                                  |
@@ -695,7 +696,7 @@ The names it wraps are =gcc=, =g++=, =c++=, =cc=, =gfortran=, =clang=, =clang++=
 
 Without =--unwrapped=, finding nothing to wrap is exit 1.
 
-A wrapper adds a run path, when its command links, for each directory named with =-L= or =--library-path=, for the directory of each existing =lib*.so= or =lib*.so.N= file named by its absolute path, and for each =LIBRARY_PATH= entry when it wraps a compiler driver. The arguments in a response file, =@FILE=, count as its own; one it cannot read is passed on unchanged.
+When its command links, a wrapper adds a run path for each directory named with =-L= or =--library-path=, for the directory of each existing =lib*.so= or =lib*.so.N= file named by absolute path, and for each =LIBRARY_PATH= entry when wrapping a compiler driver. Response-file arguments (=@FILE=) count as its own; any unreadable response file passes through unchanged.
 
 ** __vm-run
 
@@ -706,16 +707,16 @@ eb-local __vm-run --mode kvm|tcg --cpu-target TARGET [--memory MiB] [--cpus N]
                   [--share DIR] [--share-ro DIR] [--allow-archspec-mismatch] -- COMMAND [ARG...]
 #+end_example
 
-Run COMMAND, in the working directory, as the caller's user and group, with the environment variables EasyBuild and EESSI read, inside a virtual CPU that presents TARGET, an EESSI software subdirectory such as =x86_64/amd/zen4=, =x86_64/intel/icelake= or =aarch64/neoverse_n1=.
-Before COMMAND starts, the guest checks that the CPU vendor, EESSI archdetect, archspec and =gcc -march=native= (=gcc -mcpu=native= on aarch64) all name TARGET, and that =/dev/fd= exists, and COMMAND does not run when one does not.
+Run COMMAND inside a virtual CPU that presents TARGET (an EESSI software subdirectory such as =x86_64/amd/zen4=, =x86_64/intel/icelake=, or =aarch64/neoverse_n1=), in the working directory, as the caller's user and group, with the environment variables EasyBuild and EESSI read.
+Before COMMAND starts, the guest verifies that the CPU vendor, EESSI archdetect, archspec, and =gcc -march=native= (=gcc -mcpu=native= on aarch64) all report TARGET, and that =/dev/fd= exists; any mismatch stops before COMMAND starts.
 The guest setup runs in Zig.
 Zig reads the job document, checks the CPU view, and execs COMMAND with its own arguments.
 A COMMAND that is itself a shell command still runs that shell.
 The archdetect script stays an external Bash file.
 COMMAND receives the environment of the job document, so the PATH and EESSI variables that the CPU check writes stay in that check.
 COMMAND also receives =PWD=, which names the working directory.
-The CPU check reads =/proc/cpuinfo= through =cat= on the job PATH, so QEMU user mode supplies the target CPU view.
-The CPU check reads that file directly when =cat= fails to start or prints nothing.
+The CPU check reads =/proc/cpuinfo= through =cat= on the job PATH, letting QEMU user mode supply the target CPU view.
+Direct reads serve as fallback when =cat= fails to start or prints nothing.
 =--mode kvm= is for a target of the host's architecture and boots the host kernel under QEMU with KVM, a named CPU model and =enforce=; it never uses the host CPU.
 =--mode tcg= is for a target of the other architecture and runs COMMAND in qemu user mode with =QEMU_CPU= set, on the EESSI compatibility layer of that architecture.
 [[file:../howto/build-under-qemu.org][Build under a virtual CPU with the Quick Emulator (QEMU)]] describes both and what each needs.
@@ -726,8 +727,8 @@ The CPU check reads that file directly when =cat= fails to start or prints nothi
 | =--cpu-target TARGET=       | The target to present; =x86_64/amd/zen2=, =zen3=, =zen4=, =x86_64/intel/haswell=, =skylake_avx512=, =cascadelake=, =icelake=, =sapphirerapids=, =aarch64/neoverse_n1=, =neoverse_v1= or =a64fx=. |
 | =--memory MiB=              | Guest memory under =kvm=, at least 256 and at most the memory the host has; default 8192. =tcg= has none to set.                |
 | =--cpus N=                  | Guest CPUs under =kvm=; default the CPUs this process may run on.                                                               |
-| =--share DIR=               | Also mount DIR writable in the guest, under =kvm=. The working directory and the directories named by =HOME=, =TMPDIR=, =XDG_CACHE_HOME=, =WORKING_DIR=, =EASYBUILD_PREFIX=, =EASYBUILD_BUILDPATH=, =EASYBUILD_INSTALLPATH=, =EASYBUILD_SOURCEPATH=, =EASYBUILD_REPOSITORYPATH= and the =EESSI_*_INSTALL= variables are mounted writable already. |
-| =--share-ro DIR=            | Also mount DIR read-only in the guest, under =kvm=, for a directory on a file system other than =/= that COMMAND needs.          |
+| =--share DIR=               | Also mount =DIR= writable in the guest, under =kvm=. The working directory and the directories named by =HOME=, =TMPDIR=, =XDG_CACHE_HOME=, =WORKING_DIR=, =EASYBUILD_PREFIX=, =EASYBUILD_BUILDPATH=, =EASYBUILD_INSTALLPATH=, =EASYBUILD_SOURCEPATH=, =EASYBUILD_REPOSITORYPATH= and the =EESSI_*_INSTALL= variables are mounted writable already. |
+| =--share-ro DIR=            | Also mount =DIR= read-only in the guest, under =kvm=, for a directory on a file system other than =/= that COMMAND needs.        |
 | =--allow-archspec-mismatch= | Run COMMAND although archspec names another CPU than TARGET, and say so on stderr. The other checks still refuse.              |
 
 The guest receives =PATH=, =HOME=, =USER=, =LOGNAME=, =LANG=, =LC_*=, =TERM=, =TZ=, =TMPDIR=, =MODULEPATH=, =LOADEDMODULES=, =_LMFILES_=, =LMOD*=, =XDG_*=, =EASYBUILD_*=, =EESSI_*=, =EB_*=, =SLURM_*=, =WORKING_DIR= and =SOURCE_DATE_EPOCH=, and no other variable; under =tcg= the compatibility layer's directories come first in =PATH=.
@@ -737,9 +738,9 @@ Exit status:
 | Status | Meaning                                                                                                                                            |
 |--------+----------------------------------------------------------------------------------------------------------------------------------------------------|
 | 0 to 255 | COMMAND's own status, or 128 and the signal number when a signal ended it.                                                                       |
-| 2      | Refused before anything started: wrong options, an unknown target, a target the mode cannot present, a missing tool, or a share path, with the reason on stderr. |
+| 2      | Refused before anything started: wrong options, an unknown target, a target incompatible with the selected mode, a missing tool, or a share path, with the reason on stderr. |
 | 125    | The VM or the emulation failed and COMMAND reported no status; the console log of a failed =kvm= run is kept and its path printed.                |
-| 126    | The guest refused: its CPU view does not name TARGET. COMMAND did not run, and stderr says which check failed.                                      |
+| 126    | The guest refused: its CPU view differs from TARGET. COMMAND did not run, and stderr says which check failed.                                      |
 
 eb-local creates the job directory with mode 0700 in =EB_LOCAL_VM_DIR=, =TMPDIR=, =/var/tmp= or =/tmp=.
 That directory contains the guest's init, the job document and the virtiofsd sockets.
@@ -751,16 +752,16 @@ A relative path and an absolute path are checked the same way for =--share= and 
 The raw path is refused when it contains a newline or a null byte (NUL), before the root check and before =..= can remove that byte.
 Status 2 also answers an =EESSI_VERSION= that is not one directory name of letters, digits, =.=, =_= and =-=, an =EB_LOCAL_VM_CVMFS_REPOS= entry that is not one directory name under =/cvmfs=, a =--memory= above the host's =MemTotal=, and, under =tcg= on a host without a =binfmt_misc= entry, an emulator path that is not absolute, is longer than 127 bytes, or contains a colon or white space.
 =--share= and =--share-ro= print the same sentence for that refusal, =a share path contains a newline or a null byte (NUL)=, and the path is not in it.
-A raw path that contains a newline or a null byte (NUL) and would normalise to =/= is the newline or null byte (NUL) refusal.
+Any raw path containing a newline or null byte (NUL) triggers that refusal even if it would normalize to =/=.
 When the raw path has neither byte, the path is refused when the normalised path is =/= or =//=, or when a stat of that normalised path has the same device and inode as =/=.
 That includes a symbolic link to =/=, a chain of such links, =/proc/self/root= and a bind mount of =/=.
-A directory on another file system stays shareable when its device differs, even when its inode number equals the inode of =/=.
-=$dir/link/..= is the normalised directory =$dir=. That =..= does not follow =link=.
-=isDir= skips a path whose stat fails. =isDir= skips a missing component, a path through a regular file, a directory that cannot be searched, and a symbolic-link loop. The other shares stay, and the run does not exit 2 with an empty stderr.
+Directories on another file system stay shareable when their device ID differs from root, even with the same inode number.
+=$dir/link/..= normalizes to =$dir=, leaving =link= unfollowed.
+=isDir= skips any path whose stat fails: missing components, paths through regular files, unsearchable directories, and symbolic-link loops. The remaining shares proceed normally without an empty stderr exit.
 =--share=, =--share-ro= and each directory named by =HOME=, =TMPDIR= and the other writable variables are checked the same way.
 =openWritableShare= opens a writable user share with =O_PATH= and =O_DIRECTORY=, following a final symbolic link, and compares =fstat= of that descriptor with =/=.
-Mode =0733= is search and write for the caller. Mode =0111= is search for every class. Mode =0751= is read, write and search for the owner, and search for other. =O_PATH= and =O_DIRECTORY= open all three.
-=openShareDir= opens the host root, the job directory, each CVMFS repository =isDir= accepts, and each =--share-ro= the same way.
+Mode =0733= gives search and write for the caller; mode =0111= gives search for every class; mode =0751= gives read, write and search for the owner and search for others. =O_PATH= and =O_DIRECTORY= open all three.
+=openShareDir= opens the host root, the job directory, each CernVM File System (CVMFS) repository =isDir= accepts, and each =--share-ro= the same way.
 Each of those shares gets a =dir_fd= and a pin =/ebvm-pin/<tag>=. The parent of the pin is =/ebvm-pin=, outside the exported directory. The host tmpfs mount is the job directory's =pin= directory.
 =spawnPinned= starts every =virtiofsd=.
 =writeIdMap= writes the user id map =<uid> <uid> 1= and the group id map =<gid> <gid> 1=, so =virtiofsd= runs as the caller's uid.
@@ -775,7 +776,7 @@ It mounts a private tmpfs, opens a directory descriptor on that tmpfs, and recre
 The share is bind-mounted there with =MS_BIND= and =MS_REC=, so a mount nested in the share stays visible.
 The bind is kept only when its device and inode match the descriptor.
 When that tree contains the host tmpfs mount, the child detaches the nested tmpfs with =MNT_DETACH= before =pivot_root=.
-For the job directory the relative path is =pin=. For the host root the relative path is the job directory's =pin= directory.
+The job directory uses relative path =pin=, while the host root uses the job directory's =pin= subdirectory.
 A read-only share calls =bindReadonly= on the pin. =bindReadonly= marks the pin and every mount under it read-only.
 =bindReadonly= calls =mount_setattr= with =AT_FDCWD=, the pin path, =AT_RECURSIVE= and =MOUNT_ATTR_RDONLY=.
 =bindReadonly= remounts each of those mounts from =/proc/self/mountinfo= with =MS_BIND|MS_REMOUNT|MS_RDONLY= when =mount_setattr= returns =ENOSYS=, and =bindReadonly= keeps =nosuid=, =nodev= and =noexec= from that mount's options.
@@ -784,22 +785,21 @@ The tmpfs root stays writable. A write through the pin or through any mount unde
 =virtiofsdArgv= leaves =--readonly= out of the =virtiofsd= command.
 The child then calls =pivot_root= on that tmpfs, using the directory descriptor opened at mount time.
 The previous root stays at =/old=.
-=--shared-dir= is the pin path, and every component of it is a directory on the tmpfs, so replacing the job directory with a symbolic link does not change the directory =virtiofsd= opens.
+=--shared-dir= is the pin path, and every component of it is a directory on the tmpfs, so replacing the job directory with a symbolic link leaves the directory =virtiofsd= opens unchanged.
 =--socket-path= is =/old= plus the host socket path.
-=virtiofsd= creates that socket before it canonicalises =--shared-dir=.
-It does not receive the descriptor.
-The descriptor stays =CLOEXEC= in the parent, so QEMU does not inherit it.
+=virtiofsd= creates that socket before canonicalising =--shared-dir=, without receiving the directory descriptor.
+The descriptor stays =CLOEXEC= in the parent, keeping QEMU from inheriting it.
 =virtiofsd='s =--fd= option is the listening socket.
 The guest mount name is the normalised path.
 The read-only share of =/= is still the path =/=.
 A mounts field that contains a newline or a null byte (NUL) prints =a mounts field contains a newline or a null byte (NUL)= and the run exits 2.
-When the namespace, the bind or the pivot cannot be made, the run prints =a share needs a private mount namespace= and exits 2.
+When creating the namespace, bind, or pivot fails, the run prints =a share needs a private mount namespace= and exits 2.
 The path is not in that sentence.
 Out of memory prints =out of memory= and exits 125.
-When =virtiofsd= does not create the socket, the sentence names the socket and the share.
+When =virtiofsd= fails to create the socket, the sentence names the socket and the share.
 A failure to write a job file names that path.
 
-A COMMAND that itself exits 2, 125 or 126 cannot be told from the helper's own statuses by the number alone; the helper's statuses come with a line on stderr that starts with =eb-local: vm-run:=.
+A COMMAND exiting with 2, 125, or 126 shares numeric codes with the helper, distinguished by the helper's stderr prefix =eb-local: vm-run:=.
 
 ** check
 
@@ -817,21 +817,21 @@ A problem is a line of its own, after =problem:=, below the line it concerns:
 | =the loader is the host's, not the compatibility layer's under DIR=                                              | EESSI is loaded, and the file names a loader outside its compatibility layer.               |
 | =RUNPATH, which LD_LIBRARY_PATH overrides and the libraries' own dependencies ignore; link with --disable-new-dtags for RPATH= | The file records =RUNPATH= rather than =RPATH=.                                     |
 | =run paths into the TARGET software tree; this shell is TARGET: build it again on this node type=                | A run path, or a directory in =LD_LIBRARY_PATH=, leads into the tree of a CPU target other than =$EESSI_SOFTWARE_SUBDIR=. |
-| =NEEDED library LIBRARY cannot be resolved for FILE=                                                             | A path-named library does not exist, or no run path and none of the loader's directories holds a name. |
-| =LIBRARY is found only through LD_LIBRARY_PATH=                                                                  | The same, but a directory in =LD_LIBRARY_PATH= holds it.                                    |
+| =NEEDED library LIBRARY cannot be resolved for FILE=                                                             | A path-named library is missing, or no run path or loader directory contains the name.      |
+| =LIBRARY is found only through LD_LIBRARY_PATH=                                                                  | The same, with a directory in =LD_LIBRARY_PATH= containing it.                              |
 | =LIBRARY comes from the host, not from EESSI=                                                                    | EESSI is loaded, and the library resolves outside it.                                       |
 
-Below the line of a library, =check= says which copy of a module the library comes from, when that is not the copy =module load= gives or when the library loads through a forwarder.
+Below a library line, =check= prints which copy of a module provides the library whenever it differs from the copy =module load= gives or loads through a forwarder.
 A library whose directory is =.../software/NAME/VERSION= or lies below one belongs to the module =NAME/VERSION=; this covers a tree laid out as EESSI and a site tree with no CPU target in its path.
 The copies of the module are those =providers= lists for the layers this invocation knows: the selected prefix, the user and project installs and the site tree the shell names, and the base. A site tree with no CPU target in its path counts for every CPU target.
 A library with no line of this kind comes from the copy that is active, or from a directory that is no software directory.
 
 | Line                                                                                                              | When                                                                                         | Counts as |
 |-------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------+-----------|
-| =warning: LIBRARY: this file runs the LAYER copy of NAME/VERSION, DIR, while module load NAME/VERSION gives the LAYER copy, DIR= | The library resolves in a copy that a higher layer hides. The file runs; a fix made in the higher copy does not reach it. | A warning; a problem with =--strict=. |
+| =warning: LIBRARY: this file runs the LAYER copy of NAME/VERSION, DIR, while module load NAME/VERSION gives the LAYER copy, DIR= | The library resolves in a copy shadowed by a higher layer. The file runs, bypassing any fix made in the higher copy. | A warning; a problem with =--strict=. |
 | =note: LIBRARY: this file names the LAYER copy of NAME/VERSION, DIR, and not the forwarder module load NAME/VERSION gives, DIR; it keeps this copy when the forwarder is switched= | The active copy is a forwarder that leads to the copy the file names by its own path. The same files load today. | Nothing. |
 | =note: LIBRARY loads through the forwarder LINK -> TARGET (KIND)=                                                  | The library resolves below a forwarder. =KIND= is =base=, =generation= or =other=, as in =providers=. | Nothing. |
-| =note: LIBRARY: NAME/VERSION moved; DIR is gone, and the LAYER copy is DIR=                                        | The library is not found, a run path entry =.../software/NAME/VERSION/lib*= is no directory, and another copy of the module holds the library under the same subdirectory. | Nothing more: the line above it is the problem. |
+| =note: LIBRARY: NAME/VERSION moved; DIR is gone, and the LAYER copy is DIR=                                        | The library is missing, a run path entry =.../software/NAME/VERSION/lib*= is absent, and another copy of the module contains the library under the same subdirectory. | Nothing more: the line above it is the problem. |
 | =note: LIBRARY: DIR is gone, and no layer this invocation knows has NAME/VERSION=                                   | The same, and no layer has the module.                                                       | Nothing more. |
 | =note: LIBRARY: the forwarder LINK leads to TARGET, which does not exist=                                          | The library is not found, and the run path entry lies below a forwarder whose target is gone. | Nothing more. |
 
@@ -841,41 +841,41 @@ A line =fix:= follows when one command or one action repairs the finding:
 |----------------------------------------------+---------------------------------------------------------------------------------------------------------|
 | =eb-local rebind NAME/VERSION=               | The active copy is a forwarder of the selected layer in front of the base copy the file names, and the file lies in an installed tree of that layer for the same CPU target: the tree =rebind= rewrites. |
 | =eb-local adopt NAME/VERSION=                | The directory that is gone is =software/NAME/VERSION= of the selected layer, nothing is there, and the base has the module for that CPU target: the link =adopt= makes is the path the file recorded. |
-| =build it again with NAME/VERSION loaded=    | Every other old copy, bypass or moved module. A program outside the installed trees, and any file that names a site tree, is built again. |
+| =build it again with NAME/VERSION loaded=    | Every other old copy, bypass, or moved module. Rebuild any program outside installed trees and any file referencing a site tree. |
 
 Both commands are printed with =--project DIR= when =check= was given it, and with =--target TARGET= when the tree is not for the CPU target of the shell.
-=--strict= counts each =warning:= line as a problem, prints it after =problem:=, and exits 1 for it. It does not go with =--static=.
+=--strict= counts each =warning:= line as a problem, prints it after =problem:=, and exits 1 for it; it conflicts with =--static=.
 The last line counts the warnings after the problems, as in =eb-local check: no problems, 1 warning(s)=, and is unchanged when there are none.
 
 =check= reads the configuration for these lines only, to find the selected prefix, at the first library that lies in a software directory or whose run path names one; a file with neither reads no configuration and lists no tree.
-A configuration that cannot be read stops =check= there, as it stops =providers=.
-=--prefix= reads no configuration at all: its findings come from the layers the shell names and the base, and the fix is then never =rebind= or =adopt=.
+An unreadable configuration stops =check= there, as it stops =providers=.
+=--prefix= reads no configuration: its findings come solely from the shell's named layers and the base, so the fix never suggests =rebind= or =adopt=.
 
 =check= reads ELF32 and ELF64 files in either byte order.
 The search for a library named without a slash follows ld.so(8):
 
 1. =DT_RPATH= of the file, when the file has no =DT_RUNPATH=.
-2. With =--recursive=, =DT_RPATH= of the files that led to this one, nearest first, when the file has no =DT_RUNPATH=.
+2. With =--recursive=, =DT_RPATH= of the files leading to this one (nearest first) when the file lacks =DT_RUNPATH=.
 3. =LD_LIBRARY_PATH=. A library found here and nowhere else is a problem.
 4. =DT_RUNPATH= of the file.
 5. The directories of the loader: those its =ld.so.conf= names, then =lib64=, =usr/lib64=, =lib= and =usr/lib= under its root.
 
-In every entry =$ORIGIN= expands to the directory of the file, =$LIB= to =lib64= for a 64-bit file and =lib= for a 32-bit one, and =$PLATFORM= to the platform string of this machine when the file is built for it, else to =x86_64=, =aarch64= or =i686= by the machine of the file.
-The =RPATH= and =RUNPATH= lines print the strings as the file holds them.
+In every entry, the dynamic-linker library token (LIB) =$LIB= expands to =lib64= for a 64-bit file or =lib= for a 32-bit one, =$ORIGIN= expands to the directory of the file, and =$PLATFORM= expands to this machine's platform string when matched (otherwise =x86_64=, =aarch64=, or =i686= by the file's machine).
+The =RPATH= and =RUNPATH= lines print the raw strings stored in the file.
 A library named with a slash is a path: =check= expands =$ORIGIN= in it and looks nowhere else.
 
-A file with a =PT_INTERP= header of size 0, which a split debug file keeps, is read as a file with no loader.
-A file whose =EI_VERSION= is not 1 is not a supported ELF file.
+Files with a zero-size =PT_INTERP= header (such as split debug files) are read as loaderless.
+Any file whose =EI_VERSION= differs from 1 is an unsupported ELF file.
 A needed library or a run path in a file with no =DT_STRTAB= is damage, and =check= exits 2 for it.
 
 By default, =check= follows only the libraries the file names directly; =--recursive= follows resolved =DT_NEEDED= shared libraries transitively and audits each unique resolved library once.
 
 =--module NAME/VERSION=, =--dev= and =--prefix DIR= audit every ELF file in place of the files named on the line.
-A file that is not ELF is skipped, and a symbolic link is not followed, so a link cannot point the audit outside the tree.
+Non-ELF files are skipped and symbolic links stay unfollowed, preventing an audit from escaping the tree.
 =--module= may be repeated, and further =NAME/VERSION= words after it name more modules.
 Each must be installed. Every CPU target's installation is audited, and the module files are not: they are not ELF.
 =--dev= reads =EB_LOCAL_DEV_PREFIX= when it is set, and otherwise =<prefix>/dev/$EESSI_VERSION/$EESSI_SOFTWARE_SUBDIR=, with =$EESSI_ACCELERATOR_TARGET= appended when that is set.
-=--prefix= is any directory and does not read the site file or any other configuration.
+=--prefix= takes any directory and skips reading the site file or any other configuration.
 The three are alternatives to naming files, and to each other.
 =--quiet= prints a file only when it has a problem or a warning, with the =note:= and =fix:= lines that explain them, and still ends with the summary line.
 It leaves out a =note:= about a forwarder that changes nothing about what loads.
@@ -886,20 +886,20 @@ A static position-independent executable may keep the dynamic tags a relocation 
 A symbol such as =getaddrinfo=, and a =/cvmfs= string, is a warning.
 A file with no symbol table says the symbol check was not possible, and the check looks for =nsswitch.conf=, =gconv-modules= and =locale-archive= instead.
 =--json= prints one line of JSON with =schema_version= 1, =kind= =check=, =problem_count=, =unreadable=, =elf_count=, =warning_count=, and a =files= array of =path=, =machine=, =problems= and =findings=.
-Each finding has =library=, =kind= (=old-copy=, =bypass=, =forwarder=, =moved=, =gone= or =broken-forwarder=), =module=, =root= and =layer= (the software directory the run path names), =other_root= and =other_layer= (the copy =module load= gives, or the one that holds the library; null when there is none), =forwarder= (as in =providers=, or null), =fix= (the text after =fix:=, or null) and =text= (the sentence of the line).
+Each finding has =library=, =kind= (=old-copy=, =bypass=, =forwarder=, =moved=, =gone= or =broken-forwarder=), =module=, =root= and =layer= (the software directory the run path names), =other_root= and =other_layer= (the copy =module load= gives, or the one containing the library; null when absent), =forwarder= (as in =providers=, or null), =fix= (the text after =fix:=, or null) and =text= (the sentence of the line).
 =warning_count= counts the =old-copy= findings; with =--strict= they are in =problems= and =problem_count= instead, and stay in =findings=.
 =warning_count= and =findings= are additions to schema version 1: every key a reader of the earlier output used is still there with the same meaning.
 With =--static=, each file has =static= and =warnings= in place of =findings=, and the report has no =warning_count=.
 The shape is in [[file:json/check.schema.json][check.schema.json]].
 
-It exits 0 when there are no problems, 1 when there are, and 2 when a named file cannot be read or is not ELF, or when a file in a tree cannot be read.
-A warning does not change the status; with =--strict= it is a problem.
-A file that is not ELF is not a failure of a tree audit.
+Exit codes are 0 with no problems, 1 when problems appear, and 2 when a named file is unreadable or non-ELF, or when any file in a tree is unreadable.
+Warnings leave the exit status unchanged; under =--strict= they count as problems.
+Tree audits skip non-ELF files without printing a line.
 With =--json=, these codes are unchanged; only the summary on stdout is JSON.
 
 ** audit-isa
 
-For each ELF file under =PATH=, an installed software prefix or one file, run =objdump= on it and print every instruction that needs a CPU feature the =TARGET= does not have, per file and feature, with a count, the address of the first one and its text.
+=audit-isa= runs =objdump= on each ELF file under =PATH= (a software prefix or single file) and prints instructions requiring a CPU feature absent from =TARGET=. Output groups violations by file and feature with count, first address, and disassembly.
 =TARGET= is an EESSI software subdirectory: =x86_64/generic=, =x86_64/amd/zen2= to =zen5=, =x86_64/intel/haswell=, =skylake_avx512=, =cascadelake=, =icelake=, =sapphirerapids=, =aarch64/generic=, =neoverse_n1=, =neoverse_v1=, =neoverse_v2=, =a64fx=, =nvidia/grace=, =google/axion= and =aws/graviton2= to =graviton4=.
 A trailing part of a subdirectory that only one ends with, such as =zen3= or =intel/icelake=, names it too.
 
@@ -916,21 +916,21 @@ eb-local audit-isa: 139682 instruction(s) beyond x86_64/amd/zen3 in 1 file(s)
 | =--target=       | The CPU target to audit against. Required.                                                                                        |
 | =--json=         | One line of JSON with =schema_version= 1 and =kind= =audit-isa=. The shape is in [[file:json/audit-isa.schema.json][audit-isa.schema.json]]. |
 | =--allow FILE=   | Replace the list of packages with run-time dispatch. One =PACKAGE feature[,feature...]= per line; =#= starts a comment.          |
-| =--also-allow FILE= | Add the entries of FILE, in the same format, to the list in force: the default one, or the one =--allow= names.               |
+| =--also-allow FILE= | Add the entries of =FILE=, in the same format, to the list in force: the default one, or the one =--allow= names.               |
 | =--objdump PATH= | The disassembler, a name on =PATH= or a path. Without it, the first candidate for the file's architecture that reads it.          |
 
-Each instruction's mnemonic, encoding (legacy, VEX, EVEX or XOP) and the widest vector register it names select the CPU features it needs from a table generated from the iced-x86 instruction database.
-On aarch64 the table is a list of mnemonic and operand rules for SVE, SVE2, BF16, I8MM, dot product, atomics, crypto, half-precision and pointer authentication outside the hint space.
-The features of each target come from archspec's =microarchitectures.json= and, for x86-64, from the features GCC's =-march= option enables for the same CPU.
+A table generated from the iced-x86 instruction database maps each instruction's mnemonic, encoding (legacy, Vector Extensions (VEX), Enhanced Vector Extensions (EVEX), or Extended Operations (XOP)), and widest vector register to its required CPU features.
+On aarch64 the table lists mnemonic and operand rules for =SVE=, =SVE2=, =BF16=, =I8MM=, dot product, atomics, crypto, half-precision and pointer authentication outside the hint space.
+Each target's feature set comes from archspec's =microarchitectures.json=, combined on x86-64 with the features enabled by GCC's =-march= option for that CPU.
 The sources and their versions are in the header of =src/isa/targets.tsv=; =tools/isa_tables/gen.py= writes the tables.
-The shadow-stack instructions =RDSSP= and =INCSSP=, which run as no-operations without a shadow stack, are not violations.
-A feature the tables cannot judge, and a vector mnemonic they do not list, are printed as =unclassified= and never fail the audit.
+Shadow-stack instructions =RDSSP= and =INCSSP= execute as no-operations without a shadow stack and pass without violation.
+Features omitted from the tables, along with unlisted vector mnemonics, print as =unclassified= and pass the audit.
 
-Code that selects its instruction set at run time holds wider instructions behind a CPU check.
-A violation on a listed feature in a file under =/software/PACKAGE/= is printed as =dispatch=, counted apart, and does not fail the audit.
-The default list, from audits of EESSI trees, names TBB and libomp (RTM, WAITPKG), FFmpeg and x264 (FMA4, XOP), zlib's zlib-ng kernels (AVX-512), OpenSSL, libfabric's DSA provider, NumPy's dispatch kernels and others; =--allow= replaces it and =--also-allow= adds to it.
+Code selecting its instruction set at run time guards wider instructions behind a CPU check.
+A violation on a listed feature in a file under =/software/PACKAGE/= prints as =dispatch=, counts separately, and passes the audit.
+Built from EESSI tree audits, the default list covers Threading Building Blocks (TBB) and libomp (Restricted Transactional Memory (RTM), WAITPKG), FFmpeg and x264 (FMA4, XOP), zlib's zlib-ng kernels (AVX-512), OpenSSL, libfabric's Data Streaming Accelerator (DSA) provider, NumPy's dispatch kernels, and others; =--allow= replaces it and =--also-allow= extends it.
 
-The audit reads which instructions the file holds, not the vector length an SVE program runs with.
+The audit checks static instructions inside the binary, independent of run-time =SVE= vector length.
 It decodes executable sections linearly, so data inside one can show as an instruction.
 It needs an =objdump= that reads the file's architecture: binutils' =objdump= (=objdump -i= lists =elf64-x86-64= or =elf64-littleaarch64=), =aarch64-linux-gnu-objdump=, or =llvm-objdump=.
 Files of the other architecture, files that are not ELF, and symbolic links are skipped.
@@ -960,36 +960,35 @@ The loaded software subdirectory plus =EESSI_ACCELERATOR_TARGET= is this node's 
 A =NAME= keeps the modules of that name, and a =NAME/VERSION= that module.
 
 =--missing= prints only the sorted =NAME/VERSION= lines missing on the loaded target, or nothing when every matching module is built there, and exits 2 when EESSI is not loaded.
-=--missing= and =--json= cannot be used together.
-=--missing= and =--size= cannot be used together.
+=--missing= conflicts with both =--json= and =--size=.
 =--json= without =--size= prints one line of JSON with =schema_version= 1, =kind= =list=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =built= boolean per target, =missing_on_node=, and nullable =node_target= and =hint=.
 The shape is in [[file:json/list.schema.json][list.schema.json]].
 
 =--size= prints the bytes each installed module occupies on each CPU target.
 A cell is the sum of the sizes of the regular files under =software/NAME/VERSION= and of the module file =modules/all/NAME/VERSION.lua=.
-Symbolic links are not followed, and a second name of one file in that module is counted once.
-A file on another device is not counted.
-A directory on another device is not entered.
-A same-device bind mount is not counted, and a directory that is a same-device bind mount is not entered.
-Files in the module directory are counted when that directory is itself a mount root.
-A module that is not built for a target prints =-=.
-The =total= row is the sum of those sizes on each target.
-The next line is the sum of every listed size.
+Symbolic links stay unfollowed, and hard-linked files within a module count once.
+Files on other devices are skipped.
+Directories on other devices remain unentered.
+Same-device bind mounts stay excluded, and directories that are same-device bind mounts remain unentered.
+Files in the module directory count when that directory is itself a mount root.
+A module absent from a target prints =-=.
+The =total= row sums those sizes on each target.
+The next line prints the grand total across every listed target.
 =--size= reads the trees and writes nothing.
 =--json= with =--size= prints one line of JSON with =schema_version= 1, =kind= =list-size=, the =prefix=, =filters=, =empty=, CPU =targets=, =modules= with a =bytes= number or null per target, =totals=, =total=, and nullable =node_target=.
 The shape is in [[file:json/list-size.schema.json][list-size.schema.json]].
 
 ** providers
 
-Print, for each module, every provider across the layers on =MODULEPATH=, highest layer first: a user prefix, a project prefix, other prefixes named with =--prefix=, the site tree named by =EESSI_SITE_SOFTWARE_PATH=, the trees of a site CernVM-FS repository laid out as EESSI (=/cvmfs/NAME/versions/...=, other than the base) that =MODULEPATH= holds, and the EESSI base for the CPU target.
+Print every provider for each module across =MODULEPATH= layers, highest layer first. Layers cover a user prefix, a project prefix, any =--prefix= path, =EESSI_SITE_SOFTWARE_PATH=, site CernVM-FS repositories laid out like EESSI (=/cvmfs/NAME/versions/...=), and the EESSI base for the CPU target.
 A provider is one installed tree of a =NAME/VERSION= in one layer, for one CPU target.
 The first provider of a module for a target is the active one, marked =*=: Lmod loads it.
 Each line has the layer, the modification time of the module file, the number of consumers, and the provider directory.
-A provider directory that is a symbolic link is a [[file:../explanation/providers-consumers-shadows.org][forwarder]]; its line ends with =forwarder -> TARGET= and the layer of the target in parentheses: =base= (below the EESSI repository), =generation= (a hidden =.VERSION.ID= directory of the same tree) or =other=. A forwarder is active when it is first on =MODULEPATH=, as any provider is.
-The base copy of a module that =forwarders.names= lists, with no forwarder among the layers shown, ends its line with =[listed, not forwarded]=.
+A symbolic-link provider directory is a [[file:../explanation/providers-consumers-shadows.org][forwarder]]; its line ends with =forwarder -> TARGET= and the layer of the target in parentheses: =base= (below the EESSI repository), =generation= (a hidden =.VERSION.ID= directory of the same tree) or =other=. A forwarder is active when it is first on =MODULEPATH=, as any provider is.
+When =forwarders.names= lists a module without a forwarder in the displayed layers, the base copy line ends with =[listed, not forwarded]=.
 
-Without names, it prints only the modules with more than one provider and says so in its first line.
-With =NAME= or =NAME/VERSION=, it prints those modules, with one provider or several.
+Without names, it prints only modules with multiple providers and says so in its first line.
+With =NAME= or =NAME/VERSION=, it prints those modules whether they have one provider or multiple providers.
 The base is not scanned: it is looked at with one =stat= per module a local layer has, or per name given, and one directory listing for a bare =NAME=.
 Consumers are counted in the prefixes this invocation knows (the selected prefix, those named with =--prefix=, and the install variables the shell sets), never in the base.
 A tree without a [[file:bindings.org][bindings record]] is scanned once, and the result is cached under the prefix's =.eb-local/bindings/=.
@@ -1000,7 +999,7 @@ A tree without a [[file:bindings.org][bindings record]] is scanned once, and the
 | =--prefix DIR=   | Read another prefix as a layer, after the selected one. It repeats.                              |
 | =--json=         | One line of JSON with =schema_version= 1 and =kind= =providers=; see [[file:json/providers.schema.json][providers.schema.json]]. Each provider has =forwarder=, null or an object with =link= (the link text), =target= (absolute) and =target_kind= (=base=, =generation= or =other=), and =forward_policy=: on the base copy of a module =forwarders.names= lists, =listed= with no forwarder among the layers shown and =forwarded= with one; null on every other row. |
 
-Exit status is 0 whether or not a module has several providers.
+Exit status is 0 regardless of how many providers a module has.
 
 ** consumers
 
@@ -1008,18 +1007,18 @@ Print the installed trees that bind to =NAME/VERSION=, for each provider of it, 
 
 | Group              | Kinds                                              | A change of provider                                  |
 |--------------------+----------------------------------------------------+-------------------------------------------------------|
-| =bypasses the forwarder= | =rpath=, =needed=, =interp=, =shebang=, =text= into the base copy of a forwarded name | The link does not reach it: it loads the base copy directly, and a rebuild is needed to follow the link. |
+| =bypasses the forwarder= | =rpath=, =needed=, =interp=, =shebang=, =text= into the base copy of a forwarded name | The link misses it: it loads the base copy directly, and a rebuild is needed to follow the link. |
 | =bound by path=    | =rpath=, =needed=, =interp=, =shebang=, =text=     | Does nothing to them, and removing the provider breaks them. |
 | =follows the name= | =module=                                           | They load whichever provider is active, so they follow it. |
-| =built in=         | =declared= alone                                   | The easyconfig lists it and nothing else shows the link: static linking, header-only use or vendoring. Nothing is found to change, and a rebuild is needed to take a fix. |
+| =built in=         | =declared= alone                                   | The easyconfig lists it with no other link trace: static linking, header-only use, or vendoring. Nothing changes on disk, and a rebuild is needed to take a fix. |
 
 The kinds are those of the [[file:bindings.org][bindings record]]. A tree has one count per kind.
 A name binding counts for the active provider of the consumer's CPU target only.
-=bypasses the forwarder= holds a tree in the forwarder's CPU target, in its layer or one above, that binds by path to the base copy a forwarder covers and does not load it through the link. The first run-path directory that holds a soname decides which provider the file loads from, so a base entry after a link entry that holds the same soname is no bypass. A tree that names both and has no =needed= to tell them apart counts as following the link.
-When =NAME/VERSION= has a forwarder, the last line is a coverage summary: the number of trees that load it through the forwarder, that bind to the base copy directly (a rebuild follows a switch), that follow the name only, and that have it compiled in, and a fixed sentence that consumers which load the library as a plugin of another program (Python extensions, MPI components) get the copy the host process loaded first and are not determined by the scan. A tree counts once.
+=bypasses the forwarder= collects trees in the forwarder's CPU target, in its layer or one above, that bind by path to the base copy covered by a forwarder instead of loading it through the link. The first run-path directory containing a soname decides which provider the file loads from, so a base entry after a link entry containing the same soname is no bypass. A tree naming both with no =needed= entry to distinguish them counts as following the link.
+When =NAME/VERSION= has a forwarder, the last line is a coverage summary: the number of trees that load it through the forwarder, that bind to the base copy directly (a rebuild follows a switch), that follow the name only, and that have it compiled in, and a fixed sentence that consumers which load the library as a plugin of another program (Python extensions, Message Passing Interface (MPI) components) get the copy the host process loaded first and are not determined by the scan. A tree counts once.
 When a loader hook of the selected prefix is active (=LD_AUDIT= in the shell names it, or =forwarders.hook= is =env=) and its table has the row for the forwarder, each tree under =bypasses the forwarder= ends with =[covered by the loader hook]=, and a line after the coverage summary gives their number: in a process that loads the hook, their loads from the base directory go to the forwarder. See =forward-map=.
 Prefixes are read as for =providers=; trees without a record, or whose record is stale, are scanned and cached. Each line ends with =via:= and where the bindings came from, with =(record stale)= when a record no longer matches the tree.
-When =NAME/VERSION= has several providers and =--provider= is absent, each is reported in turn.
+When =NAME/VERSION= has multiple providers and =--provider= is absent, each provider is reported sequentially.
 A provider that bindings still name, and whose tree is gone, is reported as such.
 
 | Option            | Meaning                                                                                         |
@@ -1038,7 +1037,7 @@ Make =software/NAME/VERSION= of the selected layer (=--project DIR=, else the us
 
 The arguments passed are =forward --software TREE/software --modules TREE/modules --module NAME/VERSION --to BASE/software/NAME/VERSION --module-file BASE/modules/all/NAME/VERSION.lua --base-root REPOSITORY --reason TEXT=, then =--end-condition=, =--dry-run= and =--json= when given. The directories under the layer's tree are made first, unless =--dry-run= is given.
 
-=adopt= refuses, with status 2 and nothing changed, when the base lacks the module or its module file for the target; when the layer holds a real directory at that path (a name is adopted before anything is installed under it, and a directory is converted in a drained window with the =--convert-directory= option of eb-staged-rebuild); and when the path is a forwarder already, naming where it points.
+=adopt= refuses, with status 2 and nothing changed, when the base lacks the module or its module file for the target; when the layer contains a real directory at that path (a name is adopted before anything is installed under it, and a directory is converted in a drained window with the =--convert-directory= option of eb-staged-rebuild); and when the path is a forwarder already, naming where it points.
 
 =--all-listed= adopts each module of the base that matches an entry of =forwarders.names= and that either some installed tree of the prefix binds to, or that the entry names exactly as =NAME/VERSION=. It prints one line per module: =adopted=, a failure with the status, or why the module was skipped. With =--dry-run= it prints the commands and runs nothing.
 
@@ -1047,16 +1046,16 @@ The arguments passed are =forward --software TREE/software --modules TREE/module
 | =--reason TEXT=         | The reason eb-staged-rebuild records. The default names the command and the CPU target.          |
 | =--end-condition TEXT=  | The condition under which the forwarder ends, recorded by eb-staged-rebuild.                     |
 | =--target TARGET=       | The CPU target.                                                                                  |
-| =--all-listed=          | Adopt every listed module that a tree uses, in place of one NAME/VERSION.                        |
+| =--all-listed=          | Adopt every listed module that a tree uses, in place of one =NAME/VERSION=.                      |
 | =--dry-run=             | Pass =--dry-run= on; with =--all-listed=, print the commands only.                               |
 | =--explain=             | Print the command line and say that the environment is the one eb-local was started with. Run nothing. |
 | =--json=                | Pass =--json= on.                                                                                |
 
 ** takeover
 
-Build an easyconfig into a hidden generation of a forwarded name and swap the link, by running =eb-staged-rebuild run= in the environment a build gets (the install variable, the EESSI modules, the storage checks). The module the easyconfig installs is found with =eb -D=; it must be a forwarder in the selected layer, else =takeover= refuses and names =eb-local adopt=. The coverage line of =consumers= is printed before the switch. The run-path filter of a build applies; the plan check of a build does not, because the other tool makes its own plan.
+Build an easyconfig into a hidden generation of a forwarded name and swap the link, by running =eb-staged-rebuild run= in the environment a build gets (the install variable, the EESSI modules, the storage checks). The module the easyconfig installs is found with =eb -D=; it must be a forwarder in the selected layer, else =takeover= refuses and names =eb-local adopt=. The coverage line of =consumers= is printed before the switch. The run-path filter of a build applies; the plan check of a build stays off, since =eb-staged-rebuild= builds its own plan.
 
-The arguments are =run --software TREE/software --modules TREE/modules=, then =--run-id=, =--end-condition= and =--dry-run= when given, the arguments after =--=, and =-- EASYCONFIG=. Arguments after =--= go to =eb-staged-rebuild run=. =--cpu-target= and =--json= are not takeover options.
+For a takeover build, =eb-staged-rebuild= receives =run --software TREE/software --modules TREE/modules=, followed by =--run-id=, =--end-condition=, and =--dry-run= when given, the arguments after =--=, and =-- EASYCONFIG=. Arguments after =--= go to =eb-staged-rebuild run=. =--cpu-target= and =--json= are not takeover options.
 
 | Option                  | Meaning                                                                                          |
 |-------------------------+--------------------------------------------------------------------------------------------------|
@@ -1067,7 +1066,7 @@ The arguments are =run --software TREE/software --modules TREE/modules=, then =-
 
 ** giveback
 
-Point the forwarder of =NAME/VERSION= at the base tree again, with =eb-staged-rebuild forward= and the arguments of =adopt=, adding =--expect-lib-change= when given. The coverage line of =consumers= is printed first, and, when =eb-staged-rebuild forward --list --json= reports one for the module, the end condition recorded with the take over. A tool that has no such listing prints no end-condition line. It refuses when the base lacks the module, and when the path is not a forwarder.
+Point the forwarder of =NAME/VERSION= at the base tree again, with =eb-staged-rebuild forward= and the arguments of =adopt=, adding =--expect-lib-change= when given. The coverage line of =consumers= is printed first, and, when =eb-staged-rebuild forward --list --json= reports one for the module, the end condition recorded with the take over. A tool that has no such listing prints no end-condition line. It refuses when the base lacks the module or when the path lacks a forwarder.
 
 | Option                  | Meaning                                                                                          |
 |-------------------------+--------------------------------------------------------------------------------------------------|
@@ -1080,11 +1079,11 @@ Point the forwarder of =NAME/VERSION= at the base tree again, with =eb-staged-re
 
 ** rebind
 
-Rewrite the trees of the selected layer (=--project DIR=, else the user prefix) that bind to the base copy of the forwarded =NAME/VERSION= directly: the trees =consumers= lists as =bypasses the forwarder=. In each file of such a tree the base directory of the module becomes the live path, =software/NAME/VERSION= in the layer, at a path component boundary. The tree then names what a build after the forwarder existed would have recorded, loads the library through the link, and follows a take over or a give back with no rebuild.
+Rewrite installed trees in the selected layer (=--project DIR=, else the user prefix) that bind directly to the base copy of the forwarded =NAME/VERSION=. These trees match what =consumers= flags as =bypasses the forwarder=. In each file of such a tree, =rebind= replaces the module's base directory with the live path (=software/NAME/VERSION= in the layer) at a path component boundary. The tree then matches a fresh build against the forwarder, loads the library through the link, and follows a take over or a give back with no rebuild.
 
-A text file and a symbolic link take a path of any length. In an ELF file and any other binary file the string keeps its length: a shorter path is padded with =/= after its first one, which the kernel reads as one, so no offset in the file moves. When the live path is longer than the base path, the run path of each ELF file that names the base directory gets entries relative to the file instead: =$ORIGIN=, the way up to the software directory and the way down to the forwarder, padded with =/= after =$ORIGIN= to the length the run path had. The relative path has a few components whatever the prefix is, so it fits where the absolute one does not. Such a tree is refused, with nothing in it changed, when a binary file that is not ELF names the base directory, when an ELF file names it outside its run path, when another string of the dynamic string table shares the tail of the run path, when the relative path is still longer than the entry it replaces, and when the file is set-user-ID or set-group-ID, where the loader ignores =$ORIGIN=. The loader hook of =forward-map= or a rebuild reaches a refused tree. A file is replaced by a rename, with its mode, owner and times kept, and a read-only directory is opened for the rename and closed again. For the run paths relative to the file, the directory of each file is opened once without following a link and must be the directory the plan read; its mode is changed through that descriptor and the file is written below it, so a directory replaced by a link between the plan and the write fails the tree and nothing is written elsewhere. Python bytecode that names the base path is removed, and Python writes it again. The =easybuild= directory of a tree, with the log and the recipe of its build, is left as it is.
+A text file and a symbolic link take a path of any length. In an ELF file and any other binary file the string keeps its length: a shorter path is padded with =/= after its first one, which the kernel reads as one, so no offset in the file moves. When the live path is longer than the base path, each ELF file referencing the base directory gets run-path entries relative to the file instead: =$ORIGIN=, the way up to the software directory, and the way down to the forwarder, padded with =/= after =$ORIGIN= to the original run-path length. The relative path uses only a few components regardless of prefix length, fitting where the absolute path overflows. =rebind= refuses the tree without editing it if a non-ELF binary embeds the base directory, an ELF file references it outside the run path, another dynamic string-table entry shares the run-path tail, the relative path still exceeds the entry length, or the file is set-user-ID or set-group-ID (where the loader ignores =$ORIGIN=). Either the =forward-map= loader hook or a rebuild reaches a refused tree. Each file is replaced atomically by rename, preserving mode, owner, and timestamps; read-only directories open temporarily for the rename and re-close afterwards. For relative run paths, each file's directory opens once without following links and must match the planned directory; its mode changes through that descriptor and writes stay below it, so replacing a directory with a link between plan and write fails the tree cleanly. Stale Python bytecode referencing the base path is removed so Python regenerates it. The =easybuild= directory (containing the build log and recipe) stays untouched.
 
-The run holds the lock of the prefix, as a build and =uninstall= do, so no build installs into a tree while it is rewritten; =--dry-run= takes no lock. The binding record of each rewritten tree is written again, so =consumers= counts it as loading through the forwarder. A process that is already running keeps the files it mapped. It refuses when =NAME/VERSION= is not a forwarder in the layer, and when the base has no copy. A tree of another prefix that binds to the base copy is named on standard error and left alone.
+The run acquires the prefix lock, as builds and =uninstall= do, preventing concurrent installs into a tree during rewrite; =--dry-run= takes no lock. Each rewritten tree's binding record refreshes so =consumers= counts it through the forwarder. Already-running processes keep the files they mapped. =rebind= refuses when =NAME/VERSION= lacks a forwarder in the layer or lacks a base copy. Any tree in another prefix binding to the base copy prints on standard error and stays untouched.
 
 The status is 0 when every tree was rewritten or none needed it, 1 when a tree was refused or failed, and 2 for a usage error. A tree that fails part way keeps the files already rewritten: they name the forwarder, the rest name the base copy, both load a complete library, and a second run goes on.
 
@@ -1097,7 +1096,7 @@ The status is 0 when every tree was rewritten or none needed it, 1 when a tree w
 
 ** forward-map
 
-Print the table of the loader hook for the selected layer (=--project DIR=, else the user prefix): a line =BASE_DIR<TAB>FORWARDER_DIR= for each forwarder that stands in front of a base copy, after a header line and, with =--target=, a line that names the CPU target. Without =--target= the table covers every CPU-target tree of the prefix; no CPU detection runs. A forwarder whose name the base lacks, and one whose path holds a tab or a line break, is left out and named on standard error.
+Print the table of the loader hook for the selected layer (=--project DIR=, else the user prefix): one =BASE_DIR<TAB>FORWARDER_DIR= line for each forwarder fronting a base copy, after a header line and (with =--target=) a line giving the CPU target. Without =--target= the table covers every CPU-target tree of the prefix; no CPU detection runs. Any forwarder absent from the base, or whose path contains a tab or line break, is skipped and reported on standard error.
 
 The loader hook is an rtld-audit library, =libeb-local-forward.so=, that eb-local carries. In a process that loads it, each path the dynamic loader is about to try that lies at or below a =BASE_DIR= is tried below its =FORWARDER_DIR= instead, at a path component boundary. A library that a base-built library asks for through its own run path, and a plugin loaded after one bound to the base, then come from the forwarder, and follow the link when it is retargeted. The hook reads the table once per process, from the file =EB_LOCAL_FORWARD_MAP= names or, when that is unset, from =forward.map= in its own directory. A table that is missing, malformed, or past 256 rows or 65536 bytes is an empty table: the hook then changes no path. A set-user-ID program gets an empty table.
 
@@ -1112,11 +1111,11 @@ The loader hook is an rtld-audit library, =libeb-local-forward.so=, that eb-loca
 
 ** forward-exec
 
-Run =COMMAND= in a user and mount namespace where, for each forwarder of the selected layer that does not point at its base tree, the directory the link leads to is bound read-only over the base directory. Every process in the namespace then maps the target's files under the base path, programs of the base stack included. A forwarder that points at the base needs no mount, and with no mount to make the command runs as it is. Nothing on the host changes, and no privilege is needed beyond unprivileged user namespaces; where the kernel or the site refuses those, =forward-exec= says so and exits 125.
+Run =COMMAND= inside a user and mount namespace. When a forwarder points outside its base tree, =forward-exec= mounts its target read-only over the base directory. All namespace processes then map target files under the base path, including base-stack programs. Forwarders pointing at the base need no mount, and zero mounts run the command directly. Nothing on the host changes, and unprivileged user namespaces suffice. When kernel or site policy disables them, =forward-exec= reports the refusal and exits 125.
 
-It reads the configuration, lists the =software/*/*= links of the prefix and reads the module file of each forwarder; it loads no module and runs no EESSI script, so it can be the wrapper of each task: =srun eb-local forward-exec -- app=. A namespace made around =srun= does not reach the tasks.
+It reads the configuration, lists the =software/*/*= links of the prefix, and reads each forwarder's module file. Skipping module loads and EESSI scripts lets it wrap each task cleanly: =srun eb-local forward-exec -- app=. Wrapping =srun= itself isolates only the launcher, missing the compute tasks.
 
-Processes in separate user namespaces cannot open each other's =/proc= files, and an MPI library then loses its shared-memory transport between the ranks of a node. So the tasks that start with one share key on one node use one namespace: the first makes it, and the others join it with setns(2) through any member that is still running. The key is =--share KEY=, else =slurm-= and =SLURM_JOB_ID=, else =pmix-= and =PMIX_NAMESPACE=; with none of them each call gets a namespace of its own. The state file is =KEY@NODE.ns= in =eb-local-forward= below =XDG_RUNTIME_DIR= when that directory exists, else in =/dev/shm/eb-local-forward-UID=, else below =TMPDIR=. It records the digest of the mounts, so a task that starts after a link was retargeted makes a new namespace. No process holds a namespace open: the kernel frees it with its last member, and a later call removes the state files whose members are gone.
+Separate user namespaces block cross-process =/proc= access, breaking an MPI library's intranode shared-memory transport. Tasks sharing a key on one node join one namespace: the first creates it, and later tasks join via setns(2) through any live member. The key is =--share KEY=, else =slurm-= and =SLURM_JOB_ID=, else =pmix-= and =PMIX_NAMESPACE=; with none of them each call gets a namespace of its own. The state file is =KEY@NODE.ns= in =eb-local-forward= below =XDG_RUNTIME_DIR= when that directory exists, else in =/dev/shm/eb-local-forward-UID=, else below =TMPDIR=. It records the digest of the mounts, so a task that starts after a link was retargeted makes a new namespace. No process keeps a namespace open: the kernel frees it with its last member, and a later call removes the state files whose members are gone.
 
 | Option            | Meaning                                                                                              |
 |-------------------+------------------------------------------------------------------------------------------------------|
@@ -1133,18 +1132,18 @@ It checks the site file, the secrets a build reads (never their values), the pre
 With =--workspace PATH=, it also creates, writes, renames, executes and removes a small probe in that existing directory.
 With =--cpu-target TARGET=, it also reports whether this machine can present that CPU target: whether CPUID faulting works, whether =/dev/kvm= and the QEMU binaries exist, whether a mask profile exists for TARGET, and which route =--mask auto= takes.
 It reports the file-system type, whether the storage is node-local or shared, free bytes and inodes, a =noexec= mount, and whether the effective =XDG_CACHE_HOME= (or =$HOME/.cache= when unset) is inside the workspace.
-It names each module of the selected prefix that hides the same =NAME/VERSION= in a lower layer, with a =warn= line, and says when the lower copy is newer than the shadowing one; see =env.shadows=.
+Shadowing a lower-layer =NAME/VERSION= in the selected prefix emits a =warn= line, noting when the lower copy is newer; see =env.shadows=.
 It warns for each forwarder of the selected prefix whose target is missing, whose target is neither the base repository nor a generation of the same tree (whoever can write the target decides what every consumer runs), or whose module file is missing or names a root other than the live path; for a name forwarded in one CPU target tree of the prefix and not in another target tree that has installs; and for each installed tree that bypasses a forwarder, naming the base path it recorded.
-When =forwarders.hook= is =env=, or =LD_AUDIT= names the loader hook of the prefix, it warns when the hook is missing or the dynamic loader cannot load it (one run of =true= with the hook in =LD_AUDIT=), when its table is missing, malformed or stale against the forwarders on disk, and when =LD_AUDIT= loads the hook and the table is empty. It warns when =env= and =dev= set no =LD_AUDIT= because the hook is not the one eb-local carries, or because someone other than the caller and root owns or can write to the hook, its table or a directory above them, and when =LD_AUDIT= names such a hook; the line names the file or directory. A sound hook is an =ok= line with the number of rows. A hook that is written and that nothing loads is an =info= line.
-For each entry of =forwarders.names= and each CPU-target tree of the prefix that has installs, it warns when the base provides a matching module that a tree of the prefix binds to by path and that has no forwarder in the prefix or below it, and gives a =info= line for an entry that matches no module the base provides for that target, because a misspelt entry switches the policy off for that name. With =forwarders.missing= =ignore= it reports neither.
-The check does not create a build workspace and never starts a build.
+When =forwarders.hook= is =env=, or =LD_AUDIT= names the loader hook of the prefix, it warns when the hook is missing or fails to load in the dynamic loader (tested by running =true= with the hook in =LD_AUDIT=), when its table is missing, malformed, or stale against on-disk forwarders, and when =LD_AUDIT= loads the hook with an empty table. It warns when =env= and =dev= suppress =LD_AUDIT= due to mismatched hook bytes or unsafe ownership or write permissions on the hook, table, or parent directories, and when =LD_AUDIT= names such a hook, printing the offending path. A sound hook emits an =ok= line with the row count; an unloaded hook on disk emits an =info= line.
+For each =forwarders.names= entry and each CPU-target tree with installs, =doctor= warns when a tree binds by path to a matching base module lacking a forwarder. It emits an =info= line when an entry matches no base module for that target, catching typos that would leave the policy inactive. Under =forwarders.missing= =ignore=, both checks stay silent.
+The check leaves build workspaces untouched and never starts a build.
 It names an entry of =PERL5LIB=, =PYTHONPATH=, =R_LIBS*=, =JULIA_LOAD_PATH=, =JULIA_DEPOT_PATH=, =NODE_PATH=, =CMAKE_PREFIX_PATH= or =PKG_CONFIG_PATH=, and a compiler-wrapper variable (=CC=, =CXX=, =FC=, =F77=, =F90=, =F95=, =CPP=, the =OMPI_=, =MPICH_= and =I_MPI_= forms, =RUSTC_WRAPPER=, =CARGO_BUILD_RUSTC_WRAPPER=, =RUSTC_WORKSPACE_WRAPPER=, =CARGO_TARGET_*_LINKER=, =R_MAKEVARS_USER=, =R_MAKEVARS_SITE=, =CCACHE_*=, =SCCACHE_*= and =CMAKE_*_COMPILER_LAUNCHER=), that resolves outside the approved prefixes. =RUSTFLAGS= and =CARGO_TARGET_*_RUSTFLAGS= are flag strings, not paths, so they are not named.
-A relative entry and an empty entry in those lists are foreign too, because the approved prefixes are absolute paths. =doctor= shows an empty entry as =''=.
-Julia's own entries are not: an empty entry of =JULIA_LOAD_PATH= or =JULIA_DEPOT_PATH= stands for Julia's defaults, and a load-path entry starting with =@=, such as =@stdlib=, is resolved by Julia.
+Relative and empty entries in those lists count as foreign, since approved prefixes are absolute paths; =doctor= prints an empty entry as =''=.
+Julia's own entries are excluded: an empty entry of =JULIA_LOAD_PATH= or =JULIA_DEPOT_PATH= denotes Julia's defaults, and a load-path entry starting with =@=, such as =@stdlib=, is resolved by Julia.
 A build keeps that entry unless =build.clear_foreign_prefixes= is set.
 It reports the path =/etc/localtime= resolves to, warns when that file is its own bind mount, and warns about a host library directory a container runtime injected, including =/.singularity.d/libs= and a directory named by =APPTAINER_CONTAINLIBS= or =SINGULARITY_CONTAINLIBS=.
 With =--cvmfs=, it also checks the CernVM-FS repository named by =EESSI_CVMFS_REPO=, or =/cvmfs/software.eessi.io=.
-It reports whether that mount is present, a stale FUSE mount, or returning an input/output error.
+It reports whether that mount is present, a stale Filesystem in Userspace (FUSE) mount, or returning an input/output error.
 It names the mount kind: =system= under =/cvmfs=, a cvmfsexec namespace, =mountrepo= outside =/cvmfs=, or =absent=.
 A namespace needs a =cvmfs2= mount at =/cvmfs/<repository>=, a user namespace, and the variables cvmfsexec sets.
 A mountrepo mount whose compatibility interpreter is missing is a warning. =env=, =dev= and =eb= refuse that mount.
@@ -1153,20 +1152,19 @@ It reports the HTTP proxy in force: =CVMFS_HTTP_PROXY= in the environment wins o
 When =cvmfs_config= is on =PATH=, it runs =cvmfs_config probe= and =cvmfs_config chksetup=; a stale mount skips the probe.
 =--cvmfs-parallel N=, or =doctor.cvmfs_parallel= when the flag is omitted, reads repository metadata from N tasks, and only inside an allocation.
 It uses =srun -n N stat= when =srun= is on =PATH=, and otherwise reads from N processes of its own.
-A build does not run these checks and does not set a CernVM-FS variable.
+Builds skip these checks and leave CernVM-FS variables untouched.
 With =--mpi=, it reports whether =fi_info= and =ucx_info= are on =PATH=, and any Slurm CPU or memory bind in =SLURM_CPU_BIND=, =SLURM_CPU_BIND_LIST= and =SLURM_MEM_BIND=.
 Inside an allocation it compiles a two-rank hello with =mpicc= and runs it with =mpirun -np 2= for each transport in =doctor.mpi_transports=.
-The hello for =ofi= is run with =OMPI_MCA_pml= set to cm and =OMPI_MCA_mtl= set to ofi.
-The hello for =ucx= is run with =OMPI_MCA_pml= set to ucx and =OMPI_MCA_mtl= set to ^ofi.
-Those variables are set only on that hello. A build does not set them, and it does not set =FI_PROVIDER=.
+The =ofi= hello sets =OMPI_MCA_pml=cm= and =OMPI_MCA_mtl=ofi=, whereas =ucx= uses =ucx= and =^ofi=.
+Those variables apply only to that hello; builds leave them and =FI_PROVIDER= unset.
 Outside an allocation the hello is not compiled.
 With =--profiling=, it reports whether =perf= can sample your own processes: =kernel.perf_event_paranoid= of 2 or less is =ok=, more is =warn=.
 It reports =kernel.yama.ptrace_scope=: 0 is =ok=, 1, where a debugger can start a program but not attach to one already running, is =info=, and 2 or 3 is =warn=.
 It names =perf=, =valgrind= and =gdb= where they are on =PATH=, and says =module spider NAME= for each one that is not.
 None of these lines is a =FAIL=, since a build needs none of them.
-Where the shell has a module command, a build keeps it and its =MODULEPATH=, and adds EESSI's =init/modules= when no directory there holds =stack.module=, so doctor checks that one of them does.
-Inside a job with EESSI loaded, it asks eessi-arch-guard, where that is on =PATH=, as a build asks it, and shows the target it selects; a guard that cannot select one is a =warn=, since a build's own run of it decides.
-With a site file, what stops a build is a =FAIL=, and what stops only =eb-local eb= is a =warn=; without one, builds cannot run, so what stops =eb-local eb= is the =FAIL=.
+Where the shell has a module command, a build keeps it and its =MODULEPATH=, and adds EESSI's =init/modules= when no directory there contains =stack.module=, so doctor checks that one of them does.
+Inside a job with EESSI loaded, it asks eessi-arch-guard, where that is on =PATH=, as a build asks it, and shows the target it selects; failure to select a target produces a =warn=, as the build's own run decides.
+With a site file, what stops a build is a =FAIL=, and what stops only =eb-local eb= is a =warn=; without one, builds stay disabled, so what stops =eb-local eb= is the =FAIL=.
 It changes nothing, and exits 1 when a line says =FAIL=.
 
 | Option | Meaning |
@@ -1176,7 +1174,7 @@ It changes nothing, and exits 1 when a line says =FAIL=.
 | =--workspace PATH= | Probe the existing absolute directory PATH and report its storage and cache isolation. |
 | =--cvmfs= | Check the CernVM-FS client and how the repository is mounted. Off unless this flag, or =--cvmfs-parallel=, is given. |
 | =--cvmfs-parallel N= | Also read repository metadata from N tasks, 1 to 8, inside an allocation. Implies =--cvmfs=. |
-| =--mpi= | Report libfabric, UCX and Slurm binding, and run a two-rank hello per site-approved transport inside an allocation. Off unless this flag is given. |
+| =--mpi= | Report libfabric, Unified Communication X (=ucx=), and Slurm binding, and run a two-rank hello per site-approved transport inside an allocation. Off unless this flag is given. |
 | =--profiling= | Report =kernel.perf_event_paranoid= and =kernel.yama.ptrace_scope=, and where =perf=, =valgrind= and =gdb= are on =PATH=. Off unless this flag is given. |
 
 =--json= prints one line of JSON with =schema_version= 1, =kind= =doctor=, =site_file=, =failed=, =lines= (=level= and =text=), and =summary=.
@@ -1186,17 +1184,17 @@ With =--json=, exit 1 still means =failed= is =true= (a =FAIL= line, or a =warn=
 ** lmod-cache
 
 Write =spiderT.lua= in =--cache-dir= from Lmod's =spider -o spiderT=, for every directory in =--modulepath=, then set =--timestamp= one second older than that file.
-Lmod treats a newer timestamp as a stale cache and does not show the modules the cache names.
-A =spider= that cannot start, exits non-zero, or writes nothing leaves the cache and the timestamp as they were.
+Lmod treats a newer timestamp as a stale cache and skips the modules listed there.
+If =spider= fails to start, exits non-zero, or writes nothing, the existing cache and timestamp remain intact.
 With =--verify=, the command first writes the candidate to a temporary directory inside =--cache-dir=.
 It points a temporary =LMOD_RC= at the candidate and compares normalized output from =module --terse avail= with and without =LMOD_IGNORE_CACHE=yes=.
 It atomically replaces =spiderT.lua= only when both inventories parse and match.
 An inventory mismatch or parsing failure leaves the previous cache and timestamp unchanged.
 
-With =--prefix=, the command walks every CPU target under the prefix (=versions/*/software/…= or =software/…=), prepends each accelerator's =modules/all= directory on that CPU (as EESSI's filesystem-layer =update_lmod_caches.sh= does), and runs Lmod's =update_lmod_system_cache_files= into =<cpu>/.lmod/cache=.
+With =--prefix=, the command walks every CPU target under the prefix (=versions/*/software/...= or =software/...=), prepends each accelerator's =modules/all= directory on that CPU (as EESSI's filesystem-layer =update_lmod_caches.sh= does), and runs Lmod's =update_lmod_system_cache_files= into =<cpu>/.lmod/cache=.
 =--dry-run= lists each target, cache directory and colon-separated =MODULEPATH=; it changes no file.
 
-It does not read the site file. =--profile=, =--project= and =--config= are accepted and ignored.
+This command skips reading the site file; =--profile=, =--project= and =--config= are accepted and ignored.
 
 | Option | Meaning |
 |--------+---------|
@@ -1210,7 +1208,7 @@ It does not read the site file. =--profile=, =--project= and =--config= are acce
 | =--update-cmd CMD= | Lmod's =update_lmod_system_cache_files= program. Default: =DIR/compat/linux/$(uname -m)/usr/share/Lmod/libexec/update_lmod_system_cache_files=. |
 | =--dry-run= | With =--prefix=, list targets only. |
 
-Exit 0 means both files were written or every prefix target was updated. Exit 2 is a missing, relative, or conflicting option. Exit 127 means =spider=, the cache updater, or =module= with =--verify= could not be started. With =--verify=, any inventory parsing or comparison failure exits 1; otherwise any other exit is =spider='s or the cache updater's, and caches are left as they were on failure.
+Exit 0 confirms both files were written or every prefix target was updated. A missing, relative, or conflicting option returns 2. Failure to start =spider=, the cache updater, or =module= under =--verify= returns 127. With =--verify=, any inventory parsing or comparison failure exits 1; otherwise any other exit is =spider='s or the cache updater's, and caches stay unchanged on failure.
 
 ** modulerc
 
@@ -1229,11 +1227,11 @@ Existing lines are preserved, and a line already present is not duplicated.
 | =--json= | Print one JSON document with =schema_version= 1 instead of text; see [[file:json/modulerc.schema.json][modulerc.schema.json]]. |
 
 At least one directive option is required.
-=--dry-run= and =--check= cannot be used together.
+=--dry-run= conflicts with =--check=.
 =--json= works with write, =--dry-run= (including =content= in the JSON) and =--check= (keeping exit 1 on drift).
 Any invalid UTF-8 byte in a path, directive, or =content= is replaced with the Unicode replacement character =U+FFFD=, so non-UTF-8 paths or contents do not round-trip.
 Running the same command again produces identical file contents.
-This command does not read the site file; =--profile=, =--project= and =--config= are accepted and ignored.
+This command skips reading the site file; =--profile=, =--project= and =--config= are accepted and ignored.
 
 ** overlay
 
@@ -1247,7 +1245,7 @@ Keep site recipe changes in a digest-pinned overlay file instead of copying an u
 | =plan= | Run =eb-stack package plan= the same way. |
 
 The overlay format is documented in [[file:recipe-overlay.org][Recipe overlay file]].
-These commands do not read the site file.
+These commands skip reading the site file.
 
 ** mirror
 
@@ -1255,23 +1253,23 @@ Use part of EESSI on a host that has no CernVM-FS mount.
 =plan= runs where EESSI is mounted, =sync= copies what it lists, =missing= finds what a copy still lacks, and =exec= runs a command on the other host with the copy at the repository path.
 =EESSI_CVMFS_REPO= and =EESSI_VERSION= choose the repository and version, by default =/cvmfs/software.eessi.io= and 2026.06.
 =EB_LOCAL_MIRROR= names the copy for =missing= and =exec= when =--mirror= is not given.
-These commands do not read the site file.
+These commands skip reading the site file.
 
 | Subcommand | Meaning |
 |------------|---------|
 | =plan= | For each =--target= CPU, such as =x86_64/intel/icelake=, load =EESSI/<version>= and then each =--module= with the repository's own Lmod, and list the paths they need, relative to the repository root: the =host_injections= link, the =defaults= tree through which the compatibility layer reaches the host's =/etc/resolv.conf= and =/etc/passwd=, the =init= tree of the version, the compatibility layer of the target's architecture without the subtrees only Gentoo's package tools read (=var/db/repos=, =var/cache=, =usr/share/doc=, =usr/share/gtk-doc=, =usr/share/info=, =usr/share/man=), Portage's root-only =*.portage_lockfile= files, the target's Lmod configuration without its spider cache, =EESSI-extend=, the module files Lmod loaded with the =.modulerc.lua=, =.modulerc=, =.version= and =default= files beside them, and every =EBROOT*= directory. =--output FILE= writes the list there instead of standard output. The target's architecture must be the host's, since its Lmod runs from the compatibility layer. |
-| =sync= | Copy the paths that =--plan FILE= lists into =DEST= with =rsync -aHr --numeric-ids --files-from=LIST=, or write them to standard output as a tar stream when =DEST= is =-=. A plan line that is absolute, has a =.=, =..= or empty component, or starts with =-= is refused before anything is copied. LIST is the checked lines, held in memory and read by rsync or tar as =/proc/self/fd/N=: the plan file is read once, so replacing it after the check changes nothing. The tar stream needs GNU tar 1.29 or later, for =--verbatim-files-from=, which makes tar take every line as a name and none as an option. A few files of the compatibility layer, such as =etc/ssl/private=, only root can read: rsync copies everything else and exits 23, the tar stream warns and exits 0. |
-| =missing= | Print each path that =--plan FILE= lists and the copy =--mirror DIR= does not hold, in plan order, and on stderr how many of the plan's paths are absent. A path counts as held when it exists in the copy; a link counts as itself, as =sync= copies it. =--output FILE= writes the list there instead of standard output. Feed that list to =sync= to top up a copy that other jobs are reading: =sync= then copies only new paths and rewrites none they have open. Exits 1 when a path is absent and 0 when the copy holds them all. |
-| =exec= | Run =COMMAND= with the directory =--mirror DIR=, or =EB_LOCAL_MIRROR=, mounted read-only at the repository path, mounts inside that directory included, under the caller's own uid, in a user and mount namespace of its own. The root it sees holds the host's top-level entries, so the working directory, home, =/tmp=, =/proc= and Slurm's environment are as outside. The command is its own process group; when =exec= has the controlling terminal, that group is the foreground for the command and =exec= takes the terminal back afterwards, so Ctrl-C reaches the command. The exit status is the command's, or 128 plus the signal that ended it; 127 when =COMMAND= is not on =PATH=. It refuses with status 2 when the repository is already mounted on the host, that is when its version's =init= directory exists there; an empty mount point at that path is covered. |
+| =sync= | Copy the paths that =--plan FILE= lists into =DEST= with =rsync -aHr --numeric-ids --files-from=LIST=, or write them to standard output as a tar stream when =DEST= is =-=. A plan line that is absolute, has a =.=, =..= or empty component, or starts with =-= is refused before anything is copied. =LIST= is the validated list of lines, kept in memory and read by rsync or tar as =/proc/self/fd/N=: the plan file is read once, so replacing it after the check changes nothing. The tar stream needs GNU's Not Unix (GNU) tar 1.29 or later for =--verbatim-files-from=, which makes tar take every line as a name and none as an option. A few files of the compatibility layer, such as =etc/ssl/private=, only root can read: rsync copies everything else and exits 23, the tar stream warns and exits 0. |
+| =missing= | Print each path that =--plan FILE= lists and the copy =--mirror DIR= lacks, in plan order, and report on stderr how many plan paths are absent. A path counts as present when it exists in the copy; a link counts as itself, matching =sync=. =--output FILE= writes the list there instead of standard output. Feed that list to =sync= to top up a copy that other jobs are reading: =sync= then copies only new paths and leaves open files intact. Exits 1 when a path is absent and 0 when every path is present. |
+| =exec= | Run =COMMAND= with the directory =--mirror DIR=, or =EB_LOCAL_MIRROR=, mounted read-only at the repository path, mounts inside that directory included, under the caller's own uid, in a user and mount namespace of its own. The root it sees contains the host's top-level entries, so the working directory, home, =/tmp=, =/proc= and Slurm's environment stay as outside. The command is its own process group; when =exec= has the controlling terminal, that group is the foreground for the command and =exec= takes the terminal back afterwards, so Ctrl-C reaches the command. The exit status is the command's, or 128 plus the signal that ended it; 127 when =COMMAND= is not on =PATH=. It refuses with status 2 when the repository is already mounted on the host, that is when its version's =init= directory exists there; an empty mount point at that path is covered. |
 
-A malformed =--target=, one the version does not have, or one of another architecture than the host's, is refused with status 2.
-Status 125 means Lmod failed to load a module, a namespace step failed (the message names it, such as =unshare=), the working directory could not be entered, or the plan could not be written.
+Status 2 refuses a malformed =--target=, a missing version target, or a foreign host architecture.
+Status 125 signals that Lmod failed to load a module, a namespace step failed (the message names it, such as =unshare=), the working directory could not be entered, or writing the plan failed.
 
-=TERM= and =HUP= delivered to =exec= are forwarded to the command's process group, which is what a batch system sends at a time limit.
+=exec= forwards =TERM= and =HUP= to the command's process group, matching batch-system time-limit signals.
 A signal that arrives while the mount is being prepared is not dropped: =exec= exits 128 plus that signal, without running the command, and removes the staging directory.
-After the command itself has exited, =exec= ends any process still in the group and reaps it before unmounting, so a program the command started in the background does not keep running after the copy is gone.
+After the command exits, =exec= terminates and reaps any remaining processes in the group before unmounting, stopping background jobs before the copy disappears.
 The exit status stays the command's.
-If the working directory cannot be entered, the message is =exec: cannot enter DIR: ...= and the status is 125.
+If entering the working directory fails, the message is =exec: cannot enter DIR: ...= and the status is 125.
 The staging directory is a writable tmpfs, and the command is not run from there.
 
 See [[file:../howto/use-eessi-without-cvmfs.org][Use EESSI on a host without CernVM-FS]].
@@ -1291,11 +1289,11 @@ Global options (=--project DIR=, =--profile NAME=, =--config FILE=) may appear e
 
 | Subcommand | Meaning |
 |------------+---------|
-| =plan= | Resolve transitive local dependencies across all three graphs (Lua modulefiles, =easybuild/*.eb= records via =eb-stack stack order --installed --hashes-out --easystack-out= when on =PATH=, and ELF =DT_RUNPATH=/=DT_RPATH=/=DT_NEEDED= scans), separate base EESSI references, classify external paths and host library warnings (a needed library that neither the run path the loader reads for the file, =DT_RUNPATH= or else =DT_RPATH=, nor the module's own =lib= and =lib64= holds), scan prefix references and restricted packages, and report what =export= would bundle (covering CPU targets, =accel/= trees, and =dev/= prefixes). Accepts =--target CPU=, =--have FILE=, =--include-sources=, =--no-sources=, =--include-logs=, =--no-logs=, and =--json=. |
+| =plan= | Resolve transitive local dependencies across all three graphs (Lua modulefiles, =easybuild/*.eb= records via =eb-stack stack order --installed --hashes-out --easystack-out= when on =PATH=, and ELF =DT_RUNPATH=/=DT_RPATH=/=DT_NEEDED= scans), separate base EESSI references, classify external paths and host library warnings (a needed library absent from both the active run path =DT_RUNPATH= or =DT_RPATH= and the module's own =lib= and =lib64= directories), scan prefix references and restricted packages, and report what =export= would bundle (covering CPU targets, =accel/= trees, and =dev/= prefixes). Accepts =--target CPU=, =--have FILE=, =--include-sources=, =--no-sources=, =--include-logs=, =--no-logs=, and =--json=. |
 | =have= | Emit a deterministic JSON inventory of installed modules and their SHA-256 tree digests for delta transfers. Accepts =--target CPU=, =--output FILE= (=-o=), and =--json=. |
-| =export= | Produce a deterministic PAX tar archive (=.tar.zst=, =.tar.gz=, or =.tar=) with =closure-manifest.json= as entry 0 (recording entry SHA-256 digests, modes, and =prefix_offsets=, plus =closure-easystack.yaml= when =eb-stack= ordered the build). Excludes EasyBuild build logs unless =--include-logs= is passed (in which case configured secrets, tokens, URL credentials, and PEM private keys are redacted before hashing). Refuses restricted packages (=license_file=, =manual_download=, =download_instructions=, or site lists) unless a valid signed =--grant FILE= is supplied, and omits sources whose easyconfig lacks =source_urls= unless overridden. Accepts =-o= / =--output PATH=, =--format= (=zst=, =gz=, =tar=), =--target CPU=, =--have FILE=, =--include-sources=, =--no-sources=, =--include-logs=, =--no-logs=, =--grant FILE=, =--sign KEY=, =--ledger-proof FILE=, and =--json=. |
-| =verify= | Decompress and validate an archive's structure, entry SHA-256 digests, =closure_id=, optional =--expect sha256:ID=, optional OpenSSH =SSHSIG= Ed25519 signature (=--sig FILE=, =--allowed-signers FILE=), and optional =eb-stack= RFC 9162 Merkle ledger inclusion proof (=--ledger-proof FILE=, =--ledger-pubkey FILE=); or pass =--installed [CLOSURE_ID]= (or omit the archive path) to recheck already-imported closures under =<prefix>/.eb-local/closures/=. Accepts =--json=. |
-| =import= | Verify and atomically install a closure into the configured prefix or =--dest DIR= under =flock= (using a group lock on shared project trees), requiring =--expect sha256:ID=, a trusted =--allowed-signers= signature, or a trusted =--ledger-pubkey= proof. Relocates prefixes with ELF-safe =.dynstr= tail-merge preservation, drops stale =__pycache__= bytecode, verifies external paths and relocated ELFs, commits software trees before modulefiles, invalidates stale Lmod caches, skips idempotently when the same =closure_id= is already installed, and writes a receipt under =.eb-local/closures/<id>.json=. Accepts =--expect sha256:ID=, =--mode= (=auto=, =rewrite=, =rebuild=), =--dest DIR=, =--sig FILE=, =--allowed-signers FILE=, =--ledger-proof FILE=, =--ledger-pubkey FILE=, =--force=, =--dry-run=, =--no-elfcheck=, and =--json=. |
+| =export= | Produce a deterministic Portable Archive Exchange (PAX) tar archive (=.tar.zst=, =.tar.gz=, or =.tar=) with =closure-manifest.json= as entry 0 (recording entry SHA-256 digests, modes, and =prefix_offsets=, plus =closure-easystack.yaml= when =eb-stack= ordered the build). Excludes EasyBuild build logs unless =--include-logs= is passed (in which case configured secrets, tokens, URL credentials, and Privacy-Enhanced Mail (PEM) private keys are redacted before hashing). Refuses restricted packages (=license_file=, =manual_download=, =download_instructions=, or site lists) unless a valid signed =--grant FILE= is supplied, and omits sources whose easyconfig lacks =source_urls= unless overridden. Accepts =-o= / =--output PATH=, =--format= (=zst=, =gz=, =tar=), =--target CPU=, =--have FILE=, =--include-sources=, =--no-sources=, =--include-logs=, =--no-logs=, =--grant FILE=, =--sign KEY=, =--ledger-proof FILE=, and =--json=. |
+| =verify= | Decompress and validate an archive's structure, entry SHA-256 digests, =closure_id=, optional =--expect sha256:ID=, optional OpenSSH =SSHSIG= Ed25519 signature (=--sig FILE=, =--allowed-signers FILE=), and optional =eb-stack= Request for Comments (RFC) 9162 Merkle ledger inclusion witness (=--ledger-proof FILE=, =--ledger-pubkey FILE=); or pass =--installed [CLOSURE_ID]= (or omit the archive path) to recheck already-imported closures under =<prefix>/.eb-local/closures/=. Accepts =--json=. |
+| =import= | Verify and atomically install a closure into the configured prefix or =--dest DIR= under =flock= (using a group lock on shared project trees), requiring =--expect sha256:ID=, a trusted =--allowed-signers= signature, or a trusted =--ledger-pubkey= witness. Relocates prefixes with ELF-safe =.dynstr= tail-merge preservation, drops stale =__pycache__= bytecode, verifies external paths and relocated ELF binaries, commits software trees before modulefiles, invalidates stale Lmod caches, skips idempotently when the same =closure_id= is already installed, and writes a receipt under =.eb-local/closures/<id>.json=. Accepts =--expect sha256:ID=, =--mode= (=auto=, =rewrite=, =rebuild=), =--dest DIR=, =--sig FILE=, =--allowed-signers FILE=, =--ledger-proof FILE=, =--ledger-pubkey FILE=, =--force=, =--dry-run=, =--no-elfcheck=, and =--json=. |
 | =promote= | Stage and atomically import modules from the active prefix into a shared setgid project directory named by =--project DIR= or =--to PROJECT_DIR= under a group lock with group-writable permissions. Accepts =--target CPU=, =--mode= (=auto=, =rewrite=, =rebuild=), =--force=, =--dry-run=, =--no-elfcheck=, and =--json=. |
 | =publish= | Promote =MODULE= into the project tree named by =--project DIR= or =--to PROJECT_DIR= when the tree lacks it for its CPU target, as =promote= does; otherwise rebuild the recipe after =--= beside the live tree with =eb-staged-rebuild run= and exchange the trees. Accepts =--target CPU=, =--mode=, =--no-elfcheck=, =--staged OPTION= (repeatable, passed to =eb-staged-rebuild run=) and =--json=. The rebuild gets the =eb= option =--umask= that gives the published installation's access for group and others, unless the eb options set =--umask= or a =--staged= option names =--prepare=. |
 | =list= | List imported closure receipts recorded under =<prefix>/.eb-local/closures/=. Accepts =--json=. |
@@ -1306,24 +1304,24 @@ See [[file:closure.org][Closure archive and CLI reference]] and [[file:../howto/
 
 ** clean
 
-Remove what eb-local left in the prefix, or the project directory: by default the build logs in =.eb-local/logs= older than =clean.logs_older_than_days=.
+Remove files left by eb-local in the prefix or project directory. By default, =clean= targets build logs in =.eb-local/logs= older than =clean.logs_older_than_days=.
 
 | Option                    | Meaning                                                                                                     |
 |---------------------------+-------------------------------------------------------------------------------------------------------------|
-| =--logs-older-than DAYS=  | The logs more than DAYS whole days old, in place of =clean.logs_older_than_days=; DAYS is at most 99999.   |
+| =--logs-older-than DAYS=  | Logs older than =DAYS= whole days, in place of =clean.logs_older_than_days= (at most 99999).                |
 | =--no-logs=               | No logs.                                                                                                    |
 | =--sources=               | The downloaded source archives in =.eb-local/sources= too.                                                   |
 | =--workspaces=            | Your build workspaces in the job's node-local mount too; only inside the Slurm job that made them.         |
 | =--dry-run=               | Print what would be removed, and remove nothing.                                                            |
-| =--delete=                | Delete for good when =clean.trash= does not move files to the trash.                                        |
+| =--delete=                | Delete permanently when =clean.trash= disables moving files to the trash.                                   |
 | =--json=                  | Print one JSON document with =schema_version= 1 instead of text.                                            |
 
 Files go to the trash with =rtrash= as =clean.trash= says; workspaces are deleted.
-A directory among the logs, such as the =reprod_*= copies of a failed build's easyconfig, easyblocks and hooks, goes whole once neither it nor anything in it is newer than the cutoff: the copies keep their originals' older times, and a file added to a directory makes the directory new.
+=clean= removes a whole log directory (such as a =reprod_*= copy of a failed build's easyconfig, easyblocks, and hooks) once both the directory and every file inside it predate the cutoff: the copies keep their originals' older times, and adding a file updates the directory timestamp.
 =clean= never follows a symbolic link out of the installation directory.
 With =clean.trash= =none=, or =auto= and no rtrash on =PATH=, it removes nothing without =--delete=, and exits 1.
-If any item or build workspace cannot be removed, =clean= warns and exits 1. With =--json= the document is written before anything is removed, so =removed_items= and =removed_workspaces= are the counts it set out to remove, and a removal that then fails changes the exit status, not the document.
-With =--json=, stdout holds one line of JSON with =schema_version= 1, =kind= =clean=, =prefix=, =dry_run=, =action= (=nothing=, =dry-run=, =trashed=, =deleted=, =workspaces-only= or =refused=), =items= (=path= and =kind=), =workspaces=, =removed_items= and =removed_workspaces=; see [[file:json/clean.schema.json][clean.schema.json]].
+If removing any item or build workspace fails, =clean= warns and exits 1. With =--json=, the document is written before removal begins, so =removed_items= and =removed_workspaces= report the planned counts; any subsequent removal failure updates only the exit status.
+With =--json=, stdout prints one line of JSON with =schema_version= 1, =kind= =clean=, =prefix=, =dry_run=, =action= (=nothing=, =dry-run=, =trashed=, =deleted=, =workspaces-only= or =refused=), =items= (=path= and =kind=), =workspaces=, =removed_items= and =removed_workspaces=; see [[file:json/clean.schema.json][clean.schema.json]].
 Any invalid UTF-8 byte in a path is replaced with the Unicode replacement character =U+FFFD=, so non-UTF-8 paths do not round-trip.
 
 ** config
@@ -1335,11 +1333,11 @@ Print every setting in force, with where its value came from: =default=, a file 
 |------------+-------------------------------------------------------------------------------------------------------------|
 | =--check=  | Also read each secret, and print =ok=, or =FAILED:= and why, where the file that set it would be; never the value. |
 | =--env=    | Print the settings as =export EB_LOCAL_...= lines for a shell, with each secret's source and never its value. |
-| =--get KEY= | Print the resolved value of KEY (one item per line for list keys; secret sources only), exiting 1 when unset or empty and 2 when KEY is unknown. |
+| =--get KEY= | Print the resolved value of =KEY= (one item per line for list keys; secret sources only), exiting 1 when unset or empty and 2 when =KEY= is unknown. |
 | =--json=   | Print one line of JSON instead of the table; with =--check=, secret rows include =status= (=listed=, =ok=, or =failed= with optional =detail=). Not with =--env= or =--get=. |
 
-It exits 1 with =--check= when a secret cannot be read or the project directory cannot be used.
-With =--json=, the same holds; the document has =check_failed= =true=.
+It exits 1 with =--check= when a secret is unreadable or the project directory is unusable.
+With =--json=, exit 1 still applies and the document sets =check_failed= to =true=.
 
 =--json= without =--check= prints =schema_version= 1, =kind= =config=, =profile=, =check= (=false=), =check_failed= (=false=), =settings=, and =secrets= listed only (with =detail= set to =null=).
 With =--check=, =check= is =true= and each secret row records whether it could be read.
@@ -1361,19 +1359,19 @@ EasyBuild leaves an installation read-only; =uninstall= makes its directories wr
 |------------------+--------------------------------------------------------------------------------------------------|
 | =--target TARGET= | Remove and check dependents only in the CPU tree matching TARGET (a full target such as =x86_64/amd/zen4=, or a short name when unique; an ambiguous short name exits 2 and lists the candidate trees). |
 | =--dry-run=      | Print what would be removed, and remove nothing.                                                 |
-| =--delete=       | Delete for good when =clean.trash= does not move files to the trash.                             |
-| =--usage-log FILE= | Ask =eb-keep-logs= whether the install prefix is named in FILE, and remove nothing when that command exits 2. |
+| =--delete=       | Delete permanently when =clean.trash= disables moving files to the trash.                        |
+| =--usage-log FILE= | Ask =eb-keep-logs= whether the install prefix is named in =FILE=, and remove nothing when that command exits 2. |
 
-It removes nothing, and exits 2, when another module installed in the prefix loads one named and is not named too.
+It removes nothing and exits 2 when another installed module in the prefix depends on a requested module while remaining omitted from the command line.
 With =clean.trash= =none=, or =auto= and no rtrash on =PATH=, it removes nothing without =--delete=, and exits 1.
 
 =--usage-log FILE= runs =eb-keep-logs used --prefix PREFIX --require-none FILE= after that dependents check and before anything is listed or removed.
 PREFIX is the install prefix.
-eb-local does not read FILE.
-When that command exits 0, uninstall goes on as it would without the option, including a dry run.
-When it exits 2, or any other status, or =eb-keep-logs= is not on =PATH= or cannot be run, uninstall removes nothing, exits 2, and prints what =eb-keep-logs= wrote.
-Without =--usage-log=, uninstall does not run =eb-keep-logs=.
-=restore= does not take the option, and uninstall takes it once.
+eb-local passes =FILE= straight through without reading it.
+When that command exits 0, uninstall proceeds as without the option, including a dry run.
+If =eb-keep-logs= exits non-zero, is absent from =PATH=, or fails to execute, uninstall removes nothing, exits 2, and prints the tool's output.
+Without =--usage-log=, uninstall skips running =eb-keep-logs=.
+=restore= rejects the option, and uninstall accepts it once.
 
 | Option                     | Meaning                                                                                |
 |----------------------------+----------------------------------------------------------------------------------------|
@@ -1402,11 +1400,11 @@ Print or write a site file from a template: =slurm= or =workstation=, built in, 
 | Word or option     | Meaning                                                                                                     |
 |--------------------+-------------------------------------------------------------------------------------------------------------|
 | =list=             | Print each built-in template and its placeholders; =site= alone does the same. =--json= prints one line of JSON; see [[file:json/site_list.schema.json][site_list.schema.json]]. |
-| =show NAME=        | Print the site file the template NAME makes.                                                                |
+| =show NAME=        | Print the site file produced by template =NAME=.                                                            |
 | =install NAME=     | Write that site file to =config.toml= beside this program, mode 644.                                        |
 | =check FILE=       | Validate an existing site file as a site configuration layer without installing it.                         |
-| =--set KEY=VALUE=  | Fill the placeholder KEY; may be given more than once.                                                      |
-| =--to FILE=        | With =install=: write FILE instead.                                                                         |
+| =--set KEY=VALUE=  | Fill placeholder =KEY=; may be given more than once.                                                        |
+| =--to FILE=        | With =install=: write =FILE= instead.                                                                       |
 | =--force=          | With =install=: replace a file that exists.                                                                 |
 
 =show= and =install= check that the file loads as a site file first.
@@ -1426,12 +1424,12 @@ A value with a quote, a backslash or a control character is refused.
 
 Commands that take =--json= use the same exit codes as their text output.
 Refusals and usage errors still print on stderr; only the report on stdout becomes one JSON line.
-Any invalid UTF-8 byte in a path or string field is replaced with =U+FFFD=, so non-UTF-8 strings do not round-trip.
-With =--json=, =check= still exits 1 for problems and 2 when a file cannot be read; =doctor= still exits 1 when =failed= is true in the document; =config --check --json= still exits 1 when =check_failed= is true.
+Any invalid UTF-8 byte in a path or string field is replaced with =U+FFFD=, so non-UTF-8 strings fail to round-trip.
+With =--json=, =check= still exits 1 for problems and 2 on unreadable files; =doctor= still exits 1 when =failed= is true in the document; =config --check --json= still exits 1 when =check_failed= is true.
 
 * The POSIX shell shim
 
-The repository's =eb-local= file is a short POSIX shell shim, not a second implementation.
+The repository's =eb-local= file is a short POSIX shell shim delegating directly to the Zig binary.
 It resolves its real directory, runs =zig-out/bin/eb-local= there when executable, then searches each =PATH= directory for another executable =eb-local=.
 It skips a =PATH= entry that is the same file or has the shim's marker, so two shim copies stop with exit 127 instead of executing each other forever.
 It delegates the arguments, environment, standard output, standard error and exit status unchanged; if no executable is found, it names the real directory, the Zig build path and every =PATH= directory searched, then exits 127.

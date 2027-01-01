@@ -21,12 +21,12 @@ gcc prog.c -L"$EBROOTGSL/lib" -lgsl -lgslcblas \
   -o "$EB_LOCAL_DEV_PREFIX/bin/prog"
 #+end_src
 
-=EBROOTGSL= is the root the GSL module sets.
+=EBROOTGSL= is the root the =GSL= module sets.
 Use the root of the module you linked.
 =--disable-new-dtags= records =DT_RPATH=.
 A =DT_RUNPATH= entry is the other dynamic tag, and the recipe asks the linker to leave it out.
 
-* What Nix 2.35.6 recorded
+* Recorded link behavior
 
 =tests/site/nix-dev.sh= builds a small library outside the Nix store and links a program against it.
 
@@ -37,11 +37,11 @@ On Nix 2.35.6, =nix-shell -p gcc= kept a =DT_RPATH= entry for that directory.
 
 The =DT_RPATH= entry also names Nix's glibc 2.44, and the program interpreter is that glibc's =ld-linux=.
 The host glibc on the machine where this was measured is glibc 2.39.
-The program ran under =env -i= while the Nix store was present, because the interpreter path is the Nix store path.
+The program ran under =env -i= while the Nix store was present, since the interpreter path points inside the Nix store.
 
 * A sandboxed build
 
 =nix-build= runs the compiler in a sandbox.
 The same link failed there, and the log said =cannot find -lanswer=.
-The sandbox hides a directory outside the Nix store, including a stack prefix.
+The sandbox blocks access to directories outside the Nix store, including any stack prefix.
 Build the program in =nix-shell= when the library lives outside the store.

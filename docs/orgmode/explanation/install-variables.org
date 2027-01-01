@@ -30,12 +30,12 @@ The module puts the tree's =modules/all= first on =MODULEPATH=.
 
 The first row is the trap.
 A =.bashrc= that exports =EESSI_USER_INSTALL=, or =eval "$(eb-local env)"= run earlier for a user prefix, leaves the variable in the shell.
-A project install typed by hand there, =export EESSI_PROJECT_INSTALL=/path/to/project/eessi= and then =module load EESSI-extend=, becomes a private user install that the rest of the project cannot read.
+A project install typed by hand there, =export EESSI_PROJECT_INSTALL=/path/to/project/eessi= and then =module load EESSI-extend=, becomes a private user install unreadable by the rest of the project.
 Lmod says nothing about it but a second line, =Configuring for use of EESSI_USER_INSTALL under /home/alice/eessi=, after the project one.
 
 * What eb-local does with the variables
 
-A build clears every install variable, sets =EESSI_USER_INSTALL= or =EESSI_PROJECT_INSTALL= to its prefix, and loads EESSI-extend afresh, so what the shell carries does not reach it.
+A build clears every install variable, sets =EESSI_USER_INSTALL= or =EESSI_PROJECT_INSTALL= to its prefix, and loads EESSI-extend afresh, isolating the build from shell leftovers.
 It names each one it cleared:
 
 #+begin_example
@@ -61,13 +61,13 @@ They also stop when =EASYBUILD_INSTALLPATH_SOFTWARE= or =EASYBUILD_INSTALLPATH_M
 
 Three things move the install path:
 
-- a site Lmod hook that sets one, which [[file:../howto/set-site-defaults.org][Set a site's EasyBuild defaults and default prefix]] warns against;
+- a site Lmod hook that sets an install path (see [[file:../howto/set-site-defaults.org][Set a site's EasyBuild defaults and default prefix]]);
 - a changed EESSI-extend;
 - an =EESSI_CVMFS_REPO= with a character such as =-=.
 
 The last is EESSI-extend's own.
 It makes a user or project path with =string.gsub(EESSI_SOFTWARE_PATH, EESSI_CVMFS_REPO, DIR)=, and Lua reads the second argument as a pattern, where =-=, =+=, =*=, =?=, =%=, =(=, =)=, =[= and =^= are not themselves.
-With a copy of the repository under =/opt/eessi-mirror= the pattern does not match, the path is left as it was, and the install would go into the repository's own tree.
+With a copy of the repository under =/opt/eessi-mirror= the pattern fails to match, leaving the path unchanged, and the install would go into the repository's own tree.
 The default, =/cvmfs/software.eessi.io=, has only =.=, which matches itself among the rest.
 A build there used to say =installing into /home/alice/eessi (user)= while EasyBuild was given the repository's tree; it now stops:
 
@@ -78,11 +78,11 @@ eb-local: loading EESSI-extend/2026.06-easybuild set the install path to /opt/ee
 
 * A variable set as the module loads
 
-A site Lmod hook that sets an install variable when EESSI-extend loads runs after the module has read the variables, so the load it runs in installs where it would have anyway.
+When a site Lmod hook sets an install variable during an EESSI-extend load, it runs after the module has already read those variables, so that first load installs into the original target.
 The value stays in the shell after =module unload=, and the next load installs there.
 With a hook that sets =EESSI_USER_INSTALL=/home/alice/.local/eessi= when no install variable is set, the first load in a shell installed under =/home/alice/eessi=, and a second one, after =module unload EESSI-extend=, under =/home/alice/.local/eessi=; =MODULEPATH= then held both trees.
 
-eb-local cannot tell a variable a hook left in an earlier load from one set on purpose.
+eb-local treats a variable left behind by an earlier hook identically to one set intentionally.
 It does see a load that sets or unsets one, and says so:
 
 #+begin_example

@@ -3,7 +3,7 @@
 A site that moves its users to EESSI has a list of the modules they load.
 [[https://eb-stack.rgoswami.me/][eb-stack]], another stackhands tool, compares that list with the modules EESSI provides and names an EasyBuild recipe for each one EESSI lacks; eb-local installs those recipes on top of EESSI.
 These steps take a list of four modules, find the two that EESSI 2026.06 lacks, and install them.
-How eb-stack decides, and what its other answers mean, is in its guide [[https://eb-stack.rgoswami.me/howto/module-gap.html][Route the modules a stack does not have]]; this page does not repeat it.
+Its routing rules and answer categories live in [[https://eb-stack.rgoswami.me/howto/module-gap.html][eb-stack's module-gap routing guide]], left unrepeated here.
 
 * Before you start
 
@@ -22,7 +22,7 @@ How eb-stack decides, and what its other answers mean, is in its guide [[https:/
 
 * Find what EESSI lacks
 
-1. Load EESSI, and the EasyBuild it ships:
+1. Load EESSI and its bundled EasyBuild:
 
    #+begin_src bash
    eval "$(eb-local env)"
@@ -56,7 +56,7 @@ How eb-stack decides, and what its other answers mean, is in its guide [[https:/
    site=4 in-stack=2 filtered=0 open-layer=0 recipe=2 open-easyconfigs=0 no-recipe=0 excluded=0 out=gap
    #+end_example
 
-   On a node whose CVMFS cache does not hold the easyconfigs yet, this takes minutes.
+   On a node with a cold CernVM File System (CVMFS) cache lacking those easyconfigs, this takes minutes.
 
 4. Read the recipes to install:
 
@@ -116,7 +116,7 @@ for recipe in "${recipes[@]}"; do eb-local eb -- "$recipe" --robot || break; don
 #+end_src
 
 To have eb-stack run the builds instead, as a campaign on a target, give the target eb-local as its EasyBuild command.
-eb-stack's [[https://eb-stack.rgoswami.me/howto/eon-eessi-extend.html][eOn on EESSI with EESSI-extend and =eb --robot=]] and [[https://eb-stack.rgoswami.me/reference/targets.html][Build target configuration]] have such a target, and [[file:eb-without-a-site-file.org][Run EasyBuild through EESSI-extend without a site file]] says what eb-local does in it.
+See [[https://eb-stack.rgoswami.me/howto/eon-eessi-extend.html][eOn on EESSI with EESSI-extend and =eb --robot=]] and [[https://eb-stack.rgoswami.me/reference/targets.html][Build target configuration]] for sample targets. For eb-local's behavior inside a target, read [[file:eb-without-a-site-file.org][Run EasyBuild through EESSI-extend without a site file]].
 
 * Check that it worked
 
@@ -143,9 +143,9 @@ jq-1.8.1
 | Message                                                                                 | Cause                                                                                                   | What to do                                                                                         |
 |-----------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------|
 | =eb-local: not inside a Slurm job: SLURM_JOB_ID is unset or empty; nothing was built.= | The loop ran outside an allocation.                                                                     | Start one, or run =eb-local eb -- "$recipe" --robot= where there is no site file or Slurm job.    |
-| =ERROR: One or more files not found: RECIPE (search paths: DIR)=                        | EasyBuild does not find the recipe in the easyconfigs of EESSI's EasyBuild, as when =--easyconfigs= named another tree. | Give eb-local the recipe's path, such as =eb-local recipes/pigz-2.8-GCCcore-15.2.0.eb --robot=.     |
+| =ERROR: One or more files not found: RECIPE (search paths: DIR)=                        | EasyBuild missed the recipe in EESSI's easyconfigs tree, such as when =--easyconfigs= named another directory. | Give eb-local the recipe's path, such as =eb-local recipes/pigz-2.8-GCCcore-15.2.0.eb --robot=.     |
 | =eb-local: build workspace kept at WORKSPACE; it goes when the allocation ends,=        | A build failed, and the loop stopped there.                                                             | Follow [[file:find-what-is-wrong.org][Find what is wrong with a build or a module]], then run the loop again. |
-| A module of the list is in =gap/gap.tsv= and not in =gap/roots.txt=                     | eb-stack gave it a route other than =recipe=.                                                           | Look the route up in eb-stack's [[https://eb-stack.rgoswami.me/howto/module-gap.html][Route the modules a stack does not have]].    |
+| A module of the list is in =gap/gap.tsv= and not in =gap/roots.txt=                     | eb-stack gave it a route other than =recipe=.                                                           | Look the route up in [[https://eb-stack.rgoswami.me/howto/module-gap.html][eb-stack's module-gap routing guide]]. |
 
 * Related
 
