@@ -1519,3 +1519,63 @@ The Temporal Logic of Actions checker reports a violation of `FallbackFindsVerif
 The Temporal Logic of Actions checker reports a violation of `VerifiedHitSkipsSources` after 163 states generated and 163 distinct states.
 `formal/SourceFetch-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The Temporal Logic of Actions checker reports a violation of `TypeOK` after 109 states generated and 109 distinct states.
+
+`formal/ChallengeDiscovery.lean` and `formal/ChallengeDiscovery.tla` are written after `challengeJson`, `challengeLean`, `challengePaths`, `requireConfigs` and `main` in `formal/comparator_check.zig`.
+These theorems describe only the Lean 4 model, which is separate from the Zig code.
+Each of the 7 theorems checks fixed sample values with `decide`.
+The functions `discover` and `runAll` in the following lines are Lean 4 definitions in `formal/ComparatorChallenges/ChallengeDiscoveryModel.lean`.
+Each directory entry has a number and a kind, the number orders entries as file names do, and a JSON entry names the challenge module with the same number.
+The Lean 4 model leaves out the contents of the JSON files, the choice between Comparator and the fallback, and failed builds.
+`every_json_found` states that `discover` returns all three JSON entries of a sample directory.
+`other_entries_skipped` states that `discover` skips a hidden JSON entry, a subdirectory, an unrelated entry and a vocabulary entry, and returns the one JSON entry beside them.
+`found_in_name_order` states that `discover` returns the same result for two orderings of three entries, and returns those entries in ascending order for a third ordering.
+`empty_set_refused` states that `discover` refuses an empty directory and a sample directory without a JSON entry.
+`unnamed_challenge_refused` states that `discover` refuses a sample directory with a challenge module that no JSON entry names, and accepts it when that entry is a vocabulary module.
+`checked_equals_found` states that `runAll` checks each of the three JSON entries of the sample directory once, in ascending order.
+`build_before_check` states that `runAll` builds and then checks each of two entries in turn, and every check in the run over the sample directory follows a build of the same entry.
+`formal/ChallengeDiscovery-broken-found.lean` keeps the theorems and lets `collect` keep only the first entry it accepts.
+`decide` rejects `every_json_found`.
+`formal/ChallengeDiscovery-broken-others.lean` keeps the theorems and lets `isJson` accept a hidden entry.
+`decide` rejects `other_entries_skipped`.
+`formal/ChallengeDiscovery-broken-order.lean` keeps the theorems and lets `insertSorted` put each number in front without sorting.
+`decide` rejects `found_in_name_order`.
+`formal/ChallengeDiscovery-broken-empty.lean` keeps the theorems and lets `discover` accept an empty result.
+`decide` rejects `empty_set_refused`.
+`formal/ChallengeDiscovery-broken-orphan.lean` keeps the theorems and lets `discover` ignore challenge modules.
+`decide` rejects `unnamed_challenge_refused`.
+`formal/ChallengeDiscovery-broken-checked.lean` keeps the theorems and stops `steps` after the first entry.
+`decide` rejects `checked_equals_found`.
+`formal/ChallengeDiscovery-broken-build.lean` keeps the theorems and lets `steps` check each entry before building it.
+`decide` rejects `build_before_check`.
+`formal/ComparatorChallenges/ChallengeDiscoveryModel.lean` defines `Kind`, `Entry`, `isJson`, `isChallenge`, `insertSorted`, `collect`, `member`, `allNamed`, `discover`, `Step`, `steps`, `runAll`, `checked`, `builtFirst` and `sample`.
+`formal/ComparatorChallenges/ChallengeDiscovery.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
+`formal/ChallengeDiscovery.tla` follows one run of the checker over a directory of three entries.
+Each entry is a JSON file, a JSON file with its challenge module, a challenge module without a JSON file, or an unrelated file.
+Each of the three entries takes one of those four kinds, which gives 4 * 4 * 4 = 64 directories.
+The run scans the entries and validates what it found.
+When validation accepts the directory, the run then builds and checks each entry found.
+A directory is valid when it has at least one JSON entry and no challenge module without one.
+The spec leaves out the order of the entries and failed builds.
+`formal/ChallengeDiscovery.cfg` sets `FindAll`, `SkipOthers`, `RefuseEmpty`, `NeedConfig`, `CheckAll` and `BuildFirst` to `TRUE` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 578 states generated and 478 distinct states, at depth 12.
+`EveryChallengeFound` states that once the scan is over, every JSON entry on disk is among the entries found.
+`OnlyChallengesFound` states that every entry found is a JSON entry on disk.
+`EmptyRefused` states that once the scan is over, a directory without a JSON entry is refused.
+`OrphanRefused` states that once the scan is over, a directory with a challenge module that no JSON entry names is refused.
+`CheckedEqualsDisk` states that every checked entry is a JSON entry on disk, a valid directory is not refused once the scan is over, and a finished run has checked exactly the JSON entries on disk.
+`BuiltBeforeCheck` states that the entry about to be checked is already built, and so is every checked entry.
+`TypeOK` requires the phase, the entries, the index and the three sets to stay within their declared ranges.
+`formal/ChallengeDiscovery-broken-found.cfg` sets `FindAll = FALSE` and checks `TypeOK` before `EveryChallengeFound`.
+The Temporal Logic of Actions checker reports a violation of `EveryChallengeFound` after 257 states generated and 257 distinct states.
+`formal/ChallengeDiscovery-broken-others.cfg` sets `SkipOthers = FALSE` and checks `TypeOK` before `OnlyChallengesFound`.
+The Temporal Logic of Actions checker reports a violation of `OnlyChallengesFound` after 113 states generated and 113 distinct states.
+`formal/ChallengeDiscovery-broken-empty.cfg` sets `RefuseEmpty = FALSE` and checks `TypeOK` before `EmptyRefused`.
+The Temporal Logic of Actions checker reports a violation of `EmptyRefused` after 320 states generated and 320 distinct states.
+`formal/ChallengeDiscovery-broken-orphan.cfg` sets `NeedConfig = FALSE` and checks `TypeOK` before `OrphanRefused`.
+The Temporal Logic of Actions checker reports a violation of `OrphanRefused` after 259 states generated and 259 distinct states.
+`formal/ChallengeDiscovery-broken-checked.cfg` sets `CheckAll = FALSE` and checks `TypeOK` before `CheckedEqualsDisk`.
+The Temporal Logic of Actions checker reports a violation of `CheckedEqualsDisk` after 465 states generated and 423 distinct states.
+`formal/ChallengeDiscovery-broken-build.cfg` sets `BuildFirst = FALSE` and checks `TypeOK` before `BuiltBeforeCheck`.
+The Temporal Logic of Actions checker reports a violation of `BuiltBeforeCheck` after 321 states generated and 321 distinct states.
+`formal/ChallengeDiscovery-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 257 states generated and 257 distinct states.
