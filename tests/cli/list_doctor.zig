@@ -853,6 +853,32 @@ test "a site directory is covered and a plain site file is left out of the copy"
     }
 }
 
+test "a path outside etc is hidden with its directory and nothing beside it" {
+    var outer = try Fixture.init();
+    defer outer.deinit();
+    const names = [_][]const u8{ "module-dir/init/bash", "module-dir/init/zsh", "whole-dir/file", "kept/file" };
+    for (names) |name| {
+        const file = try outer.path(&.{name});
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(file).?);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "data" });
+    }
+    const hidden = [_][]const u8{
+        try outer.path(&.{"whole-dir"}),
+        try outer.path(&.{"whole-dir/file"}),
+        try outer.path(&.{"module-dir/init/bash"}),
+        try outer.path(&.{"absent"}),
+    };
+    try harness.withoutHostPaths(&outer, &hidden, struct {
+        fn body(fx: *Fixture) !void {
+            try std.testing.expect(!harness.exists(try fx.path(&.{"whole-dir/file"})));
+            try std.testing.expect(!harness.exists(try fx.path(&.{"module-dir/init/bash"})));
+            try std.testing.expect(!harness.exists(try fx.path(&.{"module-dir/init/zsh"})));
+            try std.testing.expect(harness.exists(try fx.path(&.{"kept/file"})));
+        }
+    }.body);
+    for (names) |name| try std.testing.expect(harness.exists(try outer.path(&.{name})));
+}
+
 test "parent reaps a namespace child that exits before the id map" {
     var fx = try Fixture.init();
     defer fx.deinit();

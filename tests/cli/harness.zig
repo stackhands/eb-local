@@ -505,6 +505,7 @@ const stand_ins =
 /// A plain file directly under `/etc`, such as `/etc/eb-local.conf`, is omitted from a copy of `/etc` that is then bind-mounted over `/etc`.
 /// When the directory is hidden in that same copy, the copy omits `/etc/eb-local` and no tmpfs is mounted on it.
 /// The copy keeps regular files, symlinks, and directories, and skips a path it cannot read.
+/// Outside `/etc`, an empty tmpfs covers a directory, or the directory that holds a file, with everything else in it.
 ///
 /// A refused user namespace or mount is a skip.
 /// `EB_LOCAL_REQUIRE_TOOLS=1` turns that skip into a failure, which is the native form of the Python step's grep for "skipped".
@@ -714,6 +715,7 @@ pub fn pathIsFileOrLink(path: []const u8) bool {
 fn hideHostPaths(fx: *Fixture, paths: []const []const u8) !void {
     var hide_dir = false;
     var files: std.ArrayList([]const u8) = .empty;
+    var covers: std.ArrayList([]const u8) = .empty;
     const etc_dir = pathIsDir("/etc/eb-local");
     const etc_link = kindOf("/etc/eb-local") == .sym_link;
     for (paths) |p| {
@@ -728,12 +730,21 @@ fn hideHostPaths(fx: *Fixture, paths: []const []const u8) !void {
             .skip => {
                 if (std.mem.startsWith(u8, p, "/etc/") and p.len > "/etc/".len) {
                     try files.append(fx.a, p);
+                } else {
+                    try covers.append(fx.a, if (pathIsDir(p)) p else std.fs.path.dirname(p).?);
                 }
             },
         }
     }
-    if (!hide_dir and files.items.len == 0) return error.Skip;
+    for (covers.items) |dir| {
+        // An earlier cover can already hide this one.
+        if (!exists(dir)) continue;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const dir_z = try terminate(&buf, dir);
+        if (linux.errno(linux.mount("tmpfs", dir_z, "tmpfs", 0, 0)) != .SUCCESS) return error.Skip;
+    }
     if (files.items.len == 0) {
+        if (!hide_dir) return;
         if (linux.errno(linux.mount("tmpfs", "/etc/eb-local", "tmpfs", 0, 0)) != .SUCCESS) return error.Skip;
         return;
     }
