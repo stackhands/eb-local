@@ -187,7 +187,8 @@ def _edit_link(app, pagename, templatename, context, doctree):
         context["page_source_suffix"] = ".org"
 
 
-html_extra_path = ["_extra"]
+# Serve standalone files at their public paths outside the generated manual.
+html_extra_path = ["_extra", "../../site-files"]
 
 
 def _manual_preview(app, pagename, templatename, context, doctree):

@@ -41,6 +41,13 @@ jobs:
         env:
           DOCS_SOURCE_REF: ${{ github.sha }}
 
+      - name: Verify the standalone files at their published paths
+        run: |
+          set -euo pipefail
+          git ls-files -z -- site-files | while IFS= read -r -d '' source; do
+            cmp "$source" "docs/build/html/${source#site-files/}"
+          done
+
       - name: External links
         run: pixi run -e docs linkcheck
         env:
