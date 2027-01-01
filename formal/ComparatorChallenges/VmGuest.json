@@ -1,0 +1,28 @@
+{
+  "challenge_module": "ComparatorChallenges.VmGuest",
+  "solution_module": "VmGuest",
+  "theorem_names": [
+    "guest_starts_no_shell",
+    "refusal_skips_command",
+    "user_command_keeps_argv",
+    "archdetect_stays_external",
+    "verified_command_runs",
+    "command_keeps_forwarded_env",
+    "guest_root_needs_no_host_cvmfs",
+    "command_keeps_forwarded_gcc",
+    "guest_root_leaves_host_cvmfs",
+    "refused_user_namespace_skips",
+    "refused_private_mount_skips",
+    "required_tools_fail_refused_user_namespace",
+    "required_tools_fail_refused_private_mount",
+    "verified_reads_job_cpu_view",
+    "command_gets_working_directory"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

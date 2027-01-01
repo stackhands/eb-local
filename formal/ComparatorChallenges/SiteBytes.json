@@ -1,0 +1,17 @@
+{
+  "challenge_module": "ComparatorChallenges.SiteBytes",
+  "solution_module": "SiteBytes",
+  "theorem_names": [
+    "fixture_keeps_heredoc_newline",
+    "mountrepo_status_is_grep",
+    "failed_lookup_replaces_pigz_path",
+    "early_pigz_failure_keeps_path"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

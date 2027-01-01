@@ -1278,7 +1278,9 @@ pub fn apply(a: Allocator, env: *const std.process.Environ.Map, plan: Plan, stat
         status.* = s.status;
         return null;
     }
-    if (env.get("EB_LOCAL_TEST_LMOD_BRIDGE") == null) builder.unset("EB_LOCAL_TEST_LMOD_BRIDGE");
+    if (build_options.test_ops or @import("builtin").is_test) {
+        if (env.get("EB_LOCAL_TEST_LMOD_BRIDGE") == null) builder.unset("EB_LOCAL_TEST_LMOD_BRIDGE");
+    }
     var out: std.ArrayList(u8) = .empty;
     for (builder.names.items) |name| {
         const value = builder.get(name) orelse continue;

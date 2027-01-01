@@ -1,0 +1,15 @@
+{
+  "challenge_module": "ComparatorChallenges.ReleaseHook",
+  "solution_module": "ReleaseHook",
+  "theorem_names": [
+    "release_hook_runs_this_tree",
+    "release_hook_stops_without_build"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

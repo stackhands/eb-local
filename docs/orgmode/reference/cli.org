@@ -52,6 +52,7 @@ eb-local mirror sync --plan FILE DEST
 eb-local mirror missing --plan FILE [--mirror DIR] [--output FILE]
 eb-local mirror exec [--mirror DIR] [--] COMMAND...
 eb-local readiness [--repo PATH] [--prefix PATH] [--mountinfo FILE]
+eb-local --cvmfsexec COMMAND...
 eb-local [OPTION]... closure <plan|have|export|verify|import|promote|publish|list|sign|exec|view> [options]
 eb-local help | -h | --help | --version
 #+end_example
@@ -308,6 +309,9 @@ directory you own.
         [--staged OPT]... [--json] [-- RECIPE [eb options]]
                                        promote MODULE into a project tree, or rebuild it
                                        there beside the live tree with eb-staged-rebuild
+  eb-local --cvmfsexec COMMAND...      run COMMAND inside cvmfsexec when the
+                                       CernVM-FS repository is absent or a
+                                       mountrepo mount
   eb-local help | --version
 
 Every configured command, including eb, takes --profile NAME, --project DIR
@@ -380,6 +384,40 @@ eb-local 3.17.5 (x86_64-linux-musl, safe, zig 0.17.1, 0123abc)
 #+end_example
 
 Between =v3.6.0= and =v3.7.0= the command line adds the =closure= and =mirror= subcommands, =dev --static=, =check --static=, and =doctor --cvmfs=; no flag was removed or renamed.
+
+* Enter cvmfsexec
+
+=eb-local --cvmfsexec COMMAND...= runs COMMAND inside cvmfsexec on an absent or mountrepo CernVM-FS mount.
+=--cvmfsexec= is read only as the first word after =eb-local=.
+=eb-local --help= lists =--cvmfsexec=.
+
+| Mount kind  | What =--cvmfsexec= does                                   |
+|-------------+-----------------------------------------------------------|
+| =absent=    | Runs =cvmfsexec REPO -- eb-local COMMAND...=.             |
+| =mountrepo= | Runs =cvmfsexec REPO -- eb-local COMMAND...=.             |
+| =system=    | Runs COMMAND in place.                                    |
+| =other=     | Runs COMMAND in place.                                    |
+| =namespace= | Refuses with status 2.                                    |
+
+REPO is the last part of =EESSI_CVMFS_REPO=, by default =software.eessi.io=.
+=cvmfsexec= is the program in the checkout that =CVMFSEXEC= names, or =CVMFSEXEC= itself when it is the program.
+A =CVMFSEXEC= value without a slash is read in the working directory first.
+When the working directory has no entry of that name, eb-local looks the name up on =PATH=.
+A value with a slash is only a path.
+Without =CVMFSEXEC=, eb-local looks for =cvmfsexec= on =PATH=.
+When no program is found, eb-local exits 2.
+The working directory stays the same, and eb-local exits with the status of =cvmfsexec=.
+
+The command inside cvmfsexec gets no =--cvmfsexec= and has =EB_LOCAL_CVMFSEXEC_ENTERED= set to =BOOT:NS:PID:START=.
+That value records the boot id, the user namespace, the pid and the start time of the eb-local that started cvmfsexec.
+With an unreadable =/proc=, eb-local sets =1= instead.
+=--cvmfsexec= refuses with status 2 when that value applies, when =CVMFSEXEC_CMDFD= is set in a user namespace, or when the flag is repeated.
+The value applies on the same boot in any other user namespace, and in the recorded user namespace to descendants of the recorded process.
+On another boot the value is ignored.
+In the recorded user namespace the value is ignored outside those descendants.
+A Slurm job on another node can use =--cvmfsexec=.
+An empty value counts as unset.
+Any other non-empty value, such as =1=, applies everywhere, and so does a value that =/proc= gives too little to check.
 
 * Commands
 
@@ -1384,7 +1422,7 @@ A value with a quote, a backslash or a control character is refused.
 | 3       | =eb= or =--explain eb=: more than one install variable is set.                                                                                  |
 | 125     | =mirror=: Lmod failed to load a module, a namespace step failed, the working directory could not be entered, or the plan or the list of missing paths could not be written. |
 | 127     | =mirror exec=: the command is not on =PATH=.                                                                                                    |
-| N       | A build or =eb=: =eb= exited N.                                                                                                                 |
+| N       | A build or =eb=: =eb= exited N. =--cvmfsexec=: =cvmfsexec= exited N.                                                                                                                 |
 
 Commands that take =--json= use the same exit codes as their text output.
 Refusals and usage errors still print on stderr; only the report on stdout becomes one JSON line.

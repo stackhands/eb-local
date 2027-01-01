@@ -34,6 +34,8 @@ That Lean run exits 1.
 `formal/DirBuffer-fresh.lean` keeps `fresh_walk_two_buffers` and leaves the buffer count unchanged on a fresh buffer.
 `decide` rejects `(listInto false (record false start 0) [Nm.none, Nm.b]).buffers = 2` at `DirBuffer-fresh.lean:36:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/DirBufferModel.lean` defines `Nm`, `Handle`, `readName`, `capture`, `Walk`, `listInto`, `record`, `AllCopied`, `NamesStay`, `start`, `copiedWalk` and `borrowedWalk`.
+`formal/ComparatorChallenges/DirBuffer.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 The `formal` build step requires each broken variant to fail on its intended property.
 
 `formal/Aged.lean` and `formal/Aged.tla` cover `Collect.aged` in `src/main.zig`.
@@ -74,6 +76,8 @@ That Lean run exits 1.
 `rfl` rejects `(agedScan s).listed = s.listed` at `Aged-replace.lean:60:2`.
 `simp` leaves `(agedAppend cutoff s).recorded.take s.recorded.length = s.recorded` unsolved at `Aged-replace.lean:63:74`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/AgedModel.lean` defines `Child`, `agedKeeps`, `agedRecords`, `cleanChildren`, `Name`, `Entry`, `readEntry`, `Aged`, `prior`, `childEntries`, `agedInit`, `agedDrain`, `agedScan`, `agedAppend`, `agedRun` and `Names`.
+`formal/ComparatorChallenges/Aged.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 The `lean --version` run in `formal/` must report Lean 4.34.1.
 
 `formal/ClosureSwap.tla` covers `performImport` in `src/closure.zig`.
@@ -129,6 +133,8 @@ That Lean run exits 1.
 That Lean run exits 1.
 `decide` rejects `dropUnlandedBackup SwapError.refused false true = true` at `broken-refused.lean:13:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/ClosureSwapModel.lean` defines `SwapError`, `dropUnlandedBackup`, `SwapOutcome`, `intentClearAfterExchange`, `failedAfterExchange`, `partialFallback` and `removesBackup`.
+`formal/ComparatorChallenges/ClosureSwap.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 `zig build formal` runs `lean --version` in `formal/` before the other Lean checks.
 Every later Lean check depends on that run, and each Lean command runs in `formal/`.
 `zig build formal` also runs each model-checker config.
@@ -162,6 +168,8 @@ That Lean run exits 1.
 `decide` rejects `earlyRemaining 400 0 graceBudget = graceBudget` at `SettleGrace-broken.lean:8:2`.
 `decide` rejects `remaining 400 400 graceBudget = graceBudget` at `SettleGrace-broken.lean:18:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/SettleGraceModel.lean` defines `graceBudget`, `maxMillis`, `graceDeadline` and `remaining`.
+`formal/ComparatorChallenges/SettleGrace.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/SettleGrace.tla` models `settleGroup`.
 `Budget = 3` and `ClassifyCost = 2` stand for the 500 ms budget and a classification that finishes inside it.
@@ -219,6 +227,8 @@ That Lean run exits 1.
 TLC violates `LiveParentStays` at state 2.
 That state has `member = "live"`, `phase = "done"`, and `reported = "empty"`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/SettleReapModel.lean` defines `reapBesideLeader`.
+`formal/ComparatorChallenges/SettleReap.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 The module file is read in 64 KiB chunks.
 The digest matches a hash of the whole module file.
@@ -284,6 +294,8 @@ That TLC run exits 12.
 TLC violates `LimitHolds` at state 4.
 That state has `file = <<"a", "a", "a", "a", "a">>`, `phase = "done"`, and `total = 5`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/ModuleHashModel.lean` defines `chunkLen`, `moduleByteLimit`, `modelChunk`, `modelLimit`, `pat`, `marker`, `findFrom`, `replace`, `consume`, `fold`, `run`, `spec`, `ofLen`, `through` and `agrees`.
+`formal/ComparatorChallenges/ModuleHash.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/ReparentReport.lean` and `formal/ReparentReport.tla` cover the signal wait in `LATE_WRITER`.
 `LATE_WRITER` is the script in `tests/test_child_pgroup_reap_cli.py`.
@@ -319,6 +331,8 @@ That TLC run exits 12.
 `formal/ReparentReport-broken.lean` keeps `armed_wait_is_not_lost` and ends the wait after the signal is seen.
 `decide` rejects `(lost (enter (deliverEarly armed))).phase = Phase.seen` at `ReparentReport-broken.lean:39:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/ReparentReportModel.lean` defines `Phase`, `Worker`, `deliverEarly`, `enter`, `deliverDuring`, `report`, `lost` and `armed`.
+`formal/ComparatorChallenges/ReparentReport.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/Launcher.lean` covers `buildLaunch`, `extendLaunch` and `Saved.restore` in `src/launcher.zig`.
 `build_restores_kept_value` says the kept build variables return after a module load.
@@ -386,6 +400,8 @@ That TLC run exits 12.
 TLC violates `StderrReported` at state 2.
 That state has `phase = "loaded"` and `stderrShown = FALSE`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/LauncherModel.lean` defines `Phase`, `Launch`, `loadModule`, `restore`, `afterLoad`, `sample`, `underVersions`, `extendInside`, `extendRootInside`, `extendLoadStatus`, `extendBeforeLoad` and `restoreStderr`.
+`formal/ComparatorChallenges/Launcher.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/FixtureDouble.lean` covers `fixtureInstallPath` and `fixtureOp` in `src/launcher.zig`.
 `control_install_is_honoured` says an explicit control path wins over the CVMFS software path.
@@ -414,6 +430,8 @@ TLC violates `ReachExec` at state 3.
 The trace starts at start, loads the fixture, and ends at stopped while the fixture stays applied.
 That state has `phase = "stopped"` and `shell = FALSE`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/FixtureDoubleModel.lean` defines `Choice`, `installPath`, `FixtureOp`, `Effect`, `fixtureOp`, `fixtureOps` and `startsShell`.
+`formal/ComparatorChallenges/FixtureDouble.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/LmodInits.lean` covers `locateLmod`, `eessiInit` and `buildLaunch` in `src/launcher.zig`.
 It covers `lmodInits`, `doctor` and `explainBuild` in `src/main.zig`, and `build_head` of the build replay in `src/legacy_explain.zig`.
@@ -507,6 +525,8 @@ That TLC run exits 12.
 TLC violates `DoctorPickRuns` at state 2.
 That state has `profileDef = TRUE`, `profileRuns = FALSE` and `doctorPick = "profile"`.
 That TLC run exits 12.
+`formal/ComparatorChallenges/LmodInitsModel.lean` defines `Repo`, `Ver`, `Entry`, `repoRejected`, `verRejected`, `eessiInit`, `lmodInitsEessi`, `order`, `listed`, `failureListing`, `defines`, `doctorNames` and `replayListing`.
+`formal/ComparatorChallenges/LmodInits.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/VersionClass.lean` covers `oneSegment` and `variantOk` in `src/launcher.zig`, `lmod_init` in `src/main.zig`, and `build_head`, `build_tail` and `extend_script` in `src/legacy_explain.zig`.
 `spelled_version_matches_zig` says the spelled ASCII version class keeps a byte only when `oneSegment` keeps it.
@@ -529,6 +549,8 @@ That Lean run exits 1.
 `formal/VersionClass-broken-ascii.lean` keeps `ascii_version_is_kept` and refuses an ASCII byte.
 `decide` rejects `shellVersion .spelled .utf8 [.ascii, .ascii] = true ∧ zigVersionOk [.ascii, .ascii] = true` at `VersionClass-broken-ascii.lean:73:2`.
 That Lean run exits 1.
+`formal/ComparatorChallenges/VersionClassModel.lean` defines `Byte`, `Locale`, `Class`, `zigVersion`, `zigVariant`, `shellKeeps`, `shellVersion`, `zigVersionOk`, `shellVariant` and `zigVariantOk`.
+`formal/ComparatorChallenges/VersionClass.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 The Temporal Logic of Actions model `formal/VersionClass.tla` covers the same version and variant classes.
 `VersionAgrees` says the shell version class agrees with `oneSegment`.
@@ -639,6 +661,8 @@ The model checker reports that `AbsentExcluded` is violated.
 That state has `zen2 = 19`, `zen4 = 14`, and `total = 31`.
 That run generates 2 states, finds 2 distinct states, and reaches depth 2.
 That run exits 12.
+`formal/ComparatorChallenges/ListSizeModel.lean` defines `sumOf`, `listed`, `reportedTotal`, `Node`, `hasKey`, `addFile`, `moduleBytesGo`, `moduleBytes`, `barZen2`, `demoZen2`, `demoZen4`, `fooZen4`, `present`, `zen2Cells` and `zen4Cells`.
+`formal/ComparatorChallenges/ListSize.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/LmodProbe.lean` and `formal/LmodProbe.tla` cover `initDefinesModule` in `src/main.zig` and `probeInit` in `src/launcher.zig`.
 `doctor_skips_init_without_module` says doctor passes over an init that leaves the module command undefined.
@@ -668,6 +692,8 @@ The model checker violates `NamesFirstDefining` on that config.
 The model checker violates `NamesFirstDefining` on that config.
 `formal/LmodProbe-broken-type.cfg` sets `LoseType = TRUE`, so the index moves to 9.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/LmodProbeModel.lean` defines `Init`, `Candidate`, `firstDefining`, `Probe` and `probeInit`.
+`formal/ComparatorChallenges/LmodProbe.lean` imports that vocabulary and proves the same theorems for Comparator.
 `tests/cli/lmod_probe.zig` checks that order on `eb-local doctor`.
 An init file is read as data, so the probe starts no Bash.
 
@@ -707,6 +733,8 @@ The model checker violates `SuccessReported` on that config.
 The model checker violates `TypeOK` on that config.
 `tests/cli/mirror_load.zig` checks `eb-local mirror plan` against a Zig Lmod double.
 That plan loads modules through `python load`, and a module Lmod refuses fails the plan.
+`formal/ComparatorChallenges/MirrorLoadModel.lean` defines `Change`, `apply`, `applyAll`, `lastError`, `Load` and `lmodLoad`.
+`formal/ComparatorChallenges/MirrorLoad.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/EnvApply.lean` and `formal/EnvApply.tla` cover `prelude`, `apply` and `restore` in `src/envapply.zig`.
 `pure_clears_loader` says a pure dev clears the loader variables before the stack loads.
@@ -727,6 +755,8 @@ The broken Temporal Logic of Actions configs violate one property each.
 `TypeOK` says each variable holds a value of its type.
 `formal/EnvApply-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/EnvApplyModel.lean` defines `Env`, `start`, `purge`, `prelude`, `assignLocal` and `probe`.
+`formal/ComparatorChallenges/EnvApply.lean` imports that vocabulary and proves the same theorems for Comparator.
 
 `formal/DevLock.lean` and `formal/DevLock.tla` cover `staticCache`, `staticProbe`, `staticExport` and `lockedBody` in `src/envapply.zig`.
 `cache_refusal_skips_assign` says a refused static cache leaves the dev assignments unset.
@@ -754,6 +784,8 @@ The broken Temporal Logic of Actions configs violate one property each.
 `TypeOK` says each variable holds a value of its type.
 `formal/DevLock-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/DevLockModel.lean` defines `Dev`, `start`, `cache`, `afterCache`, `lockStep` and `probe`.
+`formal/ComparatorChallenges/DevLock.lean` imports that vocabulary and proves the same theorems for Comparator.
 
 `formal/StaticProbe.lean` and `formal/StaticProbe.tla` cover `staticProbe` in `src/envapply.zig`.
 `static_probe_runs_a_relative_compiler` says a static dev apply starts the absolute path of a gcc named by a relative PATH entry.
@@ -765,6 +797,8 @@ The Temporal Logic of Actions checker accepts that config.
 `TypeOK` says each variable holds a value of its type.
 `formal/StaticProbe-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/StaticProbeModel.lean` defines `Entry` and `probeStatus`.
+`formal/ComparatorChallenges/StaticProbe.lean` imports that vocabulary and proves the same theorems for Comparator.
 
 `formal/VmGuest.lean` and `formal/VmGuest.tla` cover `verify`, `cpuView` and `run` in `src/vmguest.zig`.
 They also cover `enterGuestRoot`, `inNamespaceRoot` and `childEnter` in `tests/cli/vm_guest.zig` and `skipOrFail` in `tests/cli/harness.zig`.
@@ -828,6 +862,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/VmGuest-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/VmGuestModel.lean` defines `Guest`, `start`, `check`, `launch`, `guest`, `GuestRoot`, `bareHost`, `enterGuestRoot`, `Outcome`, `skipOrFail` and `inNamespaceRoot`.
+`formal/ComparatorChallenges/VmGuest.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/SiteShim.lean` and `formal/SiteShim.tla` cover `main`, `underRepo` and `failStatus` in `src/site.zig`.
 They also cover `setting` in `src/site_jobs.zig`.
@@ -894,6 +930,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/SiteShim-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/SiteShimModel.lean` defines `Target`, `Shim`, `delegate`, `isQuote`, `stripLead`, `stripTrail`, `setting`, `underRepo`, `failStatus`, `releaseAccepted`, `keptHwcap`, `Run` and `finish`.
+`formal/ComparatorChallenges/SiteShim.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/SiteBytes.lean` and `formal/SiteBytes.tla` cover the fixtures in `src/site_fixtures.zig`.
 They also cover `sMountrepo` in `src/site_dev.zig` and `pigzThroughModule` in `src/site_jobs.zig`.
@@ -929,6 +967,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/SiteBytes-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/SiteBytesModel.lean` defines `newline`, `multiline`, `heredoc`, `fixture`, `mountrepoStatus`, `Lookup`, `lookupBytes` and `pigzPath`.
+`formal/ComparatorChallenges/SiteBytes.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/ReleaseHook.lean` and `formal/ReleaseHook.tla` cover `tools/release-prepare`.
 `release_hook_runs_this_tree` says a successful build of this tree is the binary the release hook runs.
@@ -950,6 +990,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/ReleaseHook-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config.
+`formal/ComparatorChallenges/ReleaseHookModel.lean` defines `Binary`, `Outcome` and `releaseHook`.
+`formal/ComparatorChallenges/ReleaseHook.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 
 `formal/ShimPath.lean` and `formal/ShimPath.tla` cover the `case $0` lookup in the eleven POSIX shims.
 The Lean 4 model reads `$0` as a list of characters.
@@ -981,6 +1023,8 @@ Lean rejects that model.
 `TypeOK` says each variable holds a value of its type.
 `formal/ShimPath-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config after 31745 states generated and 31745 distinct states.
+`formal/ComparatorChallenges/ShimPathModel.lean` defines `dotSlash`, `hasSlash`, `PathDir`, `joinDir`, `pathLookup` and `shimPath`.
+`formal/ComparatorChallenges/ShimPath.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 `tests/cli/site_shim_cwd.zig` replays the three Lean 4 cases on all eleven shims.
 The same file runs a bare name that starts with a dash from its own directory and from PATH, and a broken symlink of the shim's name in the current directory, under `/bin/sh` and `/bin/bash`.
 `tests/cli/release_hook.zig` runs `tools/release-prepare` as `sh release-prepare` from `tools/` and checks that the hook builds this tree.
@@ -1001,6 +1045,8 @@ The model checker reports a violation of `MaskArgumentFollowsSiteBinaries` after
 The model checker reports a violation of `MaskForwardsArguments` after 98 states generated and 98 distinct states.
 `formal/MaskLookup-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The model checker violates `TypeOK` on that config after 97 states generated and 97 distinct states.
+`formal/ComparatorChallenges/MaskLookupModel.lean` defines `Source`, `Run` and `maskBinary`.
+`formal/ComparatorChallenges/MaskLookup.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
 `tests/cli/site_shim_cwd.zig` runs the mask shim under `/bin/sh` and `/bin/bash` in five lookup orders.
 
 The env undo tests in `tests/cli/env_undo.zig` run the installed binary under `/bin/bash` for `env --record` and `env --undo`.
@@ -1252,3 +1298,284 @@ The successor has `phase = "done"` and `skipped = TRUE`.
 `formal/InnerEbStack-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
 The Temporal Logic of Actions checker reports a violation of `TypeOK` after 7 states generated and 7 distinct states.
 The successor has `phase = "lost"`.
+
+`formal/CvmfsexecEntry.lean` and `formal/CvmfsexecEntry.tla` cover `decide`, `prefix`, `entryArgv` and `launch` in `src/cvmfsexec.zig` and `enterCvmfsexec` in `src/main.zig`.
+Both take the result of `inside` as an input, and `formal/CvmfsexecScope.lean` and `formal/CvmfsexecScope.tla` cover how that result is computed.
+`entryChoice` is the choice for an opt-in flag, a mount kind, whether the process is inside a cvmfsexec namespace and whether the flag repeats.
+`entryArgv` puts the program, the repository, the separator and eb-local before the command.
+`innerOptedIn` is true when the command inside cvmfsexec starts with the flag.
+`launchStatus` returns the exit status of the child.
+`entry_follows_mount_kind` says mountrepo and absent enter cvmfsexec, a namespace refuses, and system and other run in place.
+`no_opt_in_runs_in_place` says a command without the flag runs in place.
+`entry_argv_wraps_command` says the argv is `cvmfsexec REPO -- eb-local COMMAND`.
+`entry_does_not_reenter` says the entry refuses inside a namespace or with a repeated flag, and the command inside cvmfsexec runs in place.
+`child_status_passes_through` says the entry returns the child's exit status.
+`formal/CvmfsexecEntry-broken-kind.lean` keeps the theorems and runs in place on an absent mount.
+`decide` rejects `entry_follows_mount_kind`.
+`formal/CvmfsexecEntry-broken-optin.lean` keeps the theorems and enters without the flag.
+`decide` rejects `no_opt_in_runs_in_place` and `entry_does_not_reenter`.
+`formal/CvmfsexecEntry-broken-argv.lean` keeps the theorems and drops the separator.
+`decide` rejects `entry_argv_wraps_command`.
+`formal/CvmfsexecEntry-broken-reenter.lean` keeps the theorems and ignores the namespace.
+`decide` rejects `entry_does_not_reenter`.
+`formal/CvmfsexecEntry-broken-status.lean` keeps the theorems and returns 0 for every child.
+`decide` rejects `child_status_passes_through`.
+`formal/ComparatorChallenges/CvmfsexecEntryModel.lean` defines `MountKind`, `EntryChoice`, `entryChoice`, `entryArgv`, `innerOptedIn` and `launchStatus`.
+`formal/ComparatorChallenges/CvmfsexecEntry.lean` imports that vocabulary and proves the same theorems for Comparator.
+`formal/CvmfsexecEntry.cfg` sets `IgnoreKind`, `IgnoreOptIn`, `DropSeparator`, `KeepFlag`, `LoseStatus` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 198 states generated and 138 distinct states, at depth 5.
+`EntryFollowsMountKind` says the choice outside a namespace follows the mount kind.
+`NoOptInRunsInPlace` says a command without the flag runs in place.
+`EntryArgvWrapsCommand` says the started argv is `cvmfsexec REPO -- eb-local COMMAND`.
+`NoReentry` says cvmfsexec starts at most once and an entry inside a namespace is refused.
+`ChildStatusPassesThrough` says a finished entry has the child's exit status.
+`formal/CvmfsexecEntry-broken-kind.cfg` sets `IgnoreKind = TRUE` and checks `TypeOK` before `EntryFollowsMountKind`.
+The Temporal Logic of Actions checker reports a violation of `EntryFollowsMountKind` after 103 states generated and 103 distinct states.
+`formal/CvmfsexecEntry-broken-optin.cfg` sets `IgnoreOptIn = TRUE` and checks `TypeOK` before `NoOptInRunsInPlace`.
+The Temporal Logic of Actions checker reports a violation of `NoOptInRunsInPlace` after 64 states generated and 64 distinct states.
+`formal/CvmfsexecEntry-broken-argv.cfg` sets `DropSeparator = TRUE` and checks `TypeOK` before `EntryArgvWrapsCommand`.
+The Temporal Logic of Actions checker reports a violation of `EntryArgvWrapsCommand` after 163 states generated and 121 distinct states.
+`formal/CvmfsexecEntry-broken-reenter.cfg` sets `KeepFlag = TRUE` and checks `TypeOK` before `NoReentry`.
+The Temporal Logic of Actions checker reports a violation of `NoReentry` after 94 states generated and 94 distinct states.
+`formal/CvmfsexecEntry-broken-status.cfg` sets `LoseStatus = TRUE` and checks `TypeOK` before `ChildStatusPassesThrough`.
+The Temporal Logic of Actions checker reports a violation of `ChildStatusPassesThrough` after 188 states generated and 134 distinct states.
+`formal/CvmfsexecEntry-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 187 states generated and 133 distinct states.
+`tests/cli/cvmfsexec.zig` checks the entry on the command line.
+`zig build fuzz` runs the bounded fuzz test of `src/cvmfsexec.zig` from an unstripped LLVM build.
+
+`formal/CvmfsexecScope.lean` and `formal/CvmfsexecScope.tla` cover `readMark`, `inside` and `lookup` in `src/cvmfsexec.zig` and `cvmfsexecProgram` and `enterCvmfsexec` in `src/main.zig`.
+`readMark` reads `EB_LOCAL_CVMFSEXEC_ENTERED` as absent, held or foreign from its form and from where the process runs.
+`insideRule` combines that reading with `CVMFSEXEC_CMDFD` and the host uid map.
+`lookupSource` is the place where `CVMFSEXEC` finds its program.
+`mark_holds_under_its_entry` says a recorded marker holds in another user namespace and for a descendant of the entry, and that a held marker counts as inside.
+`foreign_mark_lapses` says a marker inherited on another boot, or outside the entry in the recorded namespace, lapses.
+`unreadable_mark_holds` says a marker in another form, or one whose check finds `/proc` unreadable, holds.
+`cmdfd_counts_in_user_namespace` says `CVMFSEXEC_CMDFD` counts as inside only off the host uid map.
+`lookup_keeps_local_order` says the checkout comes before the program itself, and an unset `CVMFSEXEC` searches `PATH`.
+`bare_absent_name_uses_path` says a bare name absent from the working directory is looked up on `PATH`.
+`slashed_name_skips_path` says a value with a slash stays off `PATH`.
+`formal/CvmfsexecScope-broken-descendant.lean` keeps the theorems and drops the marker for a descendant in the recorded namespace.
+`decide` rejects `mark_holds_under_its_entry`.
+`formal/CvmfsexecScope-broken-foreign.lean` keeps the theorems and keeps the marker on another boot.
+`decide` rejects `foreign_mark_lapses`.
+`formal/CvmfsexecScope-broken-unreadable.lean` keeps the theorems and drops an unreadable marker.
+`decide` rejects `unreadable_mark_holds`.
+`formal/CvmfsexecScope-broken-cmdfd.lean` keeps the theorems and counts `CVMFSEXEC_CMDFD` on the host uid map.
+`decide` rejects `cmdfd_counts_in_user_namespace`.
+`formal/CvmfsexecScope-broken-order.lean` keeps the theorems and returns the program itself wherever a checkout resolves.
+`decide` rejects `lookup_keeps_local_order`.
+`formal/CvmfsexecScope-broken-path.lean` keeps the theorems and skips `PATH` for a bare name.
+`decide` rejects `bare_absent_name_uses_path`.
+`formal/CvmfsexecScope-broken-slash.lean` keeps the theorems and looks up a slashed value on `PATH`.
+`decide` rejects `slashed_name_skips_path`.
+`formal/ComparatorChallenges/CvmfsexecScopeModel.lean` defines `MarkValue`, `MarkPlace`, `MarkState`, `placeHolds`, `readMark`, `insideRule`, `LookupSource` and `lookupSource`.
+`formal/ComparatorChallenges/CvmfsexecScope.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
+`formal/CvmfsexecScope.cfg` sets `DropDescendant`, `KeepForeign`, `DropUnreadable`, `IgnoreHostIds`, `ItselfFirst`, `SkipPath`, `SearchSlashed` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 22368 states generated and 16224 distinct states, at depth 3.
+`MarkHoldsUnderEntry` says the process the entry started holds the marker, with or without a new namespace.
+`ForeignMarkLapses` says the marker lapses for a job on another host and for a job on the same host outside the entry in the recorded namespace.
+`UnreadableMarkHolds` says an uninterpretable marker holds.
+`CmdfdNeedsUserNamespace` says that without a held marker only `CVMFSEXEC_CMDFD` off the host uid map counts as inside.
+`LookupKeepsLocalOrder` says a checkout or program that resolves is chosen before `PATH`.
+`BareAbsentNameUsesPath` says a bare name absent from the working directory is taken from `PATH` when `PATH` has it.
+`SlashedNameSkipsPath` says a value with a slash is never found on `PATH`.
+`formal/CvmfsexecScope-broken-descendant.cfg` sets `DropDescendant = TRUE` and checks `TypeOK` before `MarkHoldsUnderEntry`.
+The Temporal Logic of Actions checker reports a violation of `MarkHoldsUnderEntry` after 12393 states generated and 12297 distinct states.
+`formal/CvmfsexecScope-broken-foreign.cfg` sets `KeepForeign = TRUE` and checks `TypeOK` before `ForeignMarkLapses`.
+The Temporal Logic of Actions checker reports a violation of `ForeignMarkLapses` after 12417 states generated and 12321 distinct states.
+`formal/CvmfsexecScope-broken-unreadable.cfg` sets `DropUnreadable = TRUE` and checks `TypeOK` before `UnreadableMarkHolds`.
+The Temporal Logic of Actions checker reports a violation of `UnreadableMarkHolds` after 12389 states generated and 12293 distinct states.
+`formal/CvmfsexecScope-broken-cmdfd.cfg` sets `IgnoreHostIds = TRUE` and checks `TypeOK` before `CmdfdNeedsUserNamespace`.
+The Temporal Logic of Actions checker reports a violation of `CmdfdNeedsUserNamespace` after 12388 states generated and 12292 distinct states.
+`formal/CvmfsexecScope-broken-order.cfg` sets `ItselfFirst = TRUE` and checks `TypeOK` before `LookupKeepsLocalOrder`.
+The Temporal Logic of Actions checker reports a violation of `LookupKeepsLocalOrder` after 10369 states generated and 10369 distinct states.
+`formal/CvmfsexecScope-broken-path.cfg` sets `SkipPath = TRUE` and checks `TypeOK` before `BareAbsentNameUsesPath`.
+The Temporal Logic of Actions checker reports a violation of `BareAbsentNameUsesPath` after 9313 states generated and 9313 distinct states.
+`formal/CvmfsexecScope-broken-slash.cfg` sets `SearchSlashed = TRUE` and checks `TypeOK` before `SlashedNameSkipsPath`.
+The Temporal Logic of Actions checker reports a violation of `SlashedNameSkipsPath` after 10849 states generated and 10849 distinct states.
+`formal/CvmfsexecScope-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 12385 states generated and 12289 distinct states.
+`tests/cli/cvmfsexec.zig` checks inherited markers and the lookup of a bare name on the command line.
+`zig build fuzz` runs the bounded fuzz test of the marker and the lookup in `src/cvmfsexec.zig`.
+
+`formal/MountInfo.lean` and `formal/MountInfo.tla` cover `unescape`, `unescapeInto` and `entries` in `src/mountinfo.zig` of zig-common, which `mountOf` in `src/storage.zig`, `bindSource` and `hostLibs` in `src/foreign.zig`, `classify` in `src/cvmfs.zig`, `remountMountinfoLine` in `src/vm.zig` and `mountsUnder` in `src/mirror.zig` call.
+These theorems describe only the Lean 4 model, which is separate from the Zig code.
+Seven theorems quantify over their parameters, and `table_scan_left_to_right` checks four fixed examples.
+A byte is a natural number, and a line of the mount table comes already split, as a separator flag, two field counts and five fields.
+The Lean 4 model leaves out splitting, allocation and the `mount_id` field.
+Each caller is reduced to the choice of which lines it reads, without the path matching that follows.
+The Lean 4 model has one parser, and every caller in it reads through that parser.
+`table_escape_decodes` states that every triple of octal digits whose first digit is at most 3 decodes to its octal value, and that this value is below 256.
+`table_bad_escape_stays` states that every other triple decodes to nothing, and that the decoder then copies the backslash and consumes no further byte.
+`table_scan_left_to_right` states that two backslashes before 040 give a backslash and a space, that an escape between `a` and `b` gives a space, that the escape 04 at the end stays as written, and that the escape 377 before the byte 255 gives two bytes of 255.
+`table_buffer_limit` states that for every input and buffer size the decoder returns its output when that output fits and nothing otherwise.
+`table_short_line_skipped` states that a line without the separator, with fewer than five fields before it or with fewer than two fields after it adds no entry.
+`table_entry_fields` states that every other line adds one entry before the entries of the later lines, with decoded root, target and source, the filesystem type as written, and the options as written only when a sixth field exists.
+`table_callers_read_entries` states that for every line the `foreign`, `cvmfs` and `mirror` callers read its entry exactly when the parser keeps that line, and that the `storage` caller also requires a sixth leading field.
+`table_vm_decodes_target` states that for every line and buffer size the `vm` caller returns the decoded target exactly when the line has at least five leading fields and that target fits, whatever the separator flag and the trailing fields are.
+`formal/MountInfo-broken-escape.lean` keeps the theorems and refuses a first digit of 3.
+`decide` rejects `table_escape_decodes`.
+`formal/MountInfo-broken-bad.lean` keeps the theorems and accepts a first digit above 3.
+`decide` rejects `table_bad_escape_stays`.
+`formal/MountInfo-broken-scan.lean` keeps the theorems and consumes two digits after an escape instead of three.
+`decide` rejects `table_scan_left_to_right`.
+`formal/MountInfo-broken-buffer.lean` keeps the theorems and measures the input instead of the decoded output against the buffer.
+`decide` rejects `table_buffer_limit`.
+`formal/MountInfo-broken-skip.lean` keeps the theorems and keeps a line without a source.
+`decide` rejects `table_short_line_skipped`.
+`formal/MountInfo-broken-fields.lean` keeps the theorems and gives a line with five leading fields an options field.
+`decide` rejects `table_entry_fields`.
+`formal/MountInfo-broken-caller.lean` keeps the theorems and lets the `storage` caller read entries without options.
+`decide` rejects `table_callers_read_entries`.
+`formal/MountInfo-broken-vm.lean` keeps the theorems and limits the `vm` caller to the lines that the parser keeps.
+`decide` rejects `table_vm_decodes_target`.
+`formal/ComparatorChallenges/MountInfoModel.lean` defines `tableIsEscape`, `tableValue`, `tableEscape`, `tableStep`, `tableScan`, `tableDecode`, `tableDecodeInto`, `TableLine`, `TableEntry`, `tableKept`, `tableOptions`, `tableEntry`, `tableEntries`, `tableSample`, `TableCaller`, `tableHasOptions`, `tableKeeps`, `tableCallerEntries` and `tableVmTarget`.
+`formal/ComparatorChallenges/MountInfo.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
+`formal/MountInfo.tla` follows one caller through a table of two lines: it picks a parser, checks each line, decodes the target of each kept line byte by byte, records the entry and then reads the entries.
+The spec starts from each of 5 callers, each of 5 shapes and 12 targets for the first line, and a buffer with room for 1 or 4 bytes, which gives 600 starting states.
+The second line is fixed.
+Only the `vm` caller has a buffer limit, and it decodes every line with at least five leading fields.
+The parser choice is a label, and both labels run the same steps.
+`formal/MountInfo.cfg` sets `RefuseHigh`, `AcceptFour`, `KeepSourceLess`, `DropOptions`, `IgnoreRoom`, `KeepFormer`, `ReadAll` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 5808 states generated and 5208 distinct states, at depth 12.
+`EscapeDecoded` requires that a recorded target whose input has a valid escape equals the expected decoding, when that decoding fits.
+`BadEscapeStays` requires that a recorded target whose input has no valid escape equals its input, when that input fits.
+`BufferLimit` requires that an entry is marked as overflowing exactly when its expected decoding exceeds the buffer of the `vm` caller.
+`LinesKeptInOrder` requires that after parsing the entries are those of the expected lines, in input order.
+`OptionsFollowSixthField` requires that an entry has options exactly when its line has six leading fields.
+`CallerUsesShared` requires that after the first step the caller uses the shared parser.
+`CallerReadsItsLines` requires that at the end the `storage` caller has read only entries with options and every other caller has read all entries.
+`formal/MountInfo-broken-escape.cfg` sets `RefuseHigh = TRUE` and checks `TypeOK` before `EscapeDecoded`.
+The Temporal Logic of Actions checker reports a violation of `EscapeDecoded` after 3401 states generated and 3401 distinct states.
+`formal/MountInfo-broken-bad.cfg` sets `AcceptFour = TRUE` and checks `TypeOK` before `BadEscapeStays`.
+The Temporal Logic of Actions checker reports a violation of `BadEscapeStays` after 2475 states generated and 2475 distinct states.
+`formal/MountInfo-broken-buffer.cfg` sets `IgnoreRoom = TRUE` and checks `TypeOK` before `BufferLimit`.
+The Temporal Logic of Actions checker reports a violation of `BufferLimit` after 3361 states generated and 3361 distinct states.
+`formal/MountInfo-broken-skip.cfg` sets `KeepSourceLess = TRUE` and checks `TypeOK` before `LinesKeptInOrder`.
+The Temporal Logic of Actions checker reports a violation of `LinesKeptInOrder` after 4217 states generated and 4209 distinct states.
+`formal/MountInfo-broken-options.cfg` sets `DropOptions = TRUE` and checks `TypeOK` before `OptionsFollowSixthField`.
+The Temporal Logic of Actions checker reports a violation of `OptionsFollowSixthField` after 2419 states generated and 2419 distinct states.
+`formal/MountInfo-broken-caller.cfg` sets `KeepFormer = TRUE` and checks `TypeOK` before `CallerUsesShared`.
+The Temporal Logic of Actions checker reports a violation of `CallerUsesShared` after 1081 states generated and 1081 distinct states.
+`formal/MountInfo-broken-read.cfg` sets `ReadAll = TRUE` and checks `TypeOK` before `CallerReadsItsLines`.
+The Temporal Logic of Actions checker reports a violation of `CallerReadsItsLines` after 4805 states generated and 4493 distinct states.
+`formal/MountInfo-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 601 states generated and 601 distinct states.
+`src/readiness.zig` keeps its own parser, which `formal/Readiness.lean` and `formal/Readiness.tla` cover.
+
+`formal/SourceFetch.lean` and `formal/SourceFetch.tla` are written after the steps "restore the cached pigz source", "fetch the pigz source, checked" and "cache the verified pigz source" in `.github/workflows/workstation.yml` and `.github/workflows/arm-mask.yml`.
+These theorems describe only the Lean 4 model, which is separate from the workflow steps.
+Each of the 5 theorems ranges over its arguments under one to three hypotheses, and none checks only a fixed example.
+A `FetchReply` record pairs a source number with a digest, and both are natural numbers.
+`fetchVerified` accepts a reply exactly when its digest equals the expected digest.
+`fetchPick` returns the first accepted reply of a list, or nothing.
+`fetchCached` returns the cache entry when `fetchVerified` accepts it, and nothing otherwise.
+`fetchBuild` returns what `fetchCached` returns, and otherwise what `fetchPick` returns.
+`fetchSave` returns what `fetchPick` returns when there is no cache entry, and nothing when there is one.
+`fetchSample` builds the fixed replies that the proofs check first.
+The Lean 4 model leaves out failed downloads, the second round, timeouts, the cache key and SHA-256 itself.
+`fetch_build_verified` states that whenever `fetchBuild` returns a reply, the digest of that reply equals the expected digest.
+`fetch_save_verified` states that whenever `fetchSave` returns a reply, there was no cache entry and the digest of that reply equals the expected digest.
+`fetch_cache_hit_used` states that when the cache entry has the expected digest, `fetchBuild` returns that entry for every list of replies.
+`fetch_first_verified` states that when the cache entry and every reply before a chosen reply have other digests and the chosen reply has the expected digest, `fetchBuild` returns the chosen reply, whatever replies follow it.
+`fetch_none_when_all_bad` states that when there is no cache entry and no reply has the expected digest, `fetchBuild` and `fetchSave` both return nothing.
+`formal/SourceFetch-broken-build.lean` keeps the theorems and lets `fetchCached` return every cache entry.
+`decide` rejects `fetch_build_verified`.
+`formal/SourceFetch-broken-save.lean` keeps the theorems and lets `fetchSave` return the first reply without checking its digest.
+`decide` rejects `fetch_save_verified`.
+`formal/SourceFetch-broken-hit.lean` keeps the theorems and lets `fetchBuild` ignore an accepted cache entry.
+`decide` rejects `fetch_cache_hit_used`.
+`formal/SourceFetch-broken-order.lean` keeps the theorems and stops `fetchPick` at the first rejected reply.
+`decide` rejects `fetch_first_verified`.
+`formal/SourceFetch-broken-none.lean` keeps the theorems and lets `fetchPick` return a fixed reply at the end of the list.
+`decide` rejects `fetch_none_when_all_bad`.
+`formal/ComparatorChallenges/SourceFetchModel.lean` defines `FetchReply`, `fetchVerified`, `fetchPick`, `fetchCached`, `fetchBuild`, `fetchSave` and `fetchSample`.
+`formal/ComparatorChallenges/SourceFetch.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
+`formal/SourceFetch.tla` follows one run of the three steps.
+`Restore` checks the restored cache entry and ends the run in phase `done` when that entry is good.
+Otherwise `Download` fetches a reply and `Accept` or `Reject` checks it, for up to three sources in up to two rounds.
+After `Accept`, `Save` records the bytes when the cache had no entry and ends the run in phase `done`.
+`Reject` ends the run in phase `failed` when no source and no round is left.
+The spec starts from each of 3 cache states (absent, good, bad) and each of 3 replies (good, bad, failed download) for each of 3 sources.
+Those four choices give 3 times 3 times 3 times 3, which is 81 starting states.
+Each source gives the same reply in both rounds.
+The spec leaves out timeouts, pauses, the cache key and a reply that changes between rounds.
+`formal/SourceFetch.cfg` sets `TrustCache`, `SaveEarly`, `GiveUpEarly`, `IgnoreCache` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 605 states generated and 524 distinct states, at depth 14.
+`BuildOnlyVerified` requires that the build gets nothing or good bytes, and good bytes once the run has succeeded.
+`CacheOnlyVerified` requires that the run saves nothing or good bytes, and nothing when the cache had an entry, good or bad.
+`FallbackFindsVerified` requires that a failed run had no good cache entry and no good source.
+It also requires that a successful run without a good cache entry had a good source and stopped at the first one.
+`VerifiedHitSkipsSources` requires that a run with a good cache entry downloads nothing.
+`TypeOK` requires each of the 9 state variables to stay in its declared range.
+`formal/SourceFetch-broken-build.cfg` sets `TrustCache = TRUE` and checks `TypeOK` before `BuildOnlyVerified`.
+The Temporal Logic of Actions checker reports a violation of `BuildOnlyVerified` after 109 states generated and 109 distinct states.
+`formal/SourceFetch-broken-cache.cfg` sets `SaveEarly = TRUE` and checks `TypeOK` before `CacheOnlyVerified`.
+The Temporal Logic of Actions checker reports a violation of `CacheOnlyVerified` after 226 states generated and 199 distinct states.
+`formal/SourceFetch-broken-fallback.cfg` sets `GiveUpEarly = TRUE` and checks `TypeOK` before `FallbackFindsVerified`.
+The Temporal Logic of Actions checker reports a violation of `FallbackFindsVerified` after 361 states generated and 325 distinct states.
+`formal/SourceFetch-broken-hit.cfg` sets `IgnoreCache = TRUE` and checks `TypeOK` before `VerifiedHitSkipsSources`.
+The Temporal Logic of Actions checker reports a violation of `VerifiedHitSkipsSources` after 163 states generated and 163 distinct states.
+`formal/SourceFetch-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 109 states generated and 109 distinct states.
+
+`formal/ChallengeDiscovery.lean` and `formal/ChallengeDiscovery.tla` are written after `challengeJson`, `challengeLean`, `challengePaths`, `requireConfigs` and `main` in `formal/comparator_check.zig`.
+These theorems describe only the Lean 4 model, which is separate from the Zig code.
+Each of the 7 theorems checks fixed sample values with `decide`.
+The functions `discover` and `runAll` in the following lines are Lean 4 definitions in `formal/ComparatorChallenges/ChallengeDiscoveryModel.lean`.
+Each directory entry has a number and a kind, the number orders entries as file names do, and a JSON entry names the challenge module with the same number.
+The Lean 4 model leaves out the contents of the JSON files, the choice between Comparator and the fallback, and failed builds.
+`every_json_found` states that `discover` returns all three JSON entries of a sample directory.
+`other_entries_skipped` states that `discover` skips a hidden JSON entry, a subdirectory, an unrelated entry and a vocabulary entry, and returns the one JSON entry beside them.
+`found_in_name_order` states that `discover` returns the same result for two orderings of three entries, and returns those entries in ascending order for a third ordering.
+`empty_set_refused` states that `discover` refuses an empty directory and a sample directory without a JSON entry.
+`unnamed_challenge_refused` states that `discover` refuses a sample directory with a challenge module that no JSON entry names, and accepts it when that entry is a vocabulary module.
+`checked_equals_found` states that `runAll` checks each of the three JSON entries of the sample directory once, in ascending order.
+`build_before_check` states that `runAll` builds and then checks each of two entries in turn, and every check in the run over the sample directory follows a build of the same entry.
+`formal/ChallengeDiscovery-broken-found.lean` keeps the theorems and lets `collect` keep only the first entry it accepts.
+`decide` rejects `every_json_found`.
+`formal/ChallengeDiscovery-broken-others.lean` keeps the theorems and lets `isJson` accept a hidden entry.
+`decide` rejects `other_entries_skipped`.
+`formal/ChallengeDiscovery-broken-order.lean` keeps the theorems and lets `insertSorted` put each number in front without sorting.
+`decide` rejects `found_in_name_order`.
+`formal/ChallengeDiscovery-broken-empty.lean` keeps the theorems and lets `discover` accept an empty result.
+`decide` rejects `empty_set_refused`.
+`formal/ChallengeDiscovery-broken-orphan.lean` keeps the theorems and lets `discover` ignore challenge modules.
+`decide` rejects `unnamed_challenge_refused`.
+`formal/ChallengeDiscovery-broken-checked.lean` keeps the theorems and stops `steps` after the first entry.
+`decide` rejects `checked_equals_found`.
+`formal/ChallengeDiscovery-broken-build.lean` keeps the theorems and lets `steps` check each entry before building it.
+`decide` rejects `build_before_check`.
+`formal/ComparatorChallenges/ChallengeDiscoveryModel.lean` defines `Kind`, `Entry`, `isJson`, `isChallenge`, `insertSorted`, `collect`, `member`, `allNamed`, `discover`, `Step`, `steps`, `runAll`, `checked`, `builtFirst` and `sample`.
+`formal/ComparatorChallenges/ChallengeDiscovery.lean` imports that vocabulary and carries the same theorems and proofs for Comparator.
+`formal/ChallengeDiscovery.tla` follows one run of the checker over a directory of three entries.
+Each entry is a JSON file, a JSON file with its challenge module, a challenge module without a JSON file, or an unrelated file.
+Each of the three entries takes one of those four kinds, which gives 4 * 4 * 4 = 64 directories.
+The run scans the entries and validates what it found.
+When validation accepts the directory, the run then builds and checks each entry found.
+A directory is valid when it has at least one JSON entry and no challenge module without one.
+The spec leaves out the order of the entries and failed builds.
+`formal/ChallengeDiscovery.cfg` sets `FindAll`, `SkipOthers`, `RefuseEmpty`, `NeedConfig`, `CheckAll` and `BuildFirst` to `TRUE` and `LoseType` to `FALSE`.
+The Temporal Logic of Actions checker accepts that config with 578 states generated and 478 distinct states, at depth 12.
+`EveryChallengeFound` states that once the scan is over, every JSON entry on disk is among the entries found.
+`OnlyChallengesFound` states that every entry found is a JSON entry on disk.
+`EmptyRefused` states that once the scan is over, a directory without a JSON entry is refused.
+`OrphanRefused` states that once the scan is over, a directory with a challenge module that no JSON entry names is refused.
+`CheckedEqualsDisk` states that every checked entry is a JSON entry on disk, a valid directory is not refused once the scan is over, and a finished run has checked exactly the JSON entries on disk.
+`BuiltBeforeCheck` states that the entry about to be checked is already built, and so is every checked entry.
+`TypeOK` requires the phase, the entries, the index and the three sets to stay within their declared ranges.
+`formal/ChallengeDiscovery-broken-found.cfg` sets `FindAll = FALSE` and checks `TypeOK` before `EveryChallengeFound`.
+The Temporal Logic of Actions checker reports a violation of `EveryChallengeFound` after 257 states generated and 257 distinct states.
+`formal/ChallengeDiscovery-broken-others.cfg` sets `SkipOthers = FALSE` and checks `TypeOK` before `OnlyChallengesFound`.
+The Temporal Logic of Actions checker reports a violation of `OnlyChallengesFound` after 113 states generated and 113 distinct states.
+`formal/ChallengeDiscovery-broken-empty.cfg` sets `RefuseEmpty = FALSE` and checks `TypeOK` before `EmptyRefused`.
+The Temporal Logic of Actions checker reports a violation of `EmptyRefused` after 320 states generated and 320 distinct states.
+`formal/ChallengeDiscovery-broken-orphan.cfg` sets `NeedConfig = FALSE` and checks `TypeOK` before `OrphanRefused`.
+The Temporal Logic of Actions checker reports a violation of `OrphanRefused` after 259 states generated and 259 distinct states.
+`formal/ChallengeDiscovery-broken-checked.cfg` sets `CheckAll = FALSE` and checks `TypeOK` before `CheckedEqualsDisk`.
+The Temporal Logic of Actions checker reports a violation of `CheckedEqualsDisk` after 465 states generated and 423 distinct states.
+`formal/ChallengeDiscovery-broken-build.cfg` sets `BuildFirst = FALSE` and checks `TypeOK` before `BuiltBeforeCheck`.
+The Temporal Logic of Actions checker reports a violation of `BuiltBeforeCheck` after 321 states generated and 321 distinct states.
+`formal/ChallengeDiscovery-broken-type.cfg` sets `LoseType = TRUE` and checks `TypeOK` alone.
+The Temporal Logic of Actions checker reports a violation of `TypeOK` after 257 states generated and 257 distinct states.

@@ -1,0 +1,19 @@
+{
+  "challenge_module": "ComparatorChallenges.SettleReap",
+  "solution_module": "SettleReap",
+  "theorem_names": [
+    "exit_between_scans_is_collected",
+    "first_zombie_is_collected",
+    "live_member_is_not_empty",
+    "no_member_is_empty",
+    "foreign_zombie_keeps_a_live_member",
+    "ignores_foreign_zombie"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

@@ -1,0 +1,23 @@
+{
+  "challenge_module": "ComparatorChallenges.LmodInits",
+  "solution_module": "LmodInits",
+  "theorem_names": [
+    "doctor_eessi_is_locate_eessi",
+    "rejected_repo_is_absent",
+    "rejected_version_is_absent",
+    "leading_dot_version_is_absent",
+    "unset_values_use_defaults",
+    "failure_lists_located_order",
+    "failure_lists_named_order",
+    "doctor_skips_absent_eessi",
+    "doctor_names_first_defining_init",
+    "replay_failure_lists_recorded_order"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

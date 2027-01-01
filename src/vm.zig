@@ -21,7 +21,7 @@ const cli = common.cli;
 const proc = common.proc;
 const Allocator = std.mem.Allocator;
 const storage = @import("storage.zig");
-const mount_table = @import("mountinfo.zig");
+const mount_table = common.mountinfo;
 const hook_trust = @import("hook_trust.zig");
 
 const vmguest = @import("vmguest.zig");

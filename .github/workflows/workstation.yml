@@ -34,20 +34,60 @@ jobs:
         run: |
           ! command -v sbatch
           ! env | grep -q '^SLURM_'
+      # zlib.net intermittently gives the runner a file that fails EasyBuild's
+      # checksum. The tarball comes from the Actions cache, zlib.net or a
+      # mirror. Only bytes with the expected SHA-256 are copied to the
+      # directory where eb-local's source path looks first or saved to the cache.
+      - name: restore the cached pigz source
+        id: pigz-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pigz-source
+          key: pigz-2.8-eb872b4f0e1f0ebe59c9f7bd8c506c4204893ba6a8492de31df416f0d5170fd0
       - name: fetch the pigz source, checked
-        # The download from zlib.net intermittently gives the runner a file
-        # that fails EasyBuild's checksum; fetch it here with retries and put
-        # the verified tarball where eb-local's source path looks first.
         run: |
+          set -euo pipefail
           want=eb872b4f0e1f0ebe59c9f7bd8c506c4204893ba6a8492de31df416f0d5170fd0
+          cache="$RUNNER_TEMP/pigz-source/pigz-2.8.tar.gz"
+          part="$RUNNER_TEMP/pigz-2.8.part"
           dir="$HOME/eessi/.eb-local/sources/p/pigz"
-          mkdir -p "$dir"
-          for i in 1 2 3 4 5 6; do
-            curl -fsSL --retry 3 -o "$dir/pigz-2.8.tar.gz" https://zlib.net/pigz/pigz-2.8.tar.gz || true
-            if [ "$(sha256sum "$dir/pigz-2.8.tar.gz" | cut -d' ' -f1)" = "$want" ]; then exit 0; fi
-            echo "attempt $i: checksum mismatch"; sleep $((i * 10))
+          mkdir -p "$RUNNER_TEMP/pigz-source" "$dir"
+          digest() { if [ -f "$1" ]; then sha256sum "$1" | cut -d' ' -f1; else echo none; fi; }
+          got=$(digest "$cache")
+          if [ "$got" = "$want" ]; then
+            echo "cache: verified"
+            cp "$cache" "$dir/pigz-2.8.tar.gz"
+            exit 0
+          fi
+          if [ "$got" != none ]; then echo "cache: checksum mismatch, got $got"; fi
+          for i in 1 2; do
+            if [ "$i" -gt 1 ]; then sleep 10; fi
+            for url in \
+              https://zlib.net/pigz/pigz-2.8.tar.gz \
+              https://sources.buildroot.net/pigz/pigz-2.8.tar.gz \
+              https://distfiles.macports.org/pigz/pigz-2.8.tar.gz; do
+              : > "$part"
+              if ! curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 15 --max-time 30 --retry 1 -o "$part" "$url"; then
+                echo "round $i: $url: download failed"
+                continue
+              fi
+              got=$(digest "$part")
+              if [ "$got" = "$want" ]; then
+                echo "round $i: $url: verified"
+                cp "$part" "$cache"
+                cp "$part" "$dir/pigz-2.8.tar.gz"
+                exit 0
+              fi
+              echo "round $i: $url: checksum mismatch, got $got"
+            done
           done
           exit 1
+      - name: cache the verified pigz source
+        if: steps.pigz-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pigz-source
+          key: pigz-2.8-eb872b4f0e1f0ebe59c9f7bd8c506c4204893ba6a8492de31df416f0d5170fd0
       - name: build pigz on the runner
         run: |
           export PATH="$RUNNER_TEMP/eb-local/bin:$PATH"

@@ -1,0 +1,17 @@
+{
+  "challenge_module": "ComparatorChallenges.ReparentReport",
+  "solution_module": "ReparentReport",
+  "theorem_names": [
+    "early_delivery_is_seen",
+    "early_delivery_reports",
+    "delivery_during_poll_reports",
+    "armed_wait_is_not_lost"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

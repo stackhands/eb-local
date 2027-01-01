@@ -1,0 +1,21 @@
+{
+  "challenge_module": "ComparatorChallenges.Launcher",
+  "solution_module": "Launcher",
+  "theorem_names": [
+    "build_restores_kept_value",
+    "build_refuses_outside_versions",
+    "build_refuses_dotdot",
+    "extend_refuses_outside_root",
+    "extend_slash_root_accepts_absolute",
+    "extend_failed_load_keeps_status",
+    "extend_load_hides_plan_check",
+    "restore_reports_stderr"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

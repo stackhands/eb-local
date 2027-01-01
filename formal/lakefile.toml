@@ -1,6 +1,6 @@
 name = "eb_local_formal"
 version = "0.1.0"
-defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "InnerEbStack", "ComparatorChallenges"]
+defaultTargets = ["EnvUndo", "DevLang", "LookupPath", "SessionEnv", "Readiness", "RealPath", "OptionDigits", "CwdName", "ProbeText", "InnerEbStack", "CvmfsexecEntry", "EnvApply", "DevLock", "StaticProbe", "LmodProbe", "CvmfsexecScope", "ShimPath", "MaskLookup", "SiteBytes", "SiteShim", "Launcher", "LmodInits", "ListSize", "VmGuest", "MirrorLoad", "MountInfo", "ClosureSwap", "SettleGrace", "SettleReap", "FixtureDouble", "ReleaseHook", "ReparentReport", "VersionClass", "Aged", "ModuleHash", "DirBuffer", "SourceFetch", "ChallengeDiscovery", "ComparatorChallenges"]
 
 [[lean_lib]]
 name = "EnvUndo"
@@ -31,6 +31,90 @@ name = "ProbeText"
 
 [[lean_lib]]
 name = "InnerEbStack"
+
+[[lean_lib]]
+name = "CvmfsexecEntry"
+
+[[lean_lib]]
+name = "EnvApply"
+
+[[lean_lib]]
+name = "DevLock"
+
+[[lean_lib]]
+name = "StaticProbe"
+
+[[lean_lib]]
+name = "LmodProbe"
+
+[[lean_lib]]
+name = "CvmfsexecScope"
+
+[[lean_lib]]
+name = "ShimPath"
+
+[[lean_lib]]
+name = "MaskLookup"
+
+[[lean_lib]]
+name = "SiteBytes"
+
+[[lean_lib]]
+name = "SiteShim"
+
+[[lean_lib]]
+name = "Launcher"
+
+[[lean_lib]]
+name = "LmodInits"
+
+[[lean_lib]]
+name = "ListSize"
+
+[[lean_lib]]
+name = "VmGuest"
+
+[[lean_lib]]
+name = "MirrorLoad"
+
+[[lean_lib]]
+name = "MountInfo"
+
+[[lean_lib]]
+name = "ClosureSwap"
+
+[[lean_lib]]
+name = "SettleGrace"
+
+[[lean_lib]]
+name = "SettleReap"
+
+[[lean_lib]]
+name = "FixtureDouble"
+
+[[lean_lib]]
+name = "ReleaseHook"
+
+[[lean_lib]]
+name = "ReparentReport"
+
+[[lean_lib]]
+name = "VersionClass"
+
+[[lean_lib]]
+name = "Aged"
+
+[[lean_lib]]
+name = "ModuleHash"
+
+[[lean_lib]]
+name = "DirBuffer"
+
+[[lean_lib]]
+name = "SourceFetch"
+
+[[lean_lib]]
+name = "ChallengeDiscovery"
 
 [[lean_lib]]
 name = "ComparatorChallenges"

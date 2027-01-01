@@ -17,7 +17,7 @@ const common = @import("zig_common");
 const sys = common.sys;
 const fsx = common.fsx;
 const proc = common.proc;
-const mount_table = @import("mountinfo.zig");
+const mount_table = common.mountinfo;
 const testscratch = @import("testscratch.zig");
 const Allocator = std.mem.Allocator;
 

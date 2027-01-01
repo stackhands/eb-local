@@ -1,0 +1,16 @@
+{
+  "challenge_module": "ComparatorChallenges.ShimPath",
+  "solution_module": "ShimPath",
+  "theorem_names": [
+    "bare_name_in_cwd_resolves_here",
+    "slashed_arg0_is_kept",
+    "bare_name_absent_uses_path"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

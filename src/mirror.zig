@@ -43,7 +43,7 @@ const sys = common.sys;
 const fsx = common.fsx;
 const cli = common.cli;
 const proc = common.proc;
-const mount_table = @import("mountinfo.zig");
+const mount_table = common.mountinfo;
 const closure_plan = @import("closure_plan.zig");
 const Allocator = std.mem.Allocator;
 

@@ -1,0 +1,21 @@
+{
+  "challenge_module": "ComparatorChallenges.MountInfo",
+  "solution_module": "MountInfo",
+  "theorem_names": [
+    "table_escape_decodes",
+    "table_bad_escape_stays",
+    "table_scan_left_to_right",
+    "table_buffer_limit",
+    "table_short_line_skipped",
+    "table_entry_fields",
+    "table_callers_read_entries",
+    "table_vm_decodes_target"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

@@ -1,0 +1,20 @@
+{
+  "challenge_module": "ComparatorChallenges.CvmfsexecScope",
+  "solution_module": "CvmfsexecScope",
+  "theorem_names": [
+    "mark_holds_under_its_entry",
+    "foreign_mark_lapses",
+    "unreadable_mark_holds",
+    "cmdfd_counts_in_user_namespace",
+    "lookup_keeps_local_order",
+    "bare_absent_name_uses_path",
+    "slashed_name_skips_path"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

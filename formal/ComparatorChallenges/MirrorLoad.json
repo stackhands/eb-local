@@ -1,0 +1,19 @@
+{
+  "challenge_module": "ComparatorChallenges.MirrorLoad",
+  "solution_module": "MirrorLoad",
+  "theorem_names": [
+    "mirror_load_starts_no_shell",
+    "mirror_load_applies_in_order",
+    "mirror_load_unsets",
+    "mirror_load_reports_last_error",
+    "mirror_load_reports_nonzero",
+    "mirror_load_reports_success"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}
